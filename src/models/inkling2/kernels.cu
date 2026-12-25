@@ -661,13 +661,24 @@ constexpr int kControlAhead = 6;
 
 // Block (t, input): [rms(x); rms(message)] into concat, their scales into scales; the rows of a
 // decode or verification call (up to kControlWarpRows), each over the whole block.
+
+template <class T>
+__device__ __forceinline__ const T* select_ptr(const T* const (&arr)[kMaxQueries], int idx) {
+    const T* out = arr[0];
+#pragma unroll
+    for (int j = 1; j < kMaxQueries; ++j) {
+        if (idx == j) { out = arr[j]; }
+    }
+    return out;
+}
+
 __global__ void __launch_bounds__(kRowBlock) control_inputs_row_kernel(ControlInputs a) {
     ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
     const std::int64_t row = std::int64_t(t) * a.hidden;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 x    = i < quads ? ld4(a.x[c] + row, i) : zero;
-    const float4 m    = i < quads ? ld4(a.message[c] + row, i) : zero;
+    const float4 x    = i < quads ? ld4(select_ptr(a.x, c) + row, i) : zero;
+    const float4 m    = i < quads ? ld4(select_ptr(a.message, c) + row, i) : zero;
     float v[2]        = {dot4(x, x), dot4(m, m)};
     block_sums(v);
     if (i >= quads) { return; }
@@ -695,8 +706,8 @@ __global__ void __launch_bounds__(32 * kControlRowWarps) control_inputs_kernel(C
     if (t >= a.tokens) { return; }
     const int quads        = a.hidden >> 2;
     const std::int64_t row = std::int64_t(t) * a.hidden;
-    const float* x         = a.x[c] + row;
-    const float* m         = a.message[c] + row;
+    const float* x         = select_ptr(a.x, c) + row;
+    const float* m         = select_ptr(a.message, c) + row;
     float sx = 0.0f, sm = 0.0f;
     for (int q0 = lane; q0 < quads; q0 += 32 * kControlAhead) {
         float4 xv[kControlAhead], mv[kControlAhead];
@@ -739,7 +750,7 @@ __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 y          = zero;
     if (valid) {
-        const float4 x = ld4(a.x[c] + row, i), m = ld4(a.message[c] + row, i);
+        const float4 x = ld4(select_ptr(a.x, c) + row, i), m = ld4(select_ptr(a.message, c) + row, i);
         const float4 f = ld4(a.forget[c] + row, i), g = ld4(a.gain[c] + row, i);
         y = make_float4(x.x - tanhf(f.x) * x.x + tanhf(g.x) * m.x,
                         x.y - tanhf(f.y) * x.y + tanhf(g.y) * m.y,
@@ -747,7 +758,8 @@ __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a
                         x.w - tanhf(f.w) * x.w + tanhf(g.w) * m.w);
     }
     const float n   = rsqrtf(block_sum(dot4(y, y)) / float(a.hidden) + a.eps);
-    const float4 wv = valid && a.norm[c] != nullptr ? ld4(a.norm[c], i)
+    const float* norm_c = select_ptr(a.norm, c);
+    const float4 wv = valid && norm_c != nullptr ? ld4(norm_c, i)
                                                     : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     store_outputs(a.out, a.out_q, a.f32, c * a.query_stride, c * a.q8_stride, a.hidden, t, i,
                   mul4(scale4(y, n), wv), valid);
