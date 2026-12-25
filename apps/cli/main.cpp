@@ -453,6 +453,7 @@ int main(int argc, char** argv) {
         engine_options.embedding_q4             = cli.embedding_q4;
         engine_options.embedding_q6             = cli.embedding_q6;
         engine_options.embedding_residency      = cli.embedding_residency;
+        engine_options.host_layers_from         = cli.host_layers_from;
         cli.steering.apply(engine_options);
         cli.prompt_routes.apply(engine_options);
         engine_options.mtp_experts_q4           = cli.mtp_experts_q4;

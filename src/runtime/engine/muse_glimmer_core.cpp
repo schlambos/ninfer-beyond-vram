@@ -139,7 +139,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                          .vision_overlay = options.enable_vision &&
                                            options.vision_residency == VisionResidency::Overlay,
                          .dflash2        = dflash2,
-                         .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
+                         .host_embedding = options.embedding_residency == EmbeddingResidency::Host,
+                         .host_layers_from = options.host_layers_from.value_or(0xFFFFFFFFu)};
     // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
     // each takes a share of its speed that fits beside what it holds (rank 0: the token table
     // unless host memory holds it, the vision tower, and the head and the drafter where the ranks

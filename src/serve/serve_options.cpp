@@ -1905,6 +1905,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "lm-head-q6", [&](bool on) { options.lm_head_q6 = on; })) {
             continue;
         }
+        if (arg == "--host-layers-from") {
+            options.host_layers_from = std::uint32_t(std::stoul(require_value("--host-layers-from")));
+            continue;
+        }
         if (arg == "--embedding-residency") {
             const std::string residency = require_value("--embedding-residency");
             if (residency == "auto") {

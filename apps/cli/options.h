@@ -71,6 +71,7 @@ struct Options {
     bool embedding_q4   = false;
     bool embedding_q6   = false;
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Auto;
+    std::optional<std::uint32_t> host_layers_from;
     bool mtp_experts_q4 = false;
     bool gdn_state_fp16 = false;
     bool rope_yarn      = false;

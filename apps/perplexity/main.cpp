@@ -98,6 +98,7 @@ struct Options {
     bool embedding_q4                   = false;
     bool embedding_q6                   = false;
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    std::optional<std::uint32_t> host_layers_from;
     // LoRA adapters (at their scales) and control vectors the scored model runs with.
     ninfer::product::SteeringFlags steering;
     // --iq1m-experts and --bos-expert-guard (scoring computes every row, so the prefill tail does
@@ -309,6 +310,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.embedding_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "embedding-q6",
                                                    [&](bool on) { out.embedding_q6 = on; })) {
+        } else if (option == "--host-layers-from") {
+            out.host_layers_from = std::uint32_t(std::stoul(std::string(value("--host-layers-from"))));
         } else if (option == "--embedding-residency") {
             const std::string residency(value("--embedding-residency"));
             if (residency == "device") {
@@ -590,6 +593,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.embedding_q4     = options.embedding_q4;
     engine_options.embedding_q6     = options.embedding_q6;
     engine_options.embedding_residency = options.embedding_residency;
+    engine_options.host_layers_from = options.host_layers_from;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
     engine_options.mtp_experts_q4   = options.mtp_experts_q4;

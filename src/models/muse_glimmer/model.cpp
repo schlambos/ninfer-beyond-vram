@@ -437,14 +437,16 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
         layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
         layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
-        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"});
-        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"});
-        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"});
-        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"});
-        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
-        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
-        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
-        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
+        const auto res = i >= options.host_layers_from ? artifact::Residency::Mapped
+                                                       : artifact::Residency::Device;
+        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"}, {}, res);
+        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"}, {}, res);
+        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"}, {}, res);
+        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"}, {}, res);
+        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"}, {}, res);
+        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"}, {}, res);
+        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"}, {}, res);
+        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"}, {}, res);
         weights.layers.push_back(layer);
     }
     std::optional<VisionConfig> vision_config;

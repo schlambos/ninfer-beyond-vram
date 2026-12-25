@@ -145,6 +145,7 @@ struct ServeOptions {
     bool embedding_q4       = false;
     bool embedding_q6       = false;
     EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
+    std::optional<std::uint32_t> host_layers_from;
     bool mtp_experts_q4     = false;
     bool gdn_state_fp16     = false;
     bool rope_yarn          = false;

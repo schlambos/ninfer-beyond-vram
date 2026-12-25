@@ -241,6 +241,8 @@ std::string usage_text(const char* argv0) {
            "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
            "                                pinned host memory, read in place (default auto:\n"
            "                                host beside Mistral 5 Nano's host or disk experts)\n"
+           "  --host-layers-from N          Muse Glimmer: layers N.. read from mapped pinned\n"
+           "                                host memory (AW1 low-VRAM placement)\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -626,6 +628,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--expert-residency must be device, host or disk");
             }
+        } else if (arg == "--host-layers-from") {
+            options.host_layers_from = parse_u32(value(arg), "host-layers-from", true);
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
             if (residency == "auto") {

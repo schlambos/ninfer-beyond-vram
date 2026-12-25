@@ -903,6 +903,10 @@ struct EngineOptions {
     // embedding_q4/q6, which only shrink the device copy. Auto resolves at startup, and
     // options() reports the result; the other families resolve it to Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
+    // Muse Glimmer (dense, AW1 branch): the text layers from this index on keep their matrices in
+    // pinned host memory mapped into the device (--host-layers-from N); earlier layers, the head and
+    // the drafter keep their own placement. 0 or unset: every layer on the device.
+    std::optional<std::uint32_t> host_layers_from;
     // Qwen3.6-35B-A3B only: the MTP draft layer's routed experts are stored W8 in the artifact;
     // transcode them to the text layers' formats (Q4 gate_up, Q6 down) at load. Drafts are
     // verified exactly, so this can change acceptance but never the output distribution.

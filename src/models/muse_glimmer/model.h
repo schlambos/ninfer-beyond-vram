@@ -115,6 +115,8 @@ struct LoadOptions {
     // Keeps the token table in pinned host memory mapped into the device, which the gathers
     // read in place over the bus (--embedding-residency host), instead of in device memory.
     bool host_embedding = false;
+    // Layers from this index on live in mapped host memory (EngineOptions::host_layers_from).
+    std::uint32_t host_layers_from = 0xFFFFFFFFu;
     // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
     // weight per device (empty: one device). The vision tower stays on rank 0.
     std::vector<double> tensor_split;

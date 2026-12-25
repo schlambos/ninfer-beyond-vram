@@ -461,3 +461,7 @@ ninfer_add_test(ninfer_stream_cpu_test
   LIBRARIES ninfer_ops)
 target_include_directories(ninfer_gguf_expert_cpu_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+# AW1 Glimmer: CPU dense rows on real Muse Glimmer Q4_K tensors (manual benchmark; not a ctest).
+add_executable(ninfer_aw1_dense_cpu_bench "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/dense_cpu_bench.cpp")
+target_link_libraries(ninfer_aw1_dense_cpu_bench PRIVATE ninfer_ops ninfer_core)
+ninfer_internal_includes(ninfer_aw1_dense_cpu_bench)
