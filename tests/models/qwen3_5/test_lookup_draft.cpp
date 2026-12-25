@@ -8,7 +8,9 @@
 #include "runtime/contract/lookup_draft.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -180,6 +182,10 @@ void a_lookup_round_has_its_own_widths() {
     require(is(lookup_widths(speculative, 4, 7, "test"), 4, 4), "both within the family's widest");
     require(is(lookup_widths(speculative, 127, 7, "test"), 7, kAutomaticRowDrafts),
             "rows stop at their own automatic width");
+    speculative.lookup_rows_only = true;
+    require(is(lookup_widths(speculative, 7, 3, "test"), 0, 7) && copy_drafts(speculative, 7, 3) == 0,
+            "rows alone");
+    speculative.lookup_rows_only = false;
     require(copy_drafts(speculative, 7, 3) == 3 && copy_drafts(speculative, 2, 3) == 2,
             "a copy's width within the Engine's");
     speculative.draft_tokens        = 2;
@@ -217,7 +223,7 @@ struct Numbers {
                                 if (id < 1000 && id >= '0' && id <= '9') { text = "x"; }
                                 return std::string_view(text);
                             },
-                            tokens("1000")) {}
+                            [this](std::string_view s) { return tokens(s); }) {}
 
     static std::string padded(int value, std::size_t width) {
         std::string out = std::to_string(value);
@@ -329,9 +335,25 @@ void other_text_proposes_no_row() {
         require(SeriesDraft::propose(ledger, numbers.digits, 4, 8, out) == 0, "prose has no rows");
     }
     // A vocabulary that writes numbers another way has no digit tokens and still copies words.
-    const std::vector<TokenId> one{1};
-    const DigitTokens none(10, [](TokenId) { return std::string_view("7"); }, one);
+    const DigitTokens none(10, [](TokenId) { return std::string_view("7"); },
+                           [](std::string_view) { return std::vector<TokenId>{1}; });
     require(none.digits(7).empty(), "an unknown grouping has no digit tokens");
+}
+
+// Gemma's vocabulary has every digit twice: as a byte token, which comes first and is not written,
+// and as the token that the tokenizer writes.
+void a_digit_with_two_tokens_is_the_written_one() {
+    const DigitTokens digits(
+        40, [](TokenId id) { return id % 20 < 10 ? std::to_string(id % 20) : std::string("x"); },
+        [](std::string_view text) {
+            std::vector<TokenId> out;
+            for (const char c : text) { out.push_back(20 + (c - '0')); }
+            return out;
+        });
+    require(digits.digits(27) == "7" && digits.digits(7).empty(), "the byte token is no digit");
+    std::vector<TokenId> out;
+    digits.write("105", out);
+    require(out == std::vector<TokenId>{21, 20, 25}, "a number is written in its own tokens");
 }
 
 // The lookup takes a row before a copy of the row above, at the row's own width, and keeps the
@@ -350,7 +372,59 @@ void a_lookup_prefers_the_next_row() {
     require(lookup_draft(ledger, 4, 7, out.data(), cursor, nullptr, {&numbers.digits, 31}) == 31 &&
                 std::equal(next.begin(), next.end(), out.begin()),
             "with them the next row");
-    require(cursor.lag == before.lag && cursor.matched == before.matched, "the source stays");
+    require(cursor.lag == before.lag && cursor.matched == before.matched && cursor.rows,
+            "the source stays");
+}
+
+// The greedy rounds in which lookups of up to 31 drafts verify `text` after `before`, from its first
+// token on.
+std::size_t rounds(const Numbers& numbers, const std::string& before, const std::string& text,
+                   RowDrafts rows, std::uint32_t copies = 31) {
+    auto ledger      = numbers.tokens(before);
+    const auto truth = numbers.tokens(text);
+    std::vector<TokenId> out(31);
+    LookupCursor cursor;
+    std::size_t count = 0;
+    for (std::size_t at = 0; at < truth.size(); ++count) {
+        ledger.push_back(truth[at++]);
+        const auto n = lookup_draft(ledger, 8, copies, out.data(), cursor, nullptr, rows);
+        for (std::uint32_t i = 0; i < n && at < truth.size() && out[i] == truth[at]; ++i) {
+            ledger.push_back(truth[at++]);
+        }
+    }
+    return count;
+}
+
+// A table that repeats an earlier one goes on as a copy where free text ends a row's proposal, and
+// a new one, in which the row above only looks like a source, by its rows.
+void a_copied_table_stays_a_copy() {
+    const Numbers numbers(Groups::Single);
+    const auto table = [](std::string_view names, int first) {
+        std::string text;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            text += "| row number " + std::to_string(first + int(i)) + " | " + names[i] + " | " +
+                    std::to_string(3 * i) + " | fine |\n";
+        }
+        return text;
+    };
+    const std::string seen = table("qwertyuiopasdfghjklzxcvbnm", 11);
+    const RowDrafts rows{&numbers.digits, 31};
+    const auto copied = rounds(numbers, seen + "again:\n", seen, {});
+    const auto kept   = rounds(numbers, seen + "again:\n", seen, rows);
+    const auto plain  = rounds(numbers, "", table("mnbvcxzlkjhgfdsapoiuytrewq", 700), {});
+    const auto drawn  = rounds(numbers, "", table("mnbvcxzlkjhgfdsapoiuytrewq", 700), rows);
+    std::printf("table rounds: copied %zu, with rows %zu; new %zu, with rows %zu\n", copied, kept,
+                plain, drawn);
+    require(kept <= copied, "the rows must not break a copy");
+    require(4 * drawn < 3 * plain, "a new table must take fewer rounds by its rows");
+    // Beside a drafter that copies by itself (lookup_rows_only) nothing but rows is proposed.
+    const std::string prose = "the quick brown fox jumps over the lazy dog and runs away again.\n";
+    require(rounds(numbers, prose + prose, prose, rows, 0) == numbers.tokens(prose).size(),
+            "no copies beside the rows");
+    const auto alone =
+        rounds(numbers, "", table("mnbvcxzlkjhgfdsapoiuytrewq", 700), rows, 0);
+    std::printf("the rows alone %zu\n", alone);
+    require(4 * alone < 3 * plain, "a new table must take fewer rounds by its rows alone");
 }
 
 void replacement_and_rewind_drop_old_links() {
@@ -470,10 +544,31 @@ void verification_fits_one_round() {
     }
 }
 
+// Requests that share a planned round take as many drafts as its rows hold for each of them, within
+// the caps of --batch-draft-tokens.
+void shared_rounds_fit_their_rows() {
+    for (unsigned n = 2; n <= 8; ++n) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto drafts = shared_round_drafts(n, width, 64);
+            require(drafts <= width && n * (drafts + 1) <= 64, "a shared round passed its rows");
+            require(drafts == width || n * (drafts + 2) > 64, "a shared round left room unused");
+        }
+    }
+    require(shared_round_drafts(1, 15, 8) == 15, "a lone request keeps its own width");
+    require(shared_round_drafts(8, 7, 7) == 0, "rows for fewer than the anchors took drafts");
+    const std::array<std::uint32_t, 3> caps{4, 3, 0}; // two requests, three, four and more
+    require(shared_round_drafts(2, 7, 64, caps) == 4 && shared_round_drafts(3, 7, 64, caps) == 3 &&
+                shared_round_drafts(4, 7, 64, caps) == 0 && shared_round_drafts(8, 7, 64, caps) == 0,
+            "the last cap holds for every larger round");
+    require(shared_round_drafts(2, 2, 64, caps) == 2 && shared_round_drafts(3, 7, 9, caps) == 2,
+            "a cap widened a round past its proposer or its rows");
+}
+
 } // namespace
 
 int main() {
     try {
+        shared_rounds_fit_their_rows();
         verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
@@ -494,6 +589,8 @@ int main() {
         free_text_ends_a_row();
         other_text_proposes_no_row();
         a_lookup_prefers_the_next_row();
+        a_copied_table_stays_a_copy();
+        a_digit_with_two_tokens_is_the_written_one();
         std::printf("lookup draft checks passed\n");
         return 0;
     } catch (const std::exception& error) {

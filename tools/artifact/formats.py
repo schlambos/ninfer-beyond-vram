@@ -85,8 +85,26 @@ class CodedBf16Format(RowBlockFormat):
     """
 
 
+@dataclass(frozen=True, slots=True)
+class TrellisFormat:
+    """OrbitQuant's STQ weights: 16 x 16 tiles of `bits` a weight and one BF16 norm per row.
+
+    A tile is a circular bit stream whose windows hash to weights of unit variance; a row's weights
+    are those times its norm over sqrt(K), in the basis its Use's RPBH tables name.
+    """
+
+    name: str
+    bits: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | RowBlockFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | GgufFormat
+    | RowBlockFormat
+    | TrellisFormat
 )
 
 
@@ -97,6 +115,8 @@ INT32 = DirectFormat("int32", 4)
 # words, which the engine decodes itself).
 FP16 = DirectFormat("fp16", 2)
 UINT16 = DirectFormat("uint16", 2)
+# Signed bytes: the signs of an RPBH rotation and the codes of an activation codebook.
+INT8 = DirectFormat("int8", 1)
 
 Q2_G64_FP16 = QuantFormat("q2_g64_fp16", 2, 64, -1, 2, code_bias=1)
 Q4_G64_FP16 = QuantFormat("q4_g64_fp16", 4, 64, -8, 7)
@@ -143,12 +163,29 @@ GGUF_NVFP4 = GgufFormat("gguf_nvfp4", 40, 64, 36)
 # byte i, 80 + 8 t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h; digit t of byte
 # q is ((q * 3^t) mod 256) * 3 >> 8.
 GGUF_PTQ1_0 = GgufFormat("gguf_ptq1_0", 143, 128, 28)
+# One bit over {-1, +1} * d, 128 per block: the binary16 d, then value j at bit j % 8 of byte j / 8.
+GGUF_Q1_0 = GgufFormat("gguf_q1_0", 41, 128, 18)
+# Unsigned codes c standing for c * d + m, 32 per block: the binary16 d and m, (Q5_1: the word of fifth
+# bits,) then value j < 16 in the low nibble of byte j and value j + 16 in its high nibble.
+GGUF_Q4_1 = GgufFormat("gguf_q4_1", 3, 32, 20)
+GGUF_Q5_1 = GgufFormat("gguf_q5_1", 7, 32, 24)
+# Agention's trellis types (https://gitlab.com/agentionai-group/llama.cpp): 128 values of one binary16 d,
+# then a circular bit stream whose steps select points of a fixed codebook.
+GGUF_TQ2_T = GgufFormat("gguf_tq2_t", 144, 128, 34)
+GGUF_TQK6 = GgufFormat("gguf_tqk6", 145, 128, 26)
+GGUF_TQK7 = GgufFormat("gguf_tqk7", 146, 128, 30)
+GGUF_TQP5 = GgufFormat("gguf_tqp5", 147, 128, 42)
+GGUF_TQP6 = GgufFormat("gguf_tqp6", 148, 128, 50)
+GGUF_TQP7 = GgufFormat("gguf_tqp7", 149, 128, 58)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
+STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 2)
+STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 3)
+STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 4)
 
 
 DIRECT_FORMATS = MappingProxyType(
-    {item.name: item for item in (BF16, FP32, INT32, FP16, UINT16)}
+    {item.name: item for item in (BF16, FP32, INT32, FP16, UINT16, INT8)}
 )
 QUANT_FORMATS = MappingProxyType(
     {
@@ -193,6 +230,15 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_MXFP4,
             GGUF_NVFP4,
             GGUF_PTQ1_0,
+            GGUF_Q1_0,
+            GGUF_Q4_1,
+            GGUF_Q5_1,
+            GGUF_TQ2_T,
+            GGUF_TQK6,
+            GGUF_TQK7,
+            GGUF_TQP5,
+            GGUF_TQP6,
+            GGUF_TQP7,
         )
     }
 )
@@ -209,6 +255,9 @@ ROW_BLOCK_FORMATS = MappingProxyType({
     FRACTIONAL_Q4_G256_MMA.name: FRACTIONAL_Q4_G256_MMA,
     FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
 })
+TRELLIS_FORMATS = MappingProxyType(
+    {item.name: item for item in (STQ2_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16)}
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -217,6 +266,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_ROW_FORMATS,
         **GGUF_FORMATS,
         **ROW_BLOCK_FORMATS,
+        **TRELLIS_FORMATS,
     }
 )
 
@@ -295,6 +345,7 @@ __all__ = [
     "INT32",
     "FP16",
     "UINT16",
+    "INT8",
     "Q2_G64_FP16",
     "Q4_G64_FP16",
     "Q5_G64_FP16",
@@ -310,6 +361,8 @@ __all__ = [
     "GGUF_FORMATS",
     "CODED_BF16_FORMATS",
     "ROW_BLOCK_FORMATS",
+    "TRELLIS_FORMATS",
+    "TrellisFormat",
     "RowBlockFormat",
     "FRACTIONAL_Q4_G256",
     "FRACTIONAL_Q4_G256_MMA",

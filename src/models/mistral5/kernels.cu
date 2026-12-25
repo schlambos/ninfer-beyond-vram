@@ -8,6 +8,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/route_order.cuh"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 
 #include <algorithm>
@@ -54,7 +55,7 @@ template <class G>
 __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const int t  = blockIdx.x;
-    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
+    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
     float4 x[turns];
 #pragma unroll
     for (int j = 0; j < turns; ++j) { x[j] = quad(row, j * T + threadIdx.x); }
@@ -253,7 +254,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     int t = blockIdx.x, i = threadIdx.x;
     const float logit = logits[t * experts + i];
     float p           = sigmoid(logit);
-    float rank        = (G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i);
+    float rank = ops::route_order((G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i));
     __shared__ int best[16];
     __shared__ float prob[most_selected];
     for (int k = 0; k < routes; ++k) {
@@ -267,7 +268,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
         __syncthreads();
         if (i == ids[t * routes + k]) {
             prob[k] = p;
-            rank    = -FLT_MAX;
+            rank    = -INFINITY; // below every expert that is not chosen yet
         }
     }
     __syncthreads();
@@ -894,7 +895,10 @@ template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream, bool fast) {
-    if (n * routes >= grouped_pairs) {
+    if (l.gguf()) {
+        gguf_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                        stream);
+    } else if (n * routes >= grouped_pairs) {
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
                            routes, stream, fast);
     } else {
@@ -1056,8 +1060,6 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
         // A decode or draft check: a block a head would leave the card nearly idle.
-        // The same pieces at every such width keep a token's result the same with and without
-        // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
         with_form(a.form, [&](auto form) {
             attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,

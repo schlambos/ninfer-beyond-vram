@@ -282,6 +282,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .thinking_budget_message  = options.thinking_budget_message,
                                  .steering                 = directions ? steering : nullptr}),
         .executor = nullptr,
         .capacity = options.max_context});
@@ -910,7 +911,7 @@ struct Inkling2Core::Impl {
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         if (block_drafts != 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             block_controller.emplace();
-            block_controller->reset(block_drafts, 1);
+            block_controller->reset(block_drafts);
             block_gate.emplace();
         }
         if (reuse_prefixes) {
@@ -939,7 +940,7 @@ struct Inkling2Core::Impl {
                          : std::string()),
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1135,11 +1136,18 @@ struct Inkling2Core::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            (r.words_fed ? held_drafts() : drafts) + 1, static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
         r.output.allow_bad_words_rewind(from <= at &&
                                         at + ahead - from <= executor.rewind_reach(r.slot, from));
+    }
+
+    // The most drafts a round takes while a banned word may be under way: a table's rows then
+    // take no more than the drafter and a copy do, since a wider round could move the word's first
+    // token out of reach.
+    [[nodiscard]] std::uint32_t held_drafts() const noexcept {
+        return std::max({copy_drafts, spine_drafts, block_drafts});
     }
 
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
@@ -1295,13 +1303,15 @@ struct Inkling2Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1753,9 +1763,17 @@ struct Inkling2Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media, r.lora_key)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media, r.lora_key);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -3045,8 +3063,9 @@ struct Inkling2Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    request->words_fed ? std::min(lookup_steps, held_drafts()) : lookup_steps,
+                    max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
@@ -4072,35 +4091,6 @@ RuntimeStats Inkling2Core::runtime_stats() const {
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
-    stats.experts.demand_admissions = experts.demand_admissions;
-    stats.experts.round_admissions = experts.round_admissions;
-    stats.experts.round_issued = experts.round_issued;
-    stats.experts.demand_copied_bytes = experts.demand_copied_bytes;
-    stats.experts.round_copied_bytes = experts.round_copied_bytes;
-    stats.experts.cpu_bg_copied_bytes = experts.cpu_bg_copied_bytes;
-    stats.experts.cpu_bg_nominations = experts.cpu_bg_nominations;
-    stats.experts.cpu_bg_candidates = experts.cpu_bg_candidates;
-    stats.experts.cpu_bg_issued = experts.cpu_bg_issued;
-    stats.experts.cpu_bg_completed = experts.cpu_bg_completed;
-    stats.experts.cpu_bg_cancelled = experts.cpu_bg_cancelled;
-    stats.experts.cpu_bg_skip_one_off = experts.cpu_bg_skip_one_off;
-    stats.experts.cpu_bg_skip_resident = experts.cpu_bg_skip_resident;
-    stats.experts.cpu_bg_skip_pending = experts.cpu_bg_skip_pending;
-    stats.experts.cpu_bg_skip_lent = experts.cpu_bg_skip_lent;
-    stats.experts.cpu_bg_skip_duplicate = experts.cpu_bg_skip_duplicate;
-    stats.experts.cpu_bg_skip_unprofitable = experts.cpu_bg_skip_unprofitable;
-    stats.experts.cpu_bg_skip_busy_victim = experts.cpu_bg_skip_busy_victim;
-    stats.experts.cpu_bg_skip_rounds_busy = experts.cpu_bg_skip_rounds_busy;
-    stats.experts.cpu_bg_skip_no_slack = experts.cpu_bg_skip_no_slack;
-    stats.experts.cpu_bg_skip_budget = experts.cpu_bg_skip_budget;
-    stats.experts.cpu_bg_useful_hits = experts.cpu_bg_useful_hits;
-    stats.experts.cpu_bg_useful_fills = experts.cpu_bg_useful_fills;
-    stats.experts.cpu_bg_unused_evictions = experts.cpu_bg_unused_evictions;
-    stats.experts.serve_ns =
-        experts.serve_seconds > 0.0 ? std::uint64_t(experts.serve_seconds * 1e9) : 0;
-    stats.experts.post_ns =
-        experts.post_seconds > 0.0 ? std::uint64_t(experts.post_seconds * 1e9) : 0;
-    stats.experts.bg_pending = memory.bg_pending;
     return stats;
 }
 

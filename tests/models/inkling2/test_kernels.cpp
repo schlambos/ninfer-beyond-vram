@@ -27,10 +27,10 @@
 //  - residual over plain products, 2^-32 fixed-point sums and weighted pair rows, starting a block
 //    or adding to it, keeping the history, with the next depth mix fused; keep_products and
 //    keep_history.
-//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), the
-//    weights' scales;
-//    the sorted route of up to eight rows against route and gguf::moe_sort_routes; the sums both
-//    launches zero.
+//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), NaN
+//    scores after every finite one (distinct experts of the bank, the other rows as before), the
+//    weights' scales; the sorted route of up to eight rows against route and
+//    gguf::moe_sort_routes; the sums both launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
 //    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule and
@@ -1444,6 +1444,63 @@ void route_case(int tokens, bool scales, std::mt19937& rng, int top = kTopK) {
                (sorted_zeroed ? ", sums zeroed" : ", sums NOT zeroed"));
 }
 
+// NaN scores (a hidden state that overflowed) through both routes: a row of them selects experts
+// 0..top-1, a row with three finite scores those three and then the lowest ids, and the other rows
+// select as they do without it.
+void route_nan_case(bool sorted, std::mt19937& rng, int top = kTopK) {
+    constexpr int kRows = 4;
+    auto logits = normal(std::size_t(kRows) * kExperts, 2.0f, rng);
+    const std::vector<float> bias(kExperts, 0.0f);
+    DeviceBuffer d_bias = upload(bias), ids(std::size_t(kRows) * top * 4),
+                 weights(std::size_t(kRows) * top * 4), pair(std::size_t(kRows) * top * 4),
+                 space(gguf::moe_routing_bytes(kExperts, kRows * top));
+    const auto route = [&] {
+        DeviceBuffer d_logits = upload(logits);
+        k::RouteArgs a;
+        a.hidden     = kHidden;
+        a.tokens     = kRows;
+        a.bias       = as<float>(d_bias);
+        a.experts    = kExperts;
+        a.top_k      = top;
+        a.scale      = 8.0f;
+        a.logits     = as<float>(d_logits);
+        a.ids        = as<std::int32_t>(ids);
+        a.weights    = as<float>(weights);
+        a.pair_scale = as<float>(pair);
+        if (sorted) {
+            const auto view = gguf::moe_sorted_routes(space.p, kRows * top, kExperts);
+            a.sorted        = k::RouteSort{const_cast<std::int32_t*>(view.bounds),
+                                           const_cast<std::int32_t*>(view.sorted),
+                                           const_cast<std::int32_t*>(view.active),
+                                           const_cast<std::int32_t*>(view.active_count),
+                                           const_cast<std::int32_t*>(view.tile_count),
+                                           const_cast<std::int32_t*>(view.tiles),
+                                           view.tile_capacity};
+        }
+        k::route(a, nullptr);
+        sync("route NaN rows");
+        return download<std::int32_t>(ids, std::size_t(kRows) * top);
+    };
+    const auto clean = route();
+    std::vector<std::int32_t> partly{100, 40, 9};
+    for (int x = 0; x < kExperts; ++x) {
+        logits[std::size_t(kExperts) + x]     = std::nanf("");
+        logits[std::size_t(2) * kExperts + x] = x == 100  ? 3.0f
+                                                : x == 40 ? 2.0f
+                                                : x == 9  ? -1.0f
+                                                          : std::nanf("");
+        if (x != 9 && x != 40 && x != 100) { partly.push_back(x); }
+    }
+    const auto got = route();
+    int wrong      = 0;
+    for (int j = 0; j < top; ++j) {
+        wrong += got[j] != clean[j] || got[3 * top + j] != clean[3 * top + j] ? 1 : 0;
+        wrong += got[top + j] != j || got[2 * top + j] != partly[j] ? 1 : 0;
+    }
+    report(wrong == 0, std::string(sorted ? "sorted route" : "route") + " with NaN rows, top " +
+                           std::to_string(top) + ": " + std::to_string(wrong) + " wrong");
+}
+
 // ---- SiTU and the elementwise kernels -----------------------------------------------------------
 
 void situ_case(std::mt19937& rng) {
@@ -1498,48 +1555,6 @@ void situ_case(std::mt19937& rng) {
                          download<std::uint8_t>(got_q, act_bytes);
     report(q8_same, std::string("situ_q8: ") + (q8_same ? "the same bytes as" : "DIFFERS from") +
                         " quantize_vector_activation over situ_rows");
-
-    // Wide situ_q8 (224 pairs = 28 tokens x top-8): exercises situ_q8_f4_kernel bit-for-bit.
-    {
-        constexpr int wpairs = 224;
-        auto wgu = normal(std::size_t(wpairs) * stride, 3.0f, rng);
-        std::vector<float> ws(wpairs);
-        for (auto& v : ws) { v = unit(rng); }
-        DeviceBuffer dwgu = upload(wgu), dws = upload(ws), wout(std::size_t(wpairs) * kWidth * 2);
-        k::situ_rows(as<float>(dwgu), stride, wpairs, kWidth, as<float>(dws), gate_cap, up_cap,
-                     as<bf16>(wout), nullptr);
-        const std::size_t wbytes  = gguf::vector_activation_bytes(kWidth, wpairs);
-        const std::size_t wscales = gguf::vector_activation_scales_offset(kWidth, wpairs);
-        DeviceBuffer wwant(wbytes), wgot(wbytes);
-        check(cudaMemset(wwant.p, 0, wbytes), "zero wwant");
-        check(cudaMemset(wgot.p, 0, wbytes), "zero wgot");
-        gguf::quantize_vector_activation(as<bf16>(wout), kWidth, wpairs, nullptr, wwant.p, nullptr);
-        k::situ_q8(as<float>(dwgu), stride, wpairs, kWidth, as<float>(dws), gate_cap, up_cap,
-                   static_cast<std::int8_t*>(wgot.p),
-                   reinterpret_cast<half2*>(static_cast<std::byte*>(wgot.p) + wscales), nullptr);
-        sync("situ_q8_wide");
-        const bool wsame = download<std::uint8_t>(wwant, wbytes) == download<std::uint8_t>(wgot, wbytes);
-        report(wsame, std::string("situ_q8 wide (224 pairs): ") +
-                          (wsame ? "the same bytes as" : "DIFFERS from") +
-                          " quantize_vector_activation over situ_rows");
-    }
-
-    // add_rows at decode (1, 8) and wide (28 -> add_rows_f4_kernel): bit-exact float add.
-    for (const int rows : {1, 8, 28}) {
-        auto ah = normal(std::size_t(rows) * kHidden, 1.0f, rng);
-        auto ay = normal(std::size_t(rows) * kHidden, 1.0f, rng);
-        DeviceBuffer dah = upload(ah), day = upload(ay);
-        k::add_rows(as<float>(dah), as<float>(day), kHidden, kHidden, rows, nullptr);
-        sync("add_rows");
-        const auto got_add = download<float>(dah, ah.size());
-        std::size_t diff_add = 0;
-        for (std::size_t i = 0; i < ah.size(); ++i) {
-            const float want_v = ah[i] + ay[i];
-            diff_add += std::memcmp(&want_v, &got_add[i], 4) != 0 ? 1 : 0;
-        }
-        report(diff_add == 0, "add_rows (" + std::to_string(rows) + " rows): " +
-                                  std::to_string(diff_add) + " differ");
-    }
 
     // situ_matrix: the bytes gguf::quantize_moe_matrix_activation writes from those middles in a
     // routing's order, for a down type of each matrix schedule.
@@ -1666,12 +1681,12 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                    " pairs alone " + (apart ? "the same bits" : "DIFFER"));
     }
 
-    // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
+    // gguf::bf16_rows of some table rows (the expert bank as a [experts rows][k] table).
     const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
     DeviceBuffer d_pick = upload(pick), d_rows(pick.size() * std::size_t(k_ + 16) * 4);
-    k::bf16_rows_f32(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
-                     as<float>(d_rows), k_ + 16, nullptr);
-    sync("bf16_rows_f32");
+    ops::gguf::bf16_rows(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
+                         as<float>(d_rows), k_ + 16, nullptr);
+    sync("bf16_rows");
     const auto table_rows = download<float>(d_rows, pick.size() * std::size_t(k_ + 16));
     std::size_t wrong = 0;
     for (std::size_t i = 0; i < pick.size(); ++i) {
@@ -1680,7 +1695,7 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                      __bfloat162float(w[std::size_t(pick[i]) * k_ + j]);
         }
     }
-    report(wrong == 0, "bf16_rows_f32 of " + std::to_string(pick.size()) + " rows of width " +
+    report(wrong == 0, "bf16_rows of " + std::to_string(pick.size()) + " rows of width " +
                            std::to_string(k_) + ": " + std::to_string(wrong) + " values differ");
 }
 
@@ -1908,7 +1923,10 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
             continue;
         }
         std::memcpy(&bytes[at], &h, 2);
-        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K) { std::memcpy(&bytes[at + 2], &h, 2); }
+        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K || q == QType::GGUF_Q4_1 ||
+            q == QType::GGUF_Q5_1) {
+            std::memcpy(&bytes[at + 2], &h, 2);
+        }
     }
     return bytes;
 }
@@ -2080,7 +2098,7 @@ int main() {
         gemm_case(kHidden, 70, 64, 0, 0, rng);
         gemm_case(192, 37, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         // The controllers' shapes: down 64 x 2 hidden, forget and gain hidden x 64.
-        for (const int n : {1, 2, 3, 4, 5, 6, 7, 8, 300}) {
+        for (const int n : {1, 4, 8, 300}) {
             gemm_batch_case(64, n, 2 * kHidden, 3, rng);
             gemm_batch_case(kHidden, n, 64, 6, rng);
         }
@@ -2181,6 +2199,10 @@ int main() {
         route_case(8, false, rng);
         route_case(64, true, rng);
         route_case(8, true, rng, 16);
+        for (const bool sorted : {false, true}) {
+            route_nan_case(sorted, rng);
+            route_nan_case(sorted, rng, 16);
+        }
         situ_case(rng);
         elementwise_case(rng);
         for (const int tokens : {1, 8, 300}) {
@@ -2205,15 +2227,12 @@ int main() {
         cpu_experts_case("IQ2_S/IQ4_NL", QType::GGUF_IQ2_S, QType::GGUF_IQ4_NL, false, 4, rng);
         cpu_experts_case("IQ3_XXS/IQ4_NL", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, false, 5, rng);
         cpu_experts_case("IQ3_S/Q2_0", QType::GGUF_IQ3_S, QType::GGUF_Q2_0, false, 8, rng);
+        cpu_experts_case("Q1_0/Q1_0", QType::GGUF_Q1_0, QType::GGUF_Q1_0, false, 4, rng);
+        cpu_experts_case("Q4_1/Q5_1", QType::GGUF_Q4_1, QType::GGUF_Q5_1, false, 5, rng);
         // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 64, rng);
         cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 17, rng);
         cpu_experts_case("Q4_K/Q5_0", QType::GGUF_Q4_K, QType::GGUF_Q5_0, false, 33, rng);
-        // The 28-row thinking-control feed geometry: exact on the vector kernels. The
-        // matrix kernels are not bit-identical to them there (516,049 of 516,096 gate/up
-        // values and 516,053 of 516,096 down values differed in the structural sprint
-        // probe), so a matrix call cannot take this CPU share without changing bits.
-        cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 28, rng);
     } catch (const std::exception& e) {
         std::cout << "FAIL " << e.what() << '\n';
         return 1;

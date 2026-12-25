@@ -239,10 +239,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     auto instance = std::make_unique<Hy4FlashInstance>(Hy4FlashInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path = options.chat_template_path,
-                                 .architecture       = models::Architecture::Hy4Flash,
-                                 .vision_enabled     = false,
-                                 .max_context        = options.max_context}),
+            model->resources(), {.chat_template_path      = options.chat_template_path,
+                                 .architecture            = models::Architecture::Hy4Flash,
+                                 .vision_enabled          = false,
+                                 .max_context             = options.max_context,
+                                 .thinking_budget_message = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -655,7 +656,7 @@ struct Hy4FlashCore::Impl {
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1), std::string(), cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1011,13 +1012,15 @@ struct Hy4FlashCore::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1395,9 +1398,17 @@ struct Hy4FlashCore::Impl {
             } else if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens = store.images()[image].tokens;
                 const PrefixReusePath path  = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed = std::move(tokens);
                     slot.anchor.clear();
                     reused       = from_store;

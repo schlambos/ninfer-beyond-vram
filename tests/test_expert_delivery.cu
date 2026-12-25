@@ -20,7 +20,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace ninfer;
@@ -474,7 +473,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     options.pair_capacity = kPairs;
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
-    options.tier          = {.every = 4, .decay = 0.75F, .min_gain = 1.5F, .gain_ratio = 1.5F};
+    options.tier          = {.every = 4, .decay = 0.75F};
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // Expert e < 8 routed 100 - e times: a layer holds its lowest experts, the highest of them
     // coldest, so a settle replaces them highest first and never reaches 0 and 1.
@@ -582,7 +581,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     std::vector<std::int32_t> held(slots);
     for (int e = 0; e < slots; ++e) { held[e] = e; }
     // Two passes fill both layers' slots; from the third the banks are lent, and layer 1's expert
-    // x, which the tier does not admit against experts its call routes, takes a lent slot.
+    // x takes a free lent slot before any expert leaves the cache.
     const int x = slots;
     for (int pass = 0; pass < 2; ++pass) {
         call(0, held);
@@ -753,8 +752,8 @@ int admission_boundaries(DeviceContext& device) {
 }
 
 // Two layers of twelve experts with a four-slot cache, every call narrow: misses fill the free
-// slots; once they are full, a miss enters only when its routes beat a cold expert its call does
-// not route by the tier's gain.
+// slots; once they are full, a miss takes the slot of the coldest expert of either layer, by routes
+// and age, that its call does not route.
 int tier_policy(DeviceContext& device) {
     constexpr int experts = 12, slots = 4;
     std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
@@ -773,7 +772,8 @@ int tier_policy(DeviceContext& device) {
     options.copy_kernel = copy_kernel;
     options.pair_capacity = 64;
     options.cache_bytes = slots * 256;
-    options.tier.every = 1; // a round at every pass
+    options.lend_banks    = false;
+    options.tier.every    = 0; // admissions only
     ExpertDelivery delivery(device.rank(0), {}, layers, options);
     if (delivery.memory().cache_slots != slots) { throw std::runtime_error("tier: slot count"); }
     DeviceBuffer ids(64 * 4);
@@ -797,21 +797,23 @@ int tier_policy(DeviceContext& device) {
     call(0, {0, 1});
     auto stats = call(1, {0, 1});
     expect(stats.admissions == 4 && stats.evictions == 0, "free slots take every miss");
-    // Pass 2: one pair of a new expert does not beat a held expert's route by 1.5.
+    // Pass 2 routes layer 0's experts again: a new one takes the slot of layer 1's expert 0.
     call(0, {0, 1});
     stats = call(0, {2});
-    expect(stats.evictions == 0 && stats.admissions == 4, "a weak miss stays out of a full cache");
-    stats = call(1, {0, 1});
-    // Pass 3: twenty pairs of expert 3 beat the coldest expert its call does not route.
-    stats = call(0, std::vector<std::int32_t>(20, 3));
-    expect(stats.evictions == 1 && stats.admissions == 5, "a strong miss takes the coldest slot");
-    const auto after = call(0, std::vector<std::int32_t>(20, 3));
-    expect(after.pair_hits - stats.pair_hits == 20, "the admitted expert hits");
-    // The slots serve every layer: a strong miss of layer 1, whose call routes its own held
-    // experts, takes the slot of layer 0's cold expert 1.
-    stats = call(1, {0, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9});
-    expect(stats.evictions == 2 && call(0, {1}).misses == stats.misses + 1,
-           "a strong miss takes another layer's cold expert");
+    expect(stats.evictions == 1 && stats.admissions == 5, "a miss takes the coldest slot");
+    auto after = call(1, {1});
+    expect(after.hits - stats.hits == 1 && after.evictions == 1, "one expert left");
+    // Pass 3: every expert layer 0 holds was routed in this pass, expert 2 the fewest times, and
+    // layer 1's call routes its own expert 1.
+    stats = call(0, {0, 1, 2});
+    expect(stats.hits - after.hits == 3, "the admitted expert hits");
+    after = call(1, {1, 9});
+    expect(after.hits - stats.hits == 1 && after.evictions == 2 && after.admissions == 6,
+           "a miss never takes a slot of its call's experts");
+    stats = call(0, {0, 1});
+    expect(stats.hits - after.hits == 2, "the experts routed more often stay");
+    stats = call(1, {1, 9});
+    expect(stats.hits - after.hits == 4 && stats.evictions == 2, "layer 1 holds its two");
     std::printf("tier policy admissions=%llu evictions=%llu hits=%llu %s\n",
                 (unsigned long long)stats.admissions, (unsigned long long)stats.evictions,
                 (unsigned long long)stats.pair_hits, failures ? "FAIL" : "PASS");
@@ -945,524 +947,6 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
         (unsigned long long)seeded_hits, (unsigned long long)stats.prefetched_layers,
         ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
-}
-
-// Cost-aware asynchronous background fills for repeated CPU-served misses:
-// 1. Nomination keeps the current miss on the CPU (never imposes a gpu_least floor or forces a
-//    demand copy), shares bg_fills_per_token across all layers, publishes safely on the side stream
-//    at end-of-token slack, hits on later passes, decays over 128 passes, resets on a large wide
-//    prompt boundary, and preserves counts across a small wide control feed.
-// 2. Policy off (promote_misses == 0) and explicit zero budget (bg_fills_per_token == 0) issue
-//    nothing and stay on the CPU.
-// 3. Unprofitable candidates (failing tier gain margin or cost-aware CPU savings vs transfer cost)
-//    are rejected without eviction or copies.
-// 4. Busy victims (currently routed by the end-of-token layer) are never overwritten; once unbusy,
-//    the candidate safely evicts and publishes.
-// 5. Zero slack (back-to-back passes with no end-of-token gap) skips without evicting or blocking.
-// 6. Pending reread (re-routing a pending destination before copy completion) never treats it as a
-//    hit, never waits for optional work, serves exact bytes, and publishes cleanly once complete.
-int cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& path) {
-    bool all_ok = true;
-    const auto check = [&](bool condition, const char* sub, const char* what) {
-        if (!condition) {
-            std::printf("cpu miss bg fill [%s]: %s\n", sub, what);
-            all_ok = false;
-        }
-    };
-
-    auto make_pass_runner = [&](ExpertDelivery& delivery, DeviceBuffer& ids, DeviceBuffer& failures,
-                                DeviceBuffer& visited, DeviceBuffer& cpu_pairs) {
-        return [&](std::initializer_list<int> set, bool do_drain = true, bool with_cpu = true,
-                   int pair_count = kPairs) {
-            std::vector<int> v(set);
-            std::vector<std::int32_t> routes(static_cast<std::size_t>(pair_count));
-            for (int p = 0; p < pair_count; ++p) { routes[std::size_t(p)] = v[std::size_t(p) % v.size()]; }
-            ids.copy_from_host(routes.data(), std::size_t(pair_count) * 4);
-            const auto before = delivery.stats();
-            for (int l = 0; l < kLayers; ++l) {
-                const auto* id = static_cast<const std::int32_t*>(ids.p);
-                const ExpertDelivery::Input input{id, std::size_t(pair_count) * 4};
-                const auto call = delivery.begin(
-                    l, id, std::uint32_t(pair_count), device.stream,
-                    with_cpu ? std::span<const ExpertDelivery::Input>{&input, 1}
-                             : std::span<const ExpertDelivery::Input>{});
-                inspect<<<pair_count, 32, 0, device.stream>>>(
-                    delivery.tables(l), call.cached_ids, pair_count, l,
-                    static_cast<unsigned long long*>(failures.p),
-                    static_cast<unsigned long long*>(visited.p));
-                delivery.await(device.stream);
-                inspect<<<pair_count, 32, 0, device.stream>>>(
-                    delivery.tables(l), call.missing_ids, pair_count, l,
-                    static_cast<unsigned long long*>(failures.p),
-                    static_cast<unsigned long long*>(visited.p));
-                if (with_cpu) {
-                    partition<<<(pair_count + 255) / 256, 256, 0, device.stream>>>(
-                        id, call.cached_ids, call.missing_ids,
-                        static_cast<const std::int32_t*>(call.products), call.cpu, pair_count,
-                        static_cast<unsigned long long*>(failures.p),
-                        static_cast<unsigned long long*>(cpu_pairs.p));
-                }
-                CUDA_CHECK(cudaGetLastError());
-            }
-            if (do_drain) { delivery.drain(); }
-            return delivery.stats() - before;
-        };
-    };
-
-    // (A) Policy off (promote_misses == 0) & explicit zero budget (bg_fills_per_token == 0)
-    for (const std::pair<std::uint32_t, std::uint32_t> cfg :
-         {std::pair{0U, 1U}, std::pair{2U, 0U}}) {
-        Fixture fixture(false, path);
-        PairEcho echo;
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = kPairs;
-        options.top_k                  = 4;
-        options.cache_bytes            = 6ULL << 20;
-        options.tier.every             = 0;
-        options.cpu.products           = &echo;
-        options.cpu.input_bytes        = kPairs * 4;
-        options.cpu.product_bytes      = kPairs * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = cfg.first;
-        options.cpu.bg_fills_per_token = cfg.second;
-        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
-        std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
-        for (auto& layer : profile) { layer[0] = 100; layer[1] = 99; layer[2] = 98; }
-        delivery.prime(&profile);
-        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
-        failures.fill(); visited.fill(); cpu_pairs.fill();
-        auto pass = make_pass_runner(delivery, ids, failures, visited, cpu_pairs);
-        const char* tag = cfg.first == 0 ? "policy_off" : "zero_budget";
-        for (int i = 0; i < 4; ++i) {
-            const auto d = pass({0, 1, 2, 15});
-            check(d.cpu_experts == kLayers && d.cpu_bg_issued == 0 && d.cpu_bg_copied_bytes == 0 &&
-                      d.admissions + d.lent_admissions == 0,
-                  tag, "miss stays on CPU with zero background fills");
-            if (cfg.first == 0) {
-                check(d.cpu_bg_nominations == 0, tag, "policy off never nominates");
-            } else if (i >= 2) {
-                check(d.cpu_bg_nominations == kLayers && d.cpu_bg_skip_budget == kLayers,
-                      tag, "zero budget records nominations and budget skips without issuing");
-            }
-        }
-        unsigned long long bad = 0;
-        failures.copy_to_host(&bad, 8);
-        check(bad == 0 && echo.bad == 0 && delivery.memory().bg_pending == 0, tag, "exact bytes and no pending");
-    }
-
-    // (B) Positive path: CPU service on nomination, 1-per-token shared budget across all layers,
-    //     async publication and later hit, 128-pass decay, prompt reset, small-wide preservation.
-    {
-        Fixture fixture(false, path);
-        PairEcho echo;
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = kPairs;
-        options.top_k                  = 4;
-        options.cache_bytes            = 6ULL << 20;
-        options.tier.every             = 0;
-        options.cpu.products           = &echo;
-        options.cpu.input_bytes        = kPairs * 4;
-        options.cpu.product_bytes      = kPairs * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = 2;
-        options.cpu.bg_fills_per_token = 1;
-        options.cpu.pace_rounds        = true;
-        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
-        std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
-        for (auto& layer : profile) { layer[0] = 100; layer[1] = 99; layer[2] = 98; }
-        delivery.prime(&profile);
-        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
-        failures.fill(); visited.fill(); cpu_pairs.fill();
-        auto pass = make_pass_runner(delivery, ids, failures, visited, cpu_pairs);
-
-        const auto p1 = pass({0, 1, 2, 15});
-        const auto p2 = pass({0, 1, 2, 15});
-        const auto p3 = pass({0, 1, 2, 15});
-        check(p1.cpu_experts == kLayers && p1.cpu_bg_nominations == 0 && p1.cpu_bg_issued == 0 &&
-                  p1.cpu_bg_skip_one_off == kLayers,
-              "positive", "pass 1 stays on CPU and skips as one-off");
-        check(p2.cpu_experts == kLayers && p2.cpu_bg_nominations == 0 && p2.cpu_bg_issued == 0 &&
-                  p2.cpu_bg_skip_one_off == kLayers,
-              "positive", "pass 2 stays on CPU below threshold");
-        // Pass 3: STILL served on CPU (no forced GPU copy!), nominates all kLayers, issues ONLY 1!
-        check(p3.cpu_experts == kLayers && p3.demand_admissions == 0 &&
-                  p3.demand_copied_bytes == 0 && p3.round_copied_bytes == 0 &&
-                  p3.cpu_bg_nominations == kLayers && p3.cpu_bg_candidates == kLayers &&
-                  p3.cpu_bg_issued == 1 && p3.cpu_bg_skip_budget == kLayers - 1 &&
-                  p3.cpu_bg_copied_bytes > 0,
-              "positive", "pass 3 serves on CPU and shares 1-per-token async fill across layers");
-        check(delivery.memory().bg_pending == 1, "positive", "one async fill pending before next land");
-
-        // Passes 4..6 each land the previous layer's fill and issue 1 more layer; pass 7 hits all 4.
-        const auto p4 = pass({0, 1, 2, 15});
-        const auto p5 = pass({0, 1, 2, 15});
-        const auto p6 = pass({0, 1, 2, 15});
-        const auto p7 = pass({0, 1, 2, 15});
-        const auto p8 = pass({0, 1, 2, 15});
-        check(p4.cpu_bg_completed == 1 && p4.cpu_experts == kLayers - 1 && p4.cpu_bg_issued == 1 &&
-                  p4.cpu_bg_skip_budget == kLayers - 2,
-              "positive", "pass 4 lands layer 0 fill, serves 1 fewer on CPU, issues 1 more");
-        check(p5.cpu_bg_completed == 1 && p5.cpu_experts == kLayers - 2 && p5.cpu_bg_issued == 1 &&
-                  p5.cpu_bg_useful_hits >= 1,
-              "positive", "pass 5 lands second fill and records useful hit");
-        check(p6.cpu_bg_completed == 1 && p6.cpu_experts == kLayers - 3 && p6.cpu_bg_issued == 1,
-              "positive", "pass 6 lands third fill and issues fourth");
-        check(p7.cpu_bg_completed == 1 && p7.cpu_experts == 0 && p7.cpu_bg_issued == 0 &&
-                  delivery.memory().bg_pending == 0,
-              "positive", "pass 7 lands fourth fill with zero pending remaining");
-        check(p8.misses == 0 && p8.cpu_experts == 0 && p8.cpu_bg_useful_hits == kLayers,
-              "positive", "pass 8 hits all four bg-filled experts");
-
-        // Decay: expert 14 computes once, decays over 128 hit-only passes, must re-earn 3 CPU misses.
-        const auto d0 = pass({0, 1, 2, 14});
-        check(d0.cpu_experts == kLayers && d0.cpu_bg_issued == 0, "decay", "first miss on CPU");
-        for (int i = 0; i < 128; ++i) { (void)pass({0, 1, 2}); }
-        const auto d1 = pass({0, 1, 2, 14});
-        const auto d2 = pass({0, 1, 2, 14});
-        const auto d3 = pass({0, 1, 2, 14});
-        const auto d4 = pass({0, 1, 2, 14});
-        check(d1.cpu_experts == kLayers && d1.cpu_bg_issued == 0 &&
-                  d2.cpu_experts == kLayers && d2.cpu_bg_issued == 0,
-              "decay", "decayed count must earn nomination again");
-        check(d3.cpu_experts == kLayers && d3.cpu_bg_issued == 1,
-              "decay", "third CPU miss after decay issues async fill");
-        check(d4.cpu_bg_completed == 1 && d4.cpu_experts == kLayers - 1,
-              "decay", "expert 14 lands after decay");
-
-        // Small wide call (width <= 512, no CPU operands) must NOT clear CPU-miss counts;
-        // a large wide prompt call (> 512 pairs) MUST clear them.
-        (void)pass({0, 1, 2, 12});
-        (void)pass({0, 1, 2, 12}); // count == 2
-        // Small wide call: 8 of 16 experts = wide, 256 pairs <= 512, no CPU operands.
-        (void)pass({0, 1, 2, 3, 4, 5, 6, 7}, true, false, 256);
-        const auto after_small = pass({0, 1, 2, 12});
-        check(after_small.cpu_experts == kLayers && after_small.cpu_bg_nominations == kLayers,
-              "small_wide", "small wide control feed preserves CPU-miss history");
-
-        unsigned long long bad = 0;
-        failures.copy_to_host(&bad, 8);
-        check(bad == 0 && echo.bad == 0, "positive", "every pair's bytes and products are exact");
-    }
-
-    // (B2) Large wide prompt reset: CPU-miss history (count == 2) clears on a large wide call
-    //      (> 512 pairs, no CPU operands), so the expert must re-earn 3 fresh CPU misses.
-    {
-        Fixture fixture(false, path);
-        PairEcho echo;
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = kPairs;
-        options.top_k                  = 0; // no prompt settle confounding expert 13 residency
-        options.cache_bytes            = 6ULL << 20;
-        options.tier.every             = 0;
-        options.cpu.products           = &echo;
-        options.cpu.input_bytes        = kPairs * 4;
-        options.cpu.product_bytes      = kPairs * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = 2;
-        options.cpu.bg_fills_per_token = 1;
-        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
-        std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
-        for (auto& layer : profile) { layer[0] = 100; layer[1] = 99; layer[2] = 98; }
-        delivery.prime(&profile);
-        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
-        failures.fill(); visited.fill(); cpu_pairs.fill();
-        auto pass = make_pass_runner(delivery, ids, failures, visited, cpu_pairs);
-        (void)pass({0, 1, 2, 13});
-        (void)pass({0, 1, 2, 13}); // count == 2 on every layer
-        // Large wide prompt (> 512 pairs, no CPU operands): clears cpu_misses across all layers.
-        (void)pass({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, true, false, kPairs);
-        const auto after_p1 = pass({0, 1, 2, 13});
-        const auto after_p2 = pass({0, 1, 2, 13});
-        const auto after_p3 = pass({0, 1, 2, 13});
-        check(after_p1.cpu_bg_nominations == 0 && after_p1.cpu_bg_issued == 0 &&
-                  after_p2.cpu_bg_nominations == 0 && after_p2.cpu_bg_issued == 0 &&
-                  after_p3.cpu_bg_nominations >= 1 && after_p3.cpu_bg_issued == 1,
-              "prompt_reset", "large wide prompt resets CPU-miss history to re-earn 3 misses");
-        unsigned long long bad = 0;
-        failures.copy_to_host(&bad, 8);
-        check(bad == 0 && echo.bad == 0, "prompt_reset", "exact bytes and products");
-    }
-
-    // (C) Unprofitable rejection: full cache with hot victims rejects a weak repeated CPU miss.
-    {
-        Fixture fixture(false, path);
-        PairEcho echo;
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = kPairs;
-        options.top_k                  = 4;
-        // Exact room for 12 slots (3 primed experts * 4 layers): zero free slots!
-        const std::uint64_t slot_sz =
-            ((kGu + kTail + 255) / 256 * 256) + ((kDown + kTail + 255) / 256 * 256);
-        options.cache_bytes            = 12 * slot_sz;
-        options.tier.every             = 0;
-        options.cpu.products           = &echo;
-        options.cpu.input_bytes        = kPairs * 4;
-        options.cpu.product_bytes      = kPairs * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = 2;
-        options.cpu.bg_fills_per_token = 1;
-        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
-        std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
-        for (auto& layer : profile) { layer[0] = 100; layer[1] = 100; layer[2] = 100; }
-        delivery.prime(&profile);
-        check(delivery.memory().cache_slots == 12, "unprofitable", "cache holds exact 12 slots");
-        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
-        failures.fill(); visited.fill(); cpu_pairs.fill();
-        auto pass = make_pass_runner(delivery, ids, failures, visited, cpu_pairs);
-        // Warm held experts {0, 1, 2} heavily, then route a weak 1-pair miss on expert 15 thrice.
-        (void)pass({0, 1, 2}, true, true, 600);
-        (void)pass({0, 1, 2}, true, true, 600);
-        auto pass_one_miss = [&]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            std::vector<std::int32_t> routes{0, 1, 15};
-            ids.copy_from_host(routes.data(), routes.size() * 4);
-            const auto before = delivery.stats();
-            for (int l = 0; l < kLayers; ++l) {
-                const auto* id = static_cast<const std::int32_t*>(ids.p);
-                const ExpertDelivery::Input input{id, routes.size() * 4};
-                const auto call = delivery.begin(l, id, std::uint32_t(routes.size()), device.stream,
-                                                 {&input, 1});
-                delivery.await(device.stream);
-                CUDA_CHECK(cudaGetLastError());
-            }
-            delivery.drain();
-            return delivery.stats() - before;
-        };
-        (void)pass_one_miss();
-        (void)pass_one_miss();
-        const auto u3 = pass_one_miss();
-        check(u3.cpu_experts == kLayers && u3.cpu_bg_nominations == kLayers &&
-                  u3.cpu_bg_issued == 0 && u3.cpu_bg_skip_unprofitable == kLayers &&
-                  u3.evictions == 0 && u3.cpu_bg_copied_bytes == 0,
-              "unprofitable", "weak repeated CPU miss is rejected against warm victims");
-    }
-
-    // (D) Busy victim protection: single shared pool of 3 slots all primed to the EOT layer
-    //     (layer 1) experts {0, 1, 2}. While layer 1 routes all 3, both layer 0 and layer 1
-    //     candidates must reject with busy_victim and zero evictions; once layer 1 stops routing
-    //     expert 2, the hot candidate safely evicts (1, 2) and publishes cleanly.
-    {
-        constexpr int bLayers = 2, bExperts = 16, bPairs = 256;
-        std::vector<std::unique_ptr<PinnedHostBuffer>> mem;
-        std::vector<ExpertDeliveryLayer> bspec(bLayers);
-        for (int l = 0; l < bLayers; ++l) {
-            bspec[l].aliases = {{0, 0}, {0, kGu / 2}, {0, 0}, {1, 0}};
-            const std::uint64_t one = kGu + kDown;
-            mem.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(bExperts) * one));
-            auto* base = static_cast<unsigned char*>(mem.back()->data());
-            for (int e = 0; e < bExperts; ++e) {
-                auto* gu = base + std::size_t(e) * one;
-                auto* dn = gu + kGu;
-                for (std::uint64_t at = 0; at < kGu; ++at) { gu[at] = signature(l, e, 0, at); }
-                for (std::uint64_t at = 0; at < kDown; ++at) { dn[at] = signature(l, e, 1, at); }
-                bspec[l].experts.push_back({
-                    ExpertBlob{.pinned = gu, .pinned_region = reinterpret_cast<std::uintptr_t>(base),
-                               .bytes = kGu, .zero_tail = kTail},
-                    ExpertBlob{.pinned = dn, .pinned_region = reinterpret_cast<std::uintptr_t>(base),
-                               .bytes = kDown, .zero_tail = kTail}});
-            }
-        }
-        class EqualEcho final : public ExpertCpuProducts {
-        public:
-            bool supports(std::size_t) const override { return true; }
-            Done compute(const Work& w) override {
-                auto* out = reinterpret_cast<std::int32_t*>(w.products);
-                for (std::size_t i = 0; i < w.ids.size(); ++i) { out[i] = w.ids[i]; }
-                return {w.ids.size() * 4, 1.0};
-            }
-        } eecho;
-        const std::uint64_t slot_sz =
-            ((kGu + kTail + 255) / 256 * 256) + ((kDown + kTail + 255) / 256 * 256);
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = bPairs + 8;
-        options.top_k                  = 0;
-        options.cache_bytes            = 3 * slot_sz; // single shared pool: 3 slots total
-        options.tier.every             = 0;
-        options.cpu.products           = &eecho;
-        options.cpu.input_bytes        = (bPairs + 8) * 4;
-        options.cpu.product_bytes      = (bPairs + 8) * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = 2;
-        options.cpu.bg_fills_per_token = 1;
-        ExpertDelivery delivery(device.rank(0), {}, std::move(bspec), options);
-        std::vector<std::vector<std::uint64_t>> profile(bLayers, std::vector<std::uint64_t>(bExperts, 0));
-        profile[1][0] = 1; profile[1][1] = 1; profile[1][2] = 1;
-        delivery.prime(&profile);
-        check(delivery.memory().cache_slots == 3, "busy_victim", "shared pool holds 3 slots");
-        DeviceBuffer ids((bPairs + 8) * 4), failures(8), visited(8);
-        failures.fill(); visited.fill();
-        auto pass_eot = [&](bool route_e2) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            std::vector<std::int32_t> l0_routes(64, 14);
-            std::vector<std::int32_t> l1_routes{0, 1};
-            if (route_e2) { l1_routes.push_back(2); }
-            for (int i = 0; i < bPairs; ++i) { l1_routes.push_back(15); }
-            const auto before = delivery.stats();
-            for (int l = 0; l < bLayers; ++l) {
-                const auto& r = (l == 0) ? l0_routes : l1_routes;
-                ids.copy_from_host(r.data(), r.size() * 4);
-                const auto* id = static_cast<const std::int32_t*>(ids.p);
-                const ExpertDelivery::Input input{id, r.size() * 4};
-                const auto call = delivery.begin(l, id, std::uint32_t(r.size()), device.stream,
-                                                 {&input, 1});
-                inspect<<<int(r.size()), 32, 0, device.stream>>>(
-                    delivery.tables(l), call.cached_ids, int(r.size()), l,
-                    static_cast<unsigned long long*>(failures.p),
-                    static_cast<unsigned long long*>(visited.p), 0);
-                delivery.await(device.stream);
-                inspect<<<int(r.size()), 32, 0, device.stream>>>(
-                    delivery.tables(l), call.missing_ids, int(r.size()), l,
-                    static_cast<unsigned long long*>(failures.p),
-                    static_cast<unsigned long long*>(visited.p), 0);
-                CUDA_CHECK(cudaGetLastError());
-            }
-            delivery.drain();
-            return delivery.stats() - before;
-        };
-        (void)pass_eot(true);
-        (void)pass_eot(true);
-        const auto b3 = pass_eot(true);
-        check(b3.cpu_bg_issued == 0 && b3.cpu_bg_skip_busy_victim == 2 && b3.evictions == 0,
-              "busy_victim", "all-busy EOT victims block both cross-layer and same-layer eviction");
-        const auto b4 = pass_eot(false);
-        check(b4.cpu_bg_issued == 1 && b4.evictions == 1,
-              "busy_victim", "once victim is unbusy, async fill evicts and issues safely");
-        const auto b5 = pass_eot(false);
-        check(b5.cpu_bg_completed == 1 && b5.cpu_bg_useful_hits >= 1,
-              "busy_victim", "async fill lands and hits cleanly");
-        unsigned long long bad = 0;
-        failures.copy_to_host(&bad, 8);
-        check(bad == 0, "busy_victim", "no victim corruption");
-    }
-
-    // (E) Zero slack (back-to-back passes on stream with large blobs and no inter-token gap)
-    //     and Pending reread (re-routing a pending destination without waiting for optional work).
-    {
-        // Build a compact 2-layer, 8-expert pinned fixture with 2 MiB experts (~110 us fitted copy,
-        // needing >= 220 us EOT slack).
-        constexpr int zLayers = 2, zExperts = 8, zPairs = 64;
-        constexpr std::uint64_t zBlob = 2ULL << 20;
-        std::vector<std::unique_ptr<PinnedHostBuffer>> mem;
-        std::vector<ExpertDeliveryLayer> zspec(zLayers);
-        for (int l = 0; l < zLayers; ++l) {
-            zspec[l].aliases = {{0, 0}};
-            mem.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(zExperts) * zBlob));
-            auto* base = static_cast<unsigned char*>(mem.back()->data());
-            for (int e = 0; e < zExperts; ++e) {
-                std::memset(base + std::size_t(e) * zBlob, (l * 17 + e + 1) & 0xff, zBlob);
-                zspec[l].experts.push_back({ExpertBlob{
-                    .pinned        = base + std::size_t(e) * zBlob,
-                    .pinned_region = reinterpret_cast<std::uintptr_t>(base),
-                    .bytes         = zBlob}});
-            }
-        }
-        class SimpleCpu final : public ExpertCpuProducts {
-        public:
-            bool supports(std::size_t) const override { return true; }
-            Done compute(const Work& w) override {
-                auto* out = reinterpret_cast<std::int32_t*>(w.products);
-                for (std::size_t i = 0; i < w.ids.size(); ++i) { out[i] = w.ids[i]; }
-                return {w.ids.size() * 4, 1.0};
-            }
-        } scpu;
-        ExpertDeliveryOptions options;
-        options.copy_kernel            = copy_kernel;
-        options.pair_capacity          = zPairs;
-        options.top_k                  = 4;
-        options.cache_bytes            = 8 * zBlob; // plenty of free slots
-        options.tier.every             = 0;
-        options.cpu.products           = &scpu;
-        options.cpu.input_bytes        = zPairs * 4;
-        options.cpu.product_bytes      = zPairs * 4;
-        options.cpu.share              = 1.0;
-        options.cpu.threads            = 2;
-        options.cpu.promote_misses     = 2;
-        options.cpu.bg_fills_per_token = 1;
-        options.cpu.bg_fill_max_bytes  = 4ULL << 20;
-        ExpertDelivery delivery(device.rank(0), {}, std::move(zspec), options);
-        DeviceBuffer ids(zPairs * 4);
-        std::vector<std::int32_t> routes(zPairs, 5); // single miss expert 5, 64 pairs
-        ids.copy_from_host(routes.data(), routes.size() * 4);
-        const auto* id = static_cast<const std::int32_t*>(ids.p);
-        const ExpertDelivery::Input input{id, routes.size() * 4};
-
-        // Zero slack: queue 4 passes back-to-back on stream with NO inter-token idle gap.
-        const auto before_z = delivery.stats();
-        for (int p = 0; p < 4; ++p) {
-            for (int l = 0; l < zLayers; ++l) {
-                (void)delivery.begin(l, id, zPairs, device.stream, {&input, 1});
-                delivery.await(device.stream);
-            }
-        }
-        delivery.drain();
-        const auto dz = delivery.stats() - before_z;
-        check(dz.cpu_bg_nominations >= zLayers && dz.cpu_bg_skip_no_slack >= zLayers &&
-                  dz.cpu_bg_issued == 0 && dz.cpu_bg_copied_bytes == 0,
-              "zero_slack", "back-to-back zero-slack stream skips without issuing");
-
-        // Now give real EOT slack (>1 ms between passes) to trigger an async fill on pass +1,
-        // then immediately re-read the pending expert without draining (both GPU demand & CPU)!
-        for (int p = 0; p < 3; ++p) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            for (int l = 0; l < zLayers; ++l) {
-                (void)delivery.begin(l, id, zPairs, device.stream, {&input, 1});
-                delivery.await(device.stream);
-            }
-            delivery.drain();
-        }
-        const auto after_slack = delivery.stats();
-        check(after_slack.cpu_bg_issued >= 1, "pending_reread",
-              "same candidate issues once real EOT slack is proven");
-
-        // Trigger a fresh pending fill for expert 6 and immediately re-read it without waiting!
-        std::vector<std::int32_t> r6(zPairs, 6);
-        ids.copy_from_host(r6.data(), r6.size() * 4);
-        for (int p = 0; p < 2; ++p) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            for (int l = 0; l < zLayers; ++l) {
-                (void)delivery.begin(l, id, zPairs, device.stream, {&input, 1});
-                delivery.await(device.stream);
-            }
-            delivery.drain();
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        const auto before_pend = delivery.stats();
-        // Pass 3 triggers async bg fill for (layer 0, expert 6); immediately enqueue reread WITHOUT drain!
-        for (int l = 0; l < zLayers; ++l) {
-            (void)delivery.begin(l, id, zPairs, device.stream, {&input, 1});
-            delivery.await(device.stream);
-        }
-        // Immediate reread (GPU demand without CPU inputs) while (0, 6) copy is in flight or just issued:
-        (void)delivery.begin(0, id, zPairs, device.stream, {});
-        delivery.await(device.stream);
-        delivery.drain();
-        // Two subsequent passes: pass +1 lands cleanly even if the reread placed expert 6 into
-        // a lent slot (deferring layer 0 until layer 1 via keep_hits), pass +2 hits in cache!
-        for (int k = 0; k < 2; ++k) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            for (int l = 0; l < zLayers; ++l) {
-                (void)delivery.begin(l, id, zPairs, device.stream, {&input, 1});
-                delivery.await(device.stream);
-            }
-            delivery.drain();
-        }
-        const auto dp = delivery.stats() - before_pend;
-        check(dp.cpu_bg_issued >= 1 && dp.cpu_bg_completed >= 1 && dp.cpu_bg_useful_hits >= 1,
-              "pending_reread", "pending reread succeeds safely and lands cleanly");
-    }
-
-    std::printf("cpu miss promotion %s\n", all_ok ? "PASS" : "FAIL");
-    return all_ok ? 0 : 1;
 }
 
 // An elastic cache of one pool under a graph captured before it changes: narrow passes over
@@ -1702,8 +1186,8 @@ __global__ void sampled(const void* const* table, const std::int32_t* ids, int p
 // Layers of two sizes, 64 KiB experts in layers 0 and 1 and 32 KiB ones in layers 2 and 3, 64
 // each: the cache gives every layer as many slots, each its own size, and an expert enters only a
 // slot of its size. An explicit cache of eight slots per layer holds 32 slots where slots of the
-// largest expert would hold 24; once every layer's eight experts fill them, a strong miss of layer
-// 2 takes a slot of its own pool and layers 0 and 1 keep theirs. An elastic cache of every expert
+// largest expert would hold 24; once every layer's eight experts fill them, a miss of layer 2 takes
+// a slot of its own pool and layers 0 and 1 keep theirs. An elastic cache of every expert
 // gives back at least what is asked and keeps each layer's routed experts; it gives back
 // everything and takes it again. Every pair reads its expert's bytes.
 int slot_pools(DeviceContext& device) {
@@ -1772,10 +1256,12 @@ int slot_pools(DeviceContext& device) {
         expect(delivery.memory().cache_slots == 32, "eight slots of its own size for every layer");
         expect(pass(delivery).admissions == 32, "every layer's eight experts enter free slots");
         expect(pass(delivery).hits == 32, "and hit");
-        const auto strong = run_call(delivery, 2, std::vector<std::int32_t>(20, 9));
-        expect(strong.admissions == 1 && strong.evictions == 1, "a strong miss takes a slot");
-        const auto rest = pass(delivery);
-        expect(rest.hits == 31 && rest.misses == 1, "it took one of its own size");
+        const auto miss = run_call(delivery, 2, {9});
+        expect(miss.admissions == 1 && miss.evictions == 1, "a miss takes a slot");
+        ExpertDeliveryStats others, own;
+        for (int l = 0; l < 2; ++l) { others = others + run_call(delivery, l, eight); }
+        for (int l = 2; l < 4; ++l) { own = own + run_call(delivery, l, eight); }
+        expect(others.hits == 16 && own.misses != 0, "it took one of its own size");
     }
     {
         ExpertDeliveryOptions options;
@@ -1970,7 +1456,6 @@ int main(int argc, char** argv) {
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
             failures += tier_policy(device);
-            failures += cpu_miss_promotion(device, path);
             failures += slot_pools(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {

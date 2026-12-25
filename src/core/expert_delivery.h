@@ -91,22 +91,6 @@ struct ExpertCpuOptions {
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
     std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
-    // A narrow call's CPU-served miss that the CPU already computed at least this many times
-    // (2: nominated on the 3rd CPU service) stays on the CPU for the current call and nominates
-    // itself for a cost-aware asynchronous background fill on the side stream during a proven
-    // end-of-token gap. Also orders equal-pair misses hottest-first by tier count without changing
-    // the measured CPU/GPU split count. Counts reset on landing, halve every 128 decode passes,
-    // and clear at a prompt's first wide call (not small wide control feeds). 0: off.
-    std::uint32_t promote_misses = 0;
-    // Maximum extra asynchronous CPU-miss background fills issued per decode token across all
-    // layers (0: real zero-issue path).
-    std::uint32_t bg_fills_per_token = 1;
-    // Maximum bytes copied by asynchronous CPU-miss background fills per decode token (0: off).
-    std::uint64_t bg_fill_max_bytes = 8ULL << 20;
-    // Post-worker round pacing: avoid inter-layer round copies behind demand-copy calls or while
-    // the side stream is busy, and drain ordinary tier rounds preferentially inside proven
-    // end-of-token slack without suppressing required work.
-    bool pace_rounds = false;
 };
 
 struct ExpertDeliveryOptions {
@@ -140,8 +124,8 @@ struct ExpertDeliveryOptions {
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
-    // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
-    // and the next wide call takes its bank back.
+    // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
+    // slot and no colder expert in one, and the next wide call takes its bank back.
     bool lend_banks = true;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
@@ -173,26 +157,14 @@ struct ExpertDeliveryStats {
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
     // Missing experts and their pairs the CPU computed.
     std::uint64_t cpu_experts = 0, cpu_pairs = 0;
-    // Separated cache admissions and H2D bytes: demand misses, ordinary tier rounds, and
-    // asynchronous CPU-miss background fills.
-    std::uint64_t demand_admissions = 0, round_admissions = 0, round_issued = 0;
-    std::uint64_t demand_copied_bytes = 0, round_copied_bytes = 0, cpu_bg_copied_bytes = 0;
-    // Asynchronous CPU-miss background fill observability (nominations distinct from admissions).
-    std::uint64_t cpu_bg_nominations = 0, cpu_bg_candidates = 0;
-    std::uint64_t cpu_bg_issued = 0, cpu_bg_completed = 0, cpu_bg_cancelled = 0;
-    std::uint64_t cpu_bg_skip_one_off = 0, cpu_bg_skip_resident = 0, cpu_bg_skip_pending = 0;
-    std::uint64_t cpu_bg_skip_lent = 0, cpu_bg_skip_duplicate = 0, cpu_bg_skip_unprofitable = 0;
-    std::uint64_t cpu_bg_skip_busy_victim = 0, cpu_bg_skip_rounds_busy = 0;
-    std::uint64_t cpu_bg_skip_no_slack = 0, cpu_bg_skip_budget = 0;
-    std::uint64_t cpu_bg_useful_hits = 0, cpu_bg_useful_fills = 0, cpu_bg_unused_evictions = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
     // Misses that entered a slot of a lent bank, and experts that left one (for another miss, or
     // because a wide call took the bank back).
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
-    // Host-to-device expert bytes (misses, rounds, bg fills, prefetches); device copies from bank.
+    // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
-    double service_seconds = 0, serve_seconds = 0, post_seconds = 0;
+    double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
 [[nodiscard]] inline ExpertDeliveryStats operator-(ExpertDeliveryStats now,
@@ -207,30 +179,6 @@ struct ExpertDeliveryStats {
     now.admissions -= start.admissions;
     now.cpu_experts -= start.cpu_experts;
     now.cpu_pairs -= start.cpu_pairs;
-    now.demand_admissions -= start.demand_admissions;
-    now.round_admissions -= start.round_admissions;
-    now.round_issued -= start.round_issued;
-    now.demand_copied_bytes -= start.demand_copied_bytes;
-    now.round_copied_bytes -= start.round_copied_bytes;
-    now.cpu_bg_copied_bytes -= start.cpu_bg_copied_bytes;
-    now.cpu_bg_nominations -= start.cpu_bg_nominations;
-    now.cpu_bg_candidates -= start.cpu_bg_candidates;
-    now.cpu_bg_issued -= start.cpu_bg_issued;
-    now.cpu_bg_completed -= start.cpu_bg_completed;
-    now.cpu_bg_cancelled -= start.cpu_bg_cancelled;
-    now.cpu_bg_skip_one_off -= start.cpu_bg_skip_one_off;
-    now.cpu_bg_skip_resident -= start.cpu_bg_skip_resident;
-    now.cpu_bg_skip_pending -= start.cpu_bg_skip_pending;
-    now.cpu_bg_skip_lent -= start.cpu_bg_skip_lent;
-    now.cpu_bg_skip_duplicate -= start.cpu_bg_skip_duplicate;
-    now.cpu_bg_skip_unprofitable -= start.cpu_bg_skip_unprofitable;
-    now.cpu_bg_skip_busy_victim -= start.cpu_bg_skip_busy_victim;
-    now.cpu_bg_skip_rounds_busy -= start.cpu_bg_skip_rounds_busy;
-    now.cpu_bg_skip_no_slack -= start.cpu_bg_skip_no_slack;
-    now.cpu_bg_skip_budget -= start.cpu_bg_skip_budget;
-    now.cpu_bg_useful_hits -= start.cpu_bg_useful_hits;
-    now.cpu_bg_useful_fills -= start.cpu_bg_useful_fills;
-    now.cpu_bg_unused_evictions -= start.cpu_bg_unused_evictions;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -239,8 +187,6 @@ struct ExpertDeliveryStats {
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
     now.service_seconds -= start.service_seconds;
-    now.serve_seconds -= start.serve_seconds;
-    now.post_seconds -= start.post_seconds;
     return now;
 }
 // Sum over ranks.
@@ -256,30 +202,6 @@ struct ExpertDeliveryStats {
     a.admissions += b.admissions;
     a.cpu_experts += b.cpu_experts;
     a.cpu_pairs += b.cpu_pairs;
-    a.demand_admissions += b.demand_admissions;
-    a.round_admissions += b.round_admissions;
-    a.round_issued += b.round_issued;
-    a.demand_copied_bytes += b.demand_copied_bytes;
-    a.round_copied_bytes += b.round_copied_bytes;
-    a.cpu_bg_copied_bytes += b.cpu_bg_copied_bytes;
-    a.cpu_bg_nominations += b.cpu_bg_nominations;
-    a.cpu_bg_candidates += b.cpu_bg_candidates;
-    a.cpu_bg_issued += b.cpu_bg_issued;
-    a.cpu_bg_completed += b.cpu_bg_completed;
-    a.cpu_bg_cancelled += b.cpu_bg_cancelled;
-    a.cpu_bg_skip_one_off += b.cpu_bg_skip_one_off;
-    a.cpu_bg_skip_resident += b.cpu_bg_skip_resident;
-    a.cpu_bg_skip_pending += b.cpu_bg_skip_pending;
-    a.cpu_bg_skip_lent += b.cpu_bg_skip_lent;
-    a.cpu_bg_skip_duplicate += b.cpu_bg_skip_duplicate;
-    a.cpu_bg_skip_unprofitable += b.cpu_bg_skip_unprofitable;
-    a.cpu_bg_skip_busy_victim += b.cpu_bg_skip_busy_victim;
-    a.cpu_bg_skip_rounds_busy += b.cpu_bg_skip_rounds_busy;
-    a.cpu_bg_skip_no_slack += b.cpu_bg_skip_no_slack;
-    a.cpu_bg_skip_budget += b.cpu_bg_skip_budget;
-    a.cpu_bg_useful_hits += b.cpu_bg_useful_hits;
-    a.cpu_bg_useful_fills += b.cpu_bg_useful_fills;
-    a.cpu_bg_unused_evictions += b.cpu_bg_unused_evictions;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;
@@ -288,15 +210,13 @@ struct ExpertDeliveryStats {
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
     a.service_seconds += b.service_seconds;
-    a.serve_seconds += b.serve_seconds;
-    a.post_seconds += b.post_seconds;
     return a;
 }
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
-    // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
-    // bg_pending: in-flight or reserved asynchronous CPU-miss background fills now.
-    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, bg_pending = 0;
+    // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks); experts:
+    // those of every layer the delivery serves.
+    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, experts = 0;
 };
 
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses
@@ -310,28 +230,29 @@ struct ExpertDeliveryMemory {
 // comes with the CPU's operands (decode, verification) leaves a share of its missing experts to the
 // CPU when the family computes them there (ExpertCpuOptions): those cross no bus and take no slot.
 // A narrow call's other misses enter a free cache slot, else the slot of the coldest expert the
-// call does not route when the expert tier admits them, else a layer bank. The tier counts the narrow calls' routes; a call to a layer
-// below the last narrow call's ends a pass, and every few passes a round swaps the most routed
-// experts the cache lacks into the slots of the least routed ones, copied on a side stream a few
-// at a time after the calls' own work, each candidate's entries moved once its copy has landed.
+// call does not route (core/expert_tier.h), else a layer bank. The tier counts the narrow calls'
+// routes; a call to a layer below the last narrow call's ends a pass, and every few passes a round
+// swaps the warmest experts the cache lacks into the slots of its coldest ones, as far as the
+// misses did not fill it themselves, copied on a side stream a few at a time after the calls' own
+// work, each candidate's entries moved once its copy has landed.
 // A wide call (half the layer's experts or more: a prompt chunk, a decode round of many requests)
 // brings its misses into a layer bank, laid out like a resident bank (expert e of blob b at a fixed
 // stride) with one copy per run of consecutive experts (repeated wide calls to one layer, a prompt
 // span's chunks, fill only what its bank lacks). One without the CPU's operands starts the bank of
 // the other layer whose wide call followed its last wide call (narrow calls between prompts do not
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
-// measured split instead of bringing in the whole layer. A wide call promotes its most routed experts
-// from the bank by device copies: into free cache slots up to the layer's share, then, with top_k,
-// into the slots of colder experts under the tier's rule, its routes joining the tier's counts
-// scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache its
-// reply starts with, and a long one never outweighs the reply's own routes.
-// While only narrow calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks):
-// a narrow call's miss that no cache slot takes enters a free slot of a lent bank, else the slot of
-// its least routed expert the call does not route, and stays there for later calls. A round
-// candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
-// so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills. A call that routes every expert without CPU
-// operands also takes back the second bank when a previous pass identified the next layer.
+// measured split instead of bringing in the whole layer. A wide call promotes its most routed
+// experts from the bank by device copies: into free cache slots up to the layer's share, then, with
+// top_k, into the slots of colder experts by the tier's scores, its routes joining the tier's
+// counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache
+// its reply starts with, and a long one never outweighs the reply's own routes. While only narrow
+// calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
+// miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
+// coldest expert of both that the call does not route, and stays there. A round candidate that a
+// narrow call routes from a lent slot moves to its cache slot only at a later call, so no miss of
+// the call takes the slot its cached pairs read. A wide call treats the lent slots as misses and
+// takes back the bank it fills. A call that routes every expert without CPU operands also takes
+// back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

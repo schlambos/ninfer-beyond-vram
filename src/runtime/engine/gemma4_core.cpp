@@ -252,15 +252,15 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     auto instance = std::make_unique<Gemma4Instance>(Gemma4Instance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(),
-            {.chat_template_path       = options.chat_template_path,
-             .architecture             = models::Architecture::Gemma4,
-             .vision_enabled           = options.enable_vision,
-             .max_context              = options.max_context,
-             .media_cache_bytes        = options.media_cache_bytes,
-             .media_live_bytes         = options.media_live_bytes,
-             .media_preprocess_threads = options.media_preprocess_threads,
-             .vision_max_merged_tokens = options.vision_max_merged_tokens}),
+            model->resources(), {.chat_template_path       = options.chat_template_path,
+                                 .architecture             = models::Architecture::Gemma4,
+                                 .vision_enabled           = options.enable_vision,
+                                 .max_context              = options.max_context,
+                                 .media_cache_bytes        = options.media_cache_bytes,
+                                 .media_live_bytes         = options.media_live_bytes,
+                                 .media_preprocess_threads = options.media_preprocess_threads,
+                                 .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .thinking_budget_message  = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -798,7 +798,7 @@ struct Gemma4Core::Impl {
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights and the vision tower are loaded
@@ -822,7 +822,7 @@ struct Gemma4Core::Impl {
                                           : std::string(),
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1183,13 +1183,15 @@ struct Gemma4Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1627,9 +1629,17 @@ struct Gemma4Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();

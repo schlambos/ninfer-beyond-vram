@@ -3290,6 +3290,8 @@ private:
                 persistent_borrowers[persistent_borrower_count++] = *active_request->sequence;
             }
 
+            PlanningAllowance behind_head = allowance;
+            behind_head.behind_head       = true;
             for (const std::shared_ptr<Request>& candidate : queued.backfill_candidates()) {
                 if (candidate->cancelled.load(std::memory_order_acquire)) {
                     if (erase_pending(candidate)) {
@@ -3320,7 +3322,7 @@ private:
                 // Move-only inspection result, so emplaced in place.
                 std::optional<ResourceInspection> candidate_inspection;
                 try {
-                    candidate_inspection.emplace(inspect_admission(candidate, allowance));
+                    candidate_inspection.emplace(inspect_admission(candidate, behind_head));
                 } catch (...) {
                     (void)remove_pending_error(candidate, std::current_exception());
                     control_progress = true;
@@ -3846,15 +3848,15 @@ private:
                     const auto error = std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is shutting down"));
                     std::scoped_lock execution_lock(execution_mutex_);
-                    // The orderly cleanup reads device state to persist the caches. A model that
-                    // resumes on demand comes back for it when there is something to persist; one
-                    // held suspended -- or one whose resume fails -- is cleaned up without touching
-                    // the device, losing only what the device alone held.
+                    // The orderly cleanup persists the caches. Where that reads device state, a
+                    // suspended model that resumes on demand comes back for it; one held suspended
+                    // -- or one whose resume fails -- is cleaned up without touching the device,
+                    // losing only what the device alone held.
                     ProgramCleanup cleanup = ProgramCleanup::Shutdown;
-                    if (suspended_.load(std::memory_order_acquire)) {
+                    if (suspended_.load(std::memory_order_acquire) &&
+                        instance_.program->shutdown_reads_device()) {
                         cleanup = ProgramCleanup::Failure;
-                        if (auto_resume_.load(std::memory_order_acquire) &&
-                            instance_.program->shutdown_persists()) {
+                        if (auto_resume_.load(std::memory_order_acquire)) {
                             try {
                                 resume_locked();
                                 cleanup = ProgramCleanup::Shutdown;

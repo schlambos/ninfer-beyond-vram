@@ -31,7 +31,6 @@ constexpr int kHidden       = 2560;
 constexpr int kMiddle       = 640;
 constexpr int kVectorTokens = 8;
 constexpr int kMaxGroups    = 16;
-// The vector kernel's columns of one expert per pass in a divided call (moe_experts_gguf.cu).
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("moe_latent_gguf: ") + message); }
@@ -431,7 +430,7 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         }
         if (fused && (!gate_up_matrix || divided)) {
             gguf::moe_vector_swiglu(gate_t, gate_table, up_table,
-                                    gate_up_matrix ? split.vector : split.all, active, 1,
+                                    gate_up_matrix ? split.vector : split.all, active, 1, top,
                                     stage.inputs, pairs, middle_p, chunk, stream);
         }
     }

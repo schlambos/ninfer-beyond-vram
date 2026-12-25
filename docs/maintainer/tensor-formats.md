@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer's closed registry has the following persistent numeric formats in six categories.
+NInfer's closed registry has the following persistent numeric formats in these categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -19,6 +19,7 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
 | `fp16` | direct floating point | 16 | IEEE-754 binary16 |
 | `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
+| `int8` | direct signed integer | 8 | 8-bit two's-complement integer |
 
 Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K ([3.7](#37-coded-bf16)):
 
@@ -58,6 +59,14 @@ The group-scaled floating-point weight format is OCP MXFP8:
 |---|---|---:|---|---:|
 | `mxfp8` | E4M3FN, 8 bits/weight | 32 | one E8M0 exponent byte/group | 8.25 |
 
+The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles)):
+
+| Canonical name | Code | Row scale | Stored bits/weight |
+|---|---|---|---:|
+| `stq2_row_bf16` | 16 × 16 tiles, 2 bits/weight | one BF16 norm per row | 2 |
+| `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
+| `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
+
 GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
 decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
 binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672)):
@@ -66,7 +75,10 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 |---|---:|---:|---:|---:|
 | `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
 | `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q4_1` | 3 | 32 | 20 | 5.00 |
 | `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q5_1` | 7 | 32 | 24 | 6.00 |
+| `gguf_q1_0` | 41 | 128 | 18 | 1.125 |
 | `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
 | `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
 | `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
@@ -85,6 +97,23 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
+| `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
+| `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
+| `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
+| `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
+| `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
+
+`gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
+code times the first binary16 word plus the second.
+
+The last six are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
+values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
+those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,
+two values each, and the next bits the step's second point. A value is `d` times an int8 coordinate
+times `3.984375 / 127`: Agention's CUDA kernels multiply by the same int8 codebook, which is its
+binary16 codebook rounded to one scale (relative RMS difference 0.0085).
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -167,10 +196,12 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
-`block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped integer formats and `mxfp8`,
+`block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`,
+`row_interleaved_v1` for `fp8_e4m3fn_row_fp16`, `gguf_blocks_v1` for the `gguf_*` formats,
+`row_blocks_v1` for `bf16_c12_*` and `fractional_q4_*`, and `column_tiles_m64_v1` for `gguf_mxfp4`.
+Their byte order, plane packing, padding, swizzle, divisor placement, and
+alignment rules belong to the layout registry, not to these numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -263,6 +294,11 @@ exactly. The STQ drafter of DeepSeek-V4.1 stores its sign vectors in it.
 sentinel. It carries words whose meaning belongs to the consuming tensor role: the trellis words of
 an STQ matrix (DeepSeek-V4.1's STQ drafter), which no numeric conversion may produce or change;
 the converter takes them only from unsigned 16-bit source words.
+
+#### `int8`
+
+`int8` is an 8-bit two's-complement integer in `[-128, 127]` with no scale. It carries the signs of an
+RPBH rotation and the codes of its activation levels ([3.9](#39-stq-trellis-tiles)).
 
 #### Common direct-format rules
 
@@ -439,8 +475,40 @@ consumer is the hyper-connection Op.
 only in the order of a group's code bytes. For each unsigned 4-bit code `q`,
 add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
 once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
-FP16 words and every code on import. The placement is
+FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a group's product is
+`scale * (sum(q a) + offset * sum(a)) * s`, both sums exact in INT32, for a token's activations
+`a = clamp(rtne(x / s), -127, 127)` and scale `s = fp16(max(max|x| / 127, 2^-24))`. The placement is
 [`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
+
+### 3.9 STQ trellis tiles
+
+`stq2_row_bf16`, `stq3_row_bf16` and `stq4_row_bf16` are the weights of an
+[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 2, 3 and 4 bits. Both dimensions of
+`[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
+15 or 16 bits hashes to a value `v[n,k]` of unit variance, as `orbitquant/stq_format.h` of the
+`orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
+
+```text
+w_hat[n,k] = r[n] / sqrt(K) * v[n,k]
+```
+
+These are weights in a rotated basis. The product with an input row `x` is `w_hat * R(x)`, where `R`
+is one or two RPBH rounds. A round takes column `i` from input `permutation[i]`, multiplies it by
+`signs[i]` and applies the normalized Sylvester Walsh-Hadamard transform to each block of `block`
+columns. Two rounds have a BF16 row between them where the input is BF16, as in OrbitQuant.
+
+The rotated row is quantized to INT8, and the format fixes that arithmetic, as `gguf_*` does:
+
+- without a codebook, `a[k] = clamp(rtne(x[k] / s), -127, 127)` with `s = max|x| / 127` over the row;
+- with a codebook of 4 to 64 levels, `a[k]` is the code of the level whose cell holds
+  `x[k] / (norm(x) + eps)`, and the row's scale is `norm(x) * code_scale`.
+
+The integer sum over `K` is exact. The rotation and the codebook are
+[auxiliaries of the Use](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html), so matrices
+over one width share them. The rotation mixes all `K` columns: a matrix can be divided by rows, not
+by columns. The only layout is
+[`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
+The converter copies tiles and norms and does not encode them.
 
 ## 4. Grouped signed-integer tensor model
 

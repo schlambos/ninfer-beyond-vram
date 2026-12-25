@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/paged_kv_cache.h"
@@ -43,7 +44,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -378,6 +378,8 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came whole from a prompt, a checkpoint or
     // an image (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    // One past the furthest position whose rows each sequence's rings took since then, a round's
+    // rejected drafts included (rewind()).
     std::vector<std::uint32_t> stored;
     ImageFloors image_floors;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_starts;
@@ -385,21 +387,8 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
-    // Beside an elastic expert cache the workspace arena is non-owning over this
-    // fixed-address growable region (declared first so the arena dies before it): a
-    // decode call's planned prefix (workspace_baseline) stays mapped between prompts
-    // and the prompt-sized tail's pages hold expert slots instead. Empty otherwise.
-    GrowableRegion workspace_region;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
-    std::size_t workspace_baseline = 0;
-    // Bytes of the region mapped now: the baseline between prompts, more while a
-    // prompt-shaped call holds its planned share of the tail.
-    std::size_t workspace_mapped = 0;
-    bool workspace_elastic = false;
-    // A prompt span's borrowed buffers held across consecutive spans until the first
-    // decode call gives them back (release_prompt_memory).
-    DeviceBuffer span_held;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -794,43 +783,7 @@ struct Executor::Impl {
                     "prompt chunk");
             }
         }
-        // The Mistral 5 fixed-workspace borrow (a2fe6867f, 585f17951) adapted to this
-        // arena: beside an elastic expert cache, reserve the workspace's whole address
-        // range and map only a decode call's planned prefix, so plan_delivery below
-        // sizes the expert cache into the tail's physical pages too. A prompt call maps
-        // the tail back (ensure_workspace_full, shrinking the cache as back() does for
-        // the KV caches) and holds it across consecutive prompt calls; the first decode
-        // call gives it back and regrows the cache (release_prompt_memory). Drafters
-        // and the vision tower keep the fixed arena: the decode-row plan does not
-        // cover their calls.
-        workspace_elastic = growing && !tower && !options.dspine && !options.dflash2 &&
-                            !options.dspark && !model.expert_banks().empty() &&
-                            vmm::granularity(device_id) != 0;
-        if (workspace_elastic) {
-            workspace_region = GrowableRegion(workspace_bytes, {.device = device_id});
-            // A verification holds at most kMaxVectorColumns rows in all, a decode step
-            // at most decode_rows(): the prefix covers the wider of the two.
-            const std::size_t baseline_rows =
-                std::max<std::size_t>(std::size_t(decode_rows()),
-                                      std::size_t(gguf::kMaxVectorColumns));
-            workspace_baseline =
-                std::min(workspace_bytes, round_up(plan_workspace_for(baseline_rows),
-                                                   workspace_region.granule()));
-            if (!workspace_region.map(0, workspace_baseline)) {
-                throw InsufficientMemory(
-                    "Inkling 2: no device memory for the decode workspace prefix");
-            }
-            workspace_mapped = workspace_baseline;
-            workspace      = std::make_unique<WorkspaceArena>(
-                DeviceSpan{workspace_region.data(), workspace_bytes});
-            std::fprintf(stderr,
-                         "Inkling 2: elastic workspace %zu MiB at a fixed address, %zu MiB "
-                         "mapped for decode, %zu MiB lent to the expert cache between prompts\n",
-                         workspace_bytes >> 20, workspace_baseline >> 20,
-                         (workspace_bytes - workspace_baseline) >> 20);
-        } else {
-            workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
-        }
+        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine || options.dflash2) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
@@ -1766,8 +1719,6 @@ struct Executor::Impl {
     // whole-layer banks together, so the cache keeps most of its slots while a span runs; beside
     // a fixed cache, half the memory left. None when the cache would hold every expert, or when
     // the span's other chunks would copy no more than its calls displace from an automatic cache.
-    // Where that finds no span beside an automatic elastic cache with host experts, a fallback
-    // below still admits two chunks whose calls the cache can lend whole and take back after.
     [[nodiscard]] std::uint32_t plan_span() const {
         if (span_capacity == 0) { return 0; }
         const std::uint64_t bank = expert_bank_bytes();
@@ -1778,12 +1729,6 @@ struct Executor::Impl {
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed + 2 * bank) { return 0; }
         const std::uint64_t room = free - fixed - 2 * bank;
-        const bool span_debug = std::getenv("NINFER_SPAN_DEBUG") != nullptr;
-        if (span_debug) {
-            std::fprintf(stderr, "span_debug free=%llu fixed=%llu bank=%llu room=%llu\n",
-                         (unsigned long long) free, (unsigned long long) fixed,
-                         (unsigned long long) bank, (unsigned long long) room);
-        }
         // A chunk routes to nearly every expert of every layer, so it copies or reads about what
         // the cache lacks of them. Beside a cache that holds them all a span saves nothing and
         // costs its rows; beside an automatic cache its rows displace as many bytes of experts,
@@ -1805,65 +1750,24 @@ struct Executor::Impl {
                 return tokens;
             }
         }
-        // Two-chunk fallback beside an automatic elastic cache with host experts: the eighth
-        // rule above keeps most slots while a span runs, which on a small device rejects even
-        // two chunks whose calls fit the room the cache gets (extra <= room), memory it lends
-        // the span and takes back after it (borrow_span/give_back). Admit that one span where
-        // the profitability test above still passes with its calls displacing their own bytes;
-        // wider spans, fixed caches and disk experts keep the rules above. The banks are not
-        // the cache's to lend, so they stay out of this bound as they are out of `room`.
-        if (growing && model.expert_residency() == ExpertResidency::Host) {
-            // The eighth rule above protects the cache's slots from a wide span; where the
-            // device has room the cache can lend for the span's whole calls, try up to five
-            // chunks (measured on the RTX 4070: 10,240-token spans fit the 2.0 GiB the cache
-            // can lend and halve fresh-prompt TTFT; six needs more than the room). The
-            // borrowed buffers return to the cache after; NINFER_SPAN_WIDE overrides.
-            const std::uint32_t wide = std::getenv("NINFER_SPAN_WIDE") == nullptr
-                                           ? 5
-                                           : std::uint32_t(std::atoi(std::getenv("NINFER_SPAN_WIDE")));
-            for (std::uint32_t chunks = wide; chunks >= 2; chunks /= 2) {
-                const auto tokens = std::uint32_t(std::min<std::uint64_t>(
-                    span_capacity, std::uint64_t(chunks) * options.prefill_chunk));
-                if (tokens <= options.prefill_chunk) { continue; }
-                const std::uint64_t extra = span_buffers(tokens);
-                const std::uint64_t others =
-                    (tokens + options.prefill_chunk - 1) / options.prefill_chunk - 1;
-                if (span_debug) {
-                    std::fprintf(stderr,
-                                 "span_debug fallback chunks=%u tokens=%u extra=%llu all=%llu cache=%llu profitable=%d\n",
-                                 chunks, tokens, (unsigned long long) extra,
-                                 (unsigned long long) all, (unsigned long long) cache,
-                                 int(extra <= room && others * (all - cache) > extra));
-                }
-                if (extra <= room && others * (all - cache) > extra) { return tokens; }
-            }
-        }
         return 0;
     }
 
     // Beside an elastic expert cache, before a span of `n` tokens: its span_buffers, the cache
     // giving memory back when the device keeps less than them and launch_reserve(). Empty when the
-    // cache has no more to give or the allocation still fails; a refused loan first grows the
-    // cache back, so the capacity a shrink released is not stranded from the chunks that run
-    // instead. Outside capture.
-    DeviceBuffer borrow_span_bytes(std::size_t bytes) {
-        const std::size_t need = bytes + launch_reserve();
+    // cache has no more to give. Outside capture.
+    DeviceBuffer borrow_span(std::uint32_t n) {
+        const std::size_t bytes = span_buffers(n), need = bytes + launch_reserve();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        bool lent = false;
         while (free < need) {
-            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) {
-                if (lent) { delivery->grow_cache(); }
-                return {};
-            }
-            lent = true;
+            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) { return {}; }
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
         }
         try {
             return DeviceBuffer(bytes);
         } catch (const std::runtime_error&) {
             (void)cudaGetLastError(); // the failed allocation's error
-            if (lent) { delivery->grow_cache(); }
             return {};
         }
     }
@@ -1874,57 +1778,6 @@ struct Executor::Impl {
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         borrowed = DeviceBuffer();
         delivery->grow_cache();
-    }
-
-    // Before a prompt-shaped call beside an elastic workspace: its planned share of
-    // the tail mapped again, the expert cache giving memory back as it does for the KV
-    // caches in back(). Only the share for the token count of the call is mapped: a
-    // 28-row control feed after a reply shrinks the cache by its own small plan, not
-    // by the whole prompt tail. Held across consecutive prompt calls (a wider call
-    // maps more). Outside capture (prompt calls run eagerly).
-    void ensure_workspace_for(std::size_t tokens) {
-        if (!workspace_elastic) { return; }
-        const std::size_t target =
-            std::min(workspace_bytes,
-                     std::max(workspace_baseline,
-                              round_up(plan_workspace_for(tokens), workspace_region.granule())));
-        if (workspace_mapped >= target) { return; }
-        map_workspace_to(target);
-    }
-
-    void ensure_workspace_full() {
-        if (!workspace_elastic || workspace_mapped >= workspace_bytes) { return; }
-        map_workspace_to(workspace_bytes);
-    }
-
-    void map_workspace_to(std::size_t target) {
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        const std::size_t need = target - workspace_mapped;
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (delivery && free < need + launch_reserve()) {
-            delivery->shrink_cache(need + launch_reserve() - free);
-        }
-        while (!workspace_region.map(workspace_mapped, need)) {
-            if (!delivery || delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
-                throw InsufficientMemory(
-                    "Inkling 2: no device memory left to map the workspace tail");
-            }
-        }
-        workspace_mapped = target;
-    }
-
-    // At the first decode-shaped call after a prompt: any held span buffers and the
-    // workspace tail go back to the expert cache, which regrows into them. The decode
-    // graphs captured against the fixed workspace address stay valid: a decode or
-    // verification call's allocations lie within the mapped prefix by the plan above.
-    void release_prompt_memory() {
-        if (span_held.p) { give_back(span_held); }
-        if (!workspace_elastic || workspace_mapped <= workspace_baseline) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        workspace_region.unmap(workspace_baseline, workspace_mapped - workspace_baseline);
-        workspace_mapped = workspace_baseline;
-        if (delivery) { delivery->grow_cache(); }
     }
 
     void plan_delivery() {
@@ -1997,27 +1850,6 @@ struct Executor::Impl {
             transport.cpu.share         = 1.0 - double(dma_share);
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
-            // Beside an automatic elastic cache with host experts, one sequence and the
-            // measured split - the configuration measured on the 8 GiB laptop - keep the
-            // measured CPU/GPU split intact (equal-pair demand copies hottest-first), nominate
-            // repeated CPU-served misses on their third service for at most one cost-aware
-            // asynchronous side-stream fill per decode token during proven end-of-token slack,
-            // and pace ordinary rounds cleanly behind demand copies and busy side-stream work.
-            if (transport.cpu.balance && growing && !options.expert_cache_bytes &&
-                model.expert_residency() == ExpertResidency::Host && options.sequences == 1) {
-                transport.cpu.promote_misses     = 2;
-                transport.cpu.bg_fills_per_token = 1;
-                transport.cpu.bg_fill_max_bytes  = 8ULL << 20;
-                transport.cpu.pace_rounds        = true;
-                // Stock tier policy (decay 0.95, 1.5x + 2). The deep-port donor-grid
-                // values (0.90 / 1.25x + 1) measured negative in isolation on this
-                // host (sustained hit 83.6% -> 80.5%, round bytes 11.34 -> 38.40 GB,
-                // bg fills 188 -> 0) and are reverted; the assignments restate the
-                // ExpertTier defaults explicitly at this gate.
-                transport.tier.decay      = 0.95F;
-                transport.tier.gain_ratio = 1.5F;
-                transport.tier.min_gain   = 2.0F;
-            }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
         transport.residents = expert_residents(model.storage_stats().device_bytes(0));
@@ -2047,7 +1879,7 @@ struct Executor::Impl {
     [[nodiscard]] std::size_t launch_reserve() const {
         return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }
-    static constexpr std::size_t kKvHeadroom   = std::size_t(64) << 20;
+    static constexpr std::size_t kKvHeadroom   = std::size_t(256) << 20;
 
     // ---- Growing caches --------------------------------------------------------------------------
 
@@ -2453,13 +2285,7 @@ struct Executor::Impl {
     }
 
     std::size_t plan_workspace() const {
-        return plan_workspace_for(std::size_t(max_moe_tokens()));
-    }
-
-    // The workspace a call of `t` MoE tokens can reach, by the same terms as the largest
-    // call's plan (every t-sized term below is nondecreasing in t): a decode or
-    // verification call stays within plan_workspace_for(decode_rows()).
-    std::size_t plan_workspace_for(std::size_t t) const {
+        const std::size_t t = max_moe_tokens();
         const std::size_t h = hidden;
         const std::size_t q_floats = std::size_t(query_heads) * kD;
         const std::size_t width    = config.moe_intermediate_size;
@@ -2888,13 +2714,7 @@ struct Executor::Impl {
     // Rows ids[0, n) of the token table or the head as FP32 rows `ld` apart, every value exact.
     void table_rows(const Weight& w, const std::int32_t* ids, int n, float* out, std::int64_t ld,
                     cudaStream_t on) const {
-        if (w.qtype == QType::BF16) {
-            kernels::bf16_rows_f32(static_cast<const __nv_bfloat16*>(w.qdata), w.k, ids, n, out, ld,
-                                   on);
-            return;
-        }
-        gguf::dequantize_rows(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), w.k, ids, n,
-                              out, ld, on);
+        ops::detail::table_rows(w, ids, n, out, ld, on);
     }
 
     // W x into FP32 [T][column_stride] from row `row`, x in the call's form: q8_1 rows (up to 8)
@@ -3929,7 +3749,7 @@ struct Executor::Impl {
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
         const std::int64_t pairs   = std::int64_t(c.t) * config.top_k_experts;
         const std::int64_t experts = config.num_experts;
-        return gguf::moe_vector_call_pays(p.gate_up_type, p.down_type, hidden,
+        return gguf::moe_vector_call_pays(p.gate_up_type, p.gate_up_type, p.down_type, hidden,
                                           int(config.moe_intermediate_size), pairs, experts);
     }
 
@@ -4237,7 +4057,6 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
-        ensure_workspace_for(std::size_t(t));
         std::vector<std::int32_t> pos(t), starts;
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         if (branching) {
@@ -4337,31 +4156,10 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
+        DeviceBuffer borrowed;
         if (span_borrow) {
-            ensure_workspace_for(options.prefill_chunk);
-        } else {
-            ensure_workspace_full();
-        }
-        // The span's buffers held across consecutive spans (585f17951's held borrowed
-        // span, adapted) instead of a shrink/grow cycle per span: reuse is ordered
-        // behind the last span's work on the stream, and release_prompt_memory() at
-        // the first decode call gives them back.
-        // The first chunk's call buffers take the workspace, whose mapped chunk share
-        // (ensure_workspace_for above) already holds one chunk call and its visits'
-        // scratch, as a non-span chunk runs; only the later chunks' buffers are borrowed,
-        // so a span shrinks the expert cache by one call less and the prompt keeps the
-        // experts that shrink would have evicted and its banks then recopied.
-        const bool first_in_workspace = span_borrow && n > c;
-        const std::size_t borrow_bytes =
-            span_buffers(std::size_t(n)) - (first_in_workspace ? call_bytes(c) : 0);
-        DeviceBuffer* borrowed = nullptr;
-        if (span_borrow) {
-            if (span_held.p && span_held.bytes < borrow_bytes) {
-                give_back(span_held);
-            }
-            if (!span_held.p) { span_held = borrow_span_bytes(borrow_bytes); }
-            borrowed = &span_held;
-            if (!borrowed->p) {
+            borrowed = borrow_span(std::uint32_t(n));
+            if (!borrowed.p) {
                 // The cache cannot lend the span's buffers now: its chunks one after another,
                 // which compute the same bits.
                 if (score.take != nullptr) {
@@ -4381,11 +4179,10 @@ struct Executor::Impl {
         stage(tokens, pos, {});
         workspace->reset();
         auto scope        = workspace->scope();
-        std::size_t taken    = 0;
-        bool first_call      = first_in_workspace;
-        const auto take      = [&](std::size_t bytes) -> void* {
-            if (!borrowed || first_call) { return workspace->alloc_bytes(bytes).data; }
-            void* at = static_cast<std::byte*>(borrowed->p) + taken;
+        std::size_t taken = 0;
+        const auto take   = [&](std::size_t bytes) -> void* {
+            if (!borrowed.p) { return workspace->alloc_bytes(bytes).data; }
+            void* at = static_cast<std::byte*>(borrowed.p) + taken;
             taken += round_up(bytes, kAlign);
             return at;
         };
@@ -4409,7 +4206,6 @@ struct Executor::Impl {
             call.plane          = std::int64_t(call.t) * hidden;
             call.spark_rows     = call.t;
             place_call(call, take);
-            first_call = false;
             embed(call, {}, d_ids + row);
         }
         for (std::size_t v = 0; v < main_visits; ++v) {
@@ -4434,6 +4230,7 @@ struct Executor::Impl {
             final_head(call, call.t, 0, call.t, logits_out());
             score.hand(at, row_logits(std::size_t(call.t)));
         }
+        give_back(borrowed);
         stand(sequence, start + std::uint32_t(n));
     }
 
@@ -4502,7 +4299,6 @@ struct Executor::Impl {
         for (const CallPiece& pc : pieces) {
             back(pc.sequence, std::uint32_t(pc.first + pc.t));
         }
-        ensure_workspace_for(tokens.size());
         const int t = int(tokens.size());
         stage(tokens, pos, {});
         workspace->reset();
@@ -4716,7 +4512,6 @@ struct Executor::Impl {
             pos[i] = std::int32_t(positions[sequences[i]]);
             seq[i] = std::int32_t(sequences[i]);
         }
-        release_prompt_memory();
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
         stage(tokens, pos, seq);
         // Steps of more rows than the vector kernels take launch without a graph.
@@ -4727,6 +4522,7 @@ struct Executor::Impl {
         }
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
+            stored[sequences[i]]   = std::max(stored[sequences[i]], at + 1);
             seal_rows(sequences[i], at, at + 1);
         }
     }
@@ -4768,13 +4564,16 @@ struct Executor::Impl {
                 seq[at] = std::int32_t(s);
             }
         }
-        release_prompt_memory();
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         stage(tokens, pos, seq);
         // A full visit's attention reads each key tile once for up to four rows of a sequence.
         const bool one = n == 1;
         run_graph((one || !kvfmt.sealed() ? 16 : 32) + std::uint32_t(rows),
                   [&] { decode_body(rows, false, std::min(rows, kernels::kMaxRowGroup), one); });
+        for (int j = 0; j < n; ++j) {
+            std::uint32_t& end = stored[sequences[j]];
+            end                = std::max(end, positions[sequences[j]] + row_widths[j]);
+        }
         verify_widths = std::move(row_widths);
     }
 
@@ -4873,15 +4672,20 @@ struct Executor::Impl {
             tokens.push_back(2);
             for (int pass = 0; pass < 2; ++pass) {
                 decode(sequences, tokens);
+                // The next step loads its kernels. With host or disk experts no load may start
+                // while a captured graph waits for the experts' service.
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 for (const std::uint32_t s : sequences) { stand(s, 0); }
             }
         }
+        // The drafter's full round, and a table's rows, which may take more.
         for (const std::uint32_t k : {options.draft_tokens, verify_drafts}) {
             if (k == 0) { continue; }
             const std::uint32_t s = 0;
             std::vector<std::int32_t> row(k + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 const std::uint32_t one = 1;
                 commit({&s, 1}, {&one, 1});
                 stand(0, 0);
@@ -5007,10 +4811,8 @@ struct Executor::Impl {
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
                 if (at / page_bytes < first_page) {
                     // held already
-                } else if (save) {
-                    CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
+                    copy_image_run(device, host, in_page, save, stream);
                 }
                 device += in_page;
                 bytes -= in_page;
@@ -5109,35 +4911,36 @@ struct Executor::Impl {
         image_floors.lower(sequence, from.position);
     }
 
-    // A position's state lies in the rings while the sequence has written fewer positions past it
-    // than the sliding rings hold beyond the window and a round's drafts, and than the histories
-    // hold beyond the convolutions' three earlier inputs and a round's drafts; and, in a sealed
-    // cache, than its edge store holds.
+    // The rings hold all that the sequence needs at `position` and nothing past it.
     void stand(std::uint32_t sequence, std::uint32_t position) {
         positions.at(sequence)  = position;
         ring_floor.at(sequence) = position;
         stored.at(sequence)     = position;
     }
-    [[nodiscard]] std::int64_t rewind_slack() const {
-        const std::int64_t drafts = std::int64_t(verify_drafts);
-        const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
-                                                           kR - (kTaps - 1) - drafts);
-        return kvfmt.sealed() ? std::min<std::int64_t>(
-                                    slack, models::SealedSequences::rewind_reach(verify_drafts))
-                              : slack;
+
+    // A position's state lies in the rings while no row was stored further past it than the
+    // sliding rings hold beyond the window and the histories beyond the convolutions' three
+    // earlier inputs.
+    [[nodiscard]] bool holds(std::uint32_t sequence, std::uint32_t position) const {
+        return position >= ring_floor.at(sequence) && position <= positions.at(sequence) &&
+               stored.at(sequence) - position <= ring_slack();
     }
 
+    [[nodiscard]] std::uint32_t ring_slack() const {
+        return std::uint32_t(std::min(ring - window, kR - (kTaps - 1)));
+    }
+
+    // A sealed cache's edge store counts a round's drafts apart.
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
-        if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        return std::uint32_t(std::max<std::int64_t>(0, rewind_slack()));
+        if (!holds(sequence, position)) { return 0; }
+        return kvfmt.sealed()
+                   ? std::min(ring_slack(), models::SealedSequences::rewind_reach(verify_drafts))
+                   : ring_slack();
     }
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        if (tokens > at || at - tokens < ring_floor[sequence] ||
-            std::int64_t(tokens) > rewind_slack()) {
-            return false;
-        }
+        if (tokens > at || tokens > rewind_reach(sequence, at - tokens)) { return false; }
         positions[sequence] = at - tokens;
         image_floors.lower(sequence, at - tokens);
         return true;
@@ -5250,9 +5053,8 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
-    impl_->positions.at(sequence)  = 0;
+    impl_->stand(sequence, 0);
     impl_->image_floors.lower(sequence, 0);
-    impl_->ring_floor.at(sequence) = 0;
     if (!keep_pages || !impl_->paged) { impl_->release(sequence); }
 }
 

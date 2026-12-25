@@ -452,7 +452,7 @@ std::uint64_t Program::device_state_backing_bytes() const noexcept {
     return impl_->device_state_backing_bytes();
 }
 
-bool Program::shutdown_persists() const noexcept { return impl_->shutdown_persists(); }
+bool Program::shutdown_reads_device() const noexcept { return impl_->shutdown_reads_device(); }
 
 std::uint64_t Program::persistent_capacity_bytes() const noexcept {
     std::uint64_t bytes = impl_->persistent.capacity();
@@ -713,9 +713,9 @@ bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexc
 bool Program::hybrid_prefix_cache() const noexcept { return impl_->hybrid_prefix_cache(); }
 
 HybridAdmissionQuote Program::hybrid_quote(const PreparedPrompt& prompt,
-                                           const RequestBasePlan& base,
-                                           runtime::LaneId destination) {
-    return impl_->hybrid_quote(PreparedPromptAccess::view(prompt), base, destination);
+                                           const RequestBasePlan& base, runtime::LaneId destination,
+                                           bool may_wait) {
+    return impl_->hybrid_quote(PreparedPromptAccess::view(prompt), base, destination, may_wait);
 }
 
 runtime::ContextTransactionReserveStatus
@@ -803,9 +803,9 @@ void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options,
-                                      std::uint32_t resident_main_pages) {
-    return SequencePlanner(
-        detail::make_sequence_planner_impl(parameters, device, options, resident_main_pages));
+                                      std::uint32_t resident_main_pages, bool without_drafts) {
+    return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options,
+                                                              resident_main_pages, without_drafts));
 }
 
 std::size_t prepare_vision_overlay(const execution::Parameters& parameters, DeviceContext& device,

@@ -180,7 +180,7 @@ Qwen4Exp uses A16 on that rank. Blackwell keeps its native routes with either se
 The unified shapes' A8 TMA schedules
 stay `120a`-only (`cp.async.bulk.tensor`, block-scaled MMA); a card without the `120a` image
 routes FP8 A8 through the legacy table's plain schedules at every width for the registered
-shapes (`ops/linear/common/route_table.h`). NVFP4 has no `sm_89` path and stays `120a`-only. The
+shapes (`ops/linear/common/route_table.h`). NVFP4's W4A4 route has no `sm_89` form and stays `120a`-only. The
 runtime-shape A8 route (a tensor-parallel rank's share of a projection, `fp8_general_a8`) is the
 unified TMA route alone, so Ada uses A16 for those shapes.
 
@@ -298,6 +298,7 @@ The default configuration is Release. Ninja links and archives share the single-
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `NINFER_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
 | `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS; with `NINFER_CUDA_PTX=OFF` on Linux, cuBLAS without the code that the listed architectures do not run (`cmake/cublas_cards.py`, `nvprune`) |
+| `NINFER_ORBITQUANT_STQ_DIR` | `third_party/orbitquant_stq` | OrbitQuant's `orbitquant_stq` library, for a build against another version of it |
 
 The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PDL`,
 `NINFER_MULTICALL`, the SFU and Windows options, and the rest) are listed in the
@@ -366,7 +367,10 @@ On Linux, `cmake/NinferFFmpeg.cmake` builds dav1d and FFmpeg as static PIC libra
 archives in `NINFER_MEDIA_SOURCES_DIR` (an `ExternalProject` each, through the compiler launcher)
 and records their versions, digests and options in `third_party/media/sources.json` of the build
 tree, which the packager reads. `scripts/fetch-media-sources.sh` downloads those archives; the
-configure step only checks that they are there. External include
+configure step only checks that they are there. `src/ops/linear/stq/sources.cmake` compiles
+OrbitQuant's `orbitquant_stq` library (RPBH rotation and STQ products) from the pinned copy in
+`third_party/orbitquant_stq` with this project's CUDA runtime, architectures and options;
+`NINFER_ORBITQUANT_STQ_DIR` names another copy. External include
 requirements follow their consuming targets. `cmake/NinferTargets.cmake` provides private
 project includes and the two CUDA archive policies.
 
@@ -379,7 +383,7 @@ project includes and the two CUDA archive policies.
 | `artifact/` | `ninfer_artifact` |
 | `text/` | `ninfer_text`, including bundled utf8proc C source |
 | `media/` | `ninfer_media_decode` |
-| `ops/` | `ninfer_ops`, `ninfer_nvfp4_non_rdc` |
+| `ops/` | `ninfer_ops`, `ninfer_nvfp4_non_rdc`, `ninfer_orbitquant_stq` |
 | `models/` | `ninfer_model_loading`, `ninfer_model_runtime` |
 | `runtime/` | `ninfer_runtime_support`, `ninfer_engine` and its `ninfer::engine` alias |
 | `product/` | media acquisition, prompt input and logging libraries |
