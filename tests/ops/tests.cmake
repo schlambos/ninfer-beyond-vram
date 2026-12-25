@@ -465,3 +465,8 @@ target_include_directories(ninfer_gguf_expert_cpu_test PRIVATE
 add_executable(ninfer_aw1_dense_cpu_bench "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/dense_cpu_bench.cpp")
 target_link_libraries(ninfer_aw1_dense_cpu_bench PRIVATE ninfer_ops ninfer_core)
 ninfer_internal_includes(ninfer_aw1_dense_cpu_bench)
+# AW1 Glimmer: HostRows (CPU over the handshake) memcmp against the GPU's exact GGUF vector route
+# on real Muse Glimmer tensors, eager and in a captured graph (manual: needs the GGUF path).
+add_executable(ninfer_aw1_host_rows_exact "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/host_rows_exact.cpp")
+target_link_libraries(ninfer_aw1_host_rows_exact PRIVATE ninfer_model_runtime ninfer_ops ninfer_core)
+ninfer_internal_includes(ninfer_aw1_host_rows_exact)

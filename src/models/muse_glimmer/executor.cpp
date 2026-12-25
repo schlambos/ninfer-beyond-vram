@@ -15,6 +15,7 @@
 #include "core/weight_view.h"
 #include "models/dspine/runtime.h"
 #include "models/kv_page_pool.h"
+#include "models/muse_glimmer/host_rows.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/rank_team.h"
 #include "models/muse_glimmer/vision.h"
@@ -40,6 +41,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -347,6 +349,10 @@ struct Executor::Impl {
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
+    // AW1: the host-resident layers' projections on CPU threads (host_rows.h), by the first
+    // weight's data pointer of each projection; null where every layer is on the device.
+    std::unique_ptr<HostRows> host_rows;
+    std::map<const void*, int> host_tags;
     std::size_t workspace_bytes = 0;
     // Whether the workspace holds BF16 rows for cuBLAS (nvfp4_cublas_exact), the one part of it that
     // prompt passes can do without.
@@ -812,6 +818,7 @@ struct Executor::Impl {
             }
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        plan_host_rows();
         if (drafter() != nullptr) { make_spine(); }
         if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
@@ -1447,8 +1454,68 @@ struct Executor::Impl {
     }
 
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
+    // AW1 host rows: every projection of the layers past Model::host_layers_from() on CPU threads.
+    void plan_host_rows() {
+        const std::uint32_t first = model.host_layers_from();
+        if (first >= layers.size() || team != nullptr) { return; }
+        int max_k = 0, max_rows = 0;
+        std::vector<std::vector<const Weight*>> projections;
+        for (std::size_t li = first; li < layers.size(); ++li) {
+            const LayerPlan& p = layers[li];
+            for (const JointProjection* j : {&p.qkvg, &p.gate_up}) {
+                std::vector<const Weight*> parts;
+                for (const auto& part : j->parts) { parts.push_back(&part.weight); }
+                projections.push_back(std::move(parts));
+            }
+            projections.push_back({&p.output.weight});
+            projections.push_back({&p.down.weight});
+        }
+        for (const auto& parts : projections) {
+            int rows = 0;
+            for (const Weight* w : parts) {
+                if (!HostRows::takes(*w)) {
+                    throw std::invalid_argument("--host-layers-from: a host layer's matrix has no "
+                                                "CPU rows (GGUF blocks of a CPU format needed)");
+                }
+                rows += w->n;
+                max_k = std::max(max_k, w->k);
+            }
+            max_rows = std::max(max_rows, rows);
+        }
+        HostRowsOptions o;
+        if (const char* v = std::getenv("NINFER_HOST_ROWS_THREADS")) {
+            o.threads = std::uint32_t(std::atoi(v));
+        }
+        if (const char* v = std::getenv("NINFER_HOST_ROWS_PER_THREAD")) {
+            o.per_thread = std::uint32_t(std::atoi(v));
+        }
+        o.max_tokens = std::max(decode_rows(), 64);
+        host_rows    = std::make_unique<HostRows>(device.rank(rank), o, max_k, max_rows);
+        for (const auto& parts : projections) {
+            host_tags.emplace(parts.front()->qdata, host_rows->add(parts));
+        }
+    }
+
+    // The CPU's tag of a projection whose first matrix is `w`, or -1.
+    [[nodiscard]] int host_tag(const Weight& w) const {
+        if (!host_rows) { return -1; }
+        const auto found = host_tags.find(w.qdata);
+        return found == host_tags.end() ? -1 : found->second;
+    }
+
+    // A host projection of t columns, in calls of at most the CPU's widest.
+    void host_project(int tag, const __nv_bfloat16* x, float* out, int t) {
+        const int k = host_rows->k(tag), rows = host_rows->rows(tag);
+        for (int at = 0; at < t; at += host_rows->max_tokens()) {
+            const int n = std::min(host_rows->max_tokens(), t - at);
+            host_rows->project(tag, x + std::int64_t(at) * k, n, out + std::int64_t(at) * rows,
+                               stream);
+        }
+    }
+
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
+        if (const int tag = host_tag(w.weight); tag >= 0) { return host_project(tag, x, out, t); }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
         if (gemv_order && t > 1) {
@@ -1464,6 +1531,9 @@ struct Executor::Impl {
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
+        if (const int tag = host_tag(w.parts.front().weight); tag >= 0) {
+            return host_project(tag, x, out, t);
+        }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
         std::vector<ops::detail::GgufProduct> products(w.parts.size());
         std::int32_t row = 0;

@@ -1,0 +1,185 @@
+#include "models/muse_glimmer/host_rows.h"
+
+#include "core/device_wait.h"
+#include "core/qtype.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::models::muse_glimmer {
+namespace {
+
+std::int64_t row_bytes(const Weight& w) {
+    const auto block = gguf_block_shape(w.qtype);
+    return std::int64_t(w.k / block.elements) * block.bytes;
+}
+
+} // namespace
+
+bool HostRows::takes(const Weight& w) noexcept {
+    return is_gguf(w.qtype) && w.layout == QuantLayout::GgufBlocks && w.qdata != nullptr &&
+           w.input_columns == nullptr && w.output_rows == nullptr && w.multiplier == 1.0F &&
+           ops::gguf_cpu_supported(w.qtype) && w.k % 256 == 0;
+}
+
+HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, int max_rows)
+    : options_(options), device_(rank.device), max_k_(max_k), max_rows_(max_rows) {
+    if (options_.threads == 0 || options_.max_tokens <= 0 || max_k <= 0 || max_rows <= 0) {
+        throw std::invalid_argument("host rows: invalid options");
+    }
+    backend_     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
+    sequence_    = DeviceBuffer(sizeof(std::uint32_t));
+    sequence_.fill(0);
+    input_bytes_ = ops::gguf::vector_activation_bytes(max_k, options_.max_tokens);
+    activation_  = DeviceBuffer(input_bytes_);
+    input_       = std::make_unique<PinnedHostBuffer>(input_bytes_);
+    output_      = std::make_unique<PinnedHostBuffer>(std::size_t(max_rows) *
+                                                      std::size_t(options_.max_tokens) * 4);
+    handshake_   = std::make_unique<CudaHostHandshake>(
+        rank, static_cast<std::uint32_t*>(sequence_.p), "muse host rows");
+    pool_   = std::make_unique<CpuSpinPool>(options_.threads, true);
+    worker_ = std::thread([this] { run(); });
+}
+
+HostRows::~HostRows() {
+    stopping_.store(true, std::memory_order_release);
+    if (worker_.joinable()) { worker_.join(); }
+    if (std::getenv("NINFER_HOST_ROWS_STATS") != nullptr) {
+        const HostRowsStats s = stats();
+        std::fprintf(stderr,
+                     "host rows: %llu calls, %llu columns, %.2f GiB of weights read, %.3f s on "
+                     "the CPU\n",
+                     static_cast<unsigned long long>(s.calls),
+                     static_cast<unsigned long long>(s.columns),
+                     double(s.weight_bytes) / double(1ULL << 30), s.cpu_seconds);
+    }
+}
+
+int HostRows::add(std::span<const Weight* const> parts) {
+    if (parts.empty()) { throw std::invalid_argument("host rows: a projection needs a matrix"); }
+    Job job;
+    job.k      = parts.front()->k;
+    job.format = parts.front()->qtype;
+    std::vector<RowPart> row_parts;
+    for (const Weight* w : parts) {
+        if (!takes(*w) || w->k != job.k || w->qtype != job.format) {
+            throw std::invalid_argument("host rows: the parts are not GGUF matrices of one input "
+                                        "and format with CPU rows");
+        }
+        const std::int64_t rb = row_bytes(*w);
+        job.parts.push_back({w->qtype, static_cast<const std::uint8_t*>(w->qdata), rb, w->n, w->k});
+        job.offsets.push_back(job.rows);
+        job.rows += w->n;
+        job.bytes += std::uint64_t(rb) * std::uint64_t(w->n);
+        row_parts.push_back({w->n, double(w->k)});
+    }
+    if (job.k > max_k_ || job.rows > max_rows_) {
+        throw std::invalid_argument("host rows: a projection exceeds the planned buffers");
+    }
+    job.tasks = row_tasks(row_parts, pool_->threads(), 32, options_.per_thread);
+    if (!activations_.contains(job.k)) {
+        activations_.emplace(job.k, ops::GgufCpuActivation(options_.max_tokens, job.k));
+    }
+    jobs_.push_back(std::move(job));
+    return int(jobs_.size() - 1);
+}
+
+void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream) {
+    const Job& job = jobs_.at(std::size_t(tag));
+    if (t <= 0 || t > options_.max_tokens) {
+        throw std::invalid_argument("host rows: " + std::to_string(t) + " columns exceed " +
+                                    std::to_string(options_.max_tokens));
+    }
+    check();
+    ops::gguf::quantize_vector_activation(x, job.k, t, nullptr, activation_.p, stream);
+    // The worker reads the activation once this copy has landed: the publish follows it.
+    CUDA_CHECK(cudaMemcpyAsync(input_->data(), activation_.p,
+                               ops::gguf::vector_activation_bytes(job.k, t), cudaMemcpyDeviceToHost,
+                               stream));
+    handshake_->publish(std::uint32_t(tag), std::uint32_t(t), 0, stream);
+    handshake_->wait_prepared(stream);
+    CUDA_CHECK(cudaMemcpyAsync(out, output_->data(), std::size_t(job.rows) * std::size_t(t) * 4,
+                               cudaMemcpyHostToDevice, stream));
+}
+
+void HostRows::serve(const CudaHostHandshake::Request& request) {
+    const auto started = std::chrono::steady_clock::now();
+    const Job& job     = jobs_.at(request.tag);
+    const int t        = int(request.width);
+    ops::GgufCpuActivation& x = activations_.at(job.k);
+    std::vector<int> columns(static_cast<std::size_t>(t));
+    std::iota(columns.begin(), columns.end(), 0);
+    const auto* base = static_cast<const std::uint8_t*>(input_->data());
+    x.load_q8_1(job.format, reinterpret_cast<const std::int8_t*>(base),
+                reinterpret_cast<const std::uint16_t*>(
+                    base + ops::gguf::vector_activation_scales_offset(job.k, t)),
+                columns);
+    auto* y = static_cast<float*>(output_->data());
+    pool_->run(job.tasks.size(), [&](std::size_t i) {
+        const RowTask& task = job.tasks[i];
+        ops::gguf_cpu_rows(job.parts[task.part], x, task.begin, task.end,
+                           y + job.offsets[task.part], std::size_t(job.rows), backend_);
+    });
+    calls_.fetch_add(1, std::memory_order_relaxed);
+    columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
+    weight_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
+    cpu_ns_.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - started)
+                                        .count()),
+                      std::memory_order_relaxed);
+}
+
+void HostRows::run() {
+    DeviceBinding bind(device_);
+    std::uint32_t served = 0;
+    bool spinning        = false;
+    auto active_until    = std::chrono::steady_clock::now();
+    while (!stopping_.load(std::memory_order_acquire)) {
+        const auto request = handshake_->pending(served);
+        const auto now     = std::chrono::steady_clock::now();
+        if (!request) {
+            if (spinning && now >= active_until) {
+                pool_->spin(false);
+                spinning = false;
+            }
+            if (now < active_until) {
+                spin_hint();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+            continue;
+        }
+        if (!spinning) {
+            pool_->spin(true);
+            spinning = true;
+        }
+        handshake_->phase("computing host rows");
+        try {
+            serve(*request);
+        } catch (...) {
+            std::lock_guard lock(failure_mutex_);
+            if (!failure_) { failure_ = std::current_exception(); }
+        }
+        handshake_->prepared(request->sequence);
+        served = request->sequence;
+        handshake_->phase("waiting for a request");
+        active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    }
+    if (spinning) { pool_->spin(false); }
+}
+
+HostRowsStats HostRows::stats() const {
+    return {calls_.load(), columns_.load(), weight_bytes_.load(), double(cpu_ns_.load()) * 1e-9};
+}
+
+void HostRows::check() const {
+    std::lock_guard lock(failure_mutex_);
+    if (failure_) { std::rethrow_exception(failure_); }
+}
+
+} // namespace ninfer::models::muse_glimmer

@@ -1,0 +1,116 @@
+#pragma once
+
+// AW1 Glimmer (alienware-4070 branch): dense GGUF projections whose matrices live in mapped pinned
+// host memory (--host-layers-from), computed on CPU threads instead of read by the GPU over PCIe.
+//
+// A projection call quantizes its BF16 input on the GPU exactly as the GPU's vector product does
+// (gguf::quantize_vector_activation), copies the q8_1 activation to pinned host memory and
+// publishes a request through a CudaHostHandshake (the mechanism ExpertDelivery uses for
+// Inkling's host experts). The worker reloads that activation bit for bit (GgufCpuActivation::
+// load_q8_1), runs ops::gguf_cpu_rows -- the GPU vector kernels' arithmetic, bit for bit per
+// column -- over a CpuSpinPool that takes the performance cores first, in row_tasks of the
+// owner's P/E granularity (per_thread), and marks the request prepared. The stream waits for it
+// (a device-side poll inside a captured CUDA graph, a host wait otherwise) and copies the FP32
+// rows back. Every column of a multi-column call (a DFlash2 verification) gets the bits of a
+// one-column call, and each matrix's stored bytes are read once per call whatever its width
+// (kMaxTokens columns a pass of the CPU rows).
+//
+// Shared-core mechanism, separable from the Muse backend: it knows matrices, widths and a stream.
+
+#include "core/cpu_spin_pool.h"
+#include "core/cuda_host_handshake.h"
+#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/pinned_memory.h"
+#include "core/weight.h"
+#include "ops/moe_experts/gguf_expert_cpu.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+
+namespace ninfer::models::muse_glimmer {
+
+struct HostRowsOptions {
+    // Pool threads, the serving thread included (16 measured best on the i9-14900HX: 8 P-cores
+    // and 8 of the E-cores, no SMT siblings).
+    std::uint32_t threads = 16;
+    // row_tasks granularity: more, smaller tasks shorten the E-cores' tail.
+    std::uint32_t per_thread = 6;
+    // The widest call (columns).
+    int max_tokens = 32;
+};
+
+struct HostRowsStats {
+    std::uint64_t calls = 0, columns = 0, weight_bytes = 0;
+    double cpu_seconds = 0;
+};
+
+class HostRows {
+public:
+    // `max_k`: the widest input of any registered projection; `max_rows`: the most output rows.
+    HostRows(const RankContext& rank, HostRowsOptions options, int max_k, int max_rows);
+    ~HostRows();
+    HostRows(const HostRows&)            = delete;
+    HostRows& operator=(const HostRows&) = delete;
+
+    // Whether the CPU computes products of `w`: GGUF blocks of a format with CPU rows.
+    [[nodiscard]] static bool takes(const Weight& w) noexcept;
+    // A projection of `parts` (one input, one block format), their rows one after another in the
+    // output. Before the first project(). Returns its tag.
+    int add(std::span<const Weight* const> parts);
+    [[nodiscard]] int rows(int tag) const { return jobs_.at(std::size_t(tag)).rows; }
+    [[nodiscard]] int k(int tag) const { return jobs_.at(std::size_t(tag)).k; }
+    [[nodiscard]] std::uint64_t bytes(int tag) const { return jobs_.at(std::size_t(tag)).bytes; }
+    [[nodiscard]] int max_tokens() const noexcept { return options_.max_tokens; }
+
+    // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
+    // [t][k(tag)]), for t columns. Capturable.
+    void project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream);
+
+    [[nodiscard]] HostRowsStats stats() const;
+    // Rethrows a worker failure.
+    void check() const;
+
+private:
+    struct Job {
+        std::vector<ops::GgufCpuMatrix> parts;
+        std::vector<int> offsets;
+        std::vector<RowTask> tasks;
+        int rows = 0, k = 0;
+        QType format = QType::GGUF_Q4_K;
+        std::uint64_t bytes = 0;
+    };
+
+    void run();
+    void serve(const CudaHostHandshake::Request& request);
+
+    HostRowsOptions options_;
+    int device_ = 0;
+    int max_k_ = 0, max_rows_ = 0;
+    ops::GgufCpuBackend backend_ = ops::GgufCpuBackend::Automatic;
+    std::vector<Job> jobs_;
+    std::map<int, ops::GgufCpuActivation> activations_; // by k
+    DeviceBuffer sequence_;   // the handshake's device word
+    DeviceBuffer activation_; // the GPU's quantized input
+    std::unique_ptr<PinnedHostBuffer> input_, output_;
+    std::size_t input_bytes_ = 0;
+    std::unique_ptr<CudaHostHandshake> handshake_;
+    std::unique_ptr<CpuSpinPool> pool_;
+    std::thread worker_;
+    std::atomic<bool> stopping_{false};
+    mutable std::mutex failure_mutex_;
+    std::exception_ptr failure_;
+    std::atomic<std::uint64_t> calls_{0}, columns_{0}, weight_bytes_{0}, cpu_ns_{0};
+};
+
+} // namespace ninfer::models::muse_glimmer

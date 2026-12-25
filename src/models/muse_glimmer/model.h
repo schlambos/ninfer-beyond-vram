@@ -161,6 +161,9 @@ public:
     [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
     // The tower's block matrices are in pinned host memory (LoadOptions::vision_overlay).
     [[nodiscard]] bool vision_overlay() const noexcept { return vision_overlay_; }
+    // The first text layer whose matrices are in mapped host memory (LoadOptions::host_layers_from);
+    // the number of layers when every layer is on the device.
+    [[nodiscard]] std::uint32_t host_layers_from() const noexcept { return host_layers_from_; }
 
     // The DFlash2 drafter's config, whole (LoadOptions::dflash2), and what `rank` runs of it: null
     // on a rank past the first unless the ranks divide it.
@@ -198,6 +201,7 @@ private:
     std::optional<VisionConfig> vision_config_;
     std::optional<VisionWeights> vision_;
     bool vision_overlay_ = false;
+    std::uint32_t host_layers_from_ = 0xFFFFFFFFu;
     std::optional<dflash2::Config> dflash2_config_;
     std::vector<RankDrafter> drafters_;
     std::vector<DeviceBuffer> drafter_copies_; // the other ranks' copies of its BF16 tensors

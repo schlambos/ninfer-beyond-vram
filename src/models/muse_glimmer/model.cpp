@@ -601,6 +601,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_config_   = std::move(vision_config);
     model->vision_          = std::move(vision);
     model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;
+    model->host_layers_from_ = std::min(options.host_layers_from, model->config().num_hidden_layers);
     model->ablation_config_ = std::move(ablation_config);
     model->ablation_        = std::move(ablation);
     model->shares_          = std::move(shares);
