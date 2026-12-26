@@ -31,6 +31,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -100,6 +101,10 @@ constexpr std::size_t kRansJobs = 2048;
 constexpr std::uint32_t kCountMask = (1u << 30) - 1;
 // Request flag: begin() received the family's CPU inputs, so the call may leave misses to the CPU.
 constexpr std::uint32_t kCpuCall = 1;
+// Optional explicit phase tags in request flags (wired via integration-only patch to
+// expert_delivery.h / executor.cpp). Safe fallback when neither bit is set: legacy width/cpu_operands.
+constexpr std::uint32_t kPhasePrefill = 1u << 1;
+constexpr std::uint32_t kPhaseDecode  = 1u << 2;
 constexpr std::uint32_t kHit     = 1u << 30;
 constexpr std::uint32_t kMiss    = 1u << 31;
 // The split's shared count of an expert whose table entry hits.
@@ -1486,7 +1491,38 @@ struct ExpertDelivery::Impl {
             widths.push_back(std::uint32_t(layer.source.experts.size()));
             layer_pools.push_back(layer.pool);
         }
-        tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
+        ExpertTierOptions tier_opts = options.tier;
+        if (decode_scratch_mode && !options.fxs && !tier_opts.cost_aware) {
+            // T3 default for Hy4 mini-bank config: adapt PR #1453 prompt isolation + Basalt #4823
+            // 8-pass victim-only recent-hit protection. Unrelated families keep Legacy defaults.
+            tier_opts.prompt_policy         = ExpertTierOptions::PromptPolicy::Isolate;
+            tier_opts.recent_protect_passes = 8U;
+            tier_opts.recent_protect_bonus  = 1.0F;
+        }
+        if (const char* env = std::getenv("NINFER_TIER_PROMPT_POLICY"); env && env[0]) {
+            if (std::strcmp(env, "isolate") == 0) {
+                tier_opts.prompt_policy = ExpertTierOptions::PromptPolicy::Isolate;
+            } else if (std::strcmp(env, "legacy") == 0) {
+                tier_opts.prompt_policy = ExpertTierOptions::PromptPolicy::Legacy;
+            }
+        }
+        if (const char* env = std::getenv("NINFER_TIER_RECENT_PROTECT"); env && env[0]) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 0 && v <= 64) { tier_opts.recent_protect_passes = std::uint32_t(v); }
+        }
+        if (const char* env = std::getenv("NINFER_TIER_RECENT_BONUS"); env && env[0]) {
+            char* end = nullptr;
+            const float v = std::strtof(env, &end);
+            if (end != env && std::isfinite(v) && v >= 0.0F && v <= 8.0F) {
+                tier_opts.recent_protect_bonus = v;
+            }
+        }
+        tier = std::make_unique<ExpertTier>(widths, layer_pools, tier_opts);
+        if (tier_opts.prompt_policy == ExpertTierOptions::PromptPolicy::Isolate) {
+            std::fprintf(stderr,
+                         "expert delivery: T3 tier policy=isolate (recent_protect=%u, bonus=%.2f)\n",
+                         tier_opts.recent_protect_passes, tier_opts.recent_protect_bonus);
+        }
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const auto& source = layers[li].source.experts;
             for (std::size_t e = 0; e < source.size(); ++e)
@@ -1991,9 +2027,18 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    std::size_t demote_reserve_for(const Pool& pool) const noexcept {
+        return (demote_stream && options.demote_reserve > 0)
+                   ? std::min<std::size_t>(options.demote_reserve, pool.count / 16)
+                   : 0;
+    }
+
     void set_free() {
         for (std::uint32_t p = 0; p < pools.size(); ++p) {
-            tier->set_free(p, std::uint32_t(pools[p].free.size()));
+            const auto& pool          = pools[p];
+            const std::size_t reserve = demote_reserve_for(pool);
+            const std::size_t avail   = pool.free.size() > reserve ? pool.free.size() - reserve : 0;
+            tier->set_free(p, std::uint32_t(avail));
         }
     }
 
@@ -5595,8 +5640,9 @@ struct ExpertDelivery::Impl {
             if (rounds_ram_only && !expert_in_host_ram(swap.layer, swap.in)) { continue; }
             std::int32_t s = -1;
             if (swap.out < 0) {
-                auto& free = pools[layer.pool].free;
-                if (free.empty()) { continue; }
+                auto& free                = pools[layer.pool].free;
+                const std::size_t reserve = demote_reserve_for(pools[layer.pool]);
+                if (free.size() <= reserve) { continue; }
                 s = free.back();
                 free.pop_back();
             } else {
@@ -6498,6 +6544,12 @@ struct ExpertDelivery::Impl {
         // A call that came with the CPU's operands (a decode or verification call on the products
         // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
         const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
+        const bool tagged_prefill = (request.flags & kPhasePrefill) != 0;
+        const bool tagged_decode  = (request.flags & kPhaseDecode) != 0;
+        const bool is_prefill_call =
+            tagged_prefill ? true : (tagged_decode ? false : (wide && !cpu_operands));
+        const bool isolate_prompt =
+            tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
@@ -6537,7 +6589,7 @@ struct ExpertDelivery::Impl {
             }
             has_gpu_pref_cur = true;
         }
-        if (host_cache && !wide) {
+        if (host_cache && !wide && !is_prefill_call) {
             for (int e = 0; e < experts; ++e) {
                 if (call_count[std::size_t(e)]) {
                     host_cache->on_route(li, e, float(call_count[std::size_t(e)]));
@@ -6870,7 +6922,7 @@ struct ExpertDelivery::Impl {
                 const auto pslot = std::size_t(gpu_pref_slot_of[e]);
                 const std::byte* pbase = static_cast<const std::byte*>(banks[0].p) + pslot * slot_bytes;
                 const auto& blobs = layer.source.experts[std::size_t(e)];
-                if (!wide && !options.fxs && s < 0) {
+                if (!wide && !is_prefill_call && !options.fxs && s < 0) {
                     const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
                     if (slot >= 0) {
                         occupy(slot, li, e, false);
@@ -6891,7 +6943,7 @@ struct ExpertDelivery::Impl {
                 ++delta.lent_admissions;
                 continue;
             }
-            if (!wide && !options.fxs && s < 0) {
+            if (!wide && !is_prefill_call && !options.fxs && s < 0) {
                 const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
@@ -6928,16 +6980,24 @@ struct ExpertDelivery::Impl {
                     fs = pool.free.back();
                     pool.free.pop_back();
                 } else {
-                    for (std::int32_t cand = pool.first;
-                         cand < pool.first + std::int32_t(pool.count); ++cand) {
-                        const auto& sl = slots[std::size_t(cand)];
-                        if (sl.layer >= 0 && !sl.pending &&
-                            !(std::size_t(sl.layer) == li && call_routed[std::size_t(sl.expert)])) {
-                            fs = cand;
-                            evict(fs, delta);
-                            break;
+                    float best_score = std::numeric_limits<float>::infinity();
+                    {
+                        std::lock_guard lock(mutex);
+                        for (std::int32_t cand = pool.first;
+                             cand < pool.first + std::int32_t(pool.count); ++cand) {
+                            const auto& sl = slots[std::size_t(cand)];
+                            if (sl.layer >= 0 && !sl.pending &&
+                                !(std::size_t(sl.layer) == li &&
+                                  call_routed[std::size_t(sl.expert)])) {
+                                const float sc = tier->priority(std::size_t(sl.layer), sl.expert);
+                                if (sc < best_score) {
+                                    best_score = sc;
+                                    fs         = cand;
+                                }
+                            }
                         }
                     }
+                    if (fs >= 0) { evict(fs, delta); }
                 }
                 if (fs >= 0) {
                     occupy(fs, li, e, false);
@@ -6972,13 +7032,41 @@ struct ExpertDelivery::Impl {
         // round; the call's tables, uploaded after it, carry the round's evictions before
         // any later layer runs. (AW1 bf51e7bde.)
         const auto learn = [&] {
-            // A prompt's narrow tail chunks still teach the tier: freezing every count for the
-            // whole prompt (Wave 1) left long prefills re-missing the same experts chunk after
-            // chunk and starved the idle exchange's route totals.
+            if (isolate_prompt) {
+                if (is_prefill_call) {
+                    if (!wide && !options.fxs && options.top_k != 0 && pool_of(li).count != 0) {
+                        std::lock_guard lock(mutex);
+                        tier->prompt_narrow(li, std::span(call_count.data(), std::size_t(experts)),
+                                            float(options.top_k));
+                    }
+                    return;
+                }
+                if (wide) { return; }
+                settle_pending = false;
+                if (!options.fxs) {
+                    {
+                        std::lock_guard lock(mutex);
+                        if (tier->prompt_active()) { tier->end_prompt(); }
+                    }
+                    if (new_pass) {
+                        round(delta);
+                        if (host_cache) { host_cache->on_pass_end(); }
+                    }
+                }
+                last_narrow = std::int64_t(li);
+                std::lock_guard lock(mutex);
+                for (int e = 0; e < experts; ++e) {
+                    const auto count = call_count[std::size_t(e)];
+                    if (!count) { continue; }
+                    tier->route(li, e, float(count));
+                    layer.total[std::size_t(e)] += count;
+                }
+                return;
+            }
+            // Legacy policy (unrelated families until opted into Isolate).
             if (wide) { return; }
             if (!options.fxs) {
                 if (settle_pending) {
-                    // The first narrow call after a prompt: every swap its routes call for.
                     settle_pending = false;
                     set_free();
                     apply_swaps(tier->settle(), delta);
@@ -7210,15 +7298,20 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        // Every wide chunk joins its routes, prompt phase or not: holding them back until the
-        // prompt ended (Wave 1) kept fill-ahead ordering and promotions on the boot profile for
-        // tens of chunks, which halved long-prefill throughput. prompt_phase(false) still
-        // re-applies the final chunk's histogram as the decode warm start.
-        if (!options.fxs && options.top_k != 0 && pool_of(li).count != 0) {
+        const bool isolate_prompt =
+            tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+        // Under Isolate (adapted from PR #1453), wide prompt histograms feed bounded transient
+        // per-prompt ordering only (keeping fill-ahead fresh without Wave 1's ce8fa362d freeze)
+        // and never modify persistent decode counts or trigger settle eviction.
+        if (!options.fxs && options.top_k != 0 && pool_of(li).count != 0 &&
+            (!isolate_prompt || !call_cpu_operands)) {
             std::lock_guard lock(mutex);
+            if (isolate_prompt && !prompting && li == 0 && !tier->prompt_active()) {
+                tier->begin_prompt();
+            }
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
-            settle_pending = true;
+            if (!isolate_prompt) { settle_pending = true; }
         }
         if (!options.fxs && pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
@@ -7232,10 +7325,11 @@ struct ExpertDelivery::Impl {
                 const auto ca = call_count[std::size_t(a)], cb = call_count[std::size_t(b)];
                 return ca != cb ? ca > cb : a < b;
             });
-            auto& pool       = pool_of(li);
-            const auto share = std::max<std::size_t>(1, pool.count / pool.layers);
+            auto& pool                = pool_of(li);
+            const auto share          = std::max<std::size_t>(1, pool.count / pool.layers);
+            const std::size_t reserve = demote_reserve_for(pool);
             for (const auto e : candidates) {
-                if (pool.free.empty() || layer.cached >= share) { break; }
+                if (pool.free.size() <= reserve || layer.cached >= share) { break; }
                 const auto s = pool.free.back();
                 pool.free.pop_back();
                 occupy(s, li, e, true);
@@ -7262,7 +7356,7 @@ struct ExpertDelivery::Impl {
                 leave_ahead(delta);
                 claim_bank(k, next);
                 std::stable_sort(experts.begin(), experts.end(), [&](std::int32_t a, std::int32_t b) {
-                    return tier->count(next, a) > tier->count(next, b);
+                    return tier->order_count(next, a) > tier->order_count(next, b);
                 });
                 ahead.bank    = k;
                 ahead.layer   = next;
@@ -7896,11 +7990,29 @@ void ExpertDelivery::drain() {
 }
 void ExpertDelivery::prompt_phase(bool active) {
     auto& p = *impl_;
-    if (!p.options.tier.cost_aware || p.prompting == active) return;
+    const bool isolate =
+        p.tier && p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+    if (!isolate && !p.options.tier.cost_aware) { return; }
+    if (p.prompting == active && (!isolate || p.tier->prompt_active() == active)) { return; }
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     p.prompting = active;
+    if (isolate) {
+        p.settle_pending = false;
+        if (active) { p.tier->begin_prompt(); }
+        else { p.tier->end_prompt(); }
+        for (std::size_t l = 0; l < p.layers.size(); ++l) {
+            if (active) {
+                std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
+            }
+            p.layers[l].last_prompt.clear();
+        }
+        if (!active && p.options.fxs) {
+            p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+        }
+        return;
+    }
     for (std::size_t l = 0; l < p.layers.size(); ++l) {
         if (active) {
             std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
@@ -8216,6 +8328,13 @@ void ExpertDelivery::invalidate() {
     p.previous_layer = -1;
     p.previous_wide  = false;
     p.last_narrow = -1;
+    p.settle_pending = false;
+    p.prompting      = false;
+    p.tier->cancel_prompt();
+    for (auto& layer : p.layers) {
+        layer.last_prompt.clear();
+        std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+    }
     p.all_resident   = false;
     if (p.host_flag) {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
@@ -8291,6 +8410,12 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         invalidate();
     }
     p.tier->reset();
+    p.settle_pending = false;
+    p.prompting      = false;
+    for (auto& layer : p.layers) {
+        layer.last_prompt.clear();
+        std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+    }
     {
         std::lock_guard lock(p.mutex);
         for (std::size_t li = 0; li < p.layers.size(); ++li) {
@@ -8876,6 +9001,10 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
     }
     if (!p.options.fxs && p.options.top_k != 0 && p.tier && p.pool_of(li).count != 0) {
         std::lock_guard lock(p.mutex);
+        if (p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate &&
+            !p.prompting && li == 0) {
+            p.tier->begin_prompt();
+        }
         p.tier->prompt(li, pcounts, float(p.options.top_k));
     }
     out_resident_mask.assign(E, 0);

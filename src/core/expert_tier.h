@@ -13,9 +13,22 @@
 //
 // A layer's counts settle near a steady sum: `every` passes of a token's routes between rounds,
 // over 1 - decay (steady()). A routing profile seeds them at that sum (seed()), so the experts it
-// placed keep their slots until the conversation's own routes beat them; a prompt's routes join
-// them scaled down to that sum (prompt()), so a prompt places the cache its reply starts with and
-// its thousands of tokens never outweigh the reply's routes.
+// placed keep their slots until the conversation's own routes beat them.
+//
+// Prompt handling (PromptPolicy):
+// - Legacy (default for backward compatibility with unrelated families until opted in): prompt
+//   counts join persistent counts and scale down to steady(per_pass) * prompt_scale; prompt_scale
+//   <= 0 strictly ignores prompt counts instead of bypassing the cap, and settle() honors swaps == 0.
+// - Isolate (adapted from iamwavecut/ninfer-all PR #1453, 59fb9ce51412ed07b7d1bb1c2207088c8598f187,
+//   Apache-2.0): prompt routes NEVER mutate persistent decode counts, cold order, or pass state, and
+//   settle() never evicts decode slots. Bounded transient per-prompt counts stay available via
+//   order_count() / prompt_count() for within-prompt ordering (preventing the Wave 1 ce8fa362d
+//   fill-ahead freeze regression) and retire cleanly on end_prompt(), cancel_prompt(), or reset().
+//
+// Optional victim-only recent-hit protection (recent_protect_passes, recent_protect_bonus) adapted
+// from jesdga95/basalt PR #4823 (9b682b098def973f4ac95121ca1232975c2c5388, MIT, tier_policy.hpp
+// look_score): protects decode experts routed within the last N decode passes against transient
+// eviction while leaving candidate admission scores and persistent counts unchanged.
 //
 // Slots of one pool are interchangeable: a candidate replaces a victim of its own pool (one pool
 // per layer when every layer owns its slots, as Flash-Next's cache does; one for each slot size in
@@ -39,6 +52,8 @@
 namespace ninfer {
 
 struct ExpertTierOptions {
+    enum class PromptPolicy : std::uint8_t { Legacy, Isolate };
+
     std::uint32_t every = 4;  // decode passes between rounds; 0: no rounds
     std::uint32_t swaps = 64; // swaps a round, at most, over every pool (0: decay + demand-admit only)
     float decay         = 0.95F;
@@ -46,9 +61,12 @@ struct ExpertTierOptions {
     float min_count     = 2.0F;
     float gain_ratio    = 1.5F;
     float seed_scale    = 1.0F;  // scales steady() when seeding from routing profile
-    float prompt_scale  = 1.0F;  // scales steady() when absorbing prompt histograms
+    float prompt_scale  = 1.0F;  // Legacy only: scales steady() cap for prompt histograms (<=0 ignores)
     bool lru_ties       = false; // break equal-count ties by oldest stamp (adapted from Basalt-Ada yields_before)
     bool cost_aware     = false;
+    PromptPolicy prompt_policy          = PromptPolicy::Legacy;
+    std::uint32_t recent_protect_passes = 0;    // Basalt #4823 victim-only recent-hit window (0 = off)
+    float recent_protect_bonus          = 1.0F; // additive victim score bonus inside recent_protect_passes
 };
 
 class ExpertTier {
@@ -81,12 +99,58 @@ public:
     // The sum a layer's counts settle near when each pass routes `per_pass` pairs through it; 0
     // without rounds or decay, where no sum is steady.
     [[nodiscard]] float steady(float per_pass) const noexcept;
+    struct Stats {
+        std::uint64_t decode_routes           = 0;
+        std::uint64_t prompt_routes_isolated  = 0;
+        std::uint64_t prompt_routes_legacy    = 0;
+        std::uint64_t prompt_routes_dropped   = 0;
+        std::uint64_t prompt_sessions_started = 0;
+        std::uint64_t prompt_sessions_retired = 0;
+        std::uint64_t prompt_sessions_cancel  = 0;
+        std::uint64_t transient_scalings      = 0;
+        std::uint64_t decode_passes           = 0;
+        std::uint64_t rounds_run              = 0;
+        std::uint64_t swaps_proposed          = 0;
+        std::uint64_t swaps_free_fill         = 0;
+        std::uint64_t swaps_evict_proposed    = 0;
+        std::uint64_t settle_calls            = 0;
+        std::uint64_t settle_suppressed       = 0;
+        std::uint64_t settle_swaps_proposed   = 0;
+        std::uint64_t admit_queries           = 0;
+        std::uint64_t admit_hits              = 0;
+        std::uint64_t admit_rejected          = 0;
+        std::uint64_t admit_blocked_busy      = 0;
+        std::uint64_t admit_protected_recent  = 0;
+        std::uint64_t spec_rollbacks          = 0;
+        std::uint64_t spec_rolled_back_pairs  = 0;
+    };
+
     // Sets `layer`'s counts to the shares of `counts` (a routing profile's, per expert) of
-    // steady(per_pass); without a steady sum, to the counts themselves.
+    // steady(per_pass); without a steady sum, to the counts themselves (0 when seed_scale == 0).
+    // Idempotent: resets stamp and decode-recency age for `layer`.
     void seed(std::size_t layer, std::span<const std::uint64_t> counts, float per_pass);
-    // A wide call's routes through `layer` (a prompt chunk: `counts` per expert) join its counts,
-    // which then scale down to steady(per_pass) when they exceed it.
+    // Transient per-prompt lifecycle (used under PromptPolicy::Isolate; safe no-op cleanup in Legacy).
+    void begin_prompt();
+    void end_prompt();
+    void cancel_prompt();
+    [[nodiscard]] bool prompt_active() const noexcept { return prompt_active_; }
+    [[nodiscard]] std::uint64_t prompt_generation() const noexcept { return prompt_gen_; }
+    [[nodiscard]] float prompt_count(std::size_t layer, std::int32_t expert) const;
+    // Within-prompt ordering score: transient prompt count when active for `layer`, else count().
+    [[nodiscard]] float order_count(std::size_t layer, std::int32_t expert) const;
+    // Wide call's routes through `layer`. Under Legacy, adds into persistent counts and caps to
+    // steady(per_pass) * prompt_scale (prompt_scale <= 0 ignores). Under Isolate, updates bounded
+    // transient prompt counts only and leaves persistent decode state and cold order untouched.
     void prompt(std::size_t layer, std::span<const std::uint32_t> counts, float per_pass);
+    // Narrow prompt tail call's routes: under Isolate, records into transient prompt counts only
+    // (no decode pass advance, no cold refresh, no persistent mutation). Under Legacy, routes as
+    // ordinary narrow counts.
+    void prompt_narrow(std::size_t layer, std::span<const std::uint32_t> counts, float per_pass);
+    // Exact causal rollback of rejected speculative routes after verifier commit (clamped >= 0).
+    // Does not fabricate or guess routes; caller supplies exact rejected (layer, expert, pairs).
+    void rollback_route(std::size_t layer, std::int32_t expert, float pairs);
+    [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    void reset_stats() noexcept { stats_ = {}; }
 
     struct Victim {
         std::uint32_t layer = 0;
@@ -120,13 +184,26 @@ private:
         float count = 0;
         float age = 0;
         std::uint64_t stamp = 0;
+        std::uint32_t last_decode_pass = 0; // 1-indexed pass when last routed in decode (0 = never)
         bool file = false, cpu = false;
         State state = State::Out;
     };
+    static constexpr float kMaxTransientSum = 4096.0F;
     std::uint64_t clock_ = 0;
+    std::uint32_t decode_pass_ = 0;
     double ram_us_ = 0, cpu_us_ = 0, file_us_ = 0;
     std::vector<float> inflation_;
+    bool prompt_active_ = false;
+    std::uint64_t prompt_gen_ = 0;
+    std::vector<float> prompt_counts_;
+    std::vector<std::uint8_t> prompt_layer_seen_;
+    Stats stats_{};
     float key(std::size_t i, float extra = 0) const;
+    float victim_bonus(std::size_t i) const noexcept;
+    float victim_key(std::size_t i) const;
+    void add_transient_prompt(std::size_t layer, std::span<const std::uint32_t> counts,
+                              float per_pass);
+    void retire_prompt(bool cancelled) noexcept;
     void refresh_cold();
     [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
