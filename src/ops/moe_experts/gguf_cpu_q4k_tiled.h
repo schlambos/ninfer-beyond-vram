@@ -83,14 +83,6 @@ struct Q4KTiledMatrix {
     Q4KTiledLayout layout = Q4KTiledLayout::Interleaved144;
 };
 
-// Checked repack for storage/validation callers. No source or destination byte is read or written
-// until the source length and destination capacities have been validated.
-Q4KTiledRepack q4k_tiled_repack_checked(const std::uint8_t* src, std::size_t src_bytes,
-                                        std::uint8_t* codes, std::size_t codes_bytes,
-                                        std::uint8_t* meta, std::size_t meta_bytes,
-                                        std::uint32_t* table, std::size_t table_capacity,
-                                        std::size_t blocks, Q4KTiledLayout layout) noexcept;
-
 // Restores one complete stored 144-byte block, including its header and original code order.
 // Returns false for an invalid view/range/buffer or for Split136, which is not reversible.
 bool q4k_tiled_restore_block(const Q4KTiledMatrix& w, int row, int block,
@@ -108,6 +100,15 @@ struct Q4KTiledRepack {
     bool fits = true;              // false: the table or the stream was too small
     Q4KTiledError error = Q4KTiledError::None;
 };
+
+// Checked repack for storage/validation callers. No source or destination byte is read or written
+// until the source length and destination capacities have been validated.
+Q4KTiledRepack q4k_tiled_repack_checked(const std::uint8_t* src, std::size_t src_bytes,
+                                        std::uint8_t* codes, std::size_t codes_bytes,
+                                        std::uint8_t* meta, std::size_t meta_bytes,
+                                        std::uint32_t* table, std::size_t table_capacity,
+                                        std::size_t blocks, Q4KTiledLayout layout) noexcept;
+
 
 // Repacks `blocks` consecutive stored Q4_K blocks (144 bytes each) of one matrix.
 //
