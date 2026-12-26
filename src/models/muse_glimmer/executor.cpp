@@ -1684,12 +1684,20 @@ struct Executor::Impl {
         want = std::min(want, std::size_t(pages->available()) * granule);
         std::vector<std::pair<int, std::size_t>> pick;
         std::size_t bytes = 0;
-        for (const auto& [key, route] : placement_routes) {
-            for (std::size_t part = 0; part < host_rows->parts(route.tag); ++part) {
-                const std::uint64_t b = host_rows->part_bytes(route.tag, part);
-                if (bytes + b > want) { continue; }
-                pick.emplace_back(route.tag, part);
-                bytes += std::size_t(b);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                if (pr.cls != ProjectionClass::GateUp && pr.cls != ProjectionClass::Down) {
+                    continue;
+                }
+                const auto found = placement_routes.find(pr.key);
+                if (found == placement_routes.end() || found->second.tag < 0) { continue; }
+                const int tag = found->second.tag;
+                for (std::size_t part = 0; part < host_rows->parts(tag); ++part) {
+                    const std::uint64_t b = host_rows->part_bytes(tag, part);
+                    if (bytes + b > want) { continue; }
+                    pick.emplace_back(tag, part);
+                    bytes += std::size_t(b);
+                }
             }
         }
         if (pick.empty() || bytes < granule) { return; }

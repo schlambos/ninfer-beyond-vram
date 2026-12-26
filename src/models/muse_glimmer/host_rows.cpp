@@ -182,7 +182,13 @@ void HostRows::rebuild_tasks(Job& job) {
         row_parts.push_back({part.rows - job.gpu_rows[i], double(part.k)});
         whole.push_back({part.rows, double(part.k)});
     }
-    job.cpu_bytes   = job.bytes - job.share_bytes;
+    job.cpu_bytes   = 0;
+    job.cpu_rows    = 0;
+    for (std::size_t i = 0; i < job.parts.size(); ++i) {
+        const int rows = job.parts[i].rows - job.gpu_rows[i];
+        job.cpu_rows += rows;
+        job.cpu_bytes += std::uint64_t(job.cpu_row_bytes[i]) * std::uint64_t(rows);
+    }
     job.tasks       = row_tasks(row_parts, pool_->threads(), 32, options_.per_thread);
     job.whole_tasks = row_tasks(whole, pool_->threads(), 32, options_.per_thread);
     // The CPU's rows start past the GPU's in each part.
@@ -219,6 +225,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
         job.gpu_rows.push_back(std::min(g, w->n));
         job.resident.push_back(nullptr);
         job.resident_rows.push_back(0);
+        job.cpu_row_bytes.push_back(rb);
         total_rows += w->n;
     }
     if (job.k > max_k_ || total_rows > max_rows_) {
@@ -226,7 +233,13 @@ int HostRows::add(std::span<const Weight* const> parts) {
     }
     rebuild_tasks(job);
     if (tiled_ && job.format == QType::GGUF_Q4_K) {
-        for (const auto& part : job.parts) { job.tiled.push_back(repack(part)); }
+        for (std::size_t i = 0; i < job.parts.size(); ++i) {
+            ops::Q4KTiledMatrix view = repack(job.parts[i]);
+            job.cpu_row_bytes[i] = std::int64_t(view.blocks) * q4k_tiled_block_bytes(view.layout);
+            job.tiled.push_back(view);
+        }
+        // The row tasks were derived before the compact row sizes were known.
+        rebuild_tasks(job);
         interleaved_[job.k].resize(std::size_t(job.k) * std::size_t(options_.max_tokens));
     }
     if (!activations_.contains(job.k)) {
@@ -244,7 +257,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                                     std::to_string(options_.max_tokens));
     }
     check();
-    if (job.split && job.cpu_bytes == 0 && workspace != nullptr && t >= 2 &&
+    if (job.split && job.cpu_rows == 0 && workspace != nullptr && t >= 2 &&
         t <= ops::gguf::kWideVectorColumns) {
         // Every row of this projection is the GPU's, from the card's own memory: the product runs
         // here with the bits of a one-column call and nothing crosses to the host.
@@ -360,10 +373,18 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     calls_.fetch_add(1, std::memory_order_relaxed);
     columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
     logical_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
+    const bool tiled_path = !job.tiled.empty() && t >= kTiledColumns;
+    std::uint64_t cpu_original = 0, cpu_compact = 0;
+    for (std::size_t i = 0; i < job.parts.size(); ++i) {
+        const int rows = shared ? job.parts[i].rows - job.gpu_rows[i] : job.parts[i].rows;
+        cpu_original += std::uint64_t(job.parts[i].row_bytes) * std::uint64_t(rows);
+        cpu_compact += std::uint64_t(job.cpu_row_bytes[i]) * std::uint64_t(rows);
+    }
     if (shared) {
         // The CPU took its rows; the GPU took the share, from its own memory where a device copy
-        // exists and over the bus from mapped host memory otherwise.
-        cpu_bytes_.fetch_add(job.cpu_bytes, std::memory_order_relaxed);
+        // exists and over the bus from mapped host memory otherwise. Below six columns the CPU
+        // uses the original rows, so only the tiled path reads the compact view.
+        cpu_bytes_.fetch_add(tiled_path ? cpu_compact : cpu_original, std::memory_order_relaxed);
         std::uint64_t resident = 0;
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             if (job.resident[i] == nullptr) { continue; }
@@ -374,7 +395,7 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
         gpu_mapped_bytes_.fetch_add(job.share_bytes - resident, std::memory_order_relaxed);
     } else {
         // Every row on the CPU: a call of one column, or one too wide for the vector kernels.
-        cpu_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
+        cpu_bytes_.fetch_add(tiled_path ? cpu_compact : cpu_original, std::memory_order_relaxed);
     }
     cpu_ns_.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         std::chrono::steady_clock::now() - started)

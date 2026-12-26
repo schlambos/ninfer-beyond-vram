@@ -133,8 +133,10 @@ private:
         // reads those from its own memory and the CPU never reads them from host DRAM.
         std::vector<const void*> resident;
         std::vector<int> resident_rows;
-        std::uint64_t cpu_bytes = 0;   // the rows the CPU takes when the GPU takes its share
-        std::uint64_t share_bytes = 0; // the rows the GPU takes
+        std::uint64_t cpu_bytes = 0;   // compact bytes of the rows the CPU takes with a GPU share
+        std::uint64_t share_bytes = 0; // original bytes of the rows the GPU takes
+        std::vector<std::int64_t> cpu_row_bytes; // executed bytes per row, by part and layout
+        int cpu_rows = 0;
         bool split = false;
         std::vector<int> offsets;
         std::vector<RowTask> tasks;

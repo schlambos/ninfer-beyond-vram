@@ -289,6 +289,12 @@ Q4KTiledLayoutInfo q4k_tiled_layout_info(Q4KTiledLayout layout) noexcept {
     return {144, 144, 16, true, false};
 }
 
+int q4k_tiled_block_bytes(Q4KTiledLayout layout) noexcept {
+    const Q4KTiledLayoutInfo info = q4k_tiled_layout_info(layout);
+    return layout == Q4KTiledLayout::Interleaved144 ? info.code_stride
+                                                    : info.code_stride + info.meta_stride;
+}
+
 Q4KTiledMatrix q4k_tiled_view(const std::uint8_t* repacked, int rows, int k) noexcept {
     Q4KTiledMatrix w;
     w.codes       = repacked + kHeader;

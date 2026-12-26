@@ -61,6 +61,8 @@ struct Q4KTiledLayoutInfo {
 };
 
 [[nodiscard]] Q4KTiledLayoutInfo q4k_tiled_layout_info(Q4KTiledLayout layout) noexcept;
+// Bytes a CPU product reads for one block in this layout (the Split132 table is separate).
+[[nodiscard]] int q4k_tiled_block_bytes(Q4KTiledLayout layout) noexcept;
 
 // A repacked matrix: where each row's blocks keep their codes and their headers.
 struct Q4KTiledMatrix {
