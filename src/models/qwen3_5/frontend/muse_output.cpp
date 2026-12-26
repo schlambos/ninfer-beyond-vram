@@ -9,6 +9,8 @@
 #include <array>
 #include <cctype>
 #include <optional>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -398,10 +400,14 @@ CallBlockState MuseToolCallDecoder::read_block(std::string_view body, CallReadin
 std::string MuseToolCallDecoder::feed(std::string_view text) {
     std::string published;
     pending_.append(text);
+    const bool debug = std::getenv("NINFER_PARSER_DEBUG") != nullptr;
     for (;;) {
         if (!in_call_) {
             constexpr std::array opens{kCallsOpen.text, kCallsOpen.slip};
             if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
+                if (debug && !published.empty()) {
+                    std::fprintf(stderr, "parser feed publish in_call %d text [%s]\n", int(in_call_), published.c_str());
+                }
                 return published;
             }
             in_call_                 = true;
@@ -414,6 +420,9 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
             const std::size_t hold = partial_suffix(pending_, kCallsClose);
             region_.append(pending_, 0, pending_.size() - hold);
             pending_.erase(0, pending_.size() - hold);
+            if (debug && !published.empty()) {
+                std::fprintf(stderr, "parser region publish in_call %d text [%s]\n", int(in_call_), published.c_str());
+            }
             return published;
         }
         region_.append(pending_, 0, close);
@@ -485,6 +494,10 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
                           (in_call_ || partial_suffix(pending_, kCallsOpen) != 0 ||
                            partial_suffix(pending_, kCallsOpen.slip) != 0);
     const bool literal_code = text_.in_code();
+    if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
+        std::fprintf(stderr, "parser finish: cut_call %d in_call %d calls %zu pending [%s] literal %d\n",
+                     int(cut_call), int(in_call_), calls_.size(), pending_.c_str(), int(literal_code));
+    }
     if (in_call_) { end_call(ended_by_model, out.content); }
     text_.finish_text(std::exchange(pending_, {}), ended_by_model,
                       {out.content, calls_, diagnostics_});
@@ -492,6 +505,9 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
         if (const std::size_t at = out.content.rfind("<atem"); at != std::string::npos) {
             out.content.resize(at);
         }
+    }
+    if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
+        std::fprintf(stderr, "parser terminal content [%s]\n", out.content.c_str());
     }
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
