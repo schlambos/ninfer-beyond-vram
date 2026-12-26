@@ -719,7 +719,13 @@ struct ExpertDelivery::Impl {
     std::atomic<bool> stopping{false};
     std::atomic<std::uint32_t> finished{0}; // the last request whose service, post work included, ended
     std::thread service;
-    mutable std::mutex mutex;
+    // Guards failure, counters and allocation (read by stats()/memory() off the service thread).
+    // Recursive: shrink_cache()/grow_cache() hold it across shrink()/grow(), whose land(),
+    // evict() and fxs_cancel_bg() publish those same counters through set_fxs_bg_pending() and
+    // set_lent_count(); with a plain mutex a shrink that cancels a background fill self-deadlocks.
+    // Ported from schlambos/ninfer-nemochonk-3090 828f39b7d (alienware-4070). No condition
+    // variable waits on this mutex: cpu_overlap_cv and fxs_rehyd_cv have their own.
+    mutable std::recursive_mutex mutex;
     std::exception_ptr failure;
     std::atomic<std::uint64_t> bank_wait_ns{0};
     ExpertDeliveryStats counters;
