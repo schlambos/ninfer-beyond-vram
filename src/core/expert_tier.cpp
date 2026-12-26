@@ -82,6 +82,7 @@ void ExpertTier::route(std::size_t layer, std::int32_t expert, float pairs) {
     auto& entry = entries_[index(layer, expert)];
     entry.count += pairs;
     entry.age = inflation_[pools_[layer]];
+    entry.stamp = ++clock_;
 }
 
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
@@ -91,6 +92,9 @@ void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
     if (options_.cost_aware && state == State::Out && entry.state == State::Held)
         age = std::max(age, key(i));
     entry.age = age;
+    if (state == State::Held && entry.state != State::Held) {
+        entry.stamp = ++clock_;
+    }
     entry.state = state;
 }
 
@@ -108,9 +112,11 @@ void ExpertTier::reset() {
     std::fill(inflation_.begin(), inflation_.end(), 0.F);
     for (auto& e : entries_) {
         e.count = e.age = 0;
+        e.stamp = 0;
         e.cpu = false;
         e.state = State::Out;
     }
+    clock_ = 0;
     std::fill(free_.begin(), free_.end(), 0);
     for (auto& list : cold_) { list.clear(); }
     std::fill(cold_next_.begin(), cold_next_.end(), 0);
@@ -129,8 +135,8 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
     }
     double total = 0;
     for (const std::uint64_t c : counts) { total += double(c); }
-    const float sum = steady(per_pass);
-    const double scale = sum > 0 && total > 0 ? double(sum) / total : 1.0;
+    const float sum = steady(per_pass) * options_.seed_scale;
+    const double scale = sum > 0 && total > 0 ? double(sum) / total : (options_.seed_scale == 0.0F ? 0.0 : 1.0);
     for (std::size_t e = 0; e < counts.size(); ++e) {
         entries_[offset_[layer] + e].count = float(double(counts[e]) * scale);
     }
@@ -147,7 +153,7 @@ void ExpertTier::prompt(std::size_t layer, std::span<const std::uint32_t> counts
         entry.count += float(counts[e]);
         total += double(entry.count);
     }
-    const float sum = steady(per_pass);
+    const float sum = steady(per_pass) * options_.prompt_scale;
     if (sum > 0 && total > double(sum)) {
         const auto scale = float(double(sum) / total);
         for (std::size_t e = 0; e < counts.size(); ++e) { entries_[offset_[layer] + e].count *= scale; }
@@ -170,7 +176,8 @@ void ExpertTier::refresh_cold() {
     for (auto& list : cold_) { list.clear(); }
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (entries_[i].state == State::Held) {
-            cold_[pools_[layer_of_[i]]].emplace_back(key(i), i);
+            cold_[pools_[layer_of_[i]]].push_back(
+                {key(i), options_.lru_ties ? entries_[i].stamp : 0ULL, i});
         }
     }
     // Most passes admit a few misses: the coldest few hundred serve every scan of a pass.
@@ -197,14 +204,14 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
     std::size_t& first       = cold_next_[pool];
     while (first < list.size()) {
         order_cold(pool, first);
-        if (entries_[list[first].second].state == State::Held) { break; }
+        if (entries_[list[first].entry].state == State::Held) { break; }
         ++first;
     }
     // Counts grow within a pass, so the order is a guide: the first beatable expert wins.
     std::size_t held = 0;
     for (std::size_t at = first; at < list.size() && held < kScan; ++at) {
         order_cold(pool, at);
-        const std::size_t i   = list[at].second;
+        const std::size_t i   = list[at].entry;
         const Entry& victim   = entries_[i];
         const std::uint32_t l = layer_of_[i];
         const auto e          = std::int32_t(i - offset_[l]);
@@ -267,7 +274,7 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
     std::vector<Swap> result;
     if (options_.every != 0 && ++passes_ >= options_.every) {
         passes_ = 0;
-        result = round_swaps(options_.swaps);
+        if (options_.swaps > 0) { result = round_swaps(options_.swaps); }
         for (auto& age : inflation_) age *= options_.decay;
         for (auto& entry : entries_) {
             entry.count *= options_.decay;

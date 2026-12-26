@@ -177,6 +177,12 @@ struct ExpertDeliveryOptions {
     // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
     // and the next wide call takes its bank back.
     bool lend_banks = true;
+    // Non-evicting decode scratch bank + elastic on-demand second mini-bank (adapted from
+    // Basalt-Ada fetch_scratch_ + NInfer GrowableRegion). Keeps banks[0] as decode scratch /
+    // 2x(cap/2) short-prompt sweep, and maps banks[1] on demand for wide sweeps only.
+    bool decode_scratch_bank = false;
+    // Free slots kept per pool for full-duplex async D2H demotions to HostTier (0 = synchronous).
+    std::uint32_t demote_reserve = 0;
     // A secondary device tier of NMR1-compressed experts beside the raw cache, at most this
     // many bytes of it: misses it holds decode on the device instead of crossing the bus.
     // Its entries are never a sole copy, and shrink_cache gives its memory back first.
@@ -512,7 +518,7 @@ public:
 
     // Double-buffered mini-bank streaming API for wide/layer-major prefill sweeps.
     [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
-    void sweep_prepare(cudaStream_t compute_stream);
+    void sweep_prepare(cudaStream_t compute_stream, bool need_full_banks = true);
     void sweep_plan_layer(std::size_t layer, const std::int32_t* ids_host, std::size_t num_ids,
                           std::vector<std::int32_t>& out_resident_mask,
                           std::vector<std::vector<std::int32_t>>& out_chunks);

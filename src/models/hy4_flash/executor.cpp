@@ -3,6 +3,8 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/growable_region.h"
+#include "core/vmm.h"
 #include "core/expert_parallel.h"
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
@@ -40,6 +42,34 @@ namespace gguf = ops::gguf;
 
 constexpr std::size_t kAlign = 256;
 constexpr int kMaxDecodeGraphT = 8;
+
+// Elastic context-sized KV plane: fixed virtual address via CUDA VMM (GrowableRegion) so
+// captured CUDA graphs and DFly2.1 KV taps stay valid across on-demand grow/trim, while
+// short conversations back only a small floor and leave the rest of VRAM to ExpertDelivery.
+// Adapted from NInfer src/models/gemma4/executor.cpp (KvArea) and Basalt-Ada elastic_kv.hpp.
+struct KvArea {
+    DeviceBuffer owned;
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0, row_bytes = 0, position_bytes = 0;
+    std::vector<std::uint32_t> backed;
+
+    KvArea() = default;
+    KvArea(std::size_t owners, std::size_t row, std::size_t pos_bytes, bool growing, int device_id)
+        : bytes(owners * row), row_bytes(row), position_bytes(pos_bytes), backed(owners, 0) {
+        if (growing) {
+            region = GrowableRegion(bytes, {.device = device_id});
+            p = region.data();
+        } else {
+            owned = DeviceBuffer(bytes);
+            owned.fill(0);
+            p = owned.p;
+        }
+    }
+    [[nodiscard]] std::uint64_t backing_bytes() const noexcept {
+        return region ? region.mapped_bytes() : bytes;
+    }
+};
 
 std::size_t round_up(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
 
@@ -194,8 +224,13 @@ struct Executor::Impl {
     int lat_dim    = 0;
     std::vector<DeviceBuffer> swa_caches;       // [swa_layers] of [S][swa_ring][lat_dim] F16
     std::vector<std::vector<std::byte>> swa_checkpoints; // Host pageable checkpoints (+53 MiB VRAM)
-    std::vector<DeviceBuffer> sparse_caches;    // [sparse_layers] of [S][max_ctx][lat_dim] F16
-    std::vector<DeviceBuffer> pool_caches;      // [sparse_layers] of [S][max_pools][idx_dim] F16
+    std::vector<KvArea> sparse_caches;          // [sparse_layers] of [S][max_ctx][lat_dim] F16
+    std::vector<KvArea> pool_caches;            // [sparse_layers] of [S][max_pools][idx_dim] F16
+    bool growing_kv = false;
+    std::uint32_t base_kv_tokens = 0;
+    std::uint64_t kv_fixed_bytes = 0;
+    std::uint64_t delivery_keep_free = 280ULL << 20;
+    std::vector<std::uint32_t> kv_backed_pos;
     std::vector<DeviceBuffer> tail_iv, tail_ig; // [sparse_layers] of [S][tail_ring][idx_dim] F32
     std::vector<std::vector<std::byte>> cp_tail_iv, cp_tail_ig;
 
@@ -222,6 +257,23 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_slots;
     DeviceBuffer d_slots_map, d_cache_data, d_fetch;
     std::uint64_t cache_hits = 0, cache_misses = 0;
+    // Draft-time early Engram reads (adapted from Basalt-Ada session_engram.cpp, 7b1d1064f, MIT):
+    // overlaps anchor + draft IQ4_NL io_uring reads with DFly2.1 GPU execution.
+    struct EarlyEngramRow {
+        std::uint32_t seq = 0;
+        std::uint32_t pos = 0;
+        std::int32_t token = 0;
+        EngramHasher::History hist_before{};
+        std::uint8_t valid = 0;
+        std::vector<std::uint64_t> ids;
+        std::vector<std::uint8_t> raw;
+        bool ready = false;
+    };
+    std::vector<EarlyEngramRow> early_engram;
+    bool early_engram_inflight = false;
+    std::size_t early_engram_inflight_idx = 0;
+    std::uint64_t early_engram_hits = 0;
+    std::uint64_t early_engram_submits = 0;
 
     // Native DFly2.1 block drafter + per-sequence target capture state
     std::unique_ptr<Dfly21Drafter> dfly21;
@@ -568,27 +620,59 @@ struct Executor::Impl {
                 swa_checkpoints[i].assign(bytes, std::byte{0});
             }
         }
+        const int device_id = device.rank(0).device;
+        const bool force_static_kv = [] {
+            const char* e = std::getenv("NINFER_HY4_STATIC_KV");
+            return e && e[0] == '1';
+        }();
+        growing_kv = !force_static_kv && !model.expert_banks().empty() &&
+                     !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
+        base_kv_tokens = std::min<std::uint32_t>(options.max_context, 1820U);
+        kv_fixed_bytes = kv_bytes_total;
         sparse_caches.resize(std::size_t(sparse_count));
         pool_caches.resize(std::size_t(sparse_count));
         tail_iv.resize(std::size_t(sparse_count));
         tail_ig.resize(std::size_t(sparse_count));
+        kv_backed_pos.assign(S, growing_kv ? base_kv_tokens : options.max_context);
         if (options.checkpoints) {
             cp_tail_iv.resize(std::size_t(sparse_count));
             cp_tail_ig.resize(std::size_t(sparse_count));
         }
         for (int i = 0; i < sparse_count; ++i) {
-            const std::size_t kv_b   = S * std::size_t(options.max_context) * lat_dim * sizeof(__half);
-            const std::size_t pool_b = S * std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
-            const std::size_t tail_b = S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
-            sparse_caches[i]         = DeviceBuffer(kv_b);
-            pool_caches[i]           = DeviceBuffer(pool_b);
-            tail_iv[i]               = DeviceBuffer(tail_b);
-            tail_ig[i]               = DeviceBuffer(tail_b);
-            kv_bytes_total += kv_b + pool_b + 2 * tail_b;
+            const std::size_t kv_row_b   = std::size_t(options.max_context) * lat_dim * sizeof(__half);
+            const std::size_t pool_row_b = std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
+            const std::size_t tail_b     = S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
+            sparse_caches[i] = KvArea(S, kv_row_b, std::size_t(lat_dim) * sizeof(__half),
+                                      growing_kv, device_id);
+            pool_caches[i]   = KvArea(S, pool_row_b, std::size_t(cfg.index_dim) * sizeof(__half),
+                                      growing_kv, device_id);
+            if (growing_kv && base_kv_tokens > 0) {
+                const std::uint32_t bp = std::min<std::uint32_t>(
+                    std::uint32_t(max_pools), (base_kv_tokens + cfg.index_kpool - 1) / cfg.index_kpool);
+                for (std::size_t s_i = 0; s_i < S; ++s_i) {
+                    if (!sparse_caches[i].region.map(s_i * kv_row_b,
+                                                     std::size_t(base_kv_tokens) * sparse_caches[i].position_bytes,
+                                                     stream) ||
+                        !pool_caches[i].region.map(s_i * pool_row_b,
+                                                   std::size_t(bp) * pool_caches[i].position_bytes,
+                                                   stream)) {
+                        throw InsufficientMemory("Hy4-Flash: cannot back base elastic KV floor");
+                    }
+                    sparse_caches[i].backed[s_i] = base_kv_tokens;
+                    pool_caches[i].backed[s_i]   = bp;
+                }
+            }
+            tail_iv[i] = DeviceBuffer(tail_b);
+            tail_ig[i] = DeviceBuffer(tail_b);
+            kv_fixed_bytes += 2 * tail_b;
             if (options.checkpoints) {
                 cp_tail_iv[i].assign(tail_b, std::byte{0});
                 cp_tail_ig[i].assign(tail_b, std::byte{0});
             }
+        }
+        kv_bytes_total = kv_fixed_bytes;
+        for (int i = 0; i < sparse_count; ++i) {
+            kv_bytes_total += sparse_caches[i].backing_bytes() + pool_caches[i].backing_bytes();
         }
 
         positions.assign(S, 0);
@@ -872,7 +956,8 @@ struct Executor::Impl {
             dopts.lock_primed   = options.lock_primed;
             // Mistral5 cost-aware tier (7aa706fe6). Hidden for the isolation control.
             dopts.tier.cost_aware = std::getenv("NINFER_COST_TIER") != nullptr;
-            std::uint32_t mini_bank = options.expert_fxs ? 0U : 72U;
+            dopts.elastic = growing_kv;
+            std::uint32_t mini_bank = options.expert_fxs ? 0U : 64U;
             if (const char* env = std::getenv("NINFER_HY4_MINI_BANK"); env && env[0]) {
                 const long v = std::strtol(env, nullptr, 10);
                 if (v == 0) { mini_bank = 0U; }
@@ -881,6 +966,50 @@ struct Executor::Impl {
             if (mini_bank > 0) {
                 dopts.banks      = 2;
                 dopts.bank_slots = mini_bank;
+            }
+            const bool m2_tier_control = [] {
+                const char* e = std::getenv("NINFER_M2_TIER");
+                return e && e[0] == '1';
+            }();
+            if (!m2_tier_control && !options.expert_fxs && mini_bank > 0) {
+                // M3 Basalt-Ada + DDR4-aware offline-replay-validated tier defaults:
+                // fast per-pass decay + Basalt-Ada LRU stamp tie-break + demand-only zero-extra-H2D
+                // admission + non-evicting decode scratch + DDR4-balanced D2H churn + full-duplex reserve.
+                dopts.decode_scratch_bank = true;
+                dopts.demote_reserve      = 24U;
+                dopts.tier.every          = 1U;
+                dopts.tier.swaps          = 0U;
+                dopts.tier.decay          = 0.95F;
+                dopts.tier.gain_ratio     = 1.20F;
+                dopts.tier.min_gain       = 1.50F;
+                dopts.tier.min_count      = 1.0F;
+                dopts.tier.seed_scale     = 0.05F;
+                dopts.tier.prompt_scale   = 0.35F;
+                dopts.tier.lru_ties       = true;
+            }
+            auto env_f = [](const char* k, float def, float lo, float hi) {
+                const char* e = std::getenv(k);
+                if (!e || !e[0]) { return def; }
+                char* end = nullptr;
+                const float v = std::strtof(e, &end);
+                return (end != e && std::isfinite(v)) ? std::max(lo, std::min(hi, v)) : def;
+            };
+            auto env_u = [](const char* k, std::uint32_t def, std::uint32_t lo, std::uint32_t hi) {
+                const char* e = std::getenv(k);
+                if (!e || !e[0]) { return def; }
+                const long v = std::strtol(e, nullptr, 10);
+                return (v >= long(lo) && v <= long(hi)) ? std::uint32_t(v) : def;
+            };
+            dopts.tier.every        = env_u("NINFER_TIER_EVERY", dopts.tier.every, 0U, 64U);
+            dopts.tier.swaps        = env_u("NINFER_TIER_SWAPS", dopts.tier.swaps, 0U, 512U);
+            dopts.tier.decay        = env_f("NINFER_TIER_DECAY", dopts.tier.decay, 0.50F, 0.999F);
+            dopts.tier.gain_ratio   = env_f("NINFER_TIER_GAIN_RATIO", dopts.tier.gain_ratio, 1.0F, 4.0F);
+            dopts.tier.min_gain     = env_f("NINFER_TIER_MIN_GAIN", dopts.tier.min_gain, 0.0F, 16.0F);
+            dopts.tier.seed_scale   = env_f("NINFER_TIER_SEED_SCALE", dopts.tier.seed_scale, 0.0F, 2.0F);
+            dopts.tier.prompt_scale = env_f("NINFER_TIER_PROMPT_SCALE", dopts.tier.prompt_scale, 0.0F, 2.0F);
+            dopts.demote_reserve    = env_u("NINFER_DEMOTE_RESERVE", dopts.demote_reserve, 0U, 128U);
+            if (const char* env = std::getenv("NINFER_DECODE_SCRATCH"); env && env[0]) {
+                dopts.decode_scratch_bank = (env[0] != '0');
             }
             if (const char* env = std::getenv("NINFER_HY4_BANKS"); env && env[0]) {
                 const long b = std::strtol(env, nullptr, 10);
@@ -895,6 +1024,7 @@ struct Executor::Impl {
                 dopts.keep_free_bytes = (mini_bank > 0) ? (dfly21 ? (280ULL << 20) : (232ULL << 20))
                                                         : (dfly21 ? (224ULL << 20) : (160ULL << 20));
             }
+            delivery_keep_free = dopts.keep_free_bytes;
             if (options.expert_fxs) {
                 if (!options.expert_profile || options.lock_primed) {
                     throw std::invalid_argument("Hy4 FXS requires an unlocked routing profile");
@@ -988,9 +1118,153 @@ struct Executor::Impl {
     }
 
     ~Impl() {
+        clear_early_engram();
+        if (early_engram_submits > 0) {
+            std::fprintf(stderr, "Hy4 early Engram: submits=%llu hits=%llu\n",
+                         static_cast<unsigned long long>(early_engram_submits),
+                         static_cast<unsigned long long>(early_engram_hits));
+        }
         for (int b = 0; b < 2; ++b) {
             if (sweep_bank_done[b]) { (void)cudaEventDestroy(sweep_bank_done[b]); }
         }
+    }
+
+    void recount_kv_bytes() noexcept {
+        std::uint64_t total = kv_fixed_bytes;
+        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+            total += sparse_caches[i].backing_bytes() + pool_caches[i].backing_bytes();
+        }
+        kv_bytes_total = total;
+    }
+
+    // Ensures sparse_caches and pool_caches for `sequence` are physically backed through
+    // `end_pos` tokens, shrinking the elastic expert cache on demand while keeping launch
+    // headroom for prefill_sweep temporary buffers and CUDA graphs.
+    void ensure_kv_backed(std::uint32_t sequence, std::uint32_t end_pos) {
+        if (!growing_kv || end_pos <= kv_backed_pos.at(sequence)) { return; }
+        const std::uint32_t target = std::min<std::uint32_t>(
+            options.max_context, std::uint32_t(round_up(end_pos, 256)));
+        const std::uint32_t target_pools = std::min<std::uint32_t>(
+            std::uint32_t(max_pools), (target + cfg.index_kpool - 1) / cfg.index_kpool);
+        auto unmapped_need = [&]() -> std::size_t {
+            std::size_t need = 0;
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                need += sparse_caches[i].region.unmapped_bytes(
+                    std::size_t(sequence) * sparse_caches[i].row_bytes,
+                    std::size_t(target) * sparse_caches[i].position_bytes);
+                need += pool_caches[i].region.unmapped_bytes(
+                    std::size_t(sequence) * pool_caches[i].row_bytes,
+                    std::size_t(target_pools) * pool_caches[i].position_bytes);
+            }
+            return need;
+        };
+        auto apply_map = [&]() -> bool {
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                if (!sparse_caches[i].region.map(
+                        std::size_t(sequence) * sparse_caches[i].row_bytes,
+                        std::size_t(target) * sparse_caches[i].position_bytes, stream)) {
+                    return false;
+                }
+                sparse_caches[i].backed[sequence] = std::max(sparse_caches[i].backed[sequence], target);
+                if (!pool_caches[i].region.map(
+                        std::size_t(sequence) * pool_caches[i].row_bytes,
+                        std::size_t(target_pools) * pool_caches[i].position_bytes, stream)) {
+                    return false;
+                }
+                pool_caches[i].backed[sequence] =
+                    std::max(pool_caches[i].backed[sequence], target_pools);
+            }
+            return true;
+        };
+        const std::size_t need = unmapped_need();
+        if (need == 0) {
+            kv_backed_pos[sequence] = target;
+            return;
+        }
+        const std::uint64_t reserve = std::max<std::uint64_t>(delivery_keep_free, 300ULL << 20);
+        std::size_t free_b = 0, total_b = 0;
+        check_cuda(cudaMemGetInfo(&free_b, &total_b), "elastic kv mem info");
+        if (delivery && free_b < need + reserve) {
+            (void)delivery->shrink_cache(need + reserve - free_b);
+        }
+        while (!apply_map()) {
+            if (!delivery || delivery->shrink_cache(std::max<std::size_t>(need, 64ULL << 20)) == 0) {
+                recount_kv_bytes();
+                throw InsufficientMemory(
+                    "Hy4-Flash: insufficient device memory to grow elastic KV to " +
+                    std::to_string(target) + " tokens");
+            }
+        }
+        kv_backed_pos[sequence] = target;
+        recount_kv_bytes();
+    }
+
+    // Releases KV granules beyond the short-conversation floor on sequence reset and restores
+    // freed VRAM immediately back to the elastic expert cache.
+    void release_kv(std::uint32_t sequence) {
+        if (!growing_kv || kv_backed_pos.at(sequence) <= base_kv_tokens) { return; }
+        check_cuda(ninfer::wait_for_stream(stream), "elastic kv release sync");
+        const std::uint32_t base_pools = std::min<std::uint32_t>(
+            std::uint32_t(max_pools), (base_kv_tokens + cfg.index_kpool - 1) / cfg.index_kpool);
+        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+            const std::size_t row_off = std::size_t(sequence) * sparse_caches[i].row_bytes;
+            const std::size_t keep_b  = std::size_t(base_kv_tokens) * sparse_caches[i].position_bytes;
+            if (sparse_caches[i].row_bytes > keep_b) {
+                sparse_caches[i].region.unmap(row_off + keep_b, sparse_caches[i].row_bytes - keep_b);
+            }
+            sparse_caches[i].backed[sequence] = base_kv_tokens;
+
+            const std::size_t prow_off = std::size_t(sequence) * pool_caches[i].row_bytes;
+            const std::size_t pkeep_b  = std::size_t(base_pools) * pool_caches[i].position_bytes;
+            if (pool_caches[i].row_bytes > pkeep_b) {
+                pool_caches[i].region.unmap(prow_off + pkeep_b, pool_caches[i].row_bytes - pkeep_b);
+            }
+            pool_caches[i].backed[sequence] = base_pools;
+        }
+        kv_backed_pos[sequence] = base_kv_tokens;
+        recount_kv_bytes();
+        if (delivery) { (void)delivery->grow_cache(); }
+    }
+
+    void settle_early_engram() {
+        if (!early_engram_inflight) { return; }
+        early_engram_inflight = false;
+        if (engram_reader) { engram_reader->wait(); }
+        if (early_engram_inflight_idx < early_engram.size()) {
+            early_engram[early_engram_inflight_idx].ready = true;
+        }
+    }
+
+    void clear_early_engram() {
+        settle_early_engram();
+        early_engram.clear();
+    }
+
+    void submit_early_engram_row(std::uint32_t seq, std::uint32_t pos, std::int32_t tok,
+                                 const EngramHasher::History& hist_before) {
+        if (engram_reader == nullptr || hasher == nullptr || engram_async_pending) { return; }
+        settle_early_engram();
+        const std::size_t n_e = cfg.engram.layers.size();
+        const std::size_t n_cols = cfg.engram.columns();
+        const std::size_t rows_n = n_e * n_cols;
+        if (rows_n == 0) { return; }
+        EarlyEngramRow er;
+        er.seq = seq;
+        er.pos = pos;
+        er.token = tok;
+        er.hist_before = hist_before;
+        er.ids.resize(rows_n);
+        er.raw.resize(rows_n * engram_row_bytes);
+        EngramHasher::History hcopy = hist_before;
+        std::int32_t t1[1] = {tok};
+        hasher->rows(hcopy, t1, er.ids.data(), &er.valid, /*advance=*/false);
+        if (early_engram.capacity() < 16) { early_engram.reserve(16); }
+        early_engram.push_back(std::move(er));
+        early_engram_inflight_idx = early_engram.size() - 1;
+        auto& slot = early_engram[early_engram_inflight_idx];
+        engram_reader->submit(slot.ids, slot.raw);
+        early_engram_inflight = true;
+        ++early_engram_submits;
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
@@ -1717,7 +1991,7 @@ struct Executor::Impl {
         // 2. Layers
         const bool offload = delivery != nullptr;
         const bool mini_bank_wide = offload && (T > 8) && (delivery->mini_bank_slots() > 0);
-        if (mini_bank_wide) { delivery->sweep_prepare(stream); }
+        if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             const auto& pl = layers[il];
 
@@ -2143,16 +2417,37 @@ struct Executor::Impl {
     }
 
     // Prepare Engram rows in layer-major [n_e][T][n_cols] layout on device.
+    // Reuses any matching draft-time early Engram reads (Basalt-Ada session_engram.cpp).
     void prepare_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
-                        bool advance, bool async_submit = false) {
+                        bool advance, bool async_submit = false,
+                        const std::int32_t* row_positions = nullptr) {
         if (engram_reader == nullptr || hasher == nullptr) { return; }
+        settle_early_engram();
         const std::size_t T      = toks.size();
         const std::size_t n_e    = cfg.engram.layers.size();
         const std::size_t n_cols = cfg.engram.columns();
         std::vector<std::uint64_t> tmp_ids(n_e * n_cols);
+        std::vector<int> early_match(T, -1);
+        std::size_t matched_cnt = 0;
         auto* valid_dst = static_cast<std::uint8_t*>(h_engram_valid->data());
         for (std::size_t t = 0; t < T; ++t) {
             const std::uint32_t s = seqs.size() == 1 ? seqs[0] : seqs[t];
+            if (!early_engram.empty() && row_positions != nullptr && !async_submit) {
+                const std::uint32_t rpos = std::uint32_t(row_positions[t]);
+                const auto& cur_h = histories[s];
+                for (std::size_t k = 0; k < early_engram.size(); ++k) {
+                    const auto& er = early_engram[k];
+                    if (er.ready && er.seq == s && er.pos == rpos && er.token == toks[t] &&
+                        er.hist_before.count == cur_h.count &&
+                        std::memcmp(er.hist_before.ids, cur_h.ids,
+                                    cur_h.count * sizeof(std::int32_t)) == 0) {
+                        early_match[t] = int(k);
+                        ++matched_cnt;
+                        ++early_engram_hits;
+                        break;
+                    }
+                }
+            }
             hasher->rows(histories[s], toks.subspan(t, 1), tmp_ids.data(), valid_dst + t, advance);
             if (advance) { compressed_ledger[s].push_back(hasher->compressed(toks[t])); }
             for (std::size_t e = 0; e < n_e; ++e) {
@@ -2161,6 +2456,49 @@ struct Executor::Impl {
             }
         }
         const std::size_t total_rows = n_e * T * n_cols;
+        if (matched_cnt > 0 && !async_submit && !(T == 1 && h_slots)) {
+            auto* dst_base = static_cast<std::uint8_t*>(h_engram_raw->data());
+            const std::size_t slice_b = n_cols * engram_row_bytes;
+            for (std::size_t t = 0; t < T; ++t) {
+                if (early_match[t] < 0) { continue; }
+                const auto& er = early_engram[std::size_t(early_match[t])];
+                for (std::size_t e = 0; e < n_e; ++e) {
+                    std::memcpy(dst_base + (e * T + t) * slice_b,
+                                er.raw.data() + e * slice_b, slice_b);
+                }
+            }
+            if (matched_cnt < T) {
+                std::vector<std::uint64_t> miss_ids;
+                std::vector<std::size_t> miss_dst;
+                miss_ids.reserve((T - matched_cnt) * n_e * n_cols);
+                miss_dst.reserve((T - matched_cnt) * n_e * n_cols);
+                for (std::size_t e = 0; e < n_e; ++e) {
+                    for (std::size_t t = 0; t < T; ++t) {
+                        if (early_match[t] >= 0) { continue; }
+                        for (std::size_t c = 0; c < n_cols; ++c) {
+                            const std::size_t idx = (e * T + t) * n_cols + c;
+                            miss_ids.push_back(h_engram_ids[idx]);
+                            miss_dst.push_back(idx);
+                        }
+                    }
+                }
+                std::vector<std::uint8_t> tmp_raw(miss_ids.size() * engram_row_bytes);
+                engram_reader->read_rows(miss_ids, tmp_raw);
+                for (std::size_t i = 0; i < miss_dst.size(); ++i) {
+                    std::memcpy(dst_base + miss_dst[i] * engram_row_bytes,
+                                tmp_raw.data() + i * engram_row_bytes, engram_row_bytes);
+                }
+            }
+            early_engram.clear();
+            check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(),
+                                       total_rows * engram_row_bytes, cudaMemcpyHostToDevice, stream),
+                       "engram early raw H2D");
+            check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(), T,
+                                       cudaMemcpyHostToDevice, stream),
+                       "engram valid H2D");
+            return;
+        }
+        early_engram.clear();
         if (T == 1 && h_slots) {
             auto* map = static_cast<int2*>(h_slots->data());
             fetch_ids.clear();
@@ -2234,7 +2572,9 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash prefill_sweep: context exceeded");
         }
         if (logit_rows > 0) { ensure_logits_cap(logit_dst_row + int(logit_rows)); }
-        // OOM-proof auto-split: verify temporary sweep GPU buffers fit in currently free VRAM.
+        ensure_kv_backed(sequence, pos0 + std::uint32_t(N));
+        // OOM-proof auto-split: verify temporary sweep GPU buffers fit in currently free VRAM,
+        // borrowing elastic cache headroom if needed so single-sweep prefill stays intact.
         {
             std::size_t free_b = 0, total_b = 0;
             check_cuda(cudaMemGetInfo(&free_b, &total_b), "sweep meminfo");
@@ -2243,6 +2583,10 @@ struct Executor::Impl {
             const std::size_t per_tok =
                 std::size_t(lat) * 10 + std::size_t(top_k) * 12 + 16;
             const std::size_t need = std::size_t(N) * per_tok + comp_overhead;
+            if (growing_kv && delivery && need + (16ULL << 20) > free_b) {
+                (void)delivery->shrink_cache(need + (32ULL << 20) - free_b);
+                check_cuda(cudaMemGetInfo(&free_b, &total_b), "sweep meminfo after shrink");
+            }
             if (need > free_b && N > tile) {
                 const int max_fit = free_b > comp_overhead
                                         ? std::max(tile, int((free_b - comp_overhead) / per_tok / tile) * tile)
@@ -2333,7 +2677,7 @@ struct Executor::Impl {
             std::memcpy(h_H_all.data() + std::size_t(t0) * S * H, h_tile_pinned.data(), bytes);
         };
 
-        delivery->sweep_prepare(stream);
+        delivery->sweep_prepare(stream, /*need_full_banks=*/N > 256);
 
         // Step 1: Fused Embeddings + Dense Layer 0 in ONE tile pass (zero extra h_H_all roundtrip!).
         {
@@ -2452,23 +2796,36 @@ struct Executor::Impl {
             // Fused Phase C(prev_moe_il) + Phase A(il) over tiles
             {
                 const auto tac0 = std::chrono::steady_clock::now();
+                const bool has_eng =
+                    pl.engram_idx >= 0 && engram_reader != nullptr && !sweep_eng_ids.empty();
+                std::vector<std::uint8_t> eng_prefetch_buf;
+                bool eng_prefetched = false;
+                if (has_eng && N > 0) {
+                    clear_early_engram();
+                    eng_prefetch_buf.resize(std::size_t(tile) * n_cols * engram_row_bytes);
+                    const int tn0 = std::min(tile, N);
+                    const std::size_t rcnt0 = std::size_t(tn0) * n_cols;
+                    engram_reader->submit(
+                        std::span<const std::uint64_t>(
+                            sweep_eng_ids[std::size_t(pl.engram_idx)].data(), rcnt0),
+                        std::span<std::uint8_t>(eng_prefetch_buf.data(), rcnt0 * engram_row_bytes));
+                    eng_prefetched = true;
+                }
                 for (int t0 = 0; t0 < N; t0 += tile) {
                     const int tn = std::min(tile, N - t0);
                     load_h_tile(t0, tn);
                     if (prev_was_moe) {
                         run_phase_c_tile(layers[prev_moe_il], t0, tn);
                     }
-                    if (pl.engram_idx >= 0 && engram_reader != nullptr && !sweep_eng_ids.empty()) {
+                    if (has_eng) {
+                        if (eng_prefetched) {
+                            engram_reader->wait();
+                            eng_prefetched = false;
+                        }
                         staged->synchronize();
                         const std::size_t rcnt = std::size_t(tn) * n_cols;
                         const std::size_t rbytes = rcnt * engram_row_bytes;
-                        engram_reader->read_rows(
-                            std::span<const std::uint64_t>(
-                                sweep_eng_ids[std::size_t(pl.engram_idx)].data() +
-                                    std::size_t(t0) * n_cols,
-                                rcnt),
-                            std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
-                                                    rbytes));
+                        std::memcpy(h_engram_raw->data(), eng_prefetch_buf.data(), rbytes);
                         std::memcpy(h_engram_valid->data(), sweep_eng_valid.data() + t0,
                                     std::size_t(tn));
                         check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(), rbytes,
@@ -2478,6 +2835,20 @@ struct Executor::Impl {
                                                    std::size_t(tn), cudaMemcpyHostToDevice, stream),
                                    "sweep engram valid H2D");
                         staged->record(stream);
+                        // Overlap next tile's Engram io_uring reads with this tile's GPU attention!
+                        if (t0 + tile < N) {
+                            const int tnext = t0 + tile;
+                            const int tnn = std::min(tile, N - tnext);
+                            const std::size_t rcnt_n = std::size_t(tnn) * n_cols;
+                            engram_reader->submit(
+                                std::span<const std::uint64_t>(
+                                    sweep_eng_ids[std::size_t(pl.engram_idx)].data() +
+                                        std::size_t(tnext) * n_cols,
+                                    rcnt_n),
+                                std::span<std::uint8_t>(eng_prefetch_buf.data(),
+                                                        rcnt_n * engram_row_bytes));
+                            eng_prefetched = true;
+                        }
                         kernels::engram_decode_norm(
                             options.engram_format, static_cast<const std::uint8_t*>(d_engram_raw.p),
                             int(engram_row_bytes), tn, int(n_cols), int(cfg.engram.head_dim),
@@ -2660,6 +3031,7 @@ struct Executor::Impl {
         }
         if (delivery && delivery->mini_bank_slots() > 0 && tokens.size() >= sweep_min_tokens) {
             prefill_sweep(sequence, tokens, logit_rows, logit_dst_row);
+            if (logit_rows > 0 && growing_kv) { (void)delivery->grow_cache(); }
             return;
         }
         device.activate_rank(0);
@@ -2667,6 +3039,8 @@ struct Executor::Impl {
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
+        ensure_kv_backed(sequence, pos0 + std::uint32_t(tokens.size()));
+        clear_early_engram();
         const int T = int(tokens.size());
         if (logit_rows > 0) { ensure_logits_cap(int(logit_dst_row) + int(logit_rows)); }
         staged->synchronize();
@@ -2751,7 +3125,7 @@ struct Executor::Impl {
                     std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
                     bool checkpoint, std::size_t first_page = 0) {
         std::size_t at  = 0;
-        const auto copy = [&](const DeviceBuffer& buffer, std::size_t offset, std::size_t bytes) {
+        const auto copy = [&](const auto& buffer, std::size_t offset, std::size_t bytes) {
             auto* state = static_cast<std::byte*>(buffer.p) + offset;
             while (bytes > 0) {
                 const std::size_t piece = std::min(bytes, page_bytes - at % page_bytes);
@@ -2839,12 +3213,14 @@ ExecutorMemory Executor::memory() const noexcept {
 }
 
 void Executor::reset(std::uint32_t sequence) {
+    impl_->clear_early_engram();
     impl_->positions.at(sequence)     = 0;
     impl_->rewind_floors.at(sequence) = 0;
     impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
     if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
+    impl_->release_kv(sequence);
 }
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
@@ -2955,6 +3331,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
         if (p >= impl_->options.max_context) {
             throw std::invalid_argument("Hy4-Flash decode exceeds max_context");
         }
+        impl_->ensure_kv_backed(s, p + 1);
         h_pos[i] = int(p);
         h_seq[i] = int(s);
     }
@@ -2969,7 +3346,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
                "decode seqs");
     impl_->ensure_logits_cap(T);
     impl_->stage_embed_rows(tokens);
-    impl_->prepare_engram(sequences, tokens, true);
+    impl_->prepare_engram(sequences, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
 
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
@@ -3020,7 +3397,8 @@ std::uint32_t Executor::dfly21_max_draft() const noexcept {
 
 std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
                                     std::uint32_t max_draft, std::int32_t* out_tokens,
-                                    float* out_conf) {
+                                    float* out_conf,
+                                    std::function<bool(const float*, int)> need) {
     if (!impl_->dfly21 || max_draft == 0 || !out_tokens) { return 0; }
     const std::uint32_t pos = impl_->positions.at(sequence);
     if (pos < 1 || impl_->dfly_state_pos.at(sequence) != pos) { return 0; }
@@ -3066,7 +3444,24 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         .out_tokens      = out_tokens,
         .out_conf        = out_conf,
         .stream          = impl_->stream,
+        .need            = std::move(need),
     };
+    const bool enable_early_eng =
+        impl_->engram_reader != nullptr && impl_->hasher != nullptr &&
+        !(std::getenv("NINFER_NO_EARLY_ENGRAM") && std::getenv("NINFER_NO_EARLY_ENGRAM")[0] == '1');
+    EngramHasher::History early_hist{};
+    std::uint32_t early_keep = 0;
+    if (enable_early_eng) {
+        impl_->clear_early_engram();
+        early_hist = impl_->histories.at(sequence);
+        early_keep = impl_->cfg.engram.ngram_size - 1;
+        impl_->submit_early_engram_row(sequence, pos, anchor_token, early_hist);
+        early_hist.push(impl_->hasher->compressed(anchor_token), early_keep);
+        req.on_row = [&](int j, std::int32_t draft_tok) {
+            impl_->submit_early_engram_row(sequence, pos + std::uint32_t(j), draft_tok, early_hist);
+            early_hist.push(impl_->hasher->compressed(draft_tok), early_keep);
+        };
+    }
     return impl_->dfly21->draft(req);
 }
 
@@ -3101,6 +3496,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         const std::uint32_t s  = sequences[j];
         const std::uint32_t p0 = impl_->positions.at(s);
+        impl_->ensure_kv_backed(s, p0 + w[j]);
         for (std::uint32_t k = 0; k < w[j]; ++k) {
             h_pos[row]    = int(p0 + k);
             h_seq[row]    = int(s);
@@ -3125,7 +3521,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         ledger_sizes[j] = impl_->compressed_ledger[sequences[j]].size();
     }
-    impl_->prepare_engram(seqs_u32, tokens, true);
+    impl_->prepare_engram(seqs_u32, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
                            !std::getenv("NINFER_NO_VERIFY_GRAPH") &&
@@ -3232,6 +3628,7 @@ void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
 }
 
 void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
+    impl_->clear_early_engram();
     if (!impl_->options.checkpoints) {
         throw std::logic_error("Hy4-Flash checkpoints are disabled");
     }
@@ -3300,6 +3697,7 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
         for (std::size_t i = start; i < ledger.size(); ++i) { h.push(ledger[i], keep); }
         impl_->histories.at(sequence) = h;
     }
+    impl_->clear_early_engram();
     impl_->positions.at(sequence) = target;
     impl_->image_floors.lower(sequence, target);
     if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
@@ -3341,6 +3739,8 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
         throw std::invalid_argument("Hy4-Flash load_image: truncated page storage");
     }
     impl_->device.activate_rank(0);
+    impl_->clear_early_engram();
+    impl_->ensure_kv_backed(sequence, pos);
     impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
     impl_->positions.at(sequence)     = pos;
     impl_->rewind_floors.at(sequence) = pos;

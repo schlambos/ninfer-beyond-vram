@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -129,7 +130,8 @@ public:
     [[nodiscard]] std::uint32_t dfly21_max_draft() const noexcept;
     std::int32_t dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
                               std::uint32_t max_draft, std::int32_t* out_tokens,
-                              float* out_conf);
+                              float* out_conf,
+                              std::function<bool(const float*, int)> need = {});
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);

@@ -40,12 +40,15 @@ namespace ninfer {
 
 struct ExpertTierOptions {
     std::uint32_t every = 4;  // decode passes between rounds; 0: no rounds
-    std::uint32_t swaps = 64; // swaps a round, at most, over every pool
+    std::uint32_t swaps = 64; // swaps a round, at most, over every pool (0: decay + demand-admit only)
     float decay         = 0.95F;
     float min_gain      = 2.0F;
     float min_count     = 2.0F;
     float gain_ratio    = 1.5F;
-    bool cost_aware = false;
+    float seed_scale    = 1.0F;  // scales steady() when seeding from routing profile
+    float prompt_scale  = 1.0F;  // scales steady() when absorbing prompt histograms
+    bool lru_ties       = false; // break equal-count ties by oldest stamp (adapted from Basalt-Ada yields_before)
+    bool cost_aware     = false;
 };
 
 class ExpertTier {
@@ -116,9 +119,11 @@ private:
     struct Entry {
         float count = 0;
         float age = 0;
+        std::uint64_t stamp = 0;
         bool file = false, cpu = false;
         State state = State::Out;
     };
+    std::uint64_t clock_ = 0;
     double ram_us_ = 0, cpu_us_ = 0, file_us_ = 0;
     std::vector<float> inflation_;
     float key(std::size_t i, float extra = 0) const;
@@ -135,9 +140,19 @@ private:
     // first among equal counts), and the first one still held. A pass orders only the first
     // kColdOrdered of them; a scan that reaches past the ordered ones orders the rest by the same
     // counts (cold_ordered_), so the order is a whole sort's at the cost of a selection.
-    std::vector<std::vector<std::pair<float, std::size_t>>> cold_;
+    struct ColdItem {
+        float score = 0;
+        std::uint64_t stamp = 0;
+        std::size_t entry = 0;
+        bool operator<(const ColdItem& o) const noexcept {
+            if (score != o.score) { return score < o.score; }
+            if (stamp != o.stamp) { return stamp < o.stamp; }
+            return entry < o.entry;
+        }
+    };
+    std::vector<std::vector<ColdItem>> cold_;
     std::vector<std::size_t> cold_next_, cold_ordered_;
-    static constexpr std::size_t kScan        = 32;
+    static constexpr std::size_t kScan        = 64;
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
     std::vector<std::uint32_t> layer_of_; // by entry

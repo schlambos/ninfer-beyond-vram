@@ -230,7 +230,9 @@ struct HostExpertCache::Pool {
         index.assign(n_keys, -1);
         scores.assign(n_keys, 0.0F);
         last_seen.assign(n_keys, 0);
-        small_target = std::max<std::size_t>(1, allocated_slots / 10);
+        const float small_pct = parse_env_float("NINFER_HOST_SMALL_PCT", 20.0F, 5.0F, 50.0F);
+        small_target = std::max<std::size_t>(
+            1, static_cast<std::size_t>(double(allocated_slots) * double(small_pct) / 100.0));
         // Bounded ghost table (1/4 of pool slots, power of 2): prevents ghost saturation where
         // ghost_size > uncached_universe turned S3-FIFO into pure FIFO thrashing!
         std::size_t gsize = 64;

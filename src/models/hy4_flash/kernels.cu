@@ -1669,7 +1669,18 @@ bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t st
 } // namespace
 
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
-    if (mla_attention_tensorcore_prefill(args, stream)) { return; }
+    if (mla_attention_tensorcore_prefill(args, stream)) {
+        // Position 0 (BOS/sink) is attended by every subsequent position across 41 MoE layers;
+        // match the exact scalar reduction on pos 0 (~2 us) to eliminate BOS rounding bias.
+        if (args.prefill_pos0 == 0 && args.tokens >= 1) {
+            MlaAttentionArgs bos = args;
+            bos.tokens = 1;
+            bos.splits = 1;
+            mla_attention_split_kernel<<<dim3(bos.heads, 1), 128, 0, stream>>>(bos);
+            NINFER_CUDA_CHECK(cudaGetLastError());
+        }
+        return;
+    }
     const int th = args.tokens * args.heads;
     dim3 grid(th, args.splits);
     mla_attention_split_kernel<<<grid, 128, 0, stream>>>(args);

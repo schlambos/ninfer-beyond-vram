@@ -387,9 +387,15 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         const auto dcfg = models::hy4_flash::dfly21_adaptive_config_from_env();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Hy4-Flash: DFly2.1 speculative drafter (%s), up to %u drafts/round "
-                           "(adaptive=%d, alpha=%.2f, beta=%.2f, conf_thresh=%.2f)",
+                           "(rule=%s, adaptive=%d, alpha=%.2f, beta=%.2f, conf_thresh=%.2f)",
                            dfly_model_path.filename().c_str(),
-                           instance->executor->dfly21_max_draft(), int(dcfg.enabled),
+                           instance->executor->dfly21_max_draft(),
+                           ([] {
+                               const char* e = std::getenv("NINFER_DFLY_RULE");
+                               return (e && (std::strcmp(e, "legacy") == 0 || std::strcmp(e, "0") == 0))
+                                          ? "legacy" : "cost-adapt";
+                           })(),
+                           int(dcfg.enabled),
                            dcfg.alpha_miss, dcfg.beta, dcfg.conf_thresh);
     }
     ConstructedHy4Flash out;
@@ -541,6 +547,7 @@ struct Hy4FlashCore::Request {
     std::uint32_t prefill_counted = 0;
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // an Engine with --lookup-ngram only
+    models::hy4_flash::Dfly21SeqSurvival dfly_survival;
 };
 
 struct Hy4FlashCore::Impl {
@@ -588,6 +595,8 @@ struct Hy4FlashCore::Impl {
     const bool no_batch_gate;
     models::hy4_flash::Dfly21AdaptiveConfig dfly_adaptive;
     models::hy4_flash::Dfly21VramHitTracker dfly_hit_tracker;
+    models::hy4_flash::Dfly21DraftRuleAdapt dfly_cost_rule;
+    bool use_dfly_cost_rule = true;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -673,6 +682,10 @@ struct Hy4FlashCore::Impl {
           dfly_max_draft(i.executor->dfly21_max_draft()),
           no_batch_gate(std::getenv("NINFER_HY4_NO_BATCH_GATE") != nullptr),
           dfly_adaptive(models::hy4_flash::dfly21_adaptive_config_from_env()),
+          use_dfly_cost_rule([] {
+              const char* e = std::getenv("NINFER_DFLY_RULE");
+              return !(e && (std::strcmp(e, "legacy") == 0 || std::strcmp(e, "0") == 0));
+          }()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -2476,6 +2489,8 @@ struct Hy4FlashCore::Impl {
         }
         const std::uint32_t steps = round_drafts(decoding);
         std::vector<std::shared_ptr<Request>> deferred;
+        double dfly_draft_ms = 0.0;
+        int dfly_step_kind   = -1;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
@@ -2510,44 +2525,72 @@ struct Hy4FlashCore::Impl {
                     const std::uint32_t cap = std::uint32_t(std::min<std::size_t>(
                         {steps, dfly_max_draft, rem > 1 ? rem - 1 : std::size_t(0)}));
                     if (cap > 0) {
-                        float conf[8]{};
-                        const bool need_conf = dfly_adaptive.enabled ||
-                                               dfly_adaptive.conf_thresh > 0.0F ||
-                                               dfly_adaptive.cum_conf_min > 0.0F;
-                        const std::int32_t n = instance.executor->dfly21_draft(
-                            request->slot, request->feed.front(), cap, proposal.data(),
-                            need_conf ? conf : nullptr);
-                        int take = n;
-                        if (take > 0 && need_conf) {
-                            float vram_hit = 1.0F;
-                            if (dfly_adaptive.enabled) {
-                                const auto es = instance.executor->expert_stats();
-                                static const bool use_tiered = [] {
-                                    const char* e = std::getenv("NINFER_DFLY_COST_TRACK");
-                                    return e && e[0] && std::strcmp(e, "0") != 0;
-                                }();
-                                if (use_tiered) {
-                                    static const float rw = [] {
-                                        const char* e = std::getenv("NINFER_DFLY_RAM_WEIGHT");
-                                        return (e && e[0]) ? std::strtof(e, nullptr) : 0.28F;
-                                    }();
-                                    vram_hit = dfly_hit_tracker.update_tiered(
-                                        es.hits, es.ram_miss_count, es.file_miss_count, rw,
-                                        (es.hits + es.ram_miss_count + es.file_miss_count) > 0);
-                                } else {
-                                    vram_hit = dfly_hit_tracker.update(
-                                        es.hits, es.misses, (es.hits + es.misses) > 0);
+                        if (use_dfly_cost_rule) {
+                            models::hy4_flash::Dfly21DraftRule rule{};
+                            dfly_cost_rule.fill(request->dfly_survival, rule);
+                            if (models::hy4_flash::Dfly21DraftRuleAdapt::skip_drafts(
+                                    rule, int(cap) + 1)) {
+                                request->dfly_survival.observe(0, 0);
+                                dfly_step_kind = 0;
+                            } else {
+                                const auto dt0 = Clock::now();
+                                float conf[8]{};
+                                const std::int32_t take = instance.executor->dfly21_draft(
+                                    request->slot, request->feed.front(), cap, proposal.data(),
+                                    conf, [&](const float* c, int j) {
+                                        return models::hy4_flash::dfly21_draft_rule_keep(c, j, rule);
+                                    });
+                                dfly_draft_ms += seconds(dt0, Clock::now()) * 1e3;
+                                if (take > 0) {
+                                    dfly_step_kind = 1 + int(take);
+                                    proposal.resize(std::size_t(take));
+                                    proposals.push_back(std::move(proposal));
+                                    speculative.push_back(request);
+                                    looked_up.push_back(0);
+                                    continue;
                                 }
+                                dfly_step_kind = 1;
                             }
-                            take = models::hy4_flash::dfly21_choose_verify_len(
-                                conf, take, dfly_adaptive, vram_hit);
-                        }
-                        if (take > 0) {
-                            proposal.resize(std::size_t(take));
-                            proposals.push_back(std::move(proposal));
-                            speculative.push_back(request);
-                            looked_up.push_back(0);
-                            continue;
+                        } else {
+                            float conf[8]{};
+                            const bool need_conf = dfly_adaptive.enabled ||
+                                                   dfly_adaptive.conf_thresh > 0.0F ||
+                                                   dfly_adaptive.cum_conf_min > 0.0F;
+                            const std::int32_t n = instance.executor->dfly21_draft(
+                                request->slot, request->feed.front(), cap, proposal.data(),
+                                need_conf ? conf : nullptr);
+                            int take = n;
+                            if (take > 0 && need_conf) {
+                                float vram_hit = 1.0F;
+                                if (dfly_adaptive.enabled) {
+                                    const auto es = instance.executor->expert_stats();
+                                    static const bool use_tiered = [] {
+                                        const char* e = std::getenv("NINFER_DFLY_COST_TRACK");
+                                        return e && e[0] && std::strcmp(e, "0") != 0;
+                                    }();
+                                    if (use_tiered) {
+                                        static const float rw = [] {
+                                            const char* e = std::getenv("NINFER_DFLY_RAM_WEIGHT");
+                                            return (e && e[0]) ? std::strtof(e, nullptr) : 0.28F;
+                                        }();
+                                        vram_hit = dfly_hit_tracker.update_tiered(
+                                            es.hits, es.ram_miss_count, es.file_miss_count, rw,
+                                            (es.hits + es.ram_miss_count + es.file_miss_count) > 0);
+                                    } else {
+                                        vram_hit = dfly_hit_tracker.update(
+                                            es.hits, es.misses, (es.hits + es.misses) > 0);
+                                    }
+                                }
+                                take = models::hy4_flash::dfly21_choose_verify_len(
+                                    conf, take, dfly_adaptive, vram_hit);
+                            }
+                            if (take > 0) {
+                                proposal.resize(std::size_t(take));
+                                proposals.push_back(std::move(proposal));
+                                speculative.push_back(request);
+                                looked_up.push_back(0);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2606,6 +2649,10 @@ struct Hy4FlashCore::Impl {
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
         const double step_seconds = seconds(start, Clock::now());
+        if (has_dfly21 && use_dfly_cost_rule && dfly_step_kind >= 0 &&
+            alone.empty() && deferred.empty() && (batch.size() + speculative.size() == 1)) {
+            dfly_cost_rule.observe_ms(dfly_step_kind, dfly_draft_ms + step_seconds * 1e3);
+        }
         if (batch_gated) {
             std::size_t tokens = 0;
             for (const auto& [request, before] : gated_from) {
@@ -2972,6 +3019,8 @@ struct Hy4FlashCore::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+            } else if (has_dfly21) {
+                r.dfly_survival.observe(int(draft_extents[j]), int(drafts_n));
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];

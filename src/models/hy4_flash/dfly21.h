@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstdint>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -242,6 +244,145 @@ struct Dfly21DraftRequest {
     std::int32_t* out_tokens   = nullptr;
     float* out_conf            = nullptr;
     cudaStream_t stream        = nullptr;
+    // Optional Basalt-Ada streaming callbacks (adapted from Basalt-Ada 7b1d1064f dfly.cpp):
+    // need(conf_so_far, s): return false to stop drafting before keeping slot s;
+    // on_row(j, tok): fired as draft s = j - 1 lands on host so early Engram reads overlap GPU.
+    std::function<bool(const float*, int)> need;
+    std::function<void(int, std::int32_t)> on_row;
+};
+
+// Online cost-aware speculative draft-length controller ported from Basalt-Ada
+// (include/basalt/core/draft_cum.hpp, commit 7b1d1064f, MIT, Copyright 2026 Jesus Gulfo;
+// originally adapted from NInfer models/common/speculative/controller.cpp, Apache-2.0).
+// Blends per-sequence measured survival hist[j] with DFly2.1 confidence conf[j] in log-odds
+// (0.35 / 0.65) and keeps draft j while it raises expected tokens/ms against a weighted
+// linear fit of measured round times cost(t).
+constexpr int kDflyRuleMax = 16;
+struct Dfly21DraftRule {
+    float on = 0.0F;
+    float cost[kDflyRuleMax + 2]{};
+    float hist[kDflyRuleMax]{};
+};
+
+// Empirical acceptance-probability calibration ported from Basalt-Ada draft_cum_acc
+// (include/basalt/core/draft_cum.hpp, commit 7b1d1064f, MIT, Copyright 2026 Jesus Gulfo).
+// Uses the RAM/NVMe expert-streaming bin table so raw DFly2.1 confidence does not over-draft
+// when extra verified tokens add distinct MoE expert misses.
+inline float dfly21_calibrate_conf(float p) noexcept {
+    if (!(p >= 0.0F)) { return 0.12F; }
+    return p < 0.30F ? 0.12F
+         : p < 0.50F ? 0.26F
+         : p < 0.70F ? 0.43F
+         : p < 0.80F ? 0.51F
+         : p < 0.90F ? 0.59F
+         : p < 0.95F ? 0.66F
+         : p < 0.99F ? 0.79F
+                     : 0.96F;
+}
+
+inline float dfly21_draft_rule_chance(float hist, float p) noexcept {
+    const float hc = !(hist >= 0.02F) ? 0.02F : (hist > 0.98F ? 0.98F : hist);
+    const float cal = dfly21_calibrate_conf(p);
+    const float pc = !(cal >= 0.01F) ? 0.01F : (cal > 0.99F ? 0.99F : cal);
+    const float x = 0.35F * std::log(hc / (1.0F - hc)) + 0.65F * std::log(pc / (1.0F - pc));
+    return 1.0F / (1.0F + std::exp(-x));
+}
+
+inline bool dfly21_draft_rule_keep(const float* probs, int j, const Dfly21DraftRule& r) noexcept {
+    if (!(r.on > 0.5F) || j < 0 || j >= kDflyRuleMax) { return false; }
+    const float cur = r.cost[j + 1];
+    const float nxt = r.cost[j + 2];
+    if (!(cur > 0.0F && cur <= FLT_MAX && nxt > 0.0F && nxt <= FLT_MAX)) { return false; }
+    float c = 1.0F, e = 1.0F;
+    for (int i = 0; i < j; ++i) {
+        c = c * dfly21_draft_rule_chance(r.hist[i], probs[i]);
+        e = e + c;
+    }
+    c = c * dfly21_draft_rule_chance(r.hist[j], probs[j]);
+    return c * cur >= e * (nxt - cur);
+}
+
+struct Dfly21SeqSurvival {
+    float attempts[kDflyRuleMax]{};
+    float accepts[kDflyRuleMax]{};
+    void observe(int drafts, int accepted) noexcept {
+        const float d = drafts > 0 ? 0.92F : 0.95F;
+        for (int j = 0; j < kDflyRuleMax; ++j) {
+            attempts[j] *= d;
+            accepts[j] *= d;
+        }
+        const int tested = drafts < accepted + 1 ? drafts : accepted + 1;
+        for (int j = 0; j < tested && j < kDflyRuleMax; ++j) {
+            attempts[j] += 1.0F;
+            accepts[j] += j < accepted ? 1.0F : 0.0F;
+        }
+    }
+};
+
+struct Dfly21DraftRuleAdapt {
+    static constexpr float kPriorAlpha = 2.0F;
+    static constexpr float kPriorMass  = 3.4F;
+    double ms[kDflyRuleMax + 2]{};
+    double n[kDflyRuleMax + 2]{};
+    int warm[kDflyRuleMax + 2]{};
+
+    void observe_ms(int t, double round_ms) noexcept {
+        if (t < 0 || t > kDflyRuleMax + 1 || !std::isfinite(round_ms) || !(round_ms > 0.0)) {
+            return;
+        }
+        if (warm[t] < 2) { ++warm[t]; return; }
+        constexpr double kA = 0.10, kDecay = 0.995;
+        for (int k = 0; k <= kDflyRuleMax + 1; ++k) { n[k] *= kDecay; }
+        ms[t] = n[t] < 0.5 ? round_ms : (1.0 - kA) * ms[t] + kA * round_ms;
+        n[t] += 1.0;
+    }
+
+    [[nodiscard]] double cost(int t) const noexcept {
+        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (int k = 1; k <= kDflyRuleMax + 1; ++k) {
+            if (n[k] < 0.5) { continue; }
+            const double w = n[k] < 16.0 ? n[k] : 16.0;
+            sw += w; sx += w * k; sy += w * ms[k]; sxx += w * k * k; sxy += w * k * ms[k];
+        }
+        // Prior slope 0.35 per extra row and 0.22 minimum marginal slope reflect Hy4.1-Flash MoE
+        // PCIe/NVMe miss growth so cold-start noise at small t cannot collapse the slope to zero.
+        constexpr double kPriorSlope = 0.35;
+        constexpr double kMinSlope   = 0.22;
+        if (sw <= 0.0) { return 1.0 + kPriorSlope * double(t - 1); }
+        const double my = sy / sw, mx = sx / sw, vx = sxx / sw - mx * mx;
+        const double prior_b = kPriorSlope * my / (1.0 + kPriorSlope * (mx - 1.0));
+        const double min_b   = kMinSlope * my / (1.0 + kMinSlope * (mx - 1.0));
+        const double b = vx > 0.05 ? (sxy / sw - mx * my) / vx : prior_b;
+        const double slope = b > min_b ? b : min_b;
+        const double c = my + slope * (double(t) - mx);
+        return c > 0.05 * my ? c : 0.05 * my;
+    }
+
+    void fill(const Dfly21SeqSurvival& seq, Dfly21DraftRule& r) const noexcept {
+        r.on = 1.0F;
+        for (int t = 1; t <= kDflyRuleMax + 1; ++t) { r.cost[t] = float(cost(t)); }
+        r.cost[0] = n[0] >= 0.5 ? float(ms[0]) : r.cost[1];
+        const float emp0 = (kPriorAlpha + seq.accepts[0]) / (kPriorMass + seq.attempts[0]);
+        const float deeper = emp0 < kPriorAlpha / kPriorMass ? kPriorMass * emp0 : kPriorAlpha;
+        for (int j = 0; j < kDflyRuleMax; ++j) {
+            const float e = j == 0 ? emp0 : (deeper + seq.accepts[j]) / (kPriorMass + seq.attempts[j]);
+            r.hist[j] = e < 0.02F ? 0.02F : (e > 0.98F ? 0.98F : e);
+        }
+    }
+
+    [[nodiscard]] static bool skip_drafts(const Dfly21DraftRule& r, int cap) noexcept {
+        if (!(r.on > 0.5F) || !std::isfinite(r.cost[0]) || !(r.cost[0] > 0.0F)) { return false; }
+        double c = 1.0, e = 1.0;
+        const double one = 1.0 / double(r.cost[0]);
+        for (int t = 2; t <= cap && t <= kDflyRuleMax + 1; ++t) {
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0F)) { return false; }
+            const float h = !(r.hist[t - 2] >= 0.02F) ? 0.02F : (r.hist[t - 2] > 0.98F ? 0.98F : r.hist[t - 2]);
+            c *= double(h);
+            e += c;
+            if (e / double(r.cost[t]) > one) { return false; }
+        }
+        return true;
+    }
 };
 
 class Dfly21Drafter {

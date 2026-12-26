@@ -820,7 +820,13 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
 
     auto* d_out_toks     = static_cast<std::int32_t*>(p.d_out_toks.p);
     auto* d_out_conf     = static_cast<float*>(p.d_out_conf.p);
-    const bool want_conf = (req.out_conf != nullptr && p.hp.enable_confidence_head);
+    auto* h_toks_out     = static_cast<std::int32_t*>(p.h_out_res->data());
+    auto* h_conf_out     = reinterpret_cast<float*>(h_toks_out + p.max_q);
+    const bool streaming = static_cast<bool>(req.need) || static_cast<bool>(req.on_row);
+    const bool want_conf =
+        ((req.out_conf != nullptr || streaming) && p.hp.enable_confidence_head);
+    float stream_conf[16]{};
+    int made = 0;
 
     for (int s = 0; s < n_draft; ++s) {
         const int col      = s + slot_off;
@@ -833,13 +839,18 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
             if (s > 0) {
                 auto* ep = static_cast<float*>(p.d_e_prev.p);
                 if (req.token_embedding.host_data != nullptr) {
-                    auto* h_tmp = static_cast<std::int32_t*>(p.h_out_res->data());
-                    check_cuda(cudaMemcpyAsync(h_tmp, d_out_toks + (s - 1), 4,
-                                               cudaMemcpyDeviceToHost, st),
-                               "dfly e_prev tok D2H");
-                    check_cuda(ninfer::wait_for_stream(st), "dfly e_prev sync");
+                    int prev_tok = 0;
+                    if (streaming) {
+                        prev_tok = h_toks_out[s - 1];
+                    } else {
+                        check_cuda(cudaMemcpyAsync(h_toks_out, d_out_toks + (s - 1), 4,
+                                                   cudaMemcpyDeviceToHost, st),
+                                   "dfly e_prev tok D2H");
+                        check_cuda(ninfer::wait_for_stream(st), "dfly e_prev sync");
+                        prev_tok = h_toks_out[0];
+                    }
                     const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
-                    const int tid = std::max(0, std::min(req.token_embedding.rows - 1, h_tmp[0]));
+                    const int tid = std::max(0, std::min(req.token_embedding.rows - 1, prev_tok));
                     auto* dst = static_cast<std::uint8_t*>(p.h_emb_raw->data());
                     std::memcpy(dst, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
                     check_cuda(cudaMemcpyAsync(p.d_emb_raw.p, dst, rb, cudaMemcpyHostToDevice, st),
@@ -896,10 +907,29 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                 p.conf_proj_b.count > 0 ? p.conf_proj_b.ptr() : nullptr, H, int(p.hp.lc_rank),
                 p.hp.confidence_head_with_lc, d_out_conf + s, st);
         }
+
+        if (streaming) {
+            check_cuda(cudaMemcpyAsync(h_toks_out + s, d_out_toks + s, 4,
+                                       cudaMemcpyDeviceToHost, st),
+                       "dfly stream tok D2H");
+            if (want_conf) {
+                check_cuda(cudaMemcpyAsync(h_conf_out + s, d_out_conf + s, 4,
+                                           cudaMemcpyDeviceToHost, st),
+                           "dfly stream conf D2H");
+            }
+            check_cuda(ninfer::wait_for_stream(st), "dfly stream wait");
+            const float c_s = want_conf ? h_conf_out[s] : 1.0F;
+            if (s < 16) { stream_conf[s] = c_s; }
+            if (req.need && !req.need(stream_conf, s)) { break; }
+            req.out_tokens[s] = h_toks_out[s];
+            if (req.out_conf != nullptr) { req.out_conf[s] = c_s; }
+            ++made;
+            if (req.on_row) { req.on_row(s + 1, h_toks_out[s]); }
+        }
     }
 
-    auto* h_toks_out = static_cast<std::int32_t*>(p.h_out_res->data());
-    auto* h_conf_out = reinterpret_cast<float*>(h_toks_out + p.max_q);
+    if (streaming) { return made; }
+
     check_cuda(cudaMemcpyAsync(h_toks_out, d_out_toks, std::size_t(n_draft) * 4,
                                cudaMemcpyDeviceToHost, st),
                "dfly toks D2H");
