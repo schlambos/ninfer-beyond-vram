@@ -549,7 +549,8 @@ void rows() {
 // PR #1453-adapted Isolate lifecycle (hostile long prompt, topic switch, short->long->short,
 // sweep + narrow tails, Wave 1 ce8fa362d transient ordering, cancellation, empty/all-pending/busy,
 // idempotent seed(), two size-class pools), Basalt #4823 victim-only recent-hit protection
-// (including whole-sort oracle equivalence with lru_ties=true), and exact rollback_route().
+// (including whole-sort oracle equivalence with lru_ties=true), and the acceptance-driven
+// speculative journal against a committed-only oracle.
 void tier_t3_legacy_fixes() {
     using State = ExpertTier::State;
     // prompt_scale == 0 must strictly drop prompt routes instead of bypassing the cap.
