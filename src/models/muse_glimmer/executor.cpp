@@ -396,7 +396,9 @@ struct Executor::Impl {
     bool m1_prompt_order = std::getenv("NINFER_M1_PROMPT_ORDER") != nullptr;
     cudaEvent_t ring_idle = nullptr;
     cudaStream_t copy_stream = nullptr;
-    int stream_rows = ops::gguf::kMaxVectorColumns + 1;
+    // Measured on AW1 (rows/serve-sr*.log): a cached turn of 25 new rows takes 0.79 s on the CPU
+    // against 1.17 s streamed, 32 rows 1.04 s against 1.17 s; streaming wins from about 36.
+    int stream_rows = 36;
     // Per class: [host-row calls, streamed calls, device calls of a class with host matrices],
     // and streamed bytes (NINFER_HOST_ROWS_STATS prints them).
     std::array<std::array<std::uint64_t, 3>, 4> route_calls{};
@@ -1670,7 +1672,7 @@ struct Executor::Impl {
     // any one projection needs at once, plus room to copy the next matrix beside it.
     [[nodiscard]] std::size_t stream_plan_bytes() const {
         if (team != nullptr || model.placement().empty()) { return 0; }
-        int rows = ops::gguf::kMaxVectorColumns + 1;
+        int rows = 36;
         if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { rows = std::atoi(v); }
         if (rows <= 0) { return 0; }
         std::size_t widest = 0, largest = 0;
