@@ -1545,17 +1545,104 @@ private:
     bool shutdown_ = false;
 };
 
-// The producer's seal decision, shared by `flush_pieces` and its per-read callbacks. A projection
-// may be sealed as soon as its host bytes are validated and every byte of device work its
-// destination expects has been queued; a destination written by more than one piece of the same
-// flush is never sealed early, because its zero tails are only ordered at the end of the flush.
-[[nodiscard]] inline bool projection_sealable(const CompletionTracker& tracker,
-                                              const TransferKey& key) {
+// One zero-tail region that must be cleared on the ordered copy stream before sealing
+// (e.g., bytes past a smaller blob reusing a slot that previously held a larger one).
+struct ZeroTailRange {
+    void* target = nullptr;
+    std::uint64_t bytes = 0;
+};
+
+using ZeroTailMap = std::map<TransferKey, std::vector<ZeroTailRange>>;
+
+// True when a destination carries a stable identity/generation eligible for split publication.
+[[nodiscard]] inline bool destination_split_eligible(const DestinationRef& destination) noexcept {
+    return destination.kind == DestinationKind::Slot ||
+           destination.kind == DestinationKind::Lent;
+}
+
+// Pre-tail eligibility check for early sealing: declared, not failed/cancelled/sealed/unsealed/
+// invalidated, host bytes validated, single-writer in this flush, split-eligible destination, and
+// every expected payload byte already queued. Deliberately does NOT require expected padding yet,
+// so the shared early-seal helper can queue each declared zero tail once before rechecking the
+// complete seal gate (`projection_sealable`).
+[[nodiscard]] inline bool projection_ready_for_tail_padding(const CompletionTracker& tracker,
+                                                            const TransferKey& key) {
     const auto st = tracker.state(key);
-    if (!st.declared || st.failed || st.cancelled || st.sealed) { return false; }
+    if (!st.declared || st.failed || st.cancelled || st.sealed ||
+        st.unsealed_work || st.destination_invalid) {
+        return false;
+    }
     if (!st.host_ready) { return false; }
     if (!st.single_writer) { return false; }
+    if (!destination_split_eligible(st.destination)) { return false; }
+    return st.device_payload_bytes >= st.expected_payload_bytes;
+}
+
+// The complete early-seal gate, shared by `flush_pieces` and its per-read callbacks: requires
+// every pre-tail eligibility condition AND complete device work (both expected payload and
+// expected padding already queued and noted). A destination written by more than one piece of the
+// same flush is never sealed early, because its zero tails are only ordered at the end of the flush.
+[[nodiscard]] inline bool projection_sealable(const CompletionTracker& tracker,
+                                              const TransferKey& key) {
+    if (!projection_ready_for_tail_padding(tracker, key)) { return false; }
     return tracker.device_work_complete(key);
+}
+
+// Emits every remaining declared zero tail for `key` through `queue_zero(target, bytes)`, records
+// its bytes as padding device work in `tracker`, and clears the key's queue so no tail is emitted
+// twice across repeated callbacks or final-flush fallback.
+template <class QueueZeroFn, class OnUnsealedWorkFn>
+std::uint64_t queue_projection_zero_tails(CompletionTracker& tracker, ZeroTailMap& key_zeroes,
+                                          const TransferKey& key, QueueZeroFn&& queue_zero,
+                                          OnUnsealedWorkFn&& on_unsealed_work) {
+    auto it = key_zeroes.find(key);
+    if (it == key_zeroes.end() || it->second.empty()) { return 0; }
+    std::vector<ZeroTailRange> pending;
+    pending.swap(it->second);
+    std::uint64_t queued_bytes = 0;
+    for (const auto& range : pending) {
+        if (range.bytes == 0) { continue; }
+        queue_zero(range.target, range.bytes);
+        if (!tracker.note_device_work(key, range.bytes, DeviceWorkKind::Padding)) {
+            on_unsealed_work();
+        }
+        queued_bytes += range.bytes;
+    }
+    return queued_bytes;
+}
+
+enum class EarlySealOutcome : std::uint8_t {
+    Disabled = 0,    // early sealing disabled (default-off / non-copies / wide call)
+    NotEligible,     // failed, cancelled, sealed, multi-writer, unstable dest, or host/payload incomplete
+    IncompleteWork,  // tails queued, but complete seal gate (including expected padding) unsatisfied
+    SealRefused,     // tracker.seal_device_work() refused
+    SealedNoFence,   // sealed in tracker, but fence recording fell back to whole-expert wait
+    SealedAndFenced, // tails queued (if any), sealed, and ordered fence recorded
+};
+
+// Production early-seal sequence shared by ExpertDelivery::Impl::xport_try_seal(), the real-queue
+// incremental-readiness fixture, and the integration device probe:
+//   1. Return Disabled when early sealing is off (preserves M4 whole-wait tail order).
+//   2. Require projection_ready_for_tail_padding(tracker, key) before queueing any zero tail.
+//   3. Queue each declared zero tail for `key` exactly once and record its padding in `tracker`.
+//   4. Recheck the complete seal gate projection_sealable(tracker, key) (payload + padding + gates).
+//   5. Seal the destination in `tracker`.
+//   6. Record the ordered fence after payload copies and zero tails.
+template <class QueueZeroFn, class RecordFenceFn, class OnUnsealedWorkFn>
+EarlySealOutcome try_early_seal_projection(CompletionTracker& tracker, ZeroTailMap& key_zeroes,
+                                           const TransferKey& key, bool early_seal_enabled,
+                                           QueueZeroFn&& queue_zero,
+                                           RecordFenceFn&& record_fence,
+                                           OnUnsealedWorkFn&& on_unsealed_work) {
+    if (!early_seal_enabled) { return EarlySealOutcome::Disabled; }
+    if (!projection_ready_for_tail_padding(tracker, key)) {
+        return EarlySealOutcome::NotEligible;
+    }
+    (void)queue_projection_zero_tails(tracker, key_zeroes, key, queue_zero, on_unsealed_work);
+    if (!projection_sealable(tracker, key)) { return EarlySealOutcome::IncompleteWork; }
+    if (!tracker.seal_device_work(key)) { return EarlySealOutcome::SealRefused; }
+    if (!record_fence(key)) { return EarlySealOutcome::SealedNoFence; }
+    return EarlySealOutcome::SealedAndFenced;
 }
 
 // Consumer-facing producer adapter (T2 lifetime contract):

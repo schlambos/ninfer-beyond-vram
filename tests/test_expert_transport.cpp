@@ -727,6 +727,8 @@ void test_device_work_expectation_gates_sealing() {
     require(!projection_sealable(tracker, key), "projection sealable before its work was queued");
     require(!tracker.seal_device_work(key), "seal accepted a destination that still expects work");
     require(tracker.note_device_work(key, 4096, DeviceWorkKind::Payload), "payload note refused");
+    require(projection_ready_for_tail_padding(tracker, key),
+            "host/payload-complete projection not eligible to queue its zero tails");
     require(!projection_sealable(tracker, key), "sealable with the zero tail still outstanding");
     require(!tracker.seal_device_work(key), "seal accepted a missing zero tail");
     require(tracker.note_device_work(key, 1024, DeviceWorkKind::Padding), "padding note refused");
@@ -734,6 +736,68 @@ void test_device_work_expectation_gates_sealing() {
     require(projection_sealable(tracker, key), "projection not sealable when genuinely complete");
     require(tracker.seal_device_work(key), "seal refused a complete destination");
     require(!tracker.seal_device_work(key), "seal accepted twice");
+
+    // Shared early-seal helper: queues declared zero tails once, rechecks projection_sealable,
+    // seals, and records fence; repeated call and final drain do not duplicate tails.
+    {
+        const TransferKey zkey{req, 1, 2, 62, Projection::GateUp};
+        tracker.declare(zkey, 4096, /*table_required=*/false,
+                        DestinationRef{DestinationKind::Slot, 6, 1}, {}, 4096, 1024,
+                        /*single_writer=*/true);
+        tracker.add_range(zkey, RangeSpec{0, 0, 0, 0, 4096, 0, 4096, false, false, true, 0});
+        require(tracker.note_device_work(zkey, 4096, DeviceWorkKind::Payload), "zkey payload");
+        std::vector<std::uint8_t> tail(1024, 0x5A);
+        ZeroTailMap kz;
+        kz[zkey].push_back(ZeroTailRange{tail.data(), 512});
+        kz[zkey].push_back(ZeroTailRange{tail.data() + 512, 512});
+        std::size_t zero_calls = 0, fence_calls = 0, unsealed_hits = 0;
+        const auto first = try_early_seal_projection(
+            tracker, kz, zkey, /*early_seal_enabled=*/true,
+            [&](void* dst, std::uint64_t n) {
+                ++zero_calls;
+                std::memset(dst, 0, static_cast<std::size_t>(n));
+            },
+            [&](const TransferKey& k) {
+                ++fence_calls;
+                return tracker.mark_device_submitted(k, 901);
+            },
+            [&]() { ++unsealed_hits; });
+        require(first == EarlySealOutcome::SealedAndFenced, "shared helper failed zero-tail seal");
+        require(zero_calls == 2 && fence_calls == 1 && unsealed_hits == 0,
+                "shared helper emitted wrong tail/fence counts");
+        for (const auto b : tail) { require(b == 0, "tail bytes not cleared"); }
+        // Repeated attempt and tail drain must both be no-ops.
+        const auto second = try_early_seal_projection(
+            tracker, kz, zkey, true, [&](void*, std::uint64_t) { ++zero_calls; },
+            [&](const TransferKey&) { ++fence_calls; return true; },
+            [&]() { ++unsealed_hits; });
+        require(second == EarlySealOutcome::NotEligible, "already-sealed projection re-sealed");
+        require(queue_projection_zero_tails(
+                    tracker, kz, zkey, [&](void*, std::uint64_t) { ++zero_calls; },
+                    [&]() { ++unsealed_hits; }) == 0,
+                "final drain emitted duplicate tail");
+        require(zero_calls == 2 && fence_calls == 1 && unsealed_hits == 0,
+                "repeated calls mutated tail/fence/unsealed state");
+    }
+
+    // Fence failure (e.g., event cap / CUDA error) returns SealedNoFence instead of SealedAndFenced.
+    {
+        const TransferKey fkey{req, 1, 2, 63, Projection::GateUp};
+        tracker.declare(fkey, 4096, /*table_required=*/false,
+                        DestinationRef{DestinationKind::Slot, 7, 1}, {}, 4096, 512,
+                        /*single_writer=*/true);
+        tracker.add_range(fkey, RangeSpec{0, 0, 0, 0, 4096, 0, 4096, false, false, true, 0});
+        require(tracker.note_device_work(fkey, 4096, DeviceWorkKind::Payload), "fkey payload");
+        ZeroTailMap kz;
+        kz[fkey].push_back(ZeroTailRange{nullptr, 512});
+        const auto out = try_early_seal_projection(
+            tracker, kz, fkey, true, [](void*, std::uint64_t) {},
+            [](const TransferKey&) { return false; }, []() {});
+        require(out == EarlySealOutcome::SealedNoFence,
+                "fence refusal did not report SealedNoFence");
+        require(tracker.state(fkey).sealed && !tracker.state(fkey).device_submitted,
+                "SealedNoFence state mismatch");
+    }
 
     // A destination written by more than one piece of the same flush is never sealed early.
     const TransferKey shared{req, 1, 2, 61, Projection::GateUp};
@@ -743,6 +807,8 @@ void test_device_work_expectation_gates_sealing() {
     tracker.add_range(shared, RangeSpec{0, 0, 0, 0, 4096, 0, 4096, false, false, true, 0});
     require(tracker.note_device_work(shared, 4096, DeviceWorkKind::Payload), "payload note");
     require(tracker.device_work_complete(shared), "work complete");
+    require(!projection_ready_for_tail_padding(tracker, shared),
+            "multi-writer destination was offered for early tail padding");
     require(!projection_sealable(tracker, shared),
             "a multi-writer destination was offered for an early seal");
     // The producer still seals it at the end of the flush, when every writer has been queued.

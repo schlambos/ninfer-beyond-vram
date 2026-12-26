@@ -549,10 +549,10 @@ struct ExpertDelivery::Impl {
     std::vector<std::pair<std::uint64_t, cudaEvent_t>> xport_fences;
     std::mutex xport_fence_mu;
     std::vector<transport::TransferKey> xport_pending_projections; // sealed at the flush's end
-    // Zero tails of this flush, split by the destination they re-zero. A destination written by a
-    // single piece queues its tails at its own seal point; everything else keeps M4's tail order.
-    std::map<transport::TransferKey, std::vector<std::pair<std::byte*, std::uint64_t>>>
-        xport_key_zeroes;
+    // Zero tails of this flush, split by the destination they re-zero. Single-writer,
+    // split-eligible destinations when early fencing is enabled queue their tails through the
+    // shared early-seal helper; everything else keeps M4's end-of-flush tail order.
+    transport::ZeroTailMap xport_key_zeroes;
     std::vector<std::pair<std::byte*, std::uint64_t>> xport_tail_zeroes;
     cudaStream_t xport_flush_stream = nullptr;
     struct XportJoin {
@@ -4429,15 +4429,15 @@ struct ExpertDelivery::Impl {
         }
     }
 
-    // Queues this destination's zero tails on the flush stream and notes them as padding work.
+    // Queues any remaining declared zero tails for this destination on the flush stream once and
+    // notes them as padding work via the shared portable helper.
     void xport_queue_key_zeroes(const transport::TransferKey& key) {
-        auto it = xport_key_zeroes.find(key);
-        if (it == xport_key_zeroes.end()) { return; }
-        for (const auto& [target, bytes] : it->second) {
-            zero(xport_flush_stream, target, bytes);
-            xport_note_work(key, bytes, transport::DeviceWorkKind::Padding);
-        }
-        it->second.clear();
+        (void)transport::queue_projection_zero_tails(
+            xport_tracker, xport_key_zeroes, key,
+            [&](void* target, std::uint64_t bytes) {
+                zero(xport_flush_stream, target, static_cast<std::size_t>(bytes));
+            },
+            [&]() { ++xport_unsealed_work; });
     }
 
     // Ordered visibility: the lent-range block and every dirty address table are uploaded on the
@@ -4494,17 +4494,16 @@ struct ExpertDelivery::Impl {
         xport_pending_joins.clear();
     }
 
-    // Records the ordered fence for one already-sealed projection.
-    void xport_fence_one(const transport::TransferKey& key) {
+    // Records the ordered fence for one already-sealed projection. Returns true only when an
+    // ordered fence was recorded and published; false means whole-expert fallback.
+    bool xport_fence_one(const transport::TransferKey& key) {
         const auto st = xport_tracker.state(key);
-        if (!st.sealed || st.device_submitted) { return; }
+        if (!st.sealed || st.device_submitted) { return false; }
         // A destination without a stable generation is tracked for accounting only: T2 must
         // never receive a split-ready event for it.
-        const bool split_ok = st.destination.kind == transport::DestinationKind::Slot ||
-                              st.destination.kind == transport::DestinationKind::Lent;
-        if (!split_ok) { return; }
+        if (!transport::destination_split_eligible(st.destination)) { return false; }
         if (!xport_split_ready || !xport_fence_allowed || xport_ready_stream == nullptr) {
-            return;
+            return false;
         }
         std::lock_guard lk(xport_fence_mu);
         if (xport_fence_table.size() >= xport_event_cap) {
@@ -4512,46 +4511,52 @@ struct ExpertDelivery::Impl {
             // instead of silently dropping a projection T2 might wait for.
             ++xport_fence_cap_hits;
             ++xport_whole_fallbacks;
-            return;
+            return false;
         }
         cudaEvent_t event = nullptr;
         if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
             (void)cudaGetLastError();
             ++xport_fence_errors;
             ++xport_whole_fallbacks;
-            return;
+            return false;
         }
         if (cudaEventRecord(event, xport_ready_stream) != cudaSuccess) {
             (void)cudaGetLastError();
             cudaEventDestroy(event);
             ++xport_fence_errors;
             ++xport_whole_fallbacks;
-            return;
+            return false;
         }
         const std::uint64_t fence = xport_next_fence++;
         if (!xport_tracker.mark_device_submitted(key, fence)) {
             cudaEventDestroy(event);
             ++xport_whole_fallbacks;
-            return;
+            return false;
         }
         if (xport_fence_table.publish(fence, reinterpret_cast<std::uint64_t>(event)) !=
             transport::FenceTable::Insert::Ok) {
             cudaEventDestroy(event);
             ++xport_whole_fallbacks;
-            return;
+            return false;
         }
         xport_fences.emplace_back(fence, event);
+        return true;
     }
 
-    // Called from the real per-read and per-copy producer callbacks: the moment a projection's
-    // host bytes are validated and every byte of device work its destination expects is queued,
-    // its zero tails go out and its fence is recorded, while unrelated reads are still pending.
+    // Called from the real per-read and per-copy producer callbacks: drives the shared portable
+    // early-seal sequence (pre-padding eligibility -> queue declared zero tails once + record
+    // padding -> recheck projection_sealable -> seal -> record ordered fence).
     void xport_try_seal(const transport::TransferKey& key) {
-        if (!transport::projection_sealable(xport_tracker, key)) { return; }
-        xport_queue_key_zeroes(key);
-        if (!xport_tracker.seal_device_work(key)) { return; }
-        xport_fence_one(key);
-        ++xport_early_seals;
+        const auto outcome = transport::try_early_seal_projection(
+            xport_tracker, xport_key_zeroes, key, xport_fence_allowed,
+            [&](void* target, std::uint64_t bytes) {
+                zero(xport_flush_stream, target, static_cast<std::size_t>(bytes));
+            },
+            [&](const transport::TransferKey& k) { return xport_fence_one(k); },
+            [&]() { ++xport_unsealed_work; });
+        if (outcome == transport::EarlySealOutcome::SealedAndFenced) {
+            ++xport_early_seals;
+        }
     }
 
     // Fence ownership: the producer records one ordered event per sealed, host-ready projection
@@ -4569,8 +4574,11 @@ struct ExpertDelivery::Impl {
                 continue;
             }
             if (st.sealed) { continue; }
-            if (!xport_tracker.seal_device_work(key)) { continue; }
-            xport_fence_one(key);
+            if (!xport_tracker.seal_device_work(key)) {
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            (void)xport_fence_one(key);
             continue;
         }
         xport_pending_projections.clear();
@@ -6221,8 +6229,11 @@ struct ExpertDelivery::Impl {
                     }
                 }
             }
-            // Zero tails belong to the destination they re-zero. A destination written by more
-            // than one piece of this flush keeps M4's tail order and is never sealed early.
+            // Zero tails belong to the destination they re-zero. Only single-writer,
+            // split-eligible destinations when early fencing is enabled queue their tails at
+            // their own early seal point; multi-writer, unidentified, and default-off paths keep
+            // M4's end-of-flush tail order.
+            std::map<transport::TransferKey, std::uint64_t> expected_padding;
             for (const auto& [target, bytes] : zeroes) {
                 const transport::TransferKey* owner = nullptr;
                 for (const auto& span : dest_spans) {
@@ -6231,20 +6242,15 @@ struct ExpertDelivery::Impl {
                         break;
                     }
                 }
-                if (owner != nullptr && writers[*owner] == 1) {
-                    xport_key_zeroes[*owner].push_back({target, bytes});
+                if (owner != nullptr) { expected_padding[*owner] += bytes; }
+                if (xport_fence_allowed && owner != nullptr && writers[*owner] == 1 &&
+                    split_ok[*owner]) {
+                    xport_key_zeroes[*owner].push_back(transport::ZeroTailRange{target, bytes});
                 } else {
                     xport_tail_zeroes.push_back({target, bytes});
                 }
             }
             zeroes.clear();
-            std::map<transport::TransferKey, std::uint64_t> expected_padding;
-            for (const auto& [key, list] : xport_key_zeroes) {
-                for (const auto& [target, bytes] : list) {
-                    (void)target;
-                    expected_padding[key] += bytes;
-                }
-            }
             for (const auto& [key, bytes] : expected) {
                 const bool ok = split_ok[key];
                 // Only a projection that will publish a device event needs a visibility gate; the
@@ -8527,6 +8533,8 @@ struct ExpertDelivery::Impl {
         zeroes.clear();
         staging_cursor = 0;
         xport_pending_projections.clear();
+        xport_key_zeroes.clear();
+        xport_tail_zeroes.clear();
         for (const auto& join : xport_pending_joins) {
             xport_acct.record_prefetch_join_failed(join.bytes);
         }
