@@ -29,6 +29,8 @@ struct Config {
     [[nodiscard]] std::uint32_t head_rows() const noexcept { return vocab_size + head_padding; }
     // The tap positions the target_layer_ids index (the family states what position p is).
     std::uint32_t num_target_layers = 0;
+    // Target hyper-connection streams per tapped layer (1 for single-stream targets, 4 for Raon-1).
+    std::uint32_t target_streams_per_layer = 1;
     // The trained block: the anchor and block_size - 1 masks, the most drafts a round takes.
     std::uint32_t block_size     = 0;
     std::uint32_t sliding_window = 0;
@@ -48,6 +50,12 @@ struct Config {
 
     [[nodiscard]] std::uint32_t taps() const noexcept {
         return static_cast<std::uint32_t>(target_layer_ids.size());
+    }
+    [[nodiscard]] std::uint32_t tap_width() const noexcept {
+        return target_streams_per_layer * hidden_size;
+    }
+    [[nodiscard]] std::uint64_t feature_width() const noexcept {
+        return std::uint64_t(taps()) * tap_width();
     }
     [[nodiscard]] std::uint64_t query_width() const noexcept {
         return std::uint64_t(num_attention_heads) * head_dim;

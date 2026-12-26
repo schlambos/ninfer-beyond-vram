@@ -87,7 +87,8 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence = nullptr,
-                             float edge_softcap = 0.0F, bool coupled = false);
+                             float edge_softcap = 0.0F, bool coupled = false,
+                             const Tensor* edges = nullptr);
 
 // Transient bytes candidate_topk() needs for U columns.
 [[nodiscard]] std::size_t candidate_topk_workspace_capacity_bytes(std::int32_t columns);

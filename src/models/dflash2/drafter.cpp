@@ -77,10 +77,21 @@ Drafter::Drafter(const Config& config, Operands operands, Target target,
     require(target_.logits == DType::BF16 || target_.logits == DType::FP32,
             "the head writes BF16 or FP32 logits");
     require(p_.layers.size() == c.num_hidden_layers, "one operand set per layer");
-    for (const Tensor* codebook : {&p_.predecessor_codebook, &p_.successor_codebook}) {
-        require(codebook->dtype == DType::BF16 && codebook->ne[0] == dim(c.selector_rank) &&
-                    codebook->ne[1] == dim(c.vocab_size),
-                "the selector's codebooks must be BF16 [rank, vocab]");
+    const bool quantized_codebooks =
+        p_.predecessor_codebook_q.qdata != nullptr || p_.successor_codebook_q.qdata != nullptr;
+    if (quantized_codebooks) {
+        for (const Weight* codebook : {&p_.predecessor_codebook_q, &p_.successor_codebook_q}) {
+            require((codebook->qtype == QType::GGUF_Q4_0 || codebook->qtype == QType::GGUF_Q8_0) &&
+                        codebook->qdata != nullptr && codebook->k == c.selector_rank &&
+                        codebook->n == c.vocab_size,
+                    "the quantized selector codebooks must be Q4_0 or Q8_0 [vocab, rank]");
+        }
+    } else {
+        for (const Tensor* codebook : {&p_.predecessor_codebook, &p_.successor_codebook}) {
+            require(codebook->dtype == DType::BF16 && codebook->ne[0] == dim(c.selector_rank) &&
+                        codebook->ne[1] == dim(c.vocab_size),
+                    "the selector's codebooks must be BF16 [rank, vocab]");
+        }
     }
     require(max_batch_ >= 1 && max_batch_ <= 8, "at most eight rows a call");
     require(max_width_ >= 2 && std::uint32_t(max_width_) <= c.block_size,
@@ -94,7 +105,7 @@ void Drafter::materialize(const ContextCall& call, std::span<const CyclicKVCache
     const std::int32_t d = dim(c.head_dim), kv = dim(c.num_key_value_heads);
     const std::uint32_t window = c.sliding_window;
     require(call.features.dtype == DType::BF16 &&
-                call.features.ne[0] == dim(std::uint64_t(c.taps()) * c.hidden_size) && w > 0 &&
+                call.features.ne[0] == dim(c.feature_width()) && w > 0 &&
                 b > 0 && b <= 8 && call.positions.dtype == DType::I32 &&
                 call.positions.ne[0] == w && call.positions.ne[1] == b &&
                 call.counts.dtype == DType::I32 && call.counts.ne[0] == b &&
@@ -282,12 +293,21 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     Tensor drafts     = call.drafts;
     Tensor proposal_q = call.proposal_q;
     Tensor confidence = call.confidence;
-    ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
-                                 p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
-                                 call.configs, drafts, proposal_q, work, stream,
-                                 confidence.data != nullptr ? &confidence : nullptr,
-                                 c.selector_softcap, call.coupled,
-                                 call.edges.data ? &call.edges : nullptr);
+    if (p_.predecessor_codebook_q.qdata != nullptr) {
+        ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
+                                     p_.predecessor_codebook_q, p_.successor_codebook_q,
+                                     call.frontiers, call.configs, drafts, proposal_q, work,
+                                     stream, confidence.data != nullptr ? &confidence : nullptr,
+                                     c.selector_softcap, call.coupled,
+                                     call.edges.data ? &call.edges : nullptr);
+    } else {
+        ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
+                                     p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
+                                     call.configs, drafts, proposal_q, work, stream,
+                                     confidence.data != nullptr ? &confidence : nullptr,
+                                     c.selector_softcap, call.coupled,
+                                     call.edges.data ? &call.edges : nullptr);
+    }
 }
 
 std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,

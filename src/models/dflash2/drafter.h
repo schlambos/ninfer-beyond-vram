@@ -42,9 +42,10 @@ struct LayerOperands {
 
 struct Operands {
     Tensor context_norm, final_norm;                 // BF16 [H]
-    ops::SingleProjectionWeight feature_projection;  // [H, taps * H]
+    ops::SingleProjectionWeight feature_projection;  // [H, taps * streams * H]
     ops::SingleProjectionWeight selector_projection; // [256, H]
-    Tensor predecessor_codebook, successor_codebook; // BF16 [256, vocab]
+    Tensor predecessor_codebook, successor_codebook; // BF16 [256, vocab] (when unquantized)
+    Weight predecessor_codebook_q, successor_codebook_q; // Q4_0/Q8_0 [vocab, 256] (when quantized)
     std::vector<LayerOperands> layers;
 };
 

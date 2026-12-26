@@ -54,6 +54,11 @@ Config parse_config(const Json& value) {
     out.head_dim            = integer(value, "head_dim");
     out.vocab_size          = integer(value, "vocab_size");
     out.num_target_layers   = integer(value, "num_target_layers");
+    if (value.contains("target_streams_per_layer")) {
+        out.target_streams_per_layer = integer(value, "target_streams_per_layer");
+        require(out.target_streams_per_layer >= 1 && out.target_streams_per_layer <= 8,
+                "target_streams_per_layer must lie in 1..8");
+    }
     out.block_size          = integer(value, "block_size");
     out.sliding_window      = integer(value, "sliding_window");
     out.rms_norm_eps        = real(value, "rms_norm_eps");
@@ -80,8 +85,10 @@ Config parse_config(const Json& value) {
     // The geometry the Ops implement: the attention profile (D=128, 32 query and 8 KV heads), the
     // two-tap grouped convolution, the selector's rank and candidates, and a block the
     // verification frame takes.
-    require(out.head_dim == 128 && out.num_attention_heads == 32 && out.num_key_value_heads == 8,
-            "the drafter's attention must be 32 query and 8 KV heads of 128");
+    require(out.head_dim == 128 &&
+                ((out.num_attention_heads == 32 && out.num_key_value_heads == 8) ||
+                 (out.num_attention_heads == 20 && out.num_key_value_heads == 5)),
+            "the drafter's attention must be 32/8 or 20/5 query/KV heads of 128");
     require(out.conv_kernel_size == 2 && out.conv_group_size == 16,
             "the convolution must have two taps over groups of 16 channels");
     require(out.selector_rank == 256 && out.selector_top_k == 16,

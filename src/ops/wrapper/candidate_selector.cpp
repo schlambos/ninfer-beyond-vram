@@ -141,10 +141,16 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
         edge_softcap, coupled, workspace, stream, edges);
 }
 
-void require_q4_codebook(const Weight& codebook, const char* label) {
-    constexpr std::uint64_t kRowBytes = kRank / 32 * 18;
-    if (codebook.qtype != QType::GGUF_Q4_0 || codebook.n < kCandidates || codebook.k != kRank ||
-        codebook.qdata == nullptr || codebook.payload_bytes < kRowBytes * codebook.n ||
+std::uint64_t quantized_codebook_row_bytes(QType qtype) {
+    if (qtype == QType::GGUF_Q4_0) { return kRank / 32 * 18; }
+    if (qtype == QType::GGUF_Q8_0) { return kRank / 32 * 34; }
+    return 0;
+}
+
+void require_quantized_codebook(const Weight& codebook, const char* label) {
+    const std::uint64_t row_bytes = quantized_codebook_row_bytes(codebook.qtype);
+    if (row_bytes == 0 || codebook.n < kCandidates || codebook.k != kRank ||
+        codebook.qdata == nullptr || codebook.payload_bytes < row_bytes * codebook.n ||
         codebook.input_columns != nullptr || !aligned_to(codebook.qdata, 2)) {
         throw std::invalid_argument(std::string("candidate_selector_path: invalid ") + label);
     }
@@ -167,7 +173,8 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     require_tensor(predecessor_codebook, DType::BF16, kRank, rows, 1, 1, "predecessor_codebook");
     require_tensor(successor_codebook, DType::BF16, kRank, rows, 1, 1, "successor_codebook");
     const detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
-                                              predecessor_codebook.bytes(), false};
+                                              predecessor_codebook.bytes(),
+                                              detail::SelectorCodebookFormat::Bf16};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream, edges);
 }
@@ -178,18 +185,23 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence, float edge_softcap,
-                             bool coupled) {
-    require_q4_codebook(predecessor_codebook, "predecessor_codebook");
-    require_q4_codebook(successor_codebook, "successor_codebook");
-    if (predecessor_codebook.n != successor_codebook.n) {
-        throw std::invalid_argument("candidate_selector_path: codebooks differ in rows");
+                             bool coupled, const Tensor* edges) {
+    require_quantized_codebook(predecessor_codebook, "predecessor_codebook");
+    require_quantized_codebook(successor_codebook, "successor_codebook");
+    if (predecessor_codebook.n != successor_codebook.n ||
+        predecessor_codebook.qtype != successor_codebook.qtype) {
+        throw std::invalid_argument("candidate_selector_path: codebooks differ in shape or type");
     }
+    const std::size_t row_bytes = quantized_codebook_row_bytes(predecessor_codebook.qtype);
+    const auto fmt = predecessor_codebook.qtype == QType::GGUF_Q8_0
+                         ? detail::SelectorCodebookFormat::Q8_0
+                         : detail::SelectorCodebookFormat::Q4_0;
     const detail::SelectorCodebooks codebooks{predecessor_codebook.qdata,
                                               successor_codebook.qdata,
-                                              std::size_t(kRank / 32 * 18) * predecessor_codebook.n,
-                                              true};
+                                              row_bytes * predecessor_codebook.n, fmt};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
-                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream);
+                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream,
+                edges);
 }
 
 } // namespace ninfer::ops

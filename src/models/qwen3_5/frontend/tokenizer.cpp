@@ -158,6 +158,11 @@ constexpr std::string_view kO200kSplitPattern =
 constexpr std::string_view kTekkenSplitPattern =
     R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
 
+// Raon-1 Mini (KRAFTON): CJK ideographs/kana runs, single-space-joined non-CJK letter runs,
+// right-grouped 3-digit numbers, punctuation with trailing line breaks or slashes, and whitespace.
+constexpr std::string_view kRaonSplitPattern =
+    " ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 // What a byte-level tokenizer.json describes: NFC or no normalization, its pre-tokenizer, and
 // whether a word the vocabulary holds whole skips the merges (model.ignore_merges).
 struct ByteLevelPipeline {
@@ -201,10 +206,13 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
         const auto& splits = pre["pretokenizers"];
         const auto& bytes  = splits.back();
         if (splits.size() == 2) {
-            const bool o200k = isolates(splits[0], kO200kSplitPattern);
+            const bool o200k  = isolates(splits[0], kO200kSplitPattern);
             const bool tekken = isolates(splits[0], kTekkenSplitPattern);
+            const bool raon   = isolates(splits[0], kRaonSplitPattern);
             if (tekken) { pipeline.split = ByteLevelSplit::Tekken; }
-            require(tekken || o200k || isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
+            if (raon) { pipeline.split = ByteLevelSplit::Raon; }
+            require(raon || tekken || o200k || isolates(splits[0], kQwenSplitPattern),
+                    "pre_tokenizer.Split");
             if (o200k) { pipeline.split = ByteLevelSplit::O200k; }
         } else {
             require(splits.size() == std::size(kFlintSplitPatterns) + 1, "pre_tokenizer");
@@ -1031,8 +1039,98 @@ std::size_t o200k_word_end(std::string_view text, std::size_t begin, bool tekken
 
 // Flint's, DeepSeek's or o200k_base's word at `begin`; `piece_end` carries the end of the current
 // piece of Flint's and DeepSeek's first two splits from one word to the next.
+// KRAFTON Raon-1 Mini pre-tokenizer match at `begin` (kRaonSplitPattern).
+std::size_t raon_word_end(std::string_view text, std::size_t begin, std::size_t& digits_end) {
+    constexpr std::size_t none = std::string_view::npos;
+    const std::size_t end      = text.size();
+    const auto cp              = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
+    const auto is_raon_cjk     = [](std::int32_t v) {
+        return (v >= 0x4E00 && v <= 0x9FA5) || (v >= 0x3040 && v <= 0x309F) ||
+               (v >= 0x30A0 && v <= 0x30FF);
+    };
+    const auto is_non_cjk_letter = [&](std::int32_t v) {
+        return uni::is_letter(v) && !is_raon_cjk(v);
+    };
+    const auto match_word = [&](std::size_t from) -> std::size_t {
+        if (from >= end || !is_non_cjk_letter(cp(from).value)) { return none; }
+        std::size_t p = from;
+        while (p < end) {
+            const uni::CodepointSpan c = cp(p);
+            if (!is_non_cjk_letter(c.value)) { break; }
+            p += c.length;
+            while (p < end && uni::is_mark(cp(p).value)) { p += cp(p).length; }
+        }
+        return p;
+    };
+    const uni::CodepointSpan first = cp(begin);
+    const std::size_t after        = begin + first.length;
+    // 1.  ?[CJK]+
+    {
+        const std::size_t cjk_start =
+            first.value == ' ' && after < end && is_raon_cjk(cp(after).value) ? after : begin;
+        if (is_raon_cjk(cp(cjk_start).value)) {
+            std::size_t p = cjk_start;
+            while (p < end && is_raon_cjk(cp(p).value)) { p += cp(p).length; }
+            return p;
+        }
+    }
+    // 2.  ?(?:non_cjk_letter \p{M}*)+(?: (?:non_cjk_letter \p{M}*)+)*
+    {
+        const std::size_t w_start =
+            first.value == ' ' && after < end && is_non_cjk_letter(cp(after).value) ? after
+                                                                                      : begin;
+        std::size_t p = match_word(w_start);
+        if (p != none) {
+            while (p < end && cp(p).value == ' ') {
+                const std::size_t next_w = match_word(p + 1);
+                if (next_w == none) { break; }
+                p = next_w;
+            }
+            return p;
+        }
+    }
+    // 3. \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+    if (uni::is_number(first.value)) {
+        int limit = 3;
+        if (begin >= digits_end) {
+            digits_end    = begin;
+            int remainder = 0;
+            while (digits_end < end && uni::is_number(cp(digits_end).value)) {
+                digits_end += cp(digits_end).length;
+                remainder = (remainder + 1) % 3;
+            }
+            if (remainder) { limit = remainder; }
+        }
+        std::size_t digits = begin;
+        for (int count = 0; count < limit && digits < end && uni::is_number(cp(digits).value);
+             ++count) {
+            digits += cp(digits).length;
+        }
+        return digits;
+    }
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    const auto mark = [](std::int32_t value) {
+        return !uni::is_whitespace(value) && !uni::is_letter(value) && !uni::is_number(value);
+    };
+    std::size_t marks = first.value == ' ' && after < end && mark(cp(after).value) ? after
+                                                                                     : begin;
+    if (mark(cp(marks).value)) {
+        while (marks < end && mark(cp(marks).value)) { marks += cp(marks).length; }
+        while (marks < end && (is_newline(cp(marks).value) || cp(marks).value == '/')) {
+            marks += cp(marks).length;
+        }
+        return marks;
+    }
+    // 5..7. \s*[\r\n]+|\s+(?!\S)|\s+
+    if (const std::size_t space = whitespace_match(text, begin, end); space != none) {
+        return space;
+    }
+    return after;
+}
+
 std::size_t split_word_end(ByteLevelSplit split, std::string_view text, std::size_t begin,
                            std::size_t& piece_end) {
+    if (split == ByteLevelSplit::Raon) { return raon_word_end(text, begin, piece_end); }
     if (split == ByteLevelSplit::O200k || split == ByteLevelSplit::Tekken) {
         return o200k_word_end(text, begin, split == ByteLevelSplit::Tekken, piece_end);
     }
@@ -1562,7 +1660,9 @@ constexpr std::size_t kWordLookaheadBytes = 4;
 bool reusable_word_end(ByteLevelSplit split, std::int32_t next) noexcept {
     if (split == ByteLevelSplit::Qwen) { return !uni::is_whitespace(next); }
     // A longer numeric suffix can change every earlier group of that number.
-    if (split == ByteLevelSplit::Tekken) { return uni::is_punctuation(next) || uni::is_symbol(next); }
+    if (split == ByteLevelSplit::Tekken || split == ByteLevelSplit::Raon) {
+        return uni::is_punctuation(next) || uni::is_symbol(next);
+    }
     // o200k_base has no CJK split: an ideograph or kana is a letter its word may continue with.
     if (split == ByteLevelSplit::O200k) {
         return uni::is_number(next) || uni::is_punctuation(next) || uni::is_symbol(next);

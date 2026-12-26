@@ -167,9 +167,13 @@ public:
     // What the runtime needs of its drafter: the features' and ring's geometry, and the
     // drafter's workspace and table sizes at these options.
     struct Geometry {
-        std::uint32_t hidden = 0, vocab = 0, layers = 0, block_size = 0, num_target_layers = 0;
+        std::uint32_t hidden = 0, tap_width = 0, vocab = 0, layers = 0, block_size = 0,
+                      num_target_layers = 0;
         std::int32_t kv_heads = 0, head_dim = 0;
         std::vector<std::uint32_t> target_layer_ids;
+        [[nodiscard]] std::uint32_t tap_stride() const noexcept {
+            return tap_width != 0 ? tap_width : hidden;
+        }
     };
     struct Plan {
         Geometry geometry;

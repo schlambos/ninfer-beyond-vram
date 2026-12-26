@@ -140,6 +140,7 @@ Runtime::Plan dflash2_plan(const dflash2::Config& c, const dflash2::Operands& p,
     require_options(o, c.block_size);
     Runtime::Plan plan;
     plan.geometry = {.hidden            = c.hidden_size,
+                     .tap_width         = c.tap_width(),
                      .vocab             = c.vocab_size,
                      .layers            = c.num_hidden_layers,
                      .block_size        = c.block_size,
@@ -227,12 +228,13 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
                                    static_cast<std::int32_t>(s.lanes));
         s.ring += builder.finish(kAlign, "drafter context ring");
     }
-    s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
+    const std::size_t tap_w = g.tap_stride();
+    s.features = aligned(g.target_layer_ids.size() * tap_w * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
     if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
     const std::uint32_t piece = shapes(o, plan.window).piece;
     const std::size_t store =
-        aligned(std::size_t(g.hidden) * std::min(o.piece_columns, o.feature_columns) * 2);
+        aligned(tap_w * std::min(o.piece_columns, o.feature_columns) * 2);
     const std::size_t commit =
         std::max(aligned(std::size_t(piece) * 4) + plan.context_piece, plan.context_rows);
     s.workspace = std::max({store, commit, plan.proposal, plan.prepare}) + (1U << 20);
@@ -373,7 +375,7 @@ void Runtime::prepare(cudaStream_t stream) {
 
 void Runtime::store_tap(std::uint32_t tap, const Tensor& rows, std::uint32_t column,
                         cudaStream_t stream) {
-    const std::int32_t h  = static_cast<std::int32_t>(geometry_.hidden);
+    const std::int32_t h  = static_cast<std::int32_t>(geometry_.tap_stride());
     const std::int32_t n  = rows.ne[1];
     require(tap < taps() && rows.ne[0] == h && n >= 1 && rows.ne[2] == 1 && rows.ne[3] == 1 &&
                 (rows.dtype == DType::FP32 || rows.dtype == DType::BF16) &&
@@ -407,7 +409,7 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
                 std::uint64_t(position) + count <= options_.max_context,
             "a commit names a lane, feature columns and positions in range");
     const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
-    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.tap_stride());
     if (count > window_) {
         // No later block sees a position before the last window.
         column += count - window_;
@@ -467,7 +469,7 @@ void Runtime::commit_rows(const Tensor& lanes, const Tensor& positions, std::uin
                 std::uint64_t(column) + std::uint64_t(n) <= options_.feature_columns,
             "a row commit names up to commit_rows lanes and positions within the features");
     const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
-    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.tap_stride());
     const Tensor features(static_cast<std::uint8_t*>(features_.p) +
                               std::size_t(column) * std::size_t(rows) * 2,
                           DType::BF16, {rows, 1, n});
@@ -615,7 +617,7 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
 
 void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
     auto* base = static_cast<std::uint8_t*>(features_.p);
-    const auto stride = std::size_t(geometry_.hidden) * taps() * 2;
+    const auto stride = std::size_t(geometry_.tap_stride()) * taps() * 2;
     // The parent precedes its children. Each source is still intact at its turn.
     for (std::size_t i = 0; i < path.size(); ++i) {
         require(path[i] >= 0 && std::size_t(path[i]) < options_.feature_columns &&
