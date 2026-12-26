@@ -1658,7 +1658,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 options.speculative.draft_tree = runtime::kTreeCapMax;
             } else {
                 options.speculative.draft_tree =
-                    static_cast<std::uint32_t>(parse_nonnegative_int(want, "draft-tree"));
+                    static_cast<std::uint32_t>(parse_nonnegative_int(want.c_str(), "draft-tree"));
                 if (!options.speculative.draft_tree) {
                     throw std::invalid_argument("--draft-tree needs 1..31 nodes or auto");
                 }

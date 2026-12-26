@@ -265,6 +265,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.shared_rows      = shared_rows;
     executor.dflash2       = dflash2;
     executor.draft_tree    = speculative.draft_tree;
+    executor.draft_tree_auto = speculative.draft_tree_auto;
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;

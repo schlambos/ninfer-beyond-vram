@@ -70,6 +70,8 @@ struct ExecutorOptions {
     // one.
     std::uint32_t draft_tokens = 0;
     std::uint32_t draft_tree = 0;
+    // --draft-tree auto: the engine's controller picks each round's budget inside draft_tree.
+    bool draft_tree_auto = false;
     // Drafts of a context lookup a verification may carry per sequence (0: no lookup).
     std::uint32_t lookup_tokens = 0;
     // Rows a verification of several sequences may take, their anchors included (at least one draft

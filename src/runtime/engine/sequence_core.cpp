@@ -2728,7 +2728,7 @@ struct SequenceCore<Instance>::Impl {
                         !r.constrained && r.options.execution.bad_words.empty()) {
                         // --draft-tree auto: the controller's current budget, inside what the
                         // executor sized its verification for; a fixed budget is that budget.
-                        const bool adaptive = options.speculative.draft_tree_auto;
+                        const bool adaptive = instance.executor->options().draft_tree_auto;
                         if (adaptive && !tree_cap) { tree_cap.emplace(); }
                         const int widest = int(instance.executor->options().draft_tree);
                         const int wanted =
