@@ -4436,8 +4436,14 @@ struct ExpertDelivery::Impl {
         const std::vector<transport::TransferKey> keys = xport_pending_projections;
         for (const auto& key : keys) {
             const auto st = xport_tracker.state(key);
-            if (!st.declared || st.failed || st.cancelled || st.device_submitted) { continue; }
-            if (!st.host_ready) { continue; }
+            if (!st.declared) { continue; }
+            if (st.failed || st.cancelled || !st.host_ready) {
+                // No valid completion exists for this projection: T2 must keep whole-expert
+                // readiness rather than wait for an event that can never be published.
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            if (st.device_submitted) { continue; }
             if (!xport_tracker.seal_device_work(key)) { continue; }
             // A destination without a stable generation is tracked for accounting only: T2 must
             // never receive a split-ready event for it.
