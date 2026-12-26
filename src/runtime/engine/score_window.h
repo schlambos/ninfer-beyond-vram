@@ -56,7 +56,7 @@ public:
                              std::size_t(column) * physical * element;
         CUDA_CHECK(cudaMemcpyAsync(raw.data(), source, bytes, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        std::vector<float> values{std::size_t(domain)};
+        std::vector<float> values(static_cast<std::size_t>(domain));
         if (logits.dtype == DType::BF16) {
             for (std::int32_t i = 0; i < domain; ++i) {
                 std::uint16_t bits;
