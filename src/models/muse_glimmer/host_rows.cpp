@@ -97,6 +97,21 @@ HostRows::~HostRows() {
                      double(s.gpu_mapped_bytes) / double(1ULL << 30),
                      double(s.gpu_resident_bytes) / double(1ULL << 30),
                      double(s.logical_bytes) / double(1ULL << 30));
+        if (std::getenv("NINFER_HOST_ROWS_WIDTH_STATS") != nullptr) {
+            for (int t = 1; t <= kWidthStats; ++t) {
+                const auto calls = width_calls_[std::size_t(t)].load();
+                if (calls == 0) { continue; }
+                std::fprintf(stderr,
+                             "host rows width %d: %llu calls, %.3f CPU s, CPU %.2f GiB, mapped "
+                             "%.2f GiB, resident %.2f GiB, logical %.2f GiB\n",
+                             t, static_cast<unsigned long long>(calls),
+                             double(width_cpu_ns_[std::size_t(t)].load()) * 1e-9,
+                             double(width_cpu_bytes_[std::size_t(t)].load()) / double(1ULL << 30),
+                             double(width_mapped_bytes_[std::size_t(t)].load()) / double(1ULL << 30),
+                             double(width_resident_bytes_[std::size_t(t)].load()) / double(1ULL << 30),
+                             double(width_logical_bytes_[std::size_t(t)].load()) / double(1ULL << 30));
+            }
+        }
     }
 }
 
@@ -284,6 +299,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
         logical_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
         gpu_resident_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
+        account_width(t, 0, 0, job.bytes, job.bytes, 0);
         return;
     }
     ops::gguf::quantize_vector_activation(x, job.k, t, nullptr, activation_.p, stream);
@@ -383,27 +399,45 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
         cpu_original += std::uint64_t(job.parts[i].row_bytes) * std::uint64_t(rows);
         cpu_compact += std::uint64_t(job.cpu_row_bytes[i]) * std::uint64_t(rows);
     }
+    std::uint64_t accounted_cpu = tiled_path ? cpu_compact : cpu_original;
+    std::uint64_t accounted_mapped = 0, accounted_resident = 0;
     if (shared) {
         // The CPU took its rows; the GPU took the share, from its own memory where a device copy
         // exists and over the bus from mapped host memory otherwise. Below six columns the CPU
         // uses the original rows, so only the tiled path reads the compact view.
-        cpu_bytes_.fetch_add(tiled_path ? cpu_compact : cpu_original, std::memory_order_relaxed);
-        std::uint64_t resident = 0;
+        cpu_bytes_.fetch_add(accounted_cpu, std::memory_order_relaxed);
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             if (job.resident[i] == nullptr) { continue; }
-            resident += std::uint64_t(job.parts[i].row_bytes) *
-                        std::uint64_t(job.resident_rows[i]);
+            accounted_resident += std::uint64_t(job.parts[i].row_bytes) *
+                                  std::uint64_t(job.resident_rows[i]);
         }
-        gpu_resident_bytes_.fetch_add(resident, std::memory_order_relaxed);
-        gpu_mapped_bytes_.fetch_add(job.share_bytes - resident, std::memory_order_relaxed);
+        accounted_mapped = job.share_bytes - accounted_resident;
+        gpu_resident_bytes_.fetch_add(accounted_resident, std::memory_order_relaxed);
+        gpu_mapped_bytes_.fetch_add(accounted_mapped, std::memory_order_relaxed);
     } else {
         // Every row on the CPU: a call of one column, or one too wide for the vector kernels.
-        cpu_bytes_.fetch_add(tiled_path ? cpu_compact : cpu_original, std::memory_order_relaxed);
+        cpu_bytes_.fetch_add(accounted_cpu, std::memory_order_relaxed);
     }
-    cpu_ns_.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                        std::chrono::steady_clock::now() - started)
-                                        .count()),
-                      std::memory_order_relaxed);
+    const std::uint64_t elapsed_ns = std::uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                              started)
+            .count());
+    account_width(t, accounted_cpu, accounted_mapped, accounted_resident, job.bytes, elapsed_ns);
+    cpu_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+}
+
+void HostRows::account_width(int tokens, std::uint64_t cpu_bytes, std::uint64_t mapped_bytes,
+                             std::uint64_t resident_bytes, std::uint64_t logical_bytes,
+                             std::uint64_t cpu_ns) noexcept {
+    if (tokens <= 0 || tokens > kWidthStats) { return; }
+    const std::size_t at = std::size_t(tokens);
+    width_calls_[at].fetch_add(1, std::memory_order_relaxed);
+    width_columns_[at].fetch_add(std::uint64_t(tokens), std::memory_order_relaxed);
+    width_cpu_bytes_[at].fetch_add(cpu_bytes, std::memory_order_relaxed);
+    width_mapped_bytes_[at].fetch_add(mapped_bytes, std::memory_order_relaxed);
+    width_resident_bytes_[at].fetch_add(resident_bytes, std::memory_order_relaxed);
+    width_logical_bytes_[at].fetch_add(logical_bytes, std::memory_order_relaxed);
+    width_cpu_ns_[at].fetch_add(cpu_ns, std::memory_order_relaxed);
 }
 
 void HostRows::run() {

@@ -30,6 +30,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -150,6 +151,9 @@ private:
 
     void run();
     void serve(const CudaHostHandshake::Request& request);
+    void account_width(int tokens, std::uint64_t cpu_bytes, std::uint64_t mapped_bytes,
+                       std::uint64_t resident_bytes, std::uint64_t logical_bytes,
+                       std::uint64_t cpu_ns) noexcept;
     // Derives the offsets, the byte counts and the row tasks from each part's GPU share.
     void rebuild_tasks(Job& job);
     // Repacks one matrix into the chosen layout, on the pool; the caller keeps the buffer alive in
@@ -187,6 +191,10 @@ private:
     std::exception_ptr failure_;
     std::atomic<std::uint64_t> calls_{0}, columns_{0}, cpu_bytes_{0}, gpu_mapped_bytes_{0},
         gpu_resident_bytes_{0}, logical_bytes_{0}, cpu_ns_{0};
+    static constexpr int kWidthStats = 256;
+    std::array<std::atomic<std::uint64_t>, kWidthStats + 1> width_calls_{}, width_columns_{},
+        width_cpu_bytes_{}, width_mapped_bytes_{}, width_resident_bytes_{}, width_logical_bytes_{},
+        width_cpu_ns_{};
     std::uint64_t resident_bytes_ = 0;
     mutable std::mutex state_mutex_;
 };
