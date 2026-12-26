@@ -292,7 +292,7 @@ struct ColdReadPlanConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Completion tracking & slot lifetime
+// Completion tracking, destination identity, fence ownership & slot lifetime
 // ---------------------------------------------------------------------------
 
 struct TransferKey {
@@ -322,6 +322,82 @@ struct TransferKeyHash {
         return static_cast<std::size_t>(h);
     }
 };
+
+// Where the bytes must land. A completion is only meaningful against a *stable* destination
+// generation: a slot reused for a smaller blob keeps the same address but a new generation, and
+// its tail must be re-zeroed before anything reads it.
+enum class DestinationKind : std::uint8_t {
+    Bank = 0,       // a lent/round bank region
+    Slot = 1,       // a pool cache slot
+    Lent = 2,       // a lent-bank slot
+    Scratch = 3,    // decode scratch / guarded activation area
+    Promoted = 4,   // D2D-promoted destination
+    HostStage = 5   // host staging slot (no device destination of its own)
+};
+
+[[nodiscard]] inline const char* destination_kind_name(DestinationKind k) noexcept {
+    switch (k) {
+    case DestinationKind::Bank: return "bank";
+    case DestinationKind::Slot: return "slot";
+    case DestinationKind::Lent: return "lent";
+    case DestinationKind::Scratch: return "scratch";
+    case DestinationKind::Promoted: return "promoted";
+    case DestinationKind::HostStage: return "host_stage";
+    }
+    return "unknown";
+}
+
+struct DestinationRef {
+    DestinationKind kind = DestinationKind::Slot;
+    std::uint32_t index = 0;
+    std::uint64_t generation = 0;
+
+    [[nodiscard]] bool operator==(const DestinationRef& o) const noexcept {
+        return kind == o.kind && index == o.index && generation == o.generation;
+    }
+    [[nodiscard]] bool operator<(const DestinationRef& o) const noexcept {
+        return std::tie(kind, index, generation) < std::tie(o.kind, o.index, o.generation);
+    }
+};
+
+// A half-open byte interval inside one destination.
+struct Interval {
+    std::uint64_t offset = 0;
+    std::uint64_t bytes = 0;
+
+    [[nodiscard]] std::uint64_t end() const noexcept { return offset + bytes; }
+    [[nodiscard]] bool operator==(const Interval& o) const noexcept {
+        return offset == o.offset && bytes == o.bytes;
+    }
+    [[nodiscard]] bool operator<(const Interval& o) const noexcept {
+        return offset != o.offset ? offset < o.offset : bytes < o.bytes;
+    }
+};
+
+// Sorts, merges adjacent intervals and reports any real overlap. Two ranges that cover the same
+// destination bytes are a defect even when their byte sums match the expectation.
+inline bool normalize_intervals(std::vector<Interval>& v, bool& overlap) {
+    overlap = false;
+    if (v.empty()) { return true; }
+    std::sort(v.begin(), v.end());
+    std::vector<Interval> out;
+    out.reserve(v.size());
+    out.push_back(v.front());
+    for (std::size_t i = 1; i < v.size(); ++i) {
+        auto& last = out.back();
+        if (v[i].offset < last.end()) {
+            overlap = true;
+            return false;
+        }
+        if (v[i].offset == last.end()) {
+            last.bytes += v[i].bytes;
+            continue;
+        }
+        out.push_back(v[i]);
+    }
+    v.swap(out);
+    return true;
+}
 
 struct RangeSpec {
     std::uint32_t blob = 0;
@@ -355,7 +431,40 @@ enum class CompletionOutcome : std::uint8_t {
     Misaligned,
     Failed,
     Cancelled,
-    IncompletePadding
+    IncompletePadding,
+    Overlapping,      // destination intervals of two ranges overlap
+    OutsideCoverage,  // a range lands outside the declared destination coverage
+    Abandoned         // the request was abandoned while this range was live
+};
+
+[[nodiscard]] inline const char* outcome_name(CompletionOutcome o) noexcept {
+    switch (o) {
+    case CompletionOutcome::Accepted: return "accepted";
+    case CompletionOutcome::HostReady: return "host_ready";
+    case CompletionOutcome::Duplicate: return "duplicate";
+    case CompletionOutcome::Stale: return "stale";
+    case CompletionOutcome::ShortRead: return "short_read";
+    case CompletionOutcome::IncompleteCover: return "incomplete_cover";
+    case CompletionOutcome::Misaligned: return "misaligned";
+    case CompletionOutcome::Failed: return "failed";
+    case CompletionOutcome::Cancelled: return "cancelled";
+    case CompletionOutcome::IncompletePadding: return "incomplete_padding";
+    case CompletionOutcome::Overlapping: return "overlapping";
+    case CompletionOutcome::OutsideCoverage: return "outside_coverage";
+    case CompletionOutcome::Abandoned: return "abandoned";
+    }
+    return "unknown";
+}
+
+// Device work that has been *queued* for one destination. Publication requires the producer to
+// seal the destination after the last such operation (payload copies, zero tails, address-table
+// and lent-range visibility), because a fence recorded before a later zero tail says nothing
+// about the bytes that tail writes.
+enum class DeviceWorkKind : std::uint8_t {
+    Payload = 0, // H2D/D2D copies of the projection's own bytes
+    Padding = 1, // zero tail of a larger earlier blob in the same destination
+    Table   = 2, // address table upload that makes the destination reachable
+    Ranges  = 3  // lent-range / pointer visibility upload
 };
 
 struct ProjectionState {
@@ -368,41 +477,74 @@ struct ProjectionState {
     bool cancelled = false;
     bool host_published = false;
     bool device_published = false;
+    bool sealed = false;               // producer declared the destination's device work complete
+    bool unsealed_work = false;        // work queued after sealing: publication is withdrawn
+    bool destination_invalid = false;  // the destination generation was advanced underneath it
+    bool coverage_declared = false;
     std::uint64_t expected_bytes = 0;
     std::uint64_t declared_range_bytes = 0;
     std::uint64_t preloaded_bytes = 0;
     std::uint64_t received_bytes = 0;
     std::size_t ranges_total = 0;
     std::size_t ranges_completed = 0;
-    std::uint64_t fence = 0;             // opaque event/fence id (0: none)
+    std::uint64_t fence = 0; // opaque event/fence id (0: none)
     bool table_required = true;
     std::uint64_t required_table_generation = 0;
     std::uint64_t uploaded_table_generation = 0;
+    std::uint64_t required_range_generation = 0;
+    std::uint64_t uploaded_range_generation = 0;
     std::uint64_t host_ready_ns = 0;
     std::uint64_t device_ready_ns = 0;
+    std::uint64_t device_payload_bytes = 0;
+    std::uint64_t device_padding_bytes = 0;
+    std::uint64_t device_table_bytes = 0;
+    std::uint64_t device_range_bytes = 0;
+    DestinationRef destination;
 };
 
 struct ProjectionReadyEvent {
     TransferKey key;
+    DestinationRef destination;
     std::uint64_t bytes = 0;
     std::uint64_t fence = 0;
     std::uint64_t table_generation = 0;
+    std::uint64_t range_generation = 0;
     std::uint64_t ready_ns = 0;
-    bool device_ready = false; // false: host data ready only; true: fence+table valid
+    bool device_ready = false; // false: host data ready only; true: fence+visibility valid
 };
 
-// Tracks every physical stripe/range to its requested projection and slot generation.
+// Tracks every physical stripe/range to its requested projection, destination and generation.
 // Rules enforced here (fixtures cover each):
 //  - publication happens only after every required range was declared and completed;
+//  - the completed ranges must tile the declared destination coverage exactly once: overlapping
+//    ranges fail even when their byte sum matches the expectation;
 //  - a short read, incomplete direct cover/padding, misalignment or partial rejection fails
 //    the projection and suppresses readiness;
+//  - device readiness additionally requires the destination's device work to be sealed (so a
+//    fence recorded before a later zero tail cannot publish), the fence to be signalled, the
+//    layer address-table generation and the lent-range visibility generation to be uploaded, and
+//    the destination generation to still be current;
 //  - duplicate and stale callbacks never complete a range twice or resurrect a request;
-//  - host data readiness is distinct from device readiness; device readiness also requires
-//    the recorded fence to be signalled and the required table generation uploaded.
+//  - live metadata is bounded: a terminal range is retired into a fixed-size window, and a
+//    callback for a token outside that window is rejected rather than remembered forever;
+//  - a new request refuses to start while earlier work is live, so a later flush cannot silently
+//    discard a completion the consumer still needs.
 class CompletionTracker {
 public:
     using HostReadyFn = std::function<void(const ProjectionReadyEvent&)>;
     using DeviceReadyFn = std::function<void(const ProjectionReadyEvent&)>;
+
+    struct Config {
+        std::size_t max_retired_tokens = 4096; // bounded duplicate/stale history
+        std::size_t max_ready_events = 4096;   // bounded undrained publication queue
+    };
+
+    CompletionTracker() : CompletionTracker(Config{}) {}
+
+    explicit CompletionTracker(Config cfg) : cfg_(cfg) {
+        if (cfg_.max_retired_tokens == 0) { cfg_.max_retired_tokens = 1; }
+        if (cfg_.max_ready_events == 0) { cfg_.max_ready_events = 1; }
+    }
 
     void set_callbacks(HostReadyFn host_ready, DeviceReadyFn device_ready = {}) {
         std::lock_guard lock(mu_);
@@ -410,19 +552,50 @@ public:
         device_ready_ = std::move(device_ready);
     }
 
-    // Starts a new request/operation; all earlier tokens and projections become stale.
+    // True when no range or fence of the previous request is still live.
+    [[nodiscard]] bool can_begin_request() const {
+        std::lock_guard lock(mu_);
+        return ranges_.empty() && fence_to_keys_.empty();
+    }
+
+    // Starts a new request/operation. Refuses (returns 0) while earlier work is live: the caller
+    // must drain it, cancel it or explicitly abandon it, so a still-needed completion is never
+    // dropped on the floor.
     std::uint64_t begin_request(std::uint64_t request_generation = 0) {
         std::lock_guard lock(mu_);
-        stale_tokens_ += token_to_key_.size();
-        projections_.clear();
-        token_to_key_.clear();
-        fence_to_keys_.clear();
-        fence_signaled_.clear();
-        host_ready_queue_.clear();
-        device_ready_queue_.clear();
+        if (!ranges_.empty() || !fence_to_keys_.empty()) { return 0; }
+        retire_projections_locked();
         active_request_ = request_generation ? request_generation : (active_request_ + 1);
         if (active_request_ == 0) { active_request_ = 1; }
         return active_request_;
+    }
+
+    // Retires every live range of the current request as abandoned. Returns how many were
+    // abandoned. Used by teardown/cancellation, never by a normal flush.
+    std::size_t abandon_request() {
+        std::lock_guard lock(mu_);
+        std::size_t abandoned = 0;
+        for (auto& [key, rec] : projections_) {
+            (void)key;
+            auto& st = rec.st;
+            if (st.declared && !st.host_published && !st.failed && !st.cancelled) {
+                st.failed = true;
+                ++failures_;
+            }
+        }
+        for (const auto& [token, range] : ranges_) {
+            (void)range;
+            ++abandoned;
+            ++abandoned_ranges_;
+            retired_.emplace(token, CompletionOutcome::Abandoned);
+            trim_retired_locked();
+        }
+        ranges_.clear();
+        token_to_key_.clear();
+        projections_.clear();
+        fence_to_keys_.clear();
+        fence_signaled_.clear();
+        return abandoned;
     }
 
     [[nodiscard]] std::uint64_t active_request() const noexcept {
@@ -430,18 +603,38 @@ public:
         return active_request_;
     }
 
-    // Declares a projection and its exact expected byte count before ranges are added.
-    // `expected_bytes` must equal the sum of preloaded + non-preloaded range bytes.
+    // Declares a projection, its exact expected byte count and the destination coverage its
+    // ranges must tile. An empty `coverage` means one interval [0, expected_bytes).
     void declare(const TransferKey& key, std::uint64_t expected_bytes,
-                 bool table_required = true) {
+                 bool table_required = true, DestinationRef destination = {},
+                 std::vector<Interval> coverage = {}) {
         std::lock_guard lock(mu_);
         ensure_request_locked(key.request);
-        auto& st = projections_[key];
-        st = ProjectionState{};
+        auto& rec = projections_[key];
+        rec = ProjectionRecord{};
+        auto& st = rec.st;
         st.declared = true;
         st.expected_bytes = expected_bytes;
         st.table_required = table_required;
         st.required_table_generation = table_required ? 1 : 0;
+        st.destination = destination;
+        if (coverage.empty()) { coverage.push_back(Interval{0, expected_bytes}); }
+        bool overlap = false;
+        normalize_intervals(coverage, overlap);
+        if (overlap) {
+            st.failed = true;
+            ++failures_;
+            ++coverage_violations_;
+        }
+        rec.coverage = std::move(coverage);
+        st.coverage_declared = true;
+        std::uint64_t covered = 0;
+        for (const auto& i : rec.coverage) { covered += i.bytes; }
+        if (covered != expected_bytes) {
+            st.failed = true;
+            ++failures_;
+            ++coverage_violations_;
+        }
         ++declared_total_;
     }
 
@@ -450,9 +643,18 @@ public:
     bool require_table_generation(const TransferKey& key, std::uint64_t generation) {
         std::lock_guard lock(mu_);
         auto it = projections_.find(key);
-        if (it == projections_.end() || !it->second.declared) { return false; }
-        it->second.table_required = generation != 0;
-        it->second.required_table_generation = generation;
+        if (it == projections_.end() || !it->second.st.declared) { return false; }
+        it->second.st.table_required = generation != 0;
+        it->second.st.required_table_generation = generation;
+        return true;
+    }
+
+    // Requires a specific lent-range visibility generation for the layer.
+    bool require_range_generation(const TransferKey& key, std::uint64_t generation) {
+        std::lock_guard lock(mu_);
+        auto it = projections_.find(key);
+        if (it == projections_.end() || !it->second.st.declared) { return false; }
+        it->second.st.required_range_generation = generation;
         return true;
     }
 
@@ -476,10 +678,11 @@ public:
             std::lock_guard lock(mu_);
             ensure_request_locked(key.request);
             auto it = projections_.find(key);
-            if (it == projections_.end() || !it->second.declared) {
+            if (it == projections_.end() || !it->second.st.declared) {
                 throw std::invalid_argument("transport: range for undeclared projection");
             }
-            auto& st = it->second;
+            auto& rec = it->second;
+            auto& st = rec.st;
             if (st.finalized) { throw std::invalid_argument("transport: range after finalize"); }
             RangeState rs;
             rs.token = token;
@@ -493,17 +696,40 @@ public:
             rs.requires_alignment = spec.requires_alignment;
             rs.preloaded = spec.preloaded;
             rs.drive = spec.drive;
-            rs.completed = spec.preloaded;
-            rs.completed_bytes = spec.preloaded ? spec.bytes : 0;
-            rs.completed_cover = spec.preloaded ? spec.cover_bytes : 0;
+            rs.destination_offset = spec.destination_offset;
             st.ranges_total += 1;
             ++ranges_declared_total_;
             st.declared_range_bytes += spec.bytes;
+            // Destination coverage: no overlap with an already declared range, and the interval
+            // must lie inside the declared coverage. A byte sum alone proves neither.
+            const Interval dest{spec.destination_offset, spec.bytes};
+            bool inside = false;
+            for (const auto& c : rec.coverage) {
+                if (dest.offset >= c.offset && dest.end() <= c.end()) { inside = true; break; }
+            }
+            if (!inside) {
+                st.failed = true;
+                ++failures_;
+                ++coverage_violations_;
+            }
+            for (const auto& other : rec.declared_dest) {
+                if (dest.offset < other.end() && other.offset < dest.end()) {
+                    st.failed = true;
+                    ++failures_;
+                    ++coverage_violations_;
+                    break;
+                }
+            }
+            rec.declared_dest.push_back(dest);
             if (spec.preloaded) {
                 st.preloaded_bytes += spec.bytes;
                 st.received_bytes += spec.bytes;
                 st.ranges_completed += 1;
                 ++ranges_completed_total_;
+                rs.completed = true;
+                rs.completed_bytes = spec.bytes;
+                rs.completed_cover = spec.cover_bytes;
+                rec.completed_dest.push_back(dest);
             }
             if (st.declared_range_bytes > st.expected_bytes) {
                 st.failed = true;
@@ -515,6 +741,7 @@ public:
             if (!st.failed && st.declared_range_bytes == st.expected_bytes) {
                 maybe_host_ready_locked(key, events, 0);
             }
+            if (rs.completed) { retire_range_locked(token, CompletionOutcome::Accepted); }
         }
         dispatch(events);
         return token;
@@ -547,61 +774,81 @@ public:
     CompletionOutcome complete_range(std::uint64_t token, const RangeCompletion& c) {
         std::vector<ProjectionReadyEvent> events;
         CompletionOutcome outcome = CompletionOutcome::Accepted;
-        bool host_ready = false;
         {
             std::lock_guard lock(mu_);
             auto rit = ranges_.find(token);
             if (rit == ranges_.end()) {
-                ++stale_callbacks_;
+                // Not live: either retired inside the bounded window (duplicate/stale with a
+                // known terminal outcome) or outside it (unknown, counted separately).
+                const auto ret = retired_.find(token);
+                if (ret != retired_.end()) {
+                    ++duplicate_callbacks_;
+                    return ret->second == CompletionOutcome::Accepted ||
+                                   ret->second == CompletionOutcome::HostReady
+                               ? CompletionOutcome::Duplicate
+                               : ret->second;
+                }
+                if (token >= retired_floor_ && token < next_token_) {
+                    ++unknown_callbacks_;
+                } else {
+                    ++stale_callbacks_;
+                }
                 return CompletionOutcome::Stale;
             }
             auto& range = rit->second;
             if (range.key.request != active_request_) {
                 ++stale_callbacks_;
+                retire_range_locked(token, CompletionOutcome::Stale);
                 return CompletionOutcome::Stale;
             }
             auto pit = projections_.find(range.key);
             if (pit == projections_.end()) {
                 ++stale_callbacks_;
+                retire_range_locked(token, CompletionOutcome::Stale);
                 return CompletionOutcome::Stale;
             }
-            auto& st = pit->second;
+            auto& rec = pit->second;
+            auto& st = rec.st;
             if (range.completed || range.failed || range.cancelled) {
                 ++duplicate_callbacks_;
+                retire_range_locked(token, CompletionOutcome::Duplicate);
                 return CompletionOutcome::Duplicate;
             }
             if (st.failed || st.cancelled) {
-                if (st.cancelled) { return CompletionOutcome::Cancelled; }
-                return CompletionOutcome::Failed;
+                const auto out = st.cancelled ? CompletionOutcome::Cancelled
+                                              : CompletionOutcome::Failed;
+                range.failed = true;
+                retire_range_locked(token, out);
+                return out;
             }
             if (range.preloaded) {
                 ++duplicate_callbacks_;
+                retire_range_locked(token, CompletionOutcome::Duplicate);
                 return CompletionOutcome::Duplicate;
             }
             if (range.requires_full_cover) {
                 if (!is_aligned(range.physical_offset, kDirectAlign) ||
                     !is_aligned(range.cover_bytes, kDirectAlign) ||
                     range.cover_bytes < range.bytes + (range.offset - range.physical_offset)) {
-                    return fail_range_locked(rit, st, CompletionOutcome::Misaligned, c);
+                    return fail_range_locked(rit, rec, CompletionOutcome::Misaligned, c);
                 }
             }
             if (c.partial) {
-                return fail_range_locked(rit, st, CompletionOutcome::Failed, c);
+                return fail_range_locked(rit, rec, CompletionOutcome::Failed, c);
             }
             if (c.error != 0) {
-                return fail_range_locked(rit, st, CompletionOutcome::Failed, c);
+                return fail_range_locked(rit, rec, CompletionOutcome::Failed, c);
             }
             if (c.bytes_read < range.bytes) {
-                return fail_range_locked(rit, st, CompletionOutcome::ShortRead, c);
+                return fail_range_locked(rit, rec, CompletionOutcome::ShortRead, c);
             }
             if (range.requires_full_cover) {
                 if (range.cover_bytes > range.bytes &&
                     c.cover_bytes_read >= range.bytes && c.cover_bytes_read < range.cover_bytes) {
-                    return fail_range_locked(rit, st, CompletionOutcome::IncompletePadding, c);
+                    return fail_range_locked(rit, rec, CompletionOutcome::IncompletePadding, c);
                 }
                 if (c.cover_bytes_read < range.cover_bytes) {
-                    return fail_range_locked(rit, st,
-                                             CompletionOutcome::IncompleteCover, c);
+                    return fail_range_locked(rit, rec, CompletionOutcome::IncompleteCover, c);
                 }
             }
             range.completed = true;
@@ -610,64 +857,126 @@ public:
             st.received_bytes += range.bytes;
             st.ranges_completed += 1;
             ++ranges_completed_total_;
+            rec.completed_dest.push_back(Interval{range.destination_offset, range.bytes});
             outcome = CompletionOutcome::Accepted;
-            host_ready = maybe_host_ready_locked(range.key, events, c.completed_ns);
+            if (maybe_host_ready_locked(range.key, events, c.completed_ns)) {
+                outcome = CompletionOutcome::HostReady;
+            }
+            retire_range_locked(token, outcome);
         }
         dispatch(events);
-        return host_ready ? CompletionOutcome::HostReady : outcome;
+        return outcome;
     }
 
     CompletionOutcome reject_range(std::uint64_t token, int error = -1) {
         return complete_range(token, RangeCompletion{0, 0, error, false, monotonic_ns()});
     }
 
-    // Attaches the producer's ordered device fence to a projection. Before host completion
-    // this only records intent; publication still waits for all ranges.
-    bool mark_device_submitted(const TransferKey& key, std::uint64_t fence) {
+    // Records device work queued for a projection's destination. Must be called for every copy,
+    // zero tail and visibility upload that touches the destination, before sealing.
+    bool note_device_work(const TransferKey& key, std::uint64_t bytes, DeviceWorkKind kind) {
         std::lock_guard lock(mu_);
         auto it = projections_.find(key);
-        if (it == projections_.end() || !it->second.declared || it->second.failed ||
-            it->second.cancelled) {
+        if (it == projections_.end() || !it->second.st.declared) { return false; }
+        auto& st = it->second.st;
+        if (st.sealed) {
+            // Work queued after the seal means the recorded fence no longer covers the
+            // destination: withdraw device publication instead of publishing a partial state.
+            st.unsealed_work = true;
+            ++unsealed_work_;
             return false;
         }
-        auto& st = it->second;
-        if (fence != 0) {
-            auto fit = fence_to_keys_.find(fence);
-            if (fit != fence_to_keys_.end()) {
-                for (const auto& existing : fit->second) {
-                    if (!(existing == key)) {
-                        // Reusing one fence for another projection/generation would make
-                        // one completion alias another; reject rather than publish wrongly.
-                        return false;
-                    }
-                }
-            }
-            if (st.device_submitted && st.fence != 0 && st.fence != fence) { return false; }
-            fence_to_keys_[fence].push_back(key);
+        switch (kind) {
+        case DeviceWorkKind::Payload: st.device_payload_bytes += bytes; break;
+        case DeviceWorkKind::Padding: st.device_padding_bytes += bytes; break;
+        case DeviceWorkKind::Table: st.device_table_bytes += bytes; break;
+        case DeviceWorkKind::Ranges: st.device_range_bytes += bytes; break;
         }
-        st.device_submitted = true;
-        st.fence = fence;
         return true;
     }
 
+    // Declares that no further device work will touch this destination. Only a sealed projection
+    // may publish device readiness.
+    bool seal_device_work(const TransferKey& key) {
+        std::vector<ProjectionReadyEvent> events;
+        bool ok = false;
+        {
+            std::lock_guard lock(mu_);
+            auto it = projections_.find(key);
+            if (it == projections_.end() || !it->second.st.declared) { return false; }
+            auto& rec = it->second;
+            auto& st = rec.st;
+            if (st.failed || st.cancelled || st.sealed) { return false; }
+            if (st.declared_range_bytes != st.expected_bytes) { return false; }
+            if (st.ranges_completed != st.ranges_total) { return false; }
+            st.sealed = true;
+            ++sealed_total_;
+            ok = true;
+            // A fence attached and signalled before the seal must not stay stuck unpublished.
+            if (st.device_submitted) { maybe_device_ready_locked(key, rec, events, 0); }
+            retire_dead_fences_locked();
+        }
+        dispatch(events);
+        return ok;
+    }
+
+    // Attaches the producer's ordered device fence to a projection. Before host completion and
+    // before sealing this only records intent; publication still waits for every gate.
+    bool mark_device_submitted(const TransferKey& key, std::uint64_t fence) {
+        std::vector<ProjectionReadyEvent> events;
+        bool ok = false;
+        {
+            std::lock_guard lock(mu_);
+            auto it = projections_.find(key);
+            if (it == projections_.end() || !it->second.st.declared || it->second.st.failed ||
+                it->second.st.cancelled) {
+                return false;
+            }
+            auto& rec = it->second;
+            auto& st = rec.st;
+            if (fence != 0) {
+                auto fit = fence_to_keys_.find(fence);
+                if (fit != fence_to_keys_.end()) {
+                    for (const auto& existing : fit->second) {
+                        if (!(existing == key)) {
+                            // Reusing one fence for another projection/generation would make
+                            // one completion alias another; reject rather than publish wrongly.
+                            return false;
+                        }
+                    }
+                }
+                if (st.device_submitted && st.fence != 0 && st.fence != fence) { return false; }
+                fence_to_keys_[fence].push_back(key);
+            }
+            st.device_submitted = true;
+            st.fence = fence;
+            ok = true;
+            maybe_device_ready_locked(key, rec, events, 0);
+            retire_dead_fences_locked();
+        }
+        dispatch(events);
+        return ok;
+    }
+
     // Marks a device fence (e.g. a recorded cudaEvent_t) signalled. Publication is still
-    // withheld until the required table generation was uploaded.
+    // withheld until the destination is sealed and the visibility generations were uploaded.
     std::size_t mark_fence_signaled(std::uint64_t fence, std::uint64_t now_ns = 0) {
         std::vector<ProjectionReadyEvent> events;
         std::size_t published = 0;
         {
             std::lock_guard lock(mu_);
-            if (fence != 0) { fence_signaled_[fence] = true; }
             auto fit = fence_to_keys_.find(fence);
             if (fit == fence_to_keys_.end()) { return 0; }
+            if (fence != 0) { fence_signaled_[fence] = true; }
             for (const auto& key : fit->second) {
                 auto it = projections_.find(key);
                 if (it == projections_.end()) { continue; }
-                auto& st = it->second;
-                if (st.fence != fence || st.device_ready) { continue; }
-                st.device_submitted = true;
-                if (maybe_device_ready_locked(key, st, events, now_ns)) { ++published; }
+                auto& rec = it->second;
+                if (rec.st.fence != fence || rec.st.device_ready) { continue; }
+                rec.st.device_submitted = true;
+                if (maybe_device_ready_locked(key, rec, events, now_ns)) { ++published; }
             }
+            retire_dead_fences_locked();
         }
         dispatch(events);
         return published;
@@ -680,32 +989,76 @@ public:
         std::size_t published = 0;
         {
             std::lock_guard lock(mu_);
-            for (auto& [key, st] : projections_) {
+            for (auto& [key, rec] : projections_) {
+                auto& st = rec.st;
                 if (key.layer != layer || !st.declared) { continue; }
                 if (generation > st.uploaded_table_generation) {
                     st.uploaded_table_generation = generation;
                 }
                 if (st.host_ready && st.device_submitted && !st.device_ready) {
-                    if (maybe_device_ready_locked(key, st, events, 0)) { ++published; }
+                    if (maybe_device_ready_locked(key, rec, events, 0)) { ++published; }
                 }
             }
+            retire_dead_fences_locked();
         }
         dispatch(events);
         return published;
     }
 
+    // Marks the layer's lent-range / pointer visibility generation as uploaded.
+    std::size_t mark_range_visibility(std::uint32_t layer, std::uint64_t generation) {
+        std::vector<ProjectionReadyEvent> events;
+        std::size_t published = 0;
+        {
+            std::lock_guard lock(mu_);
+            for (auto& [key, rec] : projections_) {
+                auto& st = rec.st;
+                if (key.layer != layer || !st.declared) { continue; }
+                if (generation > st.uploaded_range_generation) {
+                    st.uploaded_range_generation = generation;
+                }
+                if (st.host_ready && st.device_submitted && !st.device_ready) {
+                    if (maybe_device_ready_locked(key, rec, events, 0)) { ++published; }
+                }
+            }
+            retire_dead_fences_locked();
+        }
+        dispatch(events);
+        return published;
+    }
+
+    // Invalidates a destination generation (T3 reuse / a slot re-admitted for a smaller blob).
+    // Every projection still bound to it can no longer publish device readiness.
+    std::size_t invalidate_destination(const DestinationRef& destination) {
+        std::lock_guard lock(mu_);
+        std::size_t invalidated = 0;
+        for (auto& [key, rec] : projections_) {
+            (void)key;
+            auto& st = rec.st;
+            if (st.declared && st.destination == destination && !st.destination_invalid) {
+                st.destination_invalid = true;
+                ++invalidated;
+            }
+        }
+        return invalidated;
+    }
+
     std::size_t cancel_request() {
         std::lock_guard lock(mu_);
         std::size_t cancelled = 0;
-        for (auto& [key, st] : projections_) {
+        for (auto& [key, rec] : projections_) {
+            (void)key;
+            auto& st = rec.st;
             if (st.host_published || st.failed || st.cancelled) { continue; }
             st.cancelled = true;
             ++cancelled;
         }
         cancelled_total_ += cancelled;
         for (auto& [token, range] : ranges_) {
+            (void)token;
             if (!range.completed && !range.failed) { range.cancelled = true; }
         }
+        retire_dead_fences_locked();
         return cancelled;
     }
 
@@ -713,10 +1066,12 @@ public:
         std::lock_guard lock(mu_);
         auto it = projections_.find(key);
         if (it == projections_.end()) { return false; }
-        if (!it->second.cancelled && !it->second.host_published && !it->second.failed) {
+        auto& st = it->second.st;
+        if (!st.cancelled && !st.host_published && !st.failed) {
             ++cancelled_total_;
         }
-        it->second.cancelled = true;
+        st.cancelled = true;
+        retire_dead_fences_locked();
         return true;
     }
 
@@ -729,13 +1084,14 @@ public:
             std::lock_guard lock(mu_);
             auto it = projections_.find(key);
             if (it == projections_.end()) { return false; }
-            auto& st = it->second;
+            auto& st = it->second.st;
             if (st.declared && st.declared_range_bytes != st.expected_bytes) {
                 st.failed = true;
                 ++failures_;
             }
             ok = maybe_finalize_locked(key);
             maybe_host_ready_locked(key, events, 0);
+            retire_dead_fences_locked();
         }
         dispatch(events);
         return ok;
@@ -747,7 +1103,8 @@ public:
         std::size_t incomplete = 0;
         {
             std::lock_guard lock(mu_);
-            for (auto& [key, st] : projections_) {
+            for (auto& [key, rec] : projections_) {
+                auto& st = rec.st;
                 if (!st.declared || st.host_published || st.failed || st.cancelled) { continue; }
                 if (st.declared_range_bytes != st.expected_bytes) {
                     st.failed = true;
@@ -760,6 +1117,7 @@ public:
                     maybe_host_ready_locked(key, events, 0);
                 }
             }
+            retire_dead_fences_locked();
         }
         dispatch(events);
         return incomplete;
@@ -769,7 +1127,7 @@ public:
         std::lock_guard lock(mu_);
         auto it = projections_.find(key);
         if (it == projections_.end()) { return {}; }
-        return it->second;
+        return it->second.st;
     }
 
     [[nodiscard]] std::vector<ProjectionReadyEvent> take_host_ready() {
@@ -785,11 +1143,38 @@ public:
         return out;
     }
 
+    // Bounded live metadata, exposed so a producer and its tests can prove the state does not
+    // grow with the server lifetime.
+    struct Footprint {
+        std::size_t live_ranges = 0;
+        std::size_t live_projections = 0;
+        std::size_t retired_tokens = 0;
+        std::size_t live_fences = 0;
+        std::size_t signalled_fences = 0;
+        std::size_t queued_host_events = 0;
+        std::size_t queued_device_events = 0;
+        std::uint64_t retired_floor = 0;
+    };
+    [[nodiscard]] Footprint footprint() const {
+        std::lock_guard lock(mu_);
+        Footprint f;
+        f.live_ranges = ranges_.size();
+        f.live_projections = projections_.size();
+        f.retired_tokens = retired_.size();
+        f.live_fences = fence_to_keys_.size();
+        f.signalled_fences = fence_signaled_.size();
+        f.queued_host_events = host_ready_queue_.size();
+        f.queued_device_events = device_ready_queue_.size();
+        f.retired_floor = retired_floor_;
+        return f;
+    }
+
     struct Counters {
         std::uint64_t declared = 0, finalized = 0, host_ready = 0, device_ready = 0;
         std::uint64_t failures = 0, cancelled = 0, duplicate_callbacks = 0,
-                      stale_callbacks = 0, stale_tokens = 0;
-        std::uint64_t ranges_declared = 0, ranges_completed = 0;
+                      stale_callbacks = 0, stale_tokens = 0, unknown_callbacks = 0;
+        std::uint64_t ranges_declared = 0, ranges_completed = 0, abandoned_ranges = 0;
+        std::uint64_t coverage_violations = 0, unsealed_work = 0, sealed = 0, dropped_events = 0;
     };
     [[nodiscard]] Counters counters() const {
         std::lock_guard lock(mu_);
@@ -804,7 +1189,13 @@ public:
         c.ranges_completed = ranges_completed_total_;
         c.duplicate_callbacks = duplicate_callbacks_;
         c.stale_callbacks = stale_callbacks_;
+        c.unknown_callbacks = unknown_callbacks_;
         c.stale_tokens = stale_tokens_;
+        c.abandoned_ranges = abandoned_ranges_;
+        c.coverage_violations = coverage_violations_;
+        c.unsealed_work = unsealed_work_;
+        c.sealed = sealed_total_;
+        c.dropped_events = dropped_events_;
         return c;
     }
 
@@ -821,11 +1212,19 @@ private:
         bool requires_alignment = false;
         bool preloaded = false;
         std::uint8_t drive = 0;
+        std::uint64_t destination_offset = 0;
         bool completed = false;
         bool failed = false;
         bool cancelled = false;
         std::uint64_t completed_bytes = 0;
         std::uint64_t completed_cover = 0;
+    };
+
+    struct ProjectionRecord {
+        ProjectionState st;
+        std::vector<Interval> coverage;
+        std::vector<Interval> declared_dest;
+        std::vector<Interval> completed_dest;
     };
 
     void ensure_request_locked(std::uint64_t request) {
@@ -837,10 +1236,63 @@ private:
         }
     }
 
+    void trim_retired_locked() {
+        while (retired_.size() > cfg_.max_retired_tokens) {
+            const auto first = retired_.begin();
+            retired_floor_ = std::max(retired_floor_, first->first + 1);
+            retired_.erase(first);
+        }
+    }
+
+    void retire_range_locked(std::uint64_t token, CompletionOutcome outcome) {
+        ranges_.erase(token);
+        token_to_key_.erase(token);
+        retired_.emplace(token, outcome);
+        trim_retired_locked();
+    }
+
+    // A fence is dead once every projection it covers has reached a terminal device state
+    // (published, cancelled or failed). Dead fences are dropped so the fence map cannot grow
+    // with the server lifetime and cannot block a quiesced next request.
+    [[nodiscard]] bool fence_dead_locked(const std::vector<TransferKey>& keys) const {
+        for (const auto& key : keys) {
+            auto it = projections_.find(key);
+            if (it == projections_.end()) { continue; }
+            const auto& st = it->second.st;
+            if (!st.device_published && !st.cancelled && !st.failed) { return false; }
+        }
+        return true;
+    }
+
+    void retire_dead_fences_locked() {
+        for (auto it = fence_to_keys_.begin(); it != fence_to_keys_.end();) {
+            if (fence_dead_locked(it->second)) {
+                fence_signaled_.erase(it->first);
+                it = fence_to_keys_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void retire_projections_locked() {
+        stale_tokens_ += ranges_.size();
+        for (const auto& [token, range] : ranges_) {
+            (void)range;
+            retired_.emplace(token, CompletionOutcome::Abandoned);
+        }
+        trim_retired_locked();
+        ranges_.clear();
+        token_to_key_.clear();
+        projections_.clear();
+        fence_to_keys_.clear();
+        fence_signaled_.clear();
+    }
+
     bool maybe_finalize_locked(const TransferKey& key) {
         auto it = projections_.find(key);
         if (it == projections_.end()) { return false; }
-        auto& st = it->second;
+        auto& st = it->second.st;
         if (!st.declared || st.finalized) { return st.finalized; }
         if (st.declared_range_bytes != st.expected_bytes) { return false; }
         st.finalized = true;
@@ -849,12 +1301,14 @@ private:
     }
 
     CompletionOutcome fail_range_locked(std::map<std::uint64_t, RangeState>::iterator rit,
-                                        ProjectionState& st, CompletionOutcome outcome,
+                                        ProjectionRecord& rec, CompletionOutcome outcome,
                                         const RangeCompletion& c) {
         (void)c;
         rit->second.failed = true;
-        st.failed = true;
+        rec.st.failed = true;
         ++failures_;
+        const std::uint64_t token = rit->second.token;
+        retire_range_locked(token, outcome);
         return outcome;
     }
 
@@ -863,55 +1317,83 @@ private:
                                  std::uint64_t now_ns) {
         auto it = projections_.find(key);
         if (it == projections_.end()) { return false; }
-        auto& st = it->second;
+        auto& rec = it->second;
+        auto& st = rec.st;
         if (!st.declared || st.host_ready || st.failed || st.cancelled) { return false; }
         if (st.ranges_completed != st.ranges_total) { return false; }
         if (!maybe_finalize_locked(key)) { return false; }
+        // Destination coverage must be tiled exactly once by the completed ranges.
+        std::vector<Interval> covered = rec.completed_dest;
+        bool overlap = false;
+        normalize_intervals(covered, overlap);
+        if (overlap || covered != rec.coverage) {
+            st.failed = true;
+            ++failures_;
+            ++coverage_violations_;
+            return false;
+        }
         st.host_ready = true;
         ++host_ready_total_;
         st.host_ready_ns = now_ns ? now_ns : monotonic_ns();
         ProjectionReadyEvent ev;
         ev.key = key;
+        ev.destination = st.destination;
         ev.bytes = st.received_bytes;
         ev.ready_ns = st.host_ready_ns;
         ev.table_generation = st.uploaded_table_generation;
+        ev.range_generation = st.uploaded_range_generation;
         ev.device_ready = false;
         if (!st.host_published) {
             st.host_published = true;
-            host_ready_queue_.push_back(ev);
+            push_event_locked(host_ready_queue_, ev);
             if (host_ready_) { events.push_back(ev); }
         }
-        if (st.device_submitted) { maybe_device_ready_locked(key, st, events, 0); }
+        if (st.device_submitted) { maybe_device_ready_locked(key, rec, events, 0); }
         return true;
     }
 
-    bool maybe_device_ready_locked(const TransferKey& key, ProjectionState& st,
+    bool maybe_device_ready_locked(const TransferKey& key, ProjectionRecord& rec,
                                    std::vector<ProjectionReadyEvent>& events,
                                    std::uint64_t now_ns) {
+        auto& st = rec.st;
         if (!st.host_ready || !st.device_submitted || st.device_ready || st.failed ||
-            st.cancelled) {
+            st.cancelled || st.unsealed_work || st.destination_invalid) {
             return false;
         }
+        if (!st.sealed) { return false; }
         if (st.fence != 0 && !fence_signaled_[st.fence]) { return false; }
         if (st.table_required && st.uploaded_table_generation < st.required_table_generation) {
             return false;
         }
+        if (st.uploaded_range_generation < st.required_range_generation) { return false; }
         st.device_ready = true;
         ++device_ready_total_;
         st.device_ready_ns = now_ns ? now_ns : monotonic_ns();
         ProjectionReadyEvent ev;
         ev.key = key;
+        ev.destination = st.destination;
         ev.bytes = st.received_bytes;
         ev.fence = st.fence;
         ev.table_generation = st.uploaded_table_generation;
+        ev.range_generation = st.uploaded_range_generation;
         ev.ready_ns = st.device_ready_ns;
         ev.device_ready = true;
         if (!st.device_published) {
             st.device_published = true;
-            device_ready_queue_.push_back(ev);
+            push_event_locked(device_ready_queue_, ev);
             if (device_ready_) { events.push_back(ev); }
         }
         return true;
+    }
+
+    void push_event_locked(std::vector<ProjectionReadyEvent>& queue,
+                           const ProjectionReadyEvent& ev) {
+        if (queue.size() >= cfg_.max_ready_events) {
+            // Bounded undrained queue: drop the oldest and count it, never grow without limit.
+            queue.erase(queue.begin());
+            ++dropped_events_;
+        }
+        queue.push_back(ev);
     }
 
     void dispatch(const std::vector<ProjectionReadyEvent>& events) {
@@ -928,6 +1410,7 @@ private:
         }
     }
 
+    Config cfg_;
     mutable std::mutex mu_;
     std::uint64_t active_request_ = 0;
     std::uint64_t next_token_ = 1;
@@ -935,25 +1418,113 @@ private:
     std::uint64_t host_ready_total_ = 0, device_ready_total_ = 0;
     std::uint64_t cancelled_total_ = 0;
     std::uint64_t ranges_declared_total_ = 0, ranges_completed_total_ = 0;
-    std::unordered_map<TransferKey, ProjectionState, TransferKeyHash> projections_;
-    std::map<std::uint64_t, RangeState> ranges_;
+    std::unordered_map<TransferKey, ProjectionRecord, TransferKeyHash> projections_;
+    std::map<std::uint64_t, RangeState> ranges_;         // live ranges only
     std::unordered_map<std::uint64_t, TransferKey> token_to_key_;
+    std::map<std::uint64_t, CompletionOutcome> retired_; // bounded terminal history
+    std::uint64_t retired_floor_ = 0;
     std::unordered_map<std::uint64_t, std::vector<TransferKey>> fence_to_keys_;
     std::unordered_map<std::uint64_t, bool> fence_signaled_;
     std::vector<ProjectionReadyEvent> host_ready_queue_, device_ready_queue_;
     HostReadyFn host_ready_;
     DeviceReadyFn device_ready_;
     std::uint64_t failures_ = 0, duplicate_callbacks_ = 0, stale_callbacks_ = 0,
-                  stale_tokens_ = 0;
+                  stale_tokens_ = 0, unknown_callbacks_ = 0, abandoned_ranges_ = 0,
+                  coverage_violations_ = 0, unsealed_work_ = 0, sealed_total_ = 0,
+                  dropped_events_ = 0;
+};
+
+// Single-owner fence table. The producer creates, records, queries and destroys its CUDA events
+// on its own thread; this table is the only shared structure, it is fully synchronized, and it
+// refuses to accept a fence after shutdown. T2 polls through the producer's public entry point
+// and never touches private producer state.
+class FenceTable {
+public:
+    enum class Query : std::uint8_t { Signalled = 0, Pending = 1, Error = 2 };
+    enum class Insert : std::uint8_t { Ok = 0, Duplicate = 1, Full = 2, Shutdown = 3 };
+
+    explicit FenceTable(std::size_t capacity = 2048) : capacity_(capacity ? capacity : 1) {}
+
+    Insert publish(std::uint64_t id, std::uint64_t handle, std::uint64_t recorded_ns = 0) {
+        std::lock_guard lock(mu_);
+        if (shutdown_) { return Insert::Shutdown; }
+        if (by_id_.count(id) != 0) { return Insert::Duplicate; }
+        if (by_id_.size() >= capacity_) { return Insert::Full; }
+        by_id_.emplace(id, Entry{handle, recorded_ns ? recorded_ns : monotonic_ns()});
+        return Insert::Ok;
+    }
+
+    // Queries every live fence through the caller's predicate and returns the ids whose fence is
+    // signalled, plus the ids whose query failed. The caller retires them (destroying the event)
+    // in the same order it received them.
+    void poll(const std::function<Query(std::uint64_t handle)>& query,
+              std::vector<std::uint64_t>& signalled, std::vector<std::uint64_t>& failed) {
+        std::lock_guard lock(mu_);
+        signalled.clear();
+        failed.clear();
+        for (const auto& [id, entry] : by_id_) {
+            const auto q = query(entry.handle);
+            if (q == Query::Signalled) { signalled.push_back(id); }
+            else if (q == Query::Error) { failed.push_back(id); }
+        }
+    }
+
+    bool retire(std::uint64_t id, std::uint64_t* handle_out = nullptr) {
+        std::lock_guard lock(mu_);
+        auto it = by_id_.find(id);
+        if (it == by_id_.end()) { return false; }
+        if (handle_out) { *handle_out = it->second.handle; }
+        by_id_.erase(it);
+        return true;
+    }
+
+    // Drains every remaining fence and returns their handles so the owner can destroy them.
+    std::vector<std::uint64_t> drain() {
+        std::lock_guard lock(mu_);
+        std::vector<std::uint64_t> handles;
+        handles.reserve(by_id_.size());
+        for (const auto& [id, entry] : by_id_) {
+            (void)id;
+            handles.push_back(entry.handle);
+        }
+        by_id_.clear();
+        return handles;
+    }
+
+    void shutdown() {
+        std::lock_guard lock(mu_);
+        shutdown_ = true;
+    }
+
+    [[nodiscard]] bool shutdown_requested() const {
+        std::lock_guard lock(mu_);
+        return shutdown_;
+    }
+    [[nodiscard]] std::size_t size() const {
+        std::lock_guard lock(mu_);
+        return by_id_.size();
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+private:
+    struct Entry {
+        std::uint64_t handle = 0;
+        std::uint64_t recorded_ns = 0;
+    };
+    std::size_t capacity_;
+    mutable std::mutex mu_;
+    std::map<std::uint64_t, Entry> by_id_;
+    bool shutdown_ = false;
 };
 
 // Consumer-facing producer adapter (T2 lifetime contract):
 //  - poll_host() returns projections whose required host bytes are validated (not GPU-ready);
-//  - poll_device() returns projections whose ordered device fence signalled AND whose layer
-//    address-table generation was uploaded; only these may launch GPU consumers;
+//  - poll_device() returns projections whose destination device work was sealed, whose ordered
+//    device fence signalled AND whose layer address-table and lent-range visibility generations
+//    were uploaded; only these may launch GPU consumers;
 //  - split_ready() == false means the producer fell back to whole-expert readiness (unsupported
-//    layout, compressed/FXS path, copy-kernel path or opt-in disabled): the consumer must keep
-//    its full-expert wait and ignore absent projection events.
+//    layout, compressed/FXS path, copy-kernel path, event exhaustion or opt-in disabled): the
+//    consumer must keep its full-expert wait and ignore absent projection events.
 // Destinations and slot generations are stable until the consumer retires the generation
 // through SlotLifetimeTable; a new request invalidates all earlier tokens and generations.
 class ProducerAdapter {
@@ -1335,29 +1906,54 @@ enum class TrafficClass : std::uint8_t {
 
 enum class CopyDirection : std::uint8_t { H2D = 0, D2H = 1, D2D = 2 };
 
+// One physical read's life cycle, attributed at the queue boundary rather than at plan creation:
+//   requested  -> the producer asked for this logical payload
+//   submitted  -> the plan entry was handed to the queue
+//   accepted   -> the queue reports the kernel actually took the submission
+//   returned   -> raw bytes the queue handed back (including partial/failed results)
+//   validated  -> logical bytes that passed the producer's validation
+// A read that never reaches `accepted` is never counted as issued.
 struct ReadAccounting {
-    std::uint64_t requested_bytes = 0;       // logical payload asked of the producer
-    std::uint64_t issued_bytes = 0;          // logical payload submitted to the queue
-    std::uint64_t issued_cover_bytes = 0;    // aligned O_DIRECT cover submitted
-    std::uint64_t completed_bytes = 0;       // logical payload returned (validated)
-    std::uint64_t completed_cover_bytes = 0; // aligned cover returned (validated)
+    std::uint64_t requested_bytes = 0;
+    std::uint64_t requested_cover_bytes = 0;
+    std::uint64_t submitted_bytes = 0;
+    std::uint64_t submitted_cover_bytes = 0;
+    std::uint64_t accepted_bytes = 0;
+    std::uint64_t accepted_cover_bytes = 0;
+    std::uint64_t never_submitted_bytes = 0;
+    std::uint64_t returned_bytes = 0;
+    std::uint64_t returned_cover_bytes = 0;
+    std::uint64_t validated_bytes = 0;
+    std::uint64_t validated_cover_bytes = 0;
     std::uint64_t failed_bytes = 0;
-    std::uint64_t cancelled_bytes = 0;
+    std::uint64_t cancelled_before_issue_bytes = 0;
+    std::uint64_t cancelled_after_issue_bytes = 0;
     std::uint64_t retried_bytes = 0;
+    std::uint64_t outstanding_bytes = 0;
+    std::uint64_t exact_cover_reads = 0;  // 512-byte exact reads, no 4 KiB padding
+    std::uint64_t padded_cover_reads = 0; // 4 KiB padded covers
+    std::uint64_t tail_short_reads = 0;   // file-tail short reads
     std::uint64_t duplicate_callbacks = 0;
-    std::uint64_t reads_requested = 0, reads_issued = 0, reads_completed = 0,
-                  reads_failed = 0, reads_cancelled = 0, reads_retried = 0;
+    std::uint64_t reads_requested = 0, reads_submitted = 0, reads_accepted = 0,
+                  reads_returned = 0, reads_validated = 0, reads_failed = 0,
+                  reads_cancelled_before_issue = 0, reads_cancelled_after_issue = 0,
+                  reads_retried = 0;
 };
 
 struct PrefetchAccounting {
     std::uint64_t candidates = 0, issued_bytes = 0, completed_bytes = 0, failed_bytes = 0;
-    std::uint64_t arrived_before_use_bytes = 0; // ready before demand arrived
-    std::uint64_t joined_inflight_bytes = 0;    // demand joined an in-flight prefetch
-    std::uint64_t unused_bytes = 0;             // prefetched, displaced without demand use
-    std::uint64_t duplicate_bytes = 0;          // same physical prefetch reused again
+    // A join is a *candidate* until the joined bytes are actually consumed and validated.
+    std::uint64_t join_candidate_bytes = 0;
+    std::uint64_t join_candidate_arrived_bytes = 0; // the slot was already ready at join time
+    std::uint64_t join_candidate_inflight_bytes = 0; // demand joined an in-flight prefetch
+    std::uint64_t join_failed_bytes = 0;            // the join fell back or was cancelled
+    std::uint64_t consumed_bytes = 0;               // joined and then validated by demand
+    std::uint64_t consumed_arrived_bytes = 0;
+    std::uint64_t consumed_inflight_bytes = 0;
+    std::uint64_t unused_bytes = 0;                 // prefetched, displaced without demand use
+    std::uint64_t duplicate_bytes = 0;              // the same physical prefetch reused again
     std::uint64_t cancelled_bytes = 0;
     std::uint64_t retried_bytes = 0;
-    std::uint64_t demand_served_bytes = 0;      // demand H2D bytes served from prefetch
 };
 
 struct CopyAccounting {
@@ -1370,11 +1966,20 @@ struct CopyAccounting {
 };
 
 struct DriveAccounting {
-    std::uint64_t requested_bytes = 0, issued_bytes = 0, issued_cover_bytes = 0;
-    std::uint64_t completed_bytes = 0, completed_cover_bytes = 0;
-    std::uint64_t failed_bytes = 0, cancelled_bytes = 0, retried_bytes = 0;
-    std::uint64_t reads_requested = 0, reads_issued = 0, reads_completed = 0,
-                  reads_failed = 0, reads_cancelled = 0, reads_retried = 0;
+    std::uint64_t requested_bytes = 0, requested_cover_bytes = 0;
+    std::uint64_t submitted_bytes = 0, submitted_cover_bytes = 0;
+    std::uint64_t accepted_bytes = 0, accepted_cover_bytes = 0;
+    std::uint64_t never_submitted_bytes = 0;
+    std::uint64_t returned_bytes = 0, returned_cover_bytes = 0;
+    std::uint64_t validated_bytes = 0, validated_cover_bytes = 0;
+    std::uint64_t failed_bytes = 0;
+    std::uint64_t cancelled_before_issue_bytes = 0, cancelled_after_issue_bytes = 0;
+    std::uint64_t retried_bytes = 0;
+    std::uint64_t outstanding_bytes = 0;
+    std::uint64_t reads_requested = 0, reads_submitted = 0, reads_accepted = 0,
+                  reads_returned = 0, reads_validated = 0, reads_failed = 0,
+                  reads_cancelled_before_issue = 0, reads_cancelled_after_issue = 0,
+                  reads_retried = 0;
 };
 
 struct AccountingSnapshot {
@@ -1383,20 +1988,226 @@ struct AccountingSnapshot {
     PrefetchAccounting prefetch;
     CopyAccounting copies;
     std::vector<DriveAccounting> by_drive;
-    std::uint64_t queue_time_sum_ns = 0;        // sum, NOT elapsed
-    std::uint64_t service_time_sum_ns = 0;      // sum, NOT elapsed
+    // CPU steady_clock nanoseconds. Sums over operations, never elapsed time.
+    std::uint64_t queue_time_sum_ns = 0;   // request -> kernel acceptance
+    std::uint64_t service_time_sum_ns = 0; // kernel acceptance -> completion
     std::uint64_t first_event_ns = 0, last_event_ns = 0;
-    std::uint64_t observed_span_ns = 0;         // last - first, only over events seen
+    std::uint64_t observed_span_ns = 0;   // last - first over events actually seen
+    // GPU visibility is represented only by fence signal, never by a CPU timestamp.
     std::uint64_t projection_host_ready = 0, projection_device_ready = 0;
+    std::uint64_t epoch = 0; // increments on reset(); a delta across epochs is invalid
 };
 
+// Field-wise difference of two cumulative snapshots of the same instance and epoch.
+struct AccountingDelta {
+    AccountingSnapshot baseline;
+    AccountingSnapshot current;
+    AccountingSnapshot delta;
+};
+
+struct ConservationReport {
+    bool ok = true;
+    std::vector<std::string> violations;
+    void fail(std::string message) {
+        ok = false;
+        violations.push_back(std::move(message));
+    }
+};
+
+inline void subtract(ReadAccounting& out, const ReadAccounting& a, const ReadAccounting& b) {
+    out.requested_bytes = a.requested_bytes - b.requested_bytes;
+    out.requested_cover_bytes = a.requested_cover_bytes - b.requested_cover_bytes;
+    out.submitted_bytes = a.submitted_bytes - b.submitted_bytes;
+    out.submitted_cover_bytes = a.submitted_cover_bytes - b.submitted_cover_bytes;
+    out.accepted_bytes = a.accepted_bytes - b.accepted_bytes;
+    out.accepted_cover_bytes = a.accepted_cover_bytes - b.accepted_cover_bytes;
+    out.never_submitted_bytes = a.never_submitted_bytes - b.never_submitted_bytes;
+    out.returned_bytes = a.returned_bytes - b.returned_bytes;
+    out.returned_cover_bytes = a.returned_cover_bytes - b.returned_cover_bytes;
+    out.validated_bytes = a.validated_bytes - b.validated_bytes;
+    out.validated_cover_bytes = a.validated_cover_bytes - b.validated_cover_bytes;
+    out.failed_bytes = a.failed_bytes - b.failed_bytes;
+    out.cancelled_before_issue_bytes =
+        a.cancelled_before_issue_bytes - b.cancelled_before_issue_bytes;
+    out.cancelled_after_issue_bytes =
+        a.cancelled_after_issue_bytes - b.cancelled_after_issue_bytes;
+    out.retried_bytes = a.retried_bytes - b.retried_bytes;
+    out.outstanding_bytes = a.outstanding_bytes;
+    out.exact_cover_reads = a.exact_cover_reads - b.exact_cover_reads;
+    out.padded_cover_reads = a.padded_cover_reads - b.padded_cover_reads;
+    out.tail_short_reads = a.tail_short_reads - b.tail_short_reads;
+    out.duplicate_callbacks = a.duplicate_callbacks - b.duplicate_callbacks;
+    out.reads_requested = a.reads_requested - b.reads_requested;
+    out.reads_submitted = a.reads_submitted - b.reads_submitted;
+    out.reads_accepted = a.reads_accepted - b.reads_accepted;
+    out.reads_returned = a.reads_returned - b.reads_returned;
+    out.reads_validated = a.reads_validated - b.reads_validated;
+    out.reads_failed = a.reads_failed - b.reads_failed;
+    out.reads_cancelled_before_issue =
+        a.reads_cancelled_before_issue - b.reads_cancelled_before_issue;
+    out.reads_cancelled_after_issue =
+        a.reads_cancelled_after_issue - b.reads_cancelled_after_issue;
+    out.reads_retried = a.reads_retried - b.reads_retried;
+}
+
+inline void subtract(DriveAccounting& out, const DriveAccounting& a, const DriveAccounting& b) {
+    out.requested_bytes = a.requested_bytes - b.requested_bytes;
+    out.requested_cover_bytes = a.requested_cover_bytes - b.requested_cover_bytes;
+    out.submitted_bytes = a.submitted_bytes - b.submitted_bytes;
+    out.submitted_cover_bytes = a.submitted_cover_bytes - b.submitted_cover_bytes;
+    out.accepted_bytes = a.accepted_bytes - b.accepted_bytes;
+    out.accepted_cover_bytes = a.accepted_cover_bytes - b.accepted_cover_bytes;
+    out.never_submitted_bytes = a.never_submitted_bytes - b.never_submitted_bytes;
+    out.returned_bytes = a.returned_bytes - b.returned_bytes;
+    out.returned_cover_bytes = a.returned_cover_bytes - b.returned_cover_bytes;
+    out.validated_bytes = a.validated_bytes - b.validated_bytes;
+    out.validated_cover_bytes = a.validated_cover_bytes - b.validated_cover_bytes;
+    out.failed_bytes = a.failed_bytes - b.failed_bytes;
+    out.cancelled_before_issue_bytes =
+        a.cancelled_before_issue_bytes - b.cancelled_before_issue_bytes;
+    out.cancelled_after_issue_bytes =
+        a.cancelled_after_issue_bytes - b.cancelled_after_issue_bytes;
+    out.retried_bytes = a.retried_bytes - b.retried_bytes;
+    out.outstanding_bytes = a.outstanding_bytes;
+    out.reads_requested = a.reads_requested - b.reads_requested;
+    out.reads_submitted = a.reads_submitted - b.reads_submitted;
+    out.reads_accepted = a.reads_accepted - b.reads_accepted;
+    out.reads_returned = a.reads_returned - b.reads_returned;
+    out.reads_validated = a.reads_validated - b.reads_validated;
+    out.reads_failed = a.reads_failed - b.reads_failed;
+    out.reads_cancelled_before_issue =
+        a.reads_cancelled_before_issue - b.reads_cancelled_before_issue;
+    out.reads_cancelled_after_issue =
+        a.reads_cancelled_after_issue - b.reads_cancelled_after_issue;
+    out.reads_retried = a.reads_retried - b.reads_retried;
+}
+
+inline void subtract(PrefetchAccounting& out, const PrefetchAccounting& a,
+                     const PrefetchAccounting& b) {
+    out.candidates = a.candidates - b.candidates;
+    out.issued_bytes = a.issued_bytes - b.issued_bytes;
+    out.completed_bytes = a.completed_bytes - b.completed_bytes;
+    out.failed_bytes = a.failed_bytes - b.failed_bytes;
+    out.join_candidate_bytes = a.join_candidate_bytes - b.join_candidate_bytes;
+    out.join_candidate_arrived_bytes =
+        a.join_candidate_arrived_bytes - b.join_candidate_arrived_bytes;
+    out.join_candidate_inflight_bytes =
+        a.join_candidate_inflight_bytes - b.join_candidate_inflight_bytes;
+    out.join_failed_bytes = a.join_failed_bytes - b.join_failed_bytes;
+    out.consumed_bytes = a.consumed_bytes - b.consumed_bytes;
+    out.consumed_arrived_bytes = a.consumed_arrived_bytes - b.consumed_arrived_bytes;
+    out.consumed_inflight_bytes = a.consumed_inflight_bytes - b.consumed_inflight_bytes;
+    out.unused_bytes = a.unused_bytes - b.unused_bytes;
+    out.duplicate_bytes = a.duplicate_bytes - b.duplicate_bytes;
+    out.cancelled_bytes = a.cancelled_bytes - b.cancelled_bytes;
+    out.retried_bytes = a.retried_bytes - b.retried_bytes;
+}
+
+inline void subtract(CopyAccounting& out, const CopyAccounting& a, const CopyAccounting& b) {
+    out.demand_h2d_bytes = a.demand_h2d_bytes - b.demand_h2d_bytes;
+    out.prefetch_h2d_bytes = a.prefetch_h2d_bytes - b.prefetch_h2d_bytes;
+    out.background_h2d_bytes = a.background_h2d_bytes - b.background_h2d_bytes;
+    out.internal_h2d_bytes = a.internal_h2d_bytes - b.internal_h2d_bytes;
+    out.demand_d2h_bytes = a.demand_d2h_bytes - b.demand_d2h_bytes;
+    out.prefetch_d2h_bytes = a.prefetch_d2h_bytes - b.prefetch_d2h_bytes;
+    out.background_d2h_bytes = a.background_d2h_bytes - b.background_d2h_bytes;
+    out.internal_d2h_bytes = a.internal_d2h_bytes - b.internal_d2h_bytes;
+    out.demand_d2d_bytes = a.demand_d2d_bytes - b.demand_d2d_bytes;
+    out.prefetch_d2d_bytes = a.prefetch_d2d_bytes - b.prefetch_d2d_bytes;
+    out.background_d2d_bytes = a.background_d2d_bytes - b.background_d2d_bytes;
+    out.internal_d2d_bytes = a.internal_d2d_bytes - b.internal_d2d_bytes;
+}
+
+// Conservation identities that must hold for every cumulative snapshot of one instance.
+[[nodiscard]] inline ConservationReport check_conservation(const AccountingSnapshot& s) {
+    ConservationReport report;
+    const auto check_reads = [&](const ReadAccounting& r, const char* name) {
+        if (r.requested_bytes != r.submitted_bytes + r.never_submitted_bytes) {
+            report.fail(std::string(name) + ": requested != submitted + never_submitted");
+        }
+        if (r.submitted_bytes < r.accepted_bytes) {
+            report.fail(std::string(name) + ": accepted exceeds submitted");
+        }
+        if (r.accepted_cover_bytes < r.accepted_bytes) {
+            report.fail(std::string(name) + ": accepted cover smaller than accepted payload");
+        }
+        if (r.validated_bytes > r.returned_bytes) {
+            report.fail(std::string(name) + ": validated exceeds returned");
+        }
+        const std::uint64_t accounted = r.returned_bytes + r.outstanding_bytes +
+                                        r.cancelled_after_issue_bytes;
+        if (r.accepted_bytes < accounted) {
+            report.fail(std::string(name) + ": accepted < returned + outstanding + cancelled");
+        }
+        if (r.reads_accepted > r.reads_submitted) {
+            report.fail(std::string(name) + ": reads_accepted exceeds reads_submitted");
+        }
+    };
+    check_reads(s.demand_reads, "demand_reads");
+    check_reads(s.prefetch_reads, "prefetch_reads");
+
+    // Per-drive totals must equal the class totals for the read classes.
+    DriveAccounting total;
+    for (const auto& d : s.by_drive) {
+        total.requested_bytes += d.requested_bytes;
+        total.submitted_bytes += d.submitted_bytes;
+        total.accepted_bytes += d.accepted_bytes;
+        total.returned_bytes += d.returned_bytes;
+        total.validated_bytes += d.validated_bytes;
+        total.outstanding_bytes += d.outstanding_bytes;
+    }
+    const std::uint64_t class_requested =
+        s.demand_reads.requested_bytes + s.prefetch_reads.requested_bytes;
+    const std::uint64_t class_submitted =
+        s.demand_reads.submitted_bytes + s.prefetch_reads.submitted_bytes;
+    const std::uint64_t class_accepted =
+        s.demand_reads.accepted_bytes + s.prefetch_reads.accepted_bytes;
+    const std::uint64_t class_returned =
+        s.demand_reads.returned_bytes + s.prefetch_reads.returned_bytes;
+    const std::uint64_t class_validated =
+        s.demand_reads.validated_bytes + s.prefetch_reads.validated_bytes;
+    if (total.requested_bytes != class_requested) {
+        report.fail("by_drive requested != class requested");
+    }
+    if (total.submitted_bytes != class_submitted) {
+        report.fail("by_drive submitted != class submitted");
+    }
+    if (total.accepted_bytes != class_accepted) {
+        report.fail("by_drive accepted != class accepted");
+    }
+    if (total.returned_bytes != class_returned) {
+        report.fail("by_drive returned != class returned");
+    }
+    if (total.validated_bytes != class_validated) {
+        report.fail("by_drive validated != class validated");
+    }
+    if (s.prefetch.consumed_bytes > s.prefetch.join_candidate_bytes) {
+        report.fail("prefetch: consumed joins exceed join candidates");
+    }
+    return report;
+}
+
 // Thread-safe aggregate accounting. `sum_*` durations are explicitly sums over operations;
-// observed_span_ns is computed from min/max event timestamps and is never a sum.
+// observed_span_ns is computed from min/max event timestamps and is never a sum. Snapshots are
+// cumulative; interval accounting must difference two snapshots of the same instance and epoch.
 class TransportAccounting {
 public:
     struct ReadTicket {
         std::uint64_t id = 0;
         bool valid = false;
+    };
+
+    struct ReadResult {
+        std::uint64_t bytes_returned = 0;
+        std::uint64_t cover_returned = 0;
+        std::uint64_t bytes_validated = 0;
+        std::uint64_t cover_validated = 0;
+        bool failed = false;
+        bool cancelled = false; // after issue
+        bool retried = false;
+        bool exact_cover = false;
+        bool tail_short = false;
+        std::uint64_t completed_ns = 0;
     };
 
     ReadTicket begin_read(TrafficClass cls, const PhysicalRead& p,
@@ -1405,102 +2216,163 @@ public:
         const std::uint64_t id = ++next_id_;
         auto& a = reads_for(cls);
         a.requested_bytes += p.bytes;
+        a.requested_cover_bytes += p.cover_bytes;
         a.reads_requested += 1;
         auto& d = drive_for(p.drive);
         d.requested_bytes += p.bytes;
+        d.requested_cover_bytes += p.cover_bytes;
         d.reads_requested += 1;
-        tickets_[id] = Ticket{cls, p.drive, p.bytes, p.cover_bytes, requested_ns, 0, false};
+        tickets_[id] = Ticket{cls, p.drive, p.bytes, p.cover_bytes, requested_ns, 0, 0, false,
+                              false};
         record_time_locked(requested_ns, 0, 0);
         return {id, true};
     }
 
-    void issue_read(ReadTicket t, std::uint64_t issued_ns = 0) {
+    // The plan entry reached the queue. This is not "issued": only accept_read counts as issued.
+    void submit_read(ReadTicket t, std::uint64_t submitted_ns = 0) {
         if (!t.valid) { return; }
         std::lock_guard lock(mu_);
         auto it = tickets_.find(t.id);
-        if (it == tickets_.end() || it->second.issued) { return; }
+        if (it == tickets_.end() || it->second.submitted) { return; }
         auto& tk = it->second;
-        tk.issued = true;
-        tk.issued_ns = issued_ns;
+        tk.submitted = true;
+        tk.submitted_ns = submitted_ns;
         auto& a = reads_for(tk.cls);
-        a.issued_bytes += tk.bytes;
-        a.issued_cover_bytes += tk.cover_bytes;
-        a.reads_issued += 1;
+        a.submitted_bytes += tk.bytes;
+        a.submitted_cover_bytes += tk.cover_bytes;
+        a.reads_submitted += 1;
         auto& d = drive_for(tk.drive);
-        d.issued_bytes += tk.bytes;
-        d.issued_cover_bytes += tk.cover_bytes;
-        d.reads_issued += 1;
-        if (issued_ns && tk.requested_ns && issued_ns >= tk.requested_ns) {
-            queue_time_sum_ns_ += issued_ns - tk.requested_ns;
-        }
-        record_time_locked(0, 0, issued_ns);
+        d.submitted_bytes += tk.bytes;
+        d.submitted_cover_bytes += tk.cover_bytes;
+        d.reads_submitted += 1;
+        record_time_locked(0, 0, submitted_ns);
     }
 
-    // `bytes_read` / `cover_bytes_read` come from the physical read result (or the
-    // validated zero-copy completion). A retry is counted separately, not as new demand.
-    void complete_read(ReadTicket t, std::uint64_t bytes_read, std::uint64_t cover_bytes_read,
-                       bool failed, bool cancelled, bool retried,
-                       std::uint64_t completed_ns = 0) {
+    // The queue reports the kernel actually took this submission (queue boundary).
+    void accept_read(ReadTicket t, std::uint64_t accepted_ns = 0) {
+        if (!t.valid) { return; }
+        std::lock_guard lock(mu_);
+        auto it = tickets_.find(t.id);
+        if (it == tickets_.end() || it->second.accepted) { return; }
+        auto& tk = it->second;
+        if (!tk.submitted) {
+            // A caller that only uses begin+accept still conserves the plan identity.
+            tk.submitted = true;
+            tk.submitted_ns = accepted_ns;
+            auto& a0 = reads_for(tk.cls);
+            a0.submitted_bytes += tk.bytes;
+            a0.submitted_cover_bytes += tk.cover_bytes;
+            a0.reads_submitted += 1;
+            auto& d0 = drive_for(tk.drive);
+            d0.submitted_bytes += tk.bytes;
+            d0.submitted_cover_bytes += tk.cover_bytes;
+            d0.reads_submitted += 1;
+        }
+        tk.accepted = true;
+        tk.accepted_ns = accepted_ns;
+        auto& a = reads_for(tk.cls);
+        a.accepted_bytes += tk.bytes;
+        a.accepted_cover_bytes += tk.cover_bytes;
+        a.reads_accepted += 1;
+        auto& d = drive_for(tk.drive);
+        d.accepted_bytes += tk.bytes;
+        d.accepted_cover_bytes += tk.cover_bytes;
+        d.reads_accepted += 1;
+        if (accepted_ns && tk.requested_ns && accepted_ns >= tk.requested_ns) {
+            queue_time_sum_ns_ += accepted_ns - tk.requested_ns;
+        }
+        record_time_locked(0, 0, accepted_ns);
+    }
+
+    void complete_read(ReadTicket t, const ReadResult& r) {
         if (!t.valid) { return; }
         std::lock_guard lock(mu_);
         auto it = tickets_.find(t.id);
         if (it == tickets_.end()) { return; }
-        if (!it->second.issued) {
-            // Account issued at completion if caller only used begin+complete.
-            it->second.issued = true;
-            it->second.issued_ns = completed_ns;
-            auto& a0 = reads_for(it->second.cls);
-            a0.issued_bytes += it->second.bytes;
-            a0.issued_cover_bytes += it->second.cover_bytes;
-            a0.reads_issued += 1;
-            auto& d0 = drive_for(it->second.drive);
-            d0.issued_bytes += it->second.bytes;
-            d0.issued_cover_bytes += it->second.cover_bytes;
-            d0.reads_issued += 1;
-        }
         const Ticket tk = it->second;
         tickets_.erase(it);
         auto& a = reads_for(tk.cls);
         auto& d = drive_for(tk.drive);
-        if (cancelled) {
-            a.cancelled_bytes += tk.bytes;
-            a.reads_cancelled += 1;
-            d.cancelled_bytes += tk.bytes;
-            d.reads_cancelled += 1;
-        } else if (failed) {
+        if (!tk.submitted) {
+            a.never_submitted_bytes += tk.bytes;
+            d.never_submitted_bytes += tk.bytes;
+        }
+        if (r.cancelled) {
+            if (tk.accepted) {
+                a.cancelled_after_issue_bytes += tk.bytes;
+                a.reads_cancelled_after_issue += 1;
+                d.cancelled_after_issue_bytes += tk.bytes;
+                d.reads_cancelled_after_issue += 1;
+            } else {
+                a.cancelled_before_issue_bytes += tk.bytes;
+                a.reads_cancelled_before_issue += 1;
+                d.cancelled_before_issue_bytes += tk.bytes;
+                d.reads_cancelled_before_issue += 1;
+            }
+        } else if (r.failed) {
             a.failed_bytes += tk.bytes;
             a.reads_failed += 1;
             d.failed_bytes += tk.bytes;
             d.reads_failed += 1;
-        } else {
-            a.completed_bytes += std::min<std::uint64_t>(bytes_read, tk.bytes);
-            a.completed_cover_bytes += std::min<std::uint64_t>(cover_bytes_read, tk.cover_bytes);
-            a.reads_completed += 1;
-            d.completed_bytes += std::min<std::uint64_t>(bytes_read, tk.bytes);
-            d.completed_cover_bytes +=
-                std::min<std::uint64_t>(cover_bytes_read, tk.cover_bytes);
-            d.reads_completed += 1;
         }
-        if (retried) {
+        const std::uint64_t returned = std::min<std::uint64_t>(r.bytes_returned, tk.bytes);
+        const std::uint64_t returned_cover =
+            std::min<std::uint64_t>(r.cover_returned, tk.cover_bytes);
+        a.returned_bytes += returned;
+        a.returned_cover_bytes += returned_cover;
+        a.reads_returned += 1;
+        d.returned_bytes += returned;
+        d.returned_cover_bytes += returned_cover;
+        d.reads_returned += 1;
+        const std::uint64_t validated = std::min<std::uint64_t>(r.bytes_validated, returned);
+        const std::uint64_t validated_cover =
+            std::min<std::uint64_t>(r.cover_validated, returned_cover);
+        a.validated_bytes += validated;
+        a.validated_cover_bytes += validated_cover;
+        if (validated > 0) { a.reads_validated += 1; }
+        d.validated_bytes += validated;
+        d.validated_cover_bytes += validated_cover;
+        if (validated > 0) { d.reads_validated += 1; }
+        if (r.exact_cover) { ++a.exact_cover_reads; }
+        else { ++a.padded_cover_reads; }
+        if (r.tail_short) { ++a.tail_short_reads; }
+        if (r.retried) {
             a.retried_bytes += tk.bytes;
             a.reads_retried += 1;
             d.retried_bytes += tk.bytes;
             d.reads_retried += 1;
         }
-        if (completed_ns && tk.issued_ns && completed_ns >= tk.issued_ns) {
-            service_time_sum_ns_ += completed_ns - tk.issued_ns;
+        if (r.completed_ns && tk.accepted_ns && r.completed_ns >= tk.accepted_ns) {
+            service_time_sum_ns_ += r.completed_ns - tk.accepted_ns;
         }
-        record_time_locked(0, 0, 0, completed_ns);
+        record_time_locked(0, 0, 0, r.completed_ns);
     }
 
-    void record_duplicate_callback() {
+    // Convenience for callers that only track the terminal state.
+    void complete_read(ReadTicket t, std::uint64_t bytes_read, std::uint64_t cover_bytes_read,
+                       bool failed, bool cancelled, bool retried,
+                       std::uint64_t completed_ns = 0) {
+        ReadResult r;
+        r.bytes_returned = failed || cancelled ? 0 : bytes_read;
+        r.cover_returned = failed || cancelled ? 0 : cover_bytes_read;
+        r.bytes_validated = failed || cancelled ? 0 : bytes_read;
+        r.cover_validated = failed || cancelled ? 0 : cover_bytes_read;
+        r.failed = failed;
+        r.cancelled = cancelled;
+        r.retried = retried;
+        r.completed_ns = completed_ns;
+        complete_read(t, r);
+    }
+
+    void record_duplicate_callback(TrafficClass cls = TrafficClass::Demand) {
         std::lock_guard lock(mu_);
         ++duplicate_callbacks_;
+        ++reads_for(cls).duplicate_callbacks;
     }
 
     // Prefetch lifecycle outcomes. Physical prefetch bytes were already counted in
-    // prefetch_reads when issued; these record how the prefetched bytes ended up and
-    // never add another physical read or H2D copy.
+    // prefetch_reads when accepted; these record how the prefetched bytes ended up and never add
+    // another physical read or H2D copy. A join is only a candidate until it is consumed.
     void record_prefetch_completed(std::uint64_t bytes, TrafficClass cls) {
         std::lock_guard lock(mu_);
         (void)cls;
@@ -1518,20 +2390,30 @@ public:
         std::lock_guard lock(mu_);
         prefetch_.unused_bytes += bytes;
     }
-    void record_prefetch_served_demand(std::uint64_t bytes, bool arrived_before_use,
-                                       bool joined_inflight, bool duplicate_use = false) {
+    void record_prefetch_join(std::uint64_t bytes, bool arrived_before_use, bool joined_inflight) {
         std::lock_guard lock(mu_);
-        if (duplicate_use) {
-            // The same physical prefetched bytes served another demand use; attribute the
-            // duplicate separately and do not add another physical read or H2D byte.
-            prefetch_.duplicate_bytes += bytes;
-            return;
-        }
-        prefetch_.demand_served_bytes += bytes;
-        if (arrived_before_use) { prefetch_.arrived_before_use_bytes += bytes; }
-        if (joined_inflight) { prefetch_.joined_inflight_bytes += bytes; }
+        prefetch_.join_candidate_bytes += bytes;
+        if (arrived_before_use) { prefetch_.join_candidate_arrived_bytes += bytes; }
+        if (joined_inflight) { prefetch_.join_candidate_inflight_bytes += bytes; }
     }
-    void record_prefetch_candidate(uint64_t bytes, bool issued) {
+    void record_prefetch_join_failed(std::uint64_t bytes) {
+        std::lock_guard lock(mu_);
+        prefetch_.join_failed_bytes += bytes;
+    }
+    void record_prefetch_consumed(std::uint64_t bytes, bool arrived_before_use,
+                                  bool joined_inflight) {
+        std::lock_guard lock(mu_);
+        prefetch_.consumed_bytes += bytes;
+        if (arrived_before_use) { prefetch_.consumed_arrived_bytes += bytes; }
+        if (joined_inflight) { prefetch_.consumed_inflight_bytes += bytes; }
+    }
+    void record_prefetch_duplicate_use(std::uint64_t bytes) {
+        std::lock_guard lock(mu_);
+        // The same physical prefetched bytes served another demand use; attribute the duplicate
+        // separately and do not add another physical read or H2D byte.
+        prefetch_.duplicate_bytes += bytes;
+    }
+    void record_prefetch_candidate(std::uint64_t bytes, bool issued) {
         std::lock_guard lock(mu_);
         prefetch_.candidates += 1;
         if (issued) { prefetch_.issued_bytes += bytes; }
@@ -1581,16 +2463,29 @@ public:
         record_time_locked(0, 0, 0, now_ns);
     }
 
+    // Terminal accounting for every ticket still open: never submitted or not accepted counts as
+    // cancelled before issue; accepted counts as cancelled after issue.
     void discard_unfinished() {
         std::lock_guard lock(mu_);
         for (auto& [id, tk] : tickets_) {
             (void)id;
             auto& a = reads_for(tk.cls);
             auto& d = drive_for(tk.drive);
-            a.cancelled_bytes += tk.bytes;
-            a.reads_cancelled += 1;
-            d.cancelled_bytes += tk.bytes;
-            d.reads_cancelled += 1;
+            if (tk.accepted) {
+                a.cancelled_after_issue_bytes += tk.bytes;
+                a.reads_cancelled_after_issue += 1;
+                d.cancelled_after_issue_bytes += tk.bytes;
+                d.reads_cancelled_after_issue += 1;
+            } else {
+                if (!tk.submitted) {
+                    a.never_submitted_bytes += tk.bytes;
+                    d.never_submitted_bytes += tk.bytes;
+                }
+                a.cancelled_before_issue_bytes += tk.bytes;
+                a.reads_cancelled_before_issue += 1;
+                d.cancelled_before_issue_bytes += tk.bytes;
+                d.reads_cancelled_before_issue += 1;
+            }
         }
         tickets_.clear();
     }
@@ -1625,7 +2520,68 @@ public:
                 ? last_event_ns_ - first_event_ns_ : 0;
         s.projection_host_ready = projection_host_ready_;
         s.projection_device_ready = projection_device_ready_;
+        s.epoch = epoch_;
+        // Outstanding is a live quantity: derive it from the open tickets.
+        for (const auto& [id, tk] : tickets_) {
+            (void)id;
+            if (!tk.accepted) { continue; }
+            auto& a = tk.cls == TrafficClass::Prefetch ? s.prefetch_reads : s.demand_reads;
+            a.outstanding_bytes += tk.bytes;
+            if (tk.drive < s.by_drive.size()) { s.by_drive[tk.drive].outstanding_bytes += tk.bytes; }
+        }
         return s;
+    }
+
+    // Interval accounting: the difference between two cumulative snapshots of this instance.
+    // Returns false (and an empty delta) when the baseline is from another epoch.
+    [[nodiscard]] bool delta_since(const AccountingSnapshot& baseline,
+                                   AccountingDelta& out) const {
+        const auto now = snapshot();
+        if (baseline.epoch != now.epoch) { return false; }
+        out.baseline = baseline;
+        out.current = now;
+        AccountingSnapshot d;
+        subtract(d.demand_reads, now.demand_reads, baseline.demand_reads);
+        subtract(d.prefetch_reads, now.prefetch_reads, baseline.prefetch_reads);
+        subtract(d.prefetch, now.prefetch, baseline.prefetch);
+        subtract(d.copies, now.copies, baseline.copies);
+        d.by_drive.resize(now.by_drive.size());
+        for (std::size_t i = 0; i < now.by_drive.size(); ++i) {
+            const DriveAccounting zero{};
+            subtract(d.by_drive[i], now.by_drive[i], i < baseline.by_drive.size()
+                                                      ? baseline.by_drive[i]
+                                                      : zero);
+        }
+        d.queue_time_sum_ns = now.queue_time_sum_ns - baseline.queue_time_sum_ns;
+        d.service_time_sum_ns = now.service_time_sum_ns - baseline.service_time_sum_ns;
+        d.first_event_ns = now.first_event_ns;
+        d.last_event_ns = now.last_event_ns;
+        d.observed_span_ns = now.observed_span_ns;
+        d.projection_host_ready = now.projection_host_ready - baseline.projection_host_ready;
+        d.projection_device_ready =
+            now.projection_device_ready - baseline.projection_device_ready;
+        d.epoch = now.epoch;
+        out.delta = d;
+        return true;
+    }
+
+    // Clears every counter and invalidates earlier snapshots (epoch changes).
+    void reset() {
+        std::lock_guard lock(mu_);
+        tickets_.clear();
+        demand_reads_ = ReadAccounting{};
+        prefetch_reads_ = ReadAccounting{};
+        prefetch_ = PrefetchAccounting{};
+        copies_ = CopyAccounting{};
+        by_drive_.clear();
+        queue_time_sum_ns_ = 0;
+        service_time_sum_ns_ = 0;
+        first_event_ns_ = 0;
+        last_event_ns_ = 0;
+        projection_host_ready_ = 0;
+        projection_device_ready_ = 0;
+        duplicate_callbacks_ = 0;
+        ++epoch_;
     }
 
 private:
@@ -1635,8 +2591,10 @@ private:
         std::uint64_t bytes = 0;
         std::uint64_t cover_bytes = 0;
         std::uint64_t requested_ns = 0;
-        std::uint64_t issued_ns = 0;
-        bool issued = false;
+        std::uint64_t submitted_ns = 0;
+        std::uint64_t accepted_ns = 0;
+        bool submitted = false;
+        bool accepted = false;
     };
 
     ReadAccounting& reads_for(TrafficClass cls) {
@@ -1650,7 +2608,8 @@ private:
     void record_time_locked(std::uint64_t requested_ns, std::uint64_t service_ns,
                             std::uint64_t event_ns = 0, std::uint64_t completed_ns = 0) {
         (void)service_ns;
-        const std::uint64_t ts = completed_ns ? completed_ns : (event_ns ? event_ns : requested_ns);
+        const std::uint64_t ts =
+            completed_ns ? completed_ns : (event_ns ? event_ns : requested_ns);
         if (ts) {
             if (first_event_ns_ == 0 || ts < first_event_ns_) { first_event_ns_ = ts; }
             if (ts > last_event_ns_) { last_event_ns_ = ts; }
@@ -1659,6 +2618,7 @@ private:
 
     mutable std::mutex mu_;
     std::uint64_t next_id_ = 0;
+    std::uint64_t epoch_ = 0;
     std::unordered_map<std::uint64_t, Ticket> tickets_;
     ReadAccounting demand_reads_, prefetch_reads_;
     PrefetchAccounting prefetch_;
@@ -1669,6 +2629,5 @@ private:
     std::uint64_t projection_host_ready_ = 0, projection_device_ready_ = 0;
     std::uint64_t duplicate_callbacks_ = 0;
 };
-
 } // namespace transport
 } // namespace ninfer

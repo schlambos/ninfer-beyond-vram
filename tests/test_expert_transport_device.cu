@@ -148,25 +148,16 @@ int run(int argc, char** argv) {
                   last_device_ns = 0;
     const std::uint64_t t0 = monotonic_ns();
     std::map<TransferKey, cudaEvent_t, KeyLess> ready_events;
+    // A completion callback records timing only: no CUDA call and no fence may be recorded from
+    // it, because a later zero tail or table upload would not be covered by that fence.
+    std::vector<TransferKey> host_ready_keys;
     tracker.set_callbacks(
         [&](const ProjectionReadyEvent& ev) {
             if (first_gate_up_ns == 0 && ev.key.projection == Projection::GateUp) {
                 first_gate_up_ns = ev.ready_ns - t0;
             }
             last_host_ready_ns = ev.ready_ns - t0;
-            if (!split) { return; }
-            cudaEvent_t event = nullptr;
-            if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventRecord(event, stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return;
-            }
-            const std::uint64_t id = next_fence++;
-            if (!tracker.mark_device_submitted(ev.key, id)) {
-                cudaEventDestroy(event);
-                return;
-            }
-            fences.push_back({event, id});
+            host_ready_keys.push_back(ev.key);
         },
         [&](const ProjectionReadyEvent& ev) {
             const auto now = ev.ready_ns - t0;
@@ -179,7 +170,8 @@ int run(int argc, char** argv) {
         expected_bytes[logical_key[i]] += logical[i].bytes;
     }
     for (const auto& [key, n] : expected_bytes) {
-        tracker.declare(key, n, /*table_required=*/true);
+        tracker.declare(key, n, /*table_required=*/true,
+                        DestinationRef{DestinationKind::Slot, key.expert, key.generation}, {});
     }
     tracker.mark_table_uploaded(0, 1);
 
@@ -238,7 +230,7 @@ int run(int argc, char** argv) {
         tickets.push_back(acct.begin_read(TrafficClass::Demand, p, monotonic_ns()));
     }
     const auto issue_ns = monotonic_ns();
-    for (auto& t : tickets) { acct.issue_read(t, issue_ns); }
+    for (auto& t : tickets) { acct.submit_read(t, issue_ns); }
     queue->read(
         reads,
         [&](std::size_t i) {
@@ -260,8 +252,18 @@ int run(int argc, char** argv) {
                     q.destination.size(), res.bytes_read - prefix);
             }
             const auto now = monotonic_ns();
-            acct.complete_read(tickets[i], logical_read, res.bytes_read, res.error != 0,
-                               false, res.attempts > 1, now);
+            TransportAccounting::ReadResult ar;
+            ar.bytes_returned = res.bytes_read;
+            ar.cover_returned = res.bytes_read;
+            ar.bytes_validated = res.error == 0 ? logical_read : 0;
+            ar.cover_validated = res.error == 0 ? res.bytes_read : 0;
+            ar.failed = res.error != 0;
+            ar.cancelled = res.fate == QueuedReadFate::Cancelled;
+            ar.retried = res.attempts > 1;
+            ar.exact_cover = res.bytes_read == q.destination.size();
+            ar.tail_short = res.error == 0 && res.bytes_read < q.destination.size();
+            ar.completed_ns = now;
+            acct.complete_read(tickets[i], ar);
             RangeCompletion rc;
             rc.bytes_read = res.error == 0 ? logical_read : 0;
             rc.cover_bytes_read = res.error == 0 ? res.bytes_read : 0;
@@ -269,8 +271,22 @@ int run(int argc, char** argv) {
             rc.completed_ns = now;
             (void)tracker.complete_range(tokens[i], rc);
             (void)p;
-        });
+        },
+        [&](std::size_t i) { acct.accept_read(tickets[read_piece[i]], monotonic_ns()); });
 
+    // Every copy of this flush is queued by now, so each destination can be sealed and its fence
+    // recorded in stream order.
+    for (const auto& key : host_ready_keys) {
+        check(tracker.seal_device_work(key), "destination seal refused");
+        if (!split) { continue; }
+        cudaEvent_t event = nullptr;
+        check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventRecord(event, stream) == cudaSuccess,
+              "projection fence record failed");
+        const std::uint64_t id = next_fence++;
+        check(tracker.mark_device_submitted(key, id), "fence attach refused");
+        fences.push_back({event, id});
+    }
     if (split) {
         for (const auto& f : fences) {
             check(cudaEventSynchronize(f.event) == cudaSuccess, "projection fence failed");
@@ -320,10 +336,11 @@ int run(int argc, char** argv) {
     for (auto& piece : pieces) { std::free(piece.host); }
     check(cudaStreamSynchronize(stream) == cudaSuccess, "final stream sync failed");
     const auto snap = acct.snapshot();
-    check(snap.demand_reads.completed_bytes == total_checked,
+    check(snap.demand_reads.validated_bytes == total_checked,
           "probe demand byte conservation failed");
-    check(snap.demand_reads.issued_cover_bytes >= total_checked,
+    check(snap.demand_reads.accepted_cover_bytes >= total_checked,
           "probe aligned cover accounting failed");
+    check(transport::check_conservation(snap).ok, "probe conservation identities failed");
     const auto tc = tracker.counters();
     check(tc.failures == 0 && tc.host_ready == expected_bytes.size(),
           "probe tracker host readiness count mismatch");
@@ -340,8 +357,8 @@ int run(int argc, char** argv) {
         expected_bytes.size(), double(first_gate_up_ns) / 1e6,
         double(last_host_ready_ns) / 1e6, double(first_device_ns) / 1e6,
         double(last_device_ns) / 1e6,
-        static_cast<unsigned long long>(snap.demand_reads.reads_completed),
-        static_cast<unsigned long long>(snap.demand_reads.issued_cover_bytes));
+        static_cast<unsigned long long>(snap.demand_reads.reads_validated),
+        static_cast<unsigned long long>(snap.demand_reads.accepted_cover_bytes));
     return 0;
 }
 } // namespace
