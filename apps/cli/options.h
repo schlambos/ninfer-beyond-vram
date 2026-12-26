@@ -55,6 +55,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
 
+    std::uint32_t kv_page_budget_mib = 0; // --kv-page-budget
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv

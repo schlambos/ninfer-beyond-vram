@@ -351,6 +351,6 @@ int main(int argc, char** argv) {
     std::printf("host rows exact gate, layer %d: %d of %d memcmp checks equal (%llu calls, %.2f "
                 "GiB read on the CPU)\n",
                 layer, checks - failures, checks, static_cast<unsigned long long>(s.calls),
-                double(s.weight_bytes) / double(1ULL << 30));
+                double(s.cpu_bytes) / double(1ULL << 30));
     return failures == 0 ? 0 : 1;
 }

@@ -132,5 +132,9 @@ void q4k_tiled_interleave(const GgufCpuActivation& x, std::int8_t* out) noexcept
 void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
                     int row_begin, int row_end, float* y, std::size_t y_stride,
                     float* scratch) noexcept;
+// M2 compatibility: a buffer filled by q4k_tiled_repack is the Interleaved144 view.
+void q4k_tiled_rows(const GgufCpuMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
+                    int row_begin, int row_end, float* y, std::size_t y_stride,
+                    float* scratch) noexcept;
 
 } // namespace ninfer::ops

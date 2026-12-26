@@ -533,4 +533,11 @@ void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const Ggu
     }
 }
 
+void q4k_tiled_rows(const GgufCpuMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
+                    int row_begin, int row_end, float* y, std::size_t y_stride,
+                    float* scratch) noexcept {
+    q4k_tiled_rows(q4k_tiled_view(w.data, w.rows, w.k), codes, x, row_begin, row_end, y, y_stride,
+                   scratch);
+}
+
 } // namespace ninfer::ops
