@@ -565,6 +565,7 @@ void test_mapped_id_accounting(DeviceContext& dev, const std::filesystem::path& 
 // charge the same rows a second time.
 void test_legacy_tagged_speculative(DeviceContext& dev, const std::filesystem::path& dir) {
     set_env("NINFER_HOST_TIER_MIB", "64");
+    set_env("NINFER_TIER_PROMPT_POLICY", "legacy");
     Fixture fix(true, dir);
     auto opts = make_options(true);
     opts.tier.prompt_policy = ExpertTierOptions::PromptPolicy::Legacy;
@@ -589,6 +590,7 @@ void test_legacy_tagged_speculative(DeviceContext& dev, const std::filesystem::p
     del.spec_commit(std::vector<std::uint32_t>{1});
     require_same_learning(del.policy_snapshot(), after, "Legacy duplicate commit");
     set_env("NINFER_HOST_TIER_MIB", nullptr);
+    set_env("NINFER_TIER_PROMPT_POLICY", nullptr);
     std::printf("PASS legacy_tagged_speculative\n");
 }
 
@@ -596,6 +598,7 @@ void test_legacy_tagged_speculative(DeviceContext& dev, const std::filesystem::p
 
 int main() {
     set_env("NINFER_COST_TIER", nullptr);
+    set_env("NINFER_TIER_PROMPT_POLICY", nullptr);
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) { return 77; }
     const auto path = std::filesystem::temp_directory_path() /
