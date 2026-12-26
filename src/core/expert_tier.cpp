@@ -89,6 +89,10 @@ float ExpertTier::priority(std::size_t layer, std::int32_t expert) const {
     return key(index(layer, expert));
 }
 
+float ExpertTier::victim_priority(std::size_t layer, std::int32_t expert) const {
+    return victim_key(index(layer, expert));
+}
+
 void ExpertTier::route(std::size_t layer, std::span<const std::int32_t> ids) {
     if (layer >= experts_.size()) { throw std::out_of_range("expert tier: no such layer"); }
     for (const std::int32_t id : ids) {
@@ -107,18 +111,156 @@ void ExpertTier::route(std::size_t layer, std::int32_t expert, float pairs) {
     ++stats_.decode_routes;
 }
 
-void ExpertTier::rollback_route(std::size_t layer, std::int32_t expert, float pairs) {
-    if (!(pairs > 0.0F) || !std::isfinite(pairs)) { return; }
-    auto& entry = entries_[index(layer, expert)];
-    const float prev = entry.count;
-    entry.count = std::max(0.0F, prev - pairs);
-    const float removed = prev - entry.count;
-    if (removed > 0.0F) {
-        ++stats_.spec_rollbacks;
-        stats_.spec_rolled_back_pairs += std::uint64_t(std::llround(double(removed)));
+void ExpertTier::close_journal() noexcept {
+    spec_open_    = false;
+    spec_columns_ = spec_ppc_ = spec_pass_ = spec_filled_ = 0;
+    spec_rows_.clear();
+}
+
+void ExpertTier::spec_discard() noexcept {
+    if (!spec_open_) { return; }
+    close_journal();
+    ++stats_.spec_rounds_discarded;
+}
+
+// A boundary that makes the journal's pass, ages or session no longer its own: the round can no
+// longer be applied as the routes of the pass it was journaled in.
+void ExpertTier::invalidate_journal() noexcept {
+    if (!spec_open_) { return; }
+    close_journal();
+    ++stats_.spec_rounds_stale;
+}
+
+bool ExpertTier::spec_begin(std::span<const SpecRow> rows, std::uint32_t pairs_per_column) {
+    spec_discard();
+    if (rows.empty() || rows.size() > kSpecMaxRows || pairs_per_column == 0 ||
+        pairs_per_column > kSpecMaxPairsPerColumn) {
+        ++stats_.spec_rounds_unfit;
+        return false;
+    }
+    std::uint32_t columns = 0;
+    for (const auto& row : rows) {
+        if (row.first_column != columns || row.columns == 0) {
+            ++stats_.spec_rounds_unfit;
+            return false;
+        }
+        columns += row.columns;
+    }
+    if (columns > kSpecMaxColumns) {
+        ++stats_.spec_rounds_unfit;
+        return false;
+    }
+    const std::size_t total = std::size_t(experts_.size()) * columns * pairs_per_column;
+    if (total > kSpecMaxJournalPairs) {
+        ++stats_.spec_rounds_unfit;
+        return false;
+    }
+    spec_rows_.assign(rows.begin(), rows.end());
+    spec_columns_ = columns;
+    spec_ppc_     = pairs_per_column;
+    if (spec_ids_.size() < total) { spec_ids_.resize(total); }
+    const std::size_t marks = std::size_t(experts_.size()) * columns;
+    if (spec_seen_.size() < marks) { spec_seen_.resize(marks); }
+    std::fill_n(spec_seen_.begin(), marks, std::uint8_t(0));
+    spec_filled_ = 0;
+    spec_pass_   = 0;
+    spec_open_   = true;
+    ++stats_.spec_rounds_journaled;
+    return true;
+}
+
+void ExpertTier::spec_route(std::size_t layer, std::uint32_t column,
+                            std::span<const std::int32_t> ids) {
+    if (!spec_open_) { return; }
+    if (layer >= experts_.size() || column >= spec_columns_ || ids.size() != spec_ppc_) {
+        // A malformed record makes the whole round untrustworthy: drop it rather than learn from
+        // the part that arrived.
+        close_journal();
+        ++stats_.spec_rounds_incomplete;
+        return;
+    }
+    const std::size_t at = (layer * spec_columns_ + column) * spec_ppc_;
+    for (std::uint32_t p = 0; p < spec_ppc_; ++p) { spec_ids_[at + p] = ids[p]; }
+    std::uint8_t& seen = spec_seen_[layer * spec_columns_ + column];
+    if (!seen) {
+        seen = 1;
+        if (++spec_filled_ == 1) {
+            // The pass and the replacement ages the round's routes belong to: spec_commit applies
+            // them only while both are still the tier's own.
+            spec_pass_ = decode_pass_ + 1U;
+            spec_inflation_.assign(inflation_.begin(), inflation_.end());
+        }
     }
 }
 
+void ExpertTier::spec_route_layer(std::size_t layer, std::span<const std::int32_t> ids) {
+    if (!spec_open_) { return; }
+    if (ids.size() != std::size_t(spec_columns_) * spec_ppc_) {
+        close_journal();
+        ++stats_.spec_rounds_incomplete;
+        return;
+    }
+    for (std::uint32_t c = 0; c < spec_columns_; ++c) {
+        spec_route(layer, c, ids.subspan(std::size_t(c) * spec_ppc_, spec_ppc_));
+        if (!spec_open_) { return; }
+    }
+}
+
+void ExpertTier::spec_unjournaled() noexcept { ++stats_.spec_calls_unjournaled; }
+
+std::span<const ExpertTier::SpecApplied>
+ExpertTier::spec_commit(std::span<const std::uint32_t> committed) {
+    spec_applied_.clear();
+    if (!spec_open_) { return {}; }
+    const std::size_t layers = experts_.size();
+    // The journal is only equivalent to learning the committed rows when nothing else touched the
+    // tier in between: a pass boundary decays the counts and the replacement ages, and a stale
+    // round would then be applied with the wrong age and no decay.
+    const bool stale      = spec_pass_ != decode_pass_ + 1U || spec_inflation_ != inflation_;
+    const bool incomplete = spec_filled_ != layers * spec_columns_;
+    const bool shape      = committed.size() == spec_rows_.size();
+    if (stale || incomplete || !shape) {
+        ++(stale ? stats_.spec_rounds_stale : stats_.spec_rounds_incomplete);
+        close_journal();
+        return {};
+    }
+    std::uint64_t applied_pairs = 0, rejected_pairs = 0;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        const std::uint32_t E = experts_[layer];
+        if (spec_counts_.size() < E) { spec_counts_.resize(E); }
+        std::fill_n(spec_counts_.begin(), E, 0U);
+        const std::size_t base = layer * std::size_t(spec_columns_) * spec_ppc_;
+        for (std::size_t r = 0; r < spec_rows_.size(); ++r) {
+            const SpecRow& row   = spec_rows_[r];
+            const std::uint32_t keep = std::min(committed[r], row.columns);
+            for (std::uint32_t c = 0; c < row.columns; ++c) {
+                const std::size_t at = base + std::size_t(row.first_column + c) * spec_ppc_;
+                for (std::uint32_t p = 0; p < spec_ppc_; ++p) {
+                    const std::int32_t e = spec_ids_[at + p];
+                    if (e < 0 || std::uint32_t(e) >= E) { continue; }
+                    if (c < keep) {
+                        ++spec_counts_[std::size_t(e)];
+                        ++applied_pairs;
+                    } else {
+                        ++rejected_pairs;
+                    }
+                }
+            }
+        }
+        // Exactly the calls a request that had known the acceptance would have made: one per
+        // expert of the layer, ascending, with the committed pairs of the whole round.
+        for (std::uint32_t e = 0; e < E; ++e) {
+            const std::uint32_t count = spec_counts_[e];
+            if (!count) { continue; }
+            route(layer, std::int32_t(e), float(count));
+            spec_applied_.push_back({std::uint32_t(layer), std::int32_t(e), count});
+        }
+    }
+    stats_.spec_committed_pairs += applied_pairs;
+    stats_.spec_rejected_pairs  += rejected_pairs;
+    close_journal();
+    return spec_applied_;
+}
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
     const auto i = index(layer, expert);
     auto& entry = entries_[i];
@@ -143,6 +285,7 @@ float ExpertTier::count(std::size_t layer, std::int32_t expert) const {
 void ExpertTier::set_free(std::uint32_t pool, std::uint32_t slots) { free_.at(pool) = slots; }
 
 void ExpertTier::reset() {
+    invalidate_journal();
     std::fill(inflation_.begin(), inflation_.end(), 0.F);
     for (auto& e : entries_) {
         e.count = e.age = 0;
@@ -174,6 +317,7 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
     if (layer >= experts_.size() || counts.size() != experts_[layer]) {
         throw std::invalid_argument("expert tier: the seed describes another layer");
     }
+    invalidate_journal();
     double total = 0;
     for (const std::uint64_t c : counts) { total += double(c); }
     const float sum = steady(per_pass) * options_.seed_scale;
@@ -191,6 +335,7 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
 }
 
 void ExpertTier::begin_prompt() {
+    invalidate_journal();
     if (!prompt_counts_.empty()) {
         std::fill(prompt_counts_.begin(), prompt_counts_.end(), 0.F);
     }
@@ -201,6 +346,7 @@ void ExpertTier::begin_prompt() {
 }
 
 void ExpertTier::retire_prompt(bool cancelled) noexcept {
+    invalidate_journal();
     if (!prompt_active_) { return; }
     if (!prompt_counts_.empty()) {
         std::fill(prompt_counts_.begin(), prompt_counts_.end(), 0.F);
@@ -233,12 +379,14 @@ void ExpertTier::add_transient_prompt(std::size_t layer, std::span<const std::ui
     if (layer >= experts_.size() || counts.size() != experts_[layer]) {
         throw std::invalid_argument("expert tier: the prompt describes another layer");
     }
-    if (prompt_counts_.empty()) { prompt_counts_.assign(entries_.size(), 0.F); }
+    // Transient prompt state exists only inside a session the owner opened with begin_prompt():
+    // a route that arrives outside one is dropped, so a session that was never opened cannot
+    // accumulate, and a session that was retired cannot be revived by a late route.
     if (!prompt_active_) {
-        prompt_active_ = true;
-        ++prompt_gen_;
-        ++stats_.prompt_sessions_started;
+        ++stats_.prompt_routes_dropped;
+        return;
     }
+    if (prompt_counts_.empty()) { prompt_counts_.assign(entries_.size(), 0.F); }
     double total = 0;
     const std::size_t base = offset_[layer];
     for (std::size_t e = 0; e < counts.size(); ++e) {
@@ -434,6 +582,9 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
 
 std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
     std::vector<Swap> result;
+    // The round's own first layer ends the previous pass here, after the journal was opened, so a
+    // pass boundary does not drop it: spec_commit compares the pass and the replacement ages the
+    // routes were journaled at and drops the round when they moved.
     ++decode_pass_;
     ++stats_.decode_passes;
     if (options_.every != 0 && ++passes_ >= options_.every) {
@@ -459,6 +610,7 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
 
 std::vector<ExpertTier::Swap> ExpertTier::settle() {
     ++stats_.settle_calls;
+    invalidate_journal();
     if (options_.prompt_policy == ExpertTierOptions::PromptPolicy::Isolate ||
         options_.swaps == 0) {
         ++stats_.settle_suppressed;

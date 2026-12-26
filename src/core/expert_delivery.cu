@@ -102,11 +102,19 @@ constexpr std::uint32_t kCountMask = (1u << 30) - 1;
 // Request flag: begin() received the family's CPU inputs, so the call may leave misses to the CPU.
 constexpr std::uint32_t kCpuCall = 1;
 // Optional explicit phase tags in request flags (wired via integration-only patch to
-// expert_delivery.h / executor.cpp). Safe fallback when neither bit is set: legacy width/cpu_operands.
-constexpr std::uint32_t kPhasePrefill = 1u << 1;
-constexpr std::uint32_t kPhaseDecode  = 1u << 2;
+// expert_delivery.h / executor.cpp). Without a tag a call is classified by the prompt session the
+// engine bracketed with prompt_phase(), and only a call outside any session and without a tag
+// falls back to M4's width heuristic.
+constexpr std::uint32_t kPhasePrefill     = 1u << 1;
+constexpr std::uint32_t kPhaseDecode      = 1u << 2;
+constexpr std::uint32_t kPhaseSpeculative = 1u << 3;
 constexpr std::uint32_t kHit     = 1u << 30;
 constexpr std::uint32_t kMiss    = 1u << 31;
+// What a call is, for the tier: a prompt chunk (its routes are transient), a committed decode call
+// (its routes are learned at once) or a speculative verification call (its routes are journaled
+// until the verifier reports which columns it committed).
+enum class CallPhase : std::uint8_t { Prefill, Decode, Speculative };
+
 // The split's shared count of an expert whose table entry hits.
 constexpr std::uint32_t kInCache = 1u << 31;
 
@@ -925,6 +933,9 @@ struct ExpertDelivery::Impl {
     int call_bank               = 0;
     bool call_wide              = false;
     bool call_cpu_operands      = false;
+    // What this call is, as serve() classified it; post() reads the same value, so a wide decode or
+    // verification call can never be taken for a prompt observation there.
+    CallPhase call_phase        = CallPhase::Decode;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -5468,10 +5479,7 @@ struct ExpertDelivery::Impl {
                             ExpertDeliveryStats& delta) {
         auto& pool = pool_of(li);
         auto& free = pool.free;
-        const std::size_t reserve =
-            (demote_stream && options.demote_reserve > 0)
-                ? std::min<std::size_t>(options.demote_reserve, pool.count / 16)
-                : 0;
+        const std::size_t reserve = demote_reserve_for(pool);
         if (free.size() > reserve) {
             const auto s = free.back();
             free.pop_back();
@@ -6544,10 +6552,22 @@ struct ExpertDelivery::Impl {
         // A call that came with the CPU's operands (a decode or verification call on the products
         // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
         const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
-        const bool tagged_prefill = (request.flags & kPhasePrefill) != 0;
-        const bool tagged_decode  = (request.flags & kPhaseDecode) != 0;
-        const bool is_prefill_call =
-            tagged_prefill ? true : (tagged_decode ? false : (wide && !cpu_operands));
+        // The authoritative phase is the caller's explicit tag. A call with no tag is a prompt
+        // chunk exactly while the engine holds a prompt session open (prompt_phase(true) set
+        // prompting, which drain() makes visible to this thread before it is read); M4's width
+        // heuristic remains only for a call that carries neither.
+        const CallPhase phase =
+            (request.flags & kPhaseSpeculative) != 0
+                ? CallPhase::Speculative
+                : (request.flags & kPhasePrefill) != 0
+                      ? CallPhase::Prefill
+                      : (request.flags & kPhaseDecode) != 0
+                            ? CallPhase::Decode
+                            : (prompting ? CallPhase::Prefill
+                                         : ((wide && !cpu_operands) ? CallPhase::Prefill
+                                                                    : CallPhase::Decode));
+        const bool is_prefill_call = phase == CallPhase::Prefill;
+        const bool is_speculative_call = phase == CallPhase::Speculative;
         const bool isolate_prompt =
             tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
         const int held = bank_holding(li);
@@ -6589,7 +6609,10 @@ struct ExpertDelivery::Impl {
             }
             has_gpu_pref_cur = true;
         }
-        if (host_cache && !wide && !is_prefill_call) {
+        // The HostTier's S3-FIFO scores are persistent learning too: a speculative call's rows are
+        // not scored until the verifier has committed them (ExpertDelivery::spec_commit replays
+        // the committed ones). A prompt chunk never scored them under Isolate.
+        if (host_cache && !wide && !is_prefill_call && !is_speculative_call) {
             for (int e = 0; e < experts; ++e) {
                 if (call_count[std::size_t(e)]) {
                     host_cache->on_route(li, e, float(call_count[std::size_t(e)]));
@@ -6976,10 +6999,15 @@ struct ExpertDelivery::Impl {
                 }
                 auto& pool = pool_of(li);
                 std::int32_t fs = -1;
-                if (!pool.free.empty()) {
+                // The demotion reserve is a promise to the full-duplex D2H path, so this last
+                // resort does not spend it either.
+                if (pool.free.size() > demote_reserve_for(pool)) {
                     fs = pool.free.back();
                     pool.free.pop_back();
                 } else {
+                    // No free slot: take the coldest slot the call does not route, ranked exactly
+                    // as admission_victim() and round_swaps() rank victims, recent-hit protection
+                    // included, so a warm decode expert is not the one that gives way.
                     float best_score = std::numeric_limits<float>::infinity();
                     {
                         std::lock_guard lock(mutex);
@@ -6989,7 +7017,8 @@ struct ExpertDelivery::Impl {
                             if (sl.layer >= 0 && !sl.pending &&
                                 !(std::size_t(sl.layer) == li &&
                                   call_routed[std::size_t(sl.expert)])) {
-                                const float sc = tier->priority(std::size_t(sl.layer), sl.expert);
+                                const float sc =
+                                    tier->victim_priority(std::size_t(sl.layer), sl.expert);
                                 if (sc < best_score) {
                                     best_score = sc;
                                     fs         = cand;
@@ -7042,11 +7071,22 @@ struct ExpertDelivery::Impl {
                     return;
                 }
                 if (wide) { return; }
+                // A committed decode or verification call ends any prompt session the engine left
+                // open (a cancelled request, a failed chunk, a request that ended between chunks):
+                // the earliest moment the leak could matter is this call, so it is healed here
+                // rather than left to a bracket that may never run.
                 settle_pending = false;
                 if (!options.fxs) {
                     {
                         std::lock_guard lock(mutex);
                         if (tier->prompt_active()) { tier->end_prompt(); }
+                        if (prompting) {
+                            prompting = false;
+                            for (auto& l : layers) {
+                                l.last_prompt.clear();
+                                std::fill(l.prompt_hits.begin(), l.prompt_hits.end(), 0);
+                            }
+                        }
                     }
                     if (new_pass) {
                         round(delta);
@@ -7054,6 +7094,25 @@ struct ExpertDelivery::Impl {
                     }
                 }
                 last_narrow = std::int64_t(li);
+                if (is_speculative_call) {
+                    // Nothing is learned before the verifier has accepted the row: the ids the
+                    // split already copied to mapped host memory are journaled instead, and
+                    // ExpertDelivery::spec_commit applies the committed columns later.
+                    std::lock_guard lock(mutex);
+                    if (!tier->spec_open()) {
+                        tier->spec_unjournaled();
+                    } else if (!host_ids) {
+                        tier->spec_discard();
+                    } else {
+                        tier->spec_route_layer(
+                            li, std::span(static_cast<const std::int32_t*>(host_ids->data()),
+                                          request.width));
+                    }
+                    for (int e = 0; e < experts; ++e) {
+                        layer.total[std::size_t(e)] += call_count[std::size_t(e)];
+                    }
+                    return;
+                }
                 std::lock_guard lock(mutex);
                 for (int e = 0; e < experts; ++e) {
                     const auto count = call_count[std::size_t(e)];
@@ -7106,6 +7165,7 @@ struct ExpertDelivery::Impl {
         call_bank = (held >= 0 || !to_bank.empty()) ? k : -1;
         call_wide         = wide;
         call_cpu_operands = cpu_operands;
+        call_phase        = phase;
         if (options.fxs) { fxs_issue_d2h(); }
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
         const auto copied_before = delta.copied_bytes;
@@ -7300,15 +7360,13 @@ struct ExpertDelivery::Impl {
         auto& layer = layers[li];
         const bool isolate_prompt =
             tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
-        // Under Isolate (adapted from PR #1453), wide prompt histograms feed bounded transient
-        // per-prompt ordering only (keeping fill-ahead fresh without Wave 1's ce8fa362d freeze)
-        // and never modify persistent decode counts or trigger settle eviction.
+        // Under Isolate (adapted from PR #1453) a wide call's histogram reaches the tier only when
+        // the call is a prompt chunk. call_cpu_operands selects a numerical execution path, not a
+        // phase: an explicitly tagged wide decode or verification call must not become a prompt
+        // observation here, and an untagged one is a prompt only inside the engine's bracket.
         if (!options.fxs && options.top_k != 0 && pool_of(li).count != 0 &&
-            (!isolate_prompt || !call_cpu_operands)) {
+            (!isolate_prompt || call_phase == CallPhase::Prefill)) {
             std::lock_guard lock(mutex);
-            if (isolate_prompt && !prompting && li == 0 && !tier->prompt_active()) {
-                tier->begin_prompt();
-            }
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
             if (!isolate_prompt) { settle_pending = true; }
@@ -7994,7 +8052,17 @@ void ExpertDelivery::prompt_phase(bool active) {
         p.tier && p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
     if (!isolate && !p.options.tier.cost_aware) { return; }
     if (p.prompting == active && (!isolate || p.tier->prompt_active() == active)) { return; }
-    drain();
+    // Retiring must never leave the session open and must never throw: a guard's destructor or a
+    // catch block calls this, where a throw would terminate the process or replace the request's
+    // own error. So on the retire path quiescing the worker is best effort and the policy state is
+    // cleared under the lock regardless; a worker that could not be quiesced is quiesced by the
+    // next prompt_phase() or invalidate(), and the next committed decode call retires the session
+    // anyway. Opening a session still reports a failed drain.
+    if (active) {
+        drain();
+    } else {
+        try { drain(); } catch (...) {}
+    }
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     p.prompting = active;
@@ -8331,6 +8399,7 @@ void ExpertDelivery::invalidate() {
     p.settle_pending = false;
     p.prompting      = false;
     p.tier->cancel_prompt();
+    p.tier->spec_discard();
     for (auto& layer : p.layers) {
         layer.last_prompt.clear();
         std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
@@ -8999,12 +9068,13 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
             ++pcounts[std::size_t(e)];
         }
     }
-    if (!p.options.fxs && p.options.top_k != 0 && p.tier && p.pool_of(li).count != 0) {
+    // Under Isolate a sweep's histogram is transient prompt state, and only inside a session the
+    // engine opened: an untagged sweep outside any bracket records nothing, which is PR #1453's
+    // own behaviour (a prompt neither counts nor evicts). Under Legacy, M4's behaviour is kept.
+    if (!p.options.fxs && p.options.top_k != 0 && p.tier && p.pool_of(li).count != 0 &&
+        (p.tier->options().prompt_policy != ExpertTierOptions::PromptPolicy::Isolate ||
+         p.prompting)) {
         std::lock_guard lock(p.mutex);
-        if (p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate &&
-            !p.prompting && li == 0) {
-            p.tier->begin_prompt();
-        }
         p.tier->prompt(li, pcounts, float(p.options.top_k));
     }
     out_resident_mask.assign(E, 0);

@@ -16,7 +16,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -683,6 +685,13 @@ void tier_t3_isolate_lifecycle() {
     // steady == 0 fallback bound (kMaxTransientSum = 4096) when every == 0.
     ExpertTier no_round({4}, {0},
                         {.every = 0, .prompt_policy = ExpertTierOptions::PromptPolicy::Isolate});
+    // Outside a session a prompt route is dropped, never accumulated and never a new session.
+    no_round.prompt(0, std::vector<std::uint32_t>{10000, 10000, 0, 0}, 16.0F);
+    require(!no_round.prompt_active() && no_round.prompt_generation() == 0 &&
+                no_round.stats().prompt_routes_dropped == 1 &&
+                no_round.prompt_count(0, 0) == 0.0F,
+            "a prompt route outside a session is dropped");
+    no_round.begin_prompt();
     no_round.prompt(0, std::vector<std::uint32_t>{10000, 10000, 0, 0}, 16.0F);
     require(std::fabs(no_round.prompt_count(0, 0) + no_round.prompt_count(0, 1) - 4096.0F) < 1e-2F,
             "transient prompt falls back to kMaxTransientSum when steady()==0");
@@ -730,18 +739,223 @@ void tier_t3_edge_cases_and_pools() {
     require(tier.admission_victim(0, 4, 100.0F, busy).expert < 0,
             "pool 0 admission never crosses into pool 1");
 
-    // rollback_route: exact causal subtraction, clamped >= 0, rejects <= 0 and NaN/Inf.
+    // Deferred speculative learning: nothing about a rejected row reaches the tier.
     tier.route(0, 5, 3.0F);
-    tier.rollback_route(0, 5, 2.0F);
-    require(near(tier.count(0, 5), 1.0F), "rollback subtracts exact pairs");
-    tier.rollback_route(0, 5, 5.0F);
-    require(tier.count(0, 5) == 0.0F, "rollback clamps at 0");
-    tier.rollback_route(0, 5, -1.0F);
-    tier.rollback_route(0, 5, 0.0F);
-    tier.rollback_route(0, 5, std::numeric_limits<float>::quiet_NaN());
-    tier.rollback_route(0, 5, std::numeric_limits<float>::infinity());
-    require(tier.stats().spec_rollbacks == 2 && tier.stats().spec_rolled_back_pairs == 3,
-            "rollback ignores non-positive/non-finite and tracks stats");
+    require(near(tier.count(0, 5), 3.0F), "a plain route still learns immediately");
+}
+
+// The observable state of a tier that only ever saw the committed rows, against one that saw every
+// row of the round through the journal and committed a prefix: counts, replacement ages, access
+// stamps, decode recency, the global clock, the cold order and the stats must all agree.
+void tier_t3_speculative_journal() {
+    using State = ExpertTier::State;
+    const ExpertTierOptions opts{
+        .every = 1, .swaps = 0, .decay = 0.95F, .min_gain = 1.5F, .min_count = 1.0F,
+        .gain_ratio = 1.20F, .lru_ties = true,
+        .prompt_policy = ExpertTierOptions::PromptPolicy::Isolate,
+        .recent_protect_passes = 8, .recent_protect_bonus = 1.0F};
+    constexpr std::uint32_t kL = 2, kE = 8, kK = 3, kCols = 5;
+
+    // One round of two request rows, three and two columns, three pairs a column. Committed
+    // columns 0, 1 and 3; rejected columns 2 and 4. Experts appear in both, so multiplicities
+    // must be exact: layer 0 commits e0x2 e1x3 e2x2 e3x1 e4x1 and rejects e5 e6 e7 e3x3.
+    const std::vector<ExpertTier::SpecRow> rows{{0, 3}, {3, 2}};
+    const std::vector<std::vector<std::int32_t>> round_ids = {
+        {0, 1, 2}, {0, 3, 4}, {5, 6, 7}, {1, 1, 2}, {3, 3, 3}, // layer 0, columns 0..4
+        {2, 2, 2}, {6, 7, 7}, {0, 0, 1}, {4, 4, 4}, {5, 5, 6}, // layer 1, columns 0..4
+    };
+    const std::vector<std::uint32_t> committed{2, 1}; // row 0 keeps columns 0..1, row 1 keeps column 3
+
+    const auto build = [&]() {
+        auto t = std::make_unique<ExpertTier>(std::vector<std::uint32_t>{kE, kE},
+                                              std::vector<std::uint32_t>{0, 0}, opts);
+        for (std::uint32_t l = 0; l < kL; ++l) {
+            for (std::int32_t e = 0; e < 3; ++e) { t->set(l, e, State::Held); }
+        }
+        // A pass of committed history, so the journal lands on a tier that already has state.
+        t->route(0, 0, 4.0F);
+        t->route(1, 2, 2.0F);
+        (void)t->end_pass();
+        return t;
+    };
+    const auto journal_all = [&](ExpertTier& t) {
+        require(t.spec_begin(rows, kK), "the round fits the bounded journal");
+        for (std::uint32_t l = 0; l < kL; ++l) {
+            for (std::uint32_t c = 0; c < kCols; ++c) {
+                const auto& ids = round_ids[l * kCols + c];
+                t.spec_route(l, c, std::span<const std::int32_t>(ids.data(), ids.size()));
+            }
+        }
+    };
+    const auto learn_columns = [&](ExpertTier& t, const std::vector<std::uint32_t>& keep) {
+        for (std::uint32_t l = 0; l < kL; ++l) {
+            std::vector<std::uint32_t> counts(kE, 0);
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                for (std::uint32_t c = 0; c < keep[r] && c < rows[r].columns; ++c) {
+                    for (const std::int32_t e : round_ids[l * kCols + rows[r].first_column + c]) {
+                        if (e >= 0 && std::uint32_t(e) < kE) { ++counts[std::size_t(e)]; }
+                    }
+                }
+            }
+            for (std::uint32_t e = 0; e < kE; ++e) {
+                if (counts[e]) { t.route(l, std::int32_t(e), float(counts[e])); }
+            }
+        }
+    };
+    const auto same_state = [&](ExpertTier& a, ExpertTier& b, const char* what) {
+        for (std::uint32_t l = 0; l < kL; ++l) {
+            for (std::uint32_t e = 0; e < kE; ++e) {
+                require(a.count(l, std::int32_t(e)) == b.count(l, std::int32_t(e)),
+                        std::string(what) + ": count");
+                require(a.victim_priority(l, std::int32_t(e)) == b.victim_priority(l, std::int32_t(e)),
+                        std::string(what) + ": recency");
+            }
+        }
+        require(a.stats().decode_routes == b.stats().decode_routes, std::string(what) + ": routes");
+        // The cold order (which lru_ties breaks by the access stamp) must match too.
+        const std::vector<unsigned char> busy(kE, 0);
+        for (std::uint32_t e = 3; e < kE; ++e) {
+            const auto va = a.admission_victim(0, std::int32_t(e), 1000.0F, busy);
+            const auto vb = b.admission_victim(0, std::int32_t(e), 1000.0F, busy);
+            require(va.layer == vb.layer && va.expert == vb.expert, std::string(what) + ": cold order");
+        }
+    };
+
+    // Committed-only learning against speculative learning after rejection.
+    auto oracle = build();
+    learn_columns(*oracle, committed);
+    auto dut = build();
+    journal_all(*dut);
+    require(dut->spec_open(), "the journal stays open until the verifier reports");
+    same_state(*dut, *build(), "an unverified round learns nothing");
+    const auto applied = dut->spec_commit(committed);
+    require(!dut->spec_open(), "spec_commit closes the journal");
+    same_state(*dut, *oracle, "committed-only equals speculative after rejection");
+    require(dut->stats().spec_committed_pairs == 18 && dut->stats().spec_rejected_pairs == 12,
+            "committed and rejected pairs are counted exactly");
+    std::size_t applied_pairs = 0;
+    for (const auto& a : applied) { applied_pairs += a.pairs; }
+    require(applied_pairs == 18, "spec_commit reports every applied pair");
+    // A rejected row grants no recent-hit protection; a committed one does.
+    require(dut->victim_priority(0, 5) == dut->priority(0, 5),
+            "an expert only a rejected row routed is not protected");
+    require(dut->victim_priority(0, 4) > dut->priority(0, 4),
+            "an expert a committed row routed is protected");
+
+    // The round's own first layer ends the previous pass after the journal was opened: the round
+    // must still be applicable, and equal to a request that learned the committed rows there.
+    {
+        auto t = build();
+        require(t->spec_begin(rows, kK), "journal opened before the round's first layer");
+        (void)t->end_pass();
+        for (std::uint32_t l = 0; l < kL; ++l) {
+            for (std::uint32_t c = 0; c < kCols; ++c) {
+                const auto& ids = round_ids[l * kCols + c];
+                t->spec_route(l, c, std::span<const std::int32_t>(ids.data(), ids.size()));
+            }
+        }
+        const auto out = t->spec_commit(committed);
+        require(!out.empty() && t->stats().spec_rounds_stale == 0,
+                "a round whose own pass ended before its first route still applies");
+        auto control = build();
+        (void)control->end_pass();
+        learn_columns(*control, committed);
+        same_state(*t, *control, "a round across its own pass boundary equals committed-only");
+    }
+
+    // Full rejection leaves the tier exactly as it was.
+    auto all_reject = build();
+    journal_all(*all_reject);
+    (void)all_reject->spec_commit(std::vector<std::uint32_t>{0, 0});
+    same_state(*all_reject, *build(), "a fully rejected round changes nothing");
+
+    // Full acceptance equals learning every row.
+    auto all_accept = build();
+    journal_all(*all_accept);
+    (void)all_accept->spec_commit(std::vector<std::uint32_t>{3, 2});
+    auto eager = build();
+    learn_columns(*eager, std::vector<std::uint32_t>{3, 2});
+    same_state(*all_accept, *eager, "a fully accepted round equals learning every row");
+
+    // Absent or delayed acceptance: a pass boundary, a seed, a prompt session and an explicit
+    // discard all drop the round instead of learning from it.
+    const auto stale_after = [&](const std::function<void(ExpertTier&)>& between) {
+        auto t = build();
+        journal_all(*t);
+        between(*t);
+        const std::size_t n = t->spec_commit(committed).size();
+        return std::make_pair(std::move(t), n);
+    };
+    {
+        const auto [t, n] = stale_after([](ExpertTier& x) { (void)x.end_pass(); });
+        require(n == 0 && t->stats().spec_rounds_stale == 1 && t->stats().spec_committed_pairs == 0,
+                "a round whose pass advanced is dropped, never learned");
+        auto control = build();
+        (void)control->end_pass();
+        same_state(*t, *control, "a stale round leaves the tier as the pass left it");
+    }
+    {
+        const auto [t, n] = stale_after([](ExpertTier& x) {
+            x.seed(0, std::vector<std::uint64_t>{1, 1, 1, 1, 1, 1, 1, 1}, 4.0F);
+        });
+        require(n == 0 && t->stats().spec_rounds_stale == 1, "a round a seed overtook is dropped");
+        auto control = build();
+        control->seed(0, std::vector<std::uint64_t>{1, 1, 1, 1, 1, 1, 1, 1}, 4.0F);
+        same_state(*t, *control, "a round a seed overtook leaves the seeded tier alone");
+    }
+    {
+        const auto [t, n] = stale_after([](ExpertTier& x) { x.begin_prompt(); });
+        require(n == 0 && t->stats().spec_rounds_stale == 1,
+                "a round a prompt session overtook is dropped");
+    }
+    {
+        const auto [t, n] = stale_after([](ExpertTier& x) { x.spec_discard(); });
+        require(n == 0 && t->stats().spec_committed_pairs == 0,
+                "an explicitly discarded round is never learned");
+    }
+
+    // An incomplete journal (a layer that never reported) is dropped whole, never partly learned.
+    {
+        auto t = build();
+        require(t->spec_begin(rows, kK), "incomplete journal");
+        for (std::uint32_t c = 0; c < kCols; ++c) {
+            const auto& ids = round_ids[c];
+            t->spec_route(0, c, std::span<const std::int32_t>(ids.data(), ids.size()));
+        }
+        require(t->spec_commit(committed).empty() && t->stats().spec_rounds_incomplete == 1,
+                "an incomplete journal is dropped whole");
+        same_state(*t, *build(), "an incomplete journal leaves the tier untouched");
+    }
+
+    // A malformed record drops the round; an oversized or mis-tiled round is refused outright.
+    {
+        auto t = build();
+        require(t->spec_begin(rows, kK), "malformed record journal");
+        const std::vector<std::int32_t> short_ids{0, 1};
+        t->spec_route(0, 0, std::span<const std::int32_t>(short_ids.data(), short_ids.size()));
+        require(!t->spec_open() && t->stats().spec_rounds_incomplete == 1,
+                "a record of the wrong width drops the round");
+        require(!t->spec_begin(std::vector<ExpertTier::SpecRow>{{0, 40}, {40, 40}}, 64),
+                "an oversized round is refused");
+        require(!t->spec_begin(std::vector<ExpertTier::SpecRow>{{1, 2}}, kK),
+                "a layout that does not tile the round is refused");
+        require(!t->spec_begin(std::vector<ExpertTier::SpecRow>{}, kK),
+                "an empty round is refused");
+        require(t->stats().spec_rounds_unfit == 3 && !t->spec_open(),
+                "a refused round leaves the journal closed");
+    }
+
+    // A journal never disturbs an open prompt session.
+    {
+        auto t = build();
+        t->begin_prompt();
+        t->prompt(0, std::vector<std::uint32_t>{0, 0, 0, 9, 0, 0, 0, 0}, 4.0F);
+        require(t->prompt_active() && t->prompt_count(0, 3) > 0.0F, "prompt session open");
+        journal_all(*t);
+        t->spec_discard();
+        require(t->prompt_active() && t->prompt_count(0, 3) > 0.0F,
+                "a discarded journal leaves the prompt session alone");
+    }
 }
 
 void tier_t3_recent_protect_and_oracle() {
@@ -912,6 +1126,7 @@ int main() {
         tier_t3_isolate_lifecycle();
         tier_t3_edge_cases_and_pools();
         tier_t3_recent_protect_and_oracle();
+        tier_t3_speculative_journal();
         split();
         pool();
         rows();
