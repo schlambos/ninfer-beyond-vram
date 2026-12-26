@@ -878,8 +878,8 @@ void tier_t3_speculative_journal() {
     learn_columns(*eager, std::vector<std::uint32_t>{3, 2});
     same_state(*all_accept, *eager, "a fully accepted round equals learning every row");
 
-    // Absent or delayed acceptance: a pass boundary, a seed, a prompt session and an explicit
-    // discard all drop the round instead of learning from it.
+    // Absent or delayed acceptance: a pass boundary, a seed and an explicit discard drop the
+    // round. An independent prompt bracket does not: under Isolate it changes transient state only.
     const auto stale_after = [&](const std::function<void(ExpertTier&)>& between) {
         auto t = build();
         journal_all(*t);
@@ -905,9 +905,17 @@ void tier_t3_speculative_journal() {
         same_state(*t, *control, "a round a seed overtook leaves the seeded tier alone");
     }
     {
-        const auto [t, n] = stale_after([](ExpertTier& x) { x.begin_prompt(); });
-        require(n == 0 && t->stats().spec_rounds_stale == 1,
-                "a round a prompt session overtook is dropped");
+        auto t = build();
+        journal_all(*t);
+        t->begin_prompt();
+        t->end_prompt();
+        const auto out = t->spec_commit(committed);
+        require(!out.empty() && t->stats().spec_rounds_stale == 0 &&
+                    t->stats().spec_rounds_discarded == 0,
+                "an independent prompt bracket does not invalidate a valid journal");
+        auto control = build();
+        learn_columns(*control, committed);
+        same_state(*t, *control, "a journal across an independent prompt bracket");
     }
     {
         const auto [t, n] = stale_after([](ExpertTier& x) { x.spec_discard(); });
@@ -956,6 +964,64 @@ void tier_t3_speculative_journal() {
         t->spec_discard();
         require(t->prompt_active() && t->prompt_count(0, 3) > 0.0F,
                 "a discarded journal leaves the prompt session alone");
+    }
+}
+
+
+// The supported Hy4 envelope: 41 routed layers, 16 pairs per column, three request rows of eight
+// columns. This is a complete valid round (15,744 journaled pairs), with mixed accepted prefixes
+// and rejected suffixes, checked against a committed-only ExpertTier oracle.
+void tier_t3_hy4_round_envelope() {
+    constexpr std::uint32_t kLayers = 41, kExperts = 512, kPairs = 16, kColumns = 8;
+    const ExpertTierOptions opts{
+        .every = 1, .swaps = 0, .decay = 0.95F, .min_gain = 1.5F, .min_count = 1.0F,
+        .gain_ratio = 1.20F, .lru_ties = true,
+        .prompt_policy = ExpertTierOptions::PromptPolicy::Isolate,
+        .recent_protect_passes = 8, .recent_protect_bonus = 1.0F};
+    ExpertTier dut(std::vector<std::uint32_t>(kLayers, kExperts),
+                   std::vector<std::uint32_t>(kLayers, 0), opts);
+    ExpertTier oracle(std::vector<std::uint32_t>(kLayers, kExperts),
+                      std::vector<std::uint32_t>(kLayers, 0), opts);
+    const std::vector<ExpertTier::SpecRow> rows{{0, kColumns}, {kColumns, kColumns},
+                                                 {2 * kColumns, kColumns}};
+    const std::vector<std::uint32_t> committed{3, 5, kColumns};
+    require(dut.spec_begin(rows, kPairs), "Hy4 41x16 complete round fits the journal");
+    std::vector<std::uint32_t> expected(kLayers * kExperts, 0);
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::uint32_t c = 0; c < 3 * kColumns; ++c) {
+            std::vector<std::int32_t> ids(kPairs);
+            for (std::uint32_t p = 0; p < kPairs; ++p) {
+                // Repeated experts across rows and columns exercise exact multiplicities.
+                ids[p] = std::int32_t((c * 7 + p * 3 + l) % 32);
+            }
+            dut.spec_route(l, c, ids);
+            const std::uint32_t row = c / kColumns;
+            const std::uint32_t column = c % kColumns;
+            if (column < committed[row]) {
+                for (const auto e : ids) { ++expected[l * kExperts + std::size_t(e)]; }
+            }
+        }
+    }
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::uint32_t e = 0; e < kExperts; ++e) {
+            const auto n = expected[l * kExperts + e];
+            if (n) { oracle.route(l, std::int32_t(e), float(n)); }
+        }
+    }
+    const auto applied = dut.spec_commit(committed);
+    std::uint64_t applied_pairs = 0;
+    for (const auto& a : applied) { applied_pairs += a.pairs; }
+    require(applied_pairs == 10496 && dut.stats().spec_committed_pairs == 10496 &&
+                dut.stats().spec_rejected_pairs == 5248,
+            "Hy4 committed/rejected pair accounting");
+    require(dut.stats().spec_rounds_stale == 0 && dut.stats().spec_rounds_incomplete == 0 &&
+                dut.stats().spec_calls_unjournaled == 0 && dut.stats().spec_rounds_discarded == 0,
+            "complete Hy4 round had an unexpected journal event");
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::uint32_t e = 0; e < kExperts; ++e) {
+            require(dut.count(l, std::int32_t(e)) == oracle.count(l, std::int32_t(e)),
+                    "Hy4 round differs from committed-only learning");
+        }
     }
 }
 
@@ -1128,6 +1194,7 @@ int main() {
         tier_t3_edge_cases_and_pools();
         tier_t3_recent_protect_and_oracle();
         tier_t3_speculative_journal();
+        tier_t3_hy4_round_envelope();
         split();
         pool();
         rows();

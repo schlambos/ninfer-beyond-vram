@@ -927,7 +927,7 @@ struct ExpertDelivery::Impl {
     bool previous_wide          = false;
     // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
     bool settle_pending         = false;
-    bool prompting = false;
+    std::atomic<bool> prompting{false};
     std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
@@ -936,6 +936,9 @@ struct ExpertDelivery::Impl {
     // What this call is, as serve() classified it; post() reads the same value, so a wide decode or
     // verification call can never be taken for a prompt observation there.
     CallPhase call_phase        = CallPhase::Decode;
+    // Transport/admission prompt state: Isolate uses the semantic call phase, Legacy retains M4's
+    // global bracket behavior for unrelated families.
+    bool call_prompt_transport  = false;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -4709,7 +4712,8 @@ struct ExpertDelivery::Impl {
         }
         auto& written = lent_slots[std::size_t(l)].written;
         std::byte* base = lent_base(l);
-        add_expert_pieces(li, e, [&](std::size_t b) { return base + slot_offset[b]; }, !prompting);
+        add_expert_pieces(li, e, [&](std::size_t b) { return base + slot_offset[b]; },
+                          !call_prompt_transport);
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = layers[li].source.experts[std::size_t(e)][b];
             if (!blob.pal2_bytes && written[b] > blob.bytes) {
@@ -6431,15 +6435,41 @@ struct ExpertDelivery::Impl {
             }
         }
         delta.routes = routes;
-        if (prompting) {
+        const bool wide =
+            ((request.width >= wide_min_pairs && 2 * routes >= std::uint32_t(experts)) ||
+             (wide_min_pairs > 0 && routes >= 450u));
+        // A call that came with the CPU's operands (a decode or verification call on the products
+        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
+        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
+        // The authoritative phase is the caller's explicit tag. A call with no tag is a prompt
+        // chunk exactly while the engine holds a prompt session open (prompt_phase(true) set
+        // prompting, which drain() makes visible to this thread before it is read); M4's width
+        // heuristic remains only for a call that carries neither. An untagged narrow tail and an
+        // untagged decode are inherently ambiguous after an abandoned bracket; the integrated
+        // engine therefore tags every call and owns bracket retirement before the next call.
+        const CallPhase phase =
+            (request.flags & kPhaseSpeculative) != 0
+                ? CallPhase::Speculative
+                : (request.flags & kPhasePrefill) != 0
+                      ? CallPhase::Prefill
+                      : (request.flags & kPhaseDecode) != 0
+                            ? CallPhase::Decode
+                            : (prompting ? CallPhase::Prefill
+                                         : ((wide && !cpu_operands) ? CallPhase::Prefill
+                                                                    : CallPhase::Decode));
+        const bool is_prefill_call = phase == CallPhase::Prefill;
+        const bool is_speculative_call = phase == CallPhase::Speculative;
+        const bool isolate_prompt =
+            tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+        // Latch before any admission decision: helpers and post() must see the same phase.
+        call_phase = phase;
+        call_prompt_transport = isolate_prompt ? is_prefill_call : prompting.load();
+        if (prompting && is_prefill_call) {
             layer.last_prompt.assign(call_count.begin(), call_count.begin() + experts);
             for (int e = 0; e < experts; ++e) {
                 layer.prompt_hits[std::size_t(e)] += call_count[std::size_t(e)];
             }
         }
-        const bool wide =
-            ((request.width >= wide_min_pairs && 2 * routes >= std::uint32_t(experts)) ||
-             (wide_min_pairs > 0 && routes >= 450u));
         if (options.fxs) {
             fxs_commit_d2h(/*wait_all=*/wide, wide ? std::nullopt : std::optional<std::size_t>(li));
         }
@@ -6549,27 +6579,6 @@ struct ExpertDelivery::Impl {
                 (void)fxs_start_async_rehydrate_locked(/*include_lent=*/true);
             }
         }
-        // A call that came with the CPU's operands (a decode or verification call on the products
-        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
-        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
-        // The authoritative phase is the caller's explicit tag. A call with no tag is a prompt
-        // chunk exactly while the engine holds a prompt session open (prompt_phase(true) set
-        // prompting, which drain() makes visible to this thread before it is read); M4's width
-        // heuristic remains only for a call that carries neither.
-        const CallPhase phase =
-            (request.flags & kPhaseSpeculative) != 0
-                ? CallPhase::Speculative
-                : (request.flags & kPhasePrefill) != 0
-                      ? CallPhase::Prefill
-                      : (request.flags & kPhaseDecode) != 0
-                            ? CallPhase::Decode
-                            : (prompting ? CallPhase::Prefill
-                                         : ((wide && !cpu_operands) ? CallPhase::Prefill
-                                                                    : CallPhase::Decode));
-        const bool is_prefill_call = phase == CallPhase::Prefill;
-        const bool is_speculative_call = phase == CallPhase::Speculative;
-        const bool isolate_prompt =
-            tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
@@ -6612,7 +6621,8 @@ struct ExpertDelivery::Impl {
         // The HostTier's S3-FIFO scores are persistent learning too: a speculative call's rows are
         // not scored until the verifier has committed them (ExpertDelivery::spec_commit replays
         // the committed ones). A prompt chunk never scored them under Isolate.
-        if (host_cache && !wide && !is_prefill_call && !is_speculative_call) {
+        if (host_cache && !wide && !is_prefill_call &&
+            !(isolate_prompt && is_speculative_call)) {
             for (int e = 0; e < experts; ++e) {
                 if (call_count[std::size_t(e)]) {
                     host_cache->on_route(li, e, float(call_count[std::size_t(e)]));
@@ -6972,7 +6982,7 @@ struct ExpertDelivery::Impl {
                     occupy(slot, li, e, false);
                     const bool was_in_host = host_cache && host_cache->contains(li, e);
                     add_expert_pieces(li, e, [&](std::size_t b) { return slot_blob(slot, b); },
-                                      !host_exclusive && !prompting);
+                                      !host_exclusive && !call_prompt_transport);
                     if (host_exclusive && was_in_host) { serve_host_releases.emplace_back(li, e); }
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
                         slot_written(slot, b, layer.source.experts[std::size_t(e)][b].bytes);
@@ -6988,7 +6998,7 @@ struct ExpertDelivery::Impl {
                     std::byte* sbase =
                         static_cast<std::byte*>(banks[0].p) + std::size_t(scratch_cur++) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
-                                      !prompting);
+                                      !call_prompt_transport);
                     point(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
                           [&](std::size_t b) {
                               return layer.source.experts[std::size_t(e)][b].pal2_bytes != 0;
@@ -7032,7 +7042,7 @@ struct ExpertDelivery::Impl {
                     occupy(fs, li, e, false);
                     const bool was_in_host = host_cache && host_cache->contains(li, e);
                     add_expert_pieces(li, e, [&](std::size_t b) { return slot_blob(fs, b); },
-                                      !host_exclusive && !prompting);
+                                      !host_exclusive && !call_prompt_transport);
                     if (host_exclusive && was_in_host) { serve_host_releases.emplace_back(li, e); }
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
                         slot_written(fs, b, layer.source.experts[std::size_t(e)][b].bytes);
@@ -7070,49 +7080,61 @@ struct ExpertDelivery::Impl {
                     }
                     return;
                 }
-                if (wide) { return; }
-                // A committed decode or verification call ends any prompt session the engine left
-                // open (a cancelled request, a failed chunk, a request that ended between chunks):
-                // the earliest moment the leak could matter is this call, so it is healed here
-                // rather than left to a bracket that may never run.
-                settle_pending = false;
-                if (!options.fxs) {
-                    {
-                        std::lock_guard lock(mutex);
-                        if (tier->prompt_active()) { tier->end_prompt(); }
-                        if (prompting) {
-                            prompting = false;
-                            for (auto& l : layers) {
-                                l.last_prompt.clear();
-                                std::fill(l.prompt_hits.begin(), l.prompt_hits.end(), 0);
-                            }
-                        }
-                    }
-                    if (new_pass) {
-                        round(delta);
-                        if (host_cache) { host_cache->on_pass_end(); }
-                    }
-                }
-                last_narrow = std::int64_t(li);
+                // Speculative calls journal even when their width selects the wide physical path;
+                // width is not a semantic phase and must not silently skip accepted learning.
                 if (is_speculative_call) {
-                    // Nothing is learned before the verifier has accepted the row: the ids the
-                    // split already copied to mapped host memory are journaled instead, and
-                    // ExpertDelivery::spec_commit applies the committed columns later.
+                    settle_pending = false;
+                    if (!wide) {
+                        if (!options.fxs && new_pass) {
+                            round(delta);
+                            if (host_cache) { host_cache->on_pass_end(); }
+                        }
+                        last_narrow = std::int64_t(li);
+                    }
+                    // Nothing is learned before the verifier has accepted the row. The mapped ID
+                    // supply is guaranteed for an opted-in journal; absence is an integration
+                    // error, not an empty successful round.
                     std::lock_guard lock(mutex);
                     if (!tier->spec_open()) {
                         tier->spec_unjournaled();
-                    } else if (!host_ids) {
-                        tier->spec_discard();
+                        throw std::logic_error(
+                            "expert delivery: speculative call without an open journal");
                     } else {
+                        const std::size_t id_bytes =
+                            std::size_t(request.width) * sizeof(std::int32_t);
+                        if (!host_ids || host_ids->size() < id_bytes) {
+                            throw std::logic_error(
+                                "expert delivery: speculative route IDs are unavailable");
+                        }
                         tier->spec_route_layer(
                             li, std::span(static_cast<const std::int32_t*>(host_ids->data()),
                                           request.width));
+                        if (!tier->spec_open()) {
+                            throw std::logic_error(
+                                "expert delivery: malformed speculative route record");
+                        }
                     }
+                    // Physical route totals include every row; persistent learning below does not.
                     for (int e = 0; e < experts; ++e) {
                         layer.total[std::size_t(e)] += call_count[std::size_t(e)];
                     }
                     return;
                 }
+                if (wide) {
+                    // Wide Decode is explicitly bounded to M4's physical-only path. Wide
+                    // Speculative is handled above and never takes this early return.
+                    std::lock_guard lock(mutex);
+                    tier->note_wide_decode_skipped();
+                    return;
+                }
+                // Prompt brackets are retired by their owner before the next call. Never end a
+                // different request's active bracket from this worker path.
+                settle_pending = false;
+                if (!options.fxs && new_pass) {
+                    round(delta);
+                    if (host_cache) { host_cache->on_pass_end(); }
+                }
+                last_narrow = std::int64_t(li);
                 std::lock_guard lock(mutex);
                 for (int e = 0; e < experts; ++e) {
                     const auto count = call_count[std::size_t(e)];
@@ -7165,7 +7187,6 @@ struct ExpertDelivery::Impl {
         call_bank = (held >= 0 || !to_bank.empty()) ? k : -1;
         call_wide         = wide;
         call_cpu_operands = cpu_operands;
-        call_phase        = phase;
         if (options.fxs) { fxs_issue_d2h(); }
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
         const auto copied_before = delta.copied_bytes;
@@ -7178,7 +7199,7 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
              "CPU share");
-        cold_demand = !wide && !prompting;
+        cold_demand = !wide && !call_prompt_transport;
         share_read_us = -1;
         if (layer.cpu && host_flag) {
             compute_cpu(li, cpu, request.width, needed, delta, issue, timed);
@@ -8048,6 +8069,7 @@ void ExpertDelivery::drain() {
 }
 void ExpertDelivery::prompt_phase(bool active) {
     auto& p = *impl_;
+    const auto transition = [&]() {
     const bool isolate =
         p.tier && p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
     if (!isolate && !p.options.tier.cost_aware) { return; }
@@ -8056,8 +8078,9 @@ void ExpertDelivery::prompt_phase(bool active) {
     // catch block calls this, where a throw would terminate the process or replace the request's
     // own error. So on the retire path quiescing the worker is best effort and the policy state is
     // cleared under the lock regardless; a worker that could not be quiesced is quiesced by the
-    // next prompt_phase() or invalidate(), and the next committed decode call retires the session
-    // anyway. Opening a session still reports a failed drain.
+    // next prompt_phase() or invalidate(). The engine owns bracket retirement before the next call;
+    // this worker path never ends another request's bracket. Opening a session still reports a
+    // failed drain.
     if (active) {
         drain();
     } else {
@@ -8094,6 +8117,25 @@ void ExpertDelivery::prompt_phase(bool active) {
     }
     if (!active && p.options.fxs) {
         p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+    }
+    };
+    if (active) {
+        transition();
+        return;
+    }
+    try {
+        transition();
+    } catch (...) {
+        // Retirement is cleanup, not a second error path. Clear only noexcept policy state; the
+        // engine's owner-aware replacement performs the same fallback after a failed drain.
+        std::lock_guard lock(p.mutex);
+        p.prompting = false;
+        p.settle_pending = false;
+        p.tier->cancel_prompt();
+        for (auto& layer : p.layers) {
+            layer.last_prompt.clear();
+            std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+        }
     }
 }
 

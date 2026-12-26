@@ -139,6 +139,9 @@ public:
         std::uint64_t spec_rounds_incomplete = 0;
         std::uint64_t spec_rounds_discarded  = 0;
         std::uint64_t spec_calls_unjournaled = 0;
+        // Explicitly tagged wide Decode calls retain M4's physical-only path; this counts that
+        // bounded behavior so it cannot be mistaken for accepted learning.
+        std::uint64_t wide_decode_skipped = 0;
         std::uint64_t spec_committed_pairs   = 0;
         std::uint64_t spec_rejected_pairs    = 0;
     };
@@ -198,6 +201,7 @@ public:
     void spec_route_layer(std::size_t layer, std::span<const std::int32_t> ids);
     // A speculative call that arrived with no open journal: its routes are not learned.
     void spec_unjournaled() noexcept;
+    void note_wide_decode_skipped() noexcept { ++stats_.wide_decode_skipped; }
     // Applies the routes of the first committed[i] columns of row i, layer by layer and expert by
     // expert ascending, exactly as a call that had known the acceptance would have applied them,
     // then clears the journal. A round whose decode pass or replacement ages moved since it was
@@ -273,9 +277,10 @@ private:
                               float per_pass);
     void retire_prompt(bool cancelled) noexcept;
     void refresh_cold();
-    // Drops an open speculative journal because a boundary made it stale (a pass, a seed, a
-    // prompt session): the round can no longer be applied as the routes of the pass it was
-    // journaled in. close_journal() closes it without counting a reason.
+    // Drops an open speculative journal because a persistent-state boundary made it stale (a
+    // seed, reset or settlement): the round can no longer be applied as the routes of the pass it
+    // was journaled in. Prompt brackets are not such a boundary under Isolate. close_journal()
+    // closes it without counting a reason.
     void invalidate_journal() noexcept;
     void close_journal() noexcept;
     [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;

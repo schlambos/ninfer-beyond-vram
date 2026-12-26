@@ -335,7 +335,8 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
 }
 
 void ExpertTier::begin_prompt() {
-    invalidate_journal();
+    // Under Isolate this changes transient state only. Persistent counts, ages and passes are
+    // untouched, so an independent prompt bracket cannot make a speculative journal stale.
     if (!prompt_counts_.empty()) {
         std::fill(prompt_counts_.begin(), prompt_counts_.end(), 0.F);
     }
@@ -346,7 +347,7 @@ void ExpertTier::begin_prompt() {
 }
 
 void ExpertTier::retire_prompt(bool cancelled) noexcept {
-    invalidate_journal();
+    // See begin_prompt(): retirement is not a persistent-state boundary under Isolate.
     if (!prompt_active_) { return; }
     if (!prompt_counts_.empty()) {
         std::fill(prompt_counts_.begin(), prompt_counts_.end(), 0.F);

@@ -1,18 +1,18 @@
 // Track T3 CUDA regression test for ExpertDelivery: prompt isolation, demote-reserve protection,
-// sweep_plan_layer isolation, real request cancellation (no invalidate()), prompt-followed-by-
-// prompt, all-busy / no-free-slot safety, two size-class pools, recovery after a cancelled prompt,
-// and the untagged fallback.
+// sweep_plan_layer isolation, prompt-followed-by-prompt, all-busy / no-free-slot safety, two
+// size-class pools, reset/reprime, and the untagged fallback. Cancellation and positive learning
+// oracles are in test_t3_cache_delivery_phase.cu.
 //
 // STATUS: AUTHORED ONLY / UNRUN ON T3 (Track T3 performs no GPU workloads or full CUDA builds).
-// Registered by evidence-m5-t3/correction-1/integration-only.patch against tests/cmake/CoreTests.cmake.
+// Registered by evidence-m5-t3/correction-2/integration-only.patch against tests/cmake/CoreTests.cmake.
 // Uses only the public API present on exp/hy41-m5-t3: begin() has no phase argument here, so the
 // tagged narrow-tail, semantic-phase and rejected-route fixtures live in
 // tests/test_t3_cache_delivery_phase.cu, which needs the integration patch to compile.
 //
-// The predecessor's fixture established cancellation by calling invalidate(). invalidate() is a
-// full cache reset and is not what ordinary serving cancellation does, so the cancellation cases
-// here leave the cache alone and exercise the lifecycle the engine actually has: a prompt session
-// that is opened and then simply never closed.
+// The predecessor's fixture established cancellation by calling invalidate(). That was a full
+// cache reset, not ordinary serving cancellation, and its eviction-only assertion could not prove
+// learning. The replacement cancellation and committed-only oracle fixtures live in the phase
+// test; this file retains the independent cache-safety checks.
 
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -262,49 +262,9 @@ void test_hostile_wide_and_sweep_isolation(DeviceContext& dev, bool disk,
     std::printf("PASS hostile_wide_and_sweep_isolation (%s)\n", disk ? "disk" : "host");
 }
 
-// 2. Ordinary serving cancellation: a prompt session is opened, one chunk runs, and the request
-//    ends without prompt_phase(false) and without invalidate(). The next committed decode call
-//    must retire the session, and the warm decode slots must still be there.
-void test_cancellation_without_invalidate(DeviceContext& dev, const std::filesystem::path& dir) {
-    set_env("NINFER_TIER_PROMPT_POLICY", "isolate");
-    TwoPoolFixture fix(false, dir);
-    auto opts = make_t3_options(4ULL << 20, /*bank_slots=*/8, /*demote_reserve=*/0);
-    ExpertDelivery del(dev.rank(0), fix.paths, std::move(fix.layers), opts);
-    DeviceBuffer d_ids(kPairs * sizeof(std::int32_t)), d_fail(8), d_vis(8);
-
-    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
-    for (int l = 0; l < kLayers; ++l) {
-        for (int e = 0; e < 4; ++e) { profile[l][e] = 90; }
-    }
-    del.prime(&profile);
-    for (int p = 0; p < 4; ++p) {
-        for (int l = 0; l < kLayers; ++l) { check_ids(del, dev, l, {0, 1, 2, 3}, d_ids, d_fail, d_vis); }
-    }
-    const auto before = del.stats();
-
-    // Chunk one of a multi-chunk prompt, then the request is cancelled between chunks.
-    del.prompt_phase(true);
-    const auto hostile = repeat(8, 16, 8);
-    for (int l = 0; l < kLayers; ++l) { check_ids(del, dev, l, hostile, d_ids, d_fail, d_vis); }
-    // No prompt_phase(false), no invalidate(): the engine simply never runs another chunk.
-
-    // The next request's first committed decode call must heal the leaked session.
-    for (int l = 0; l < kLayers; ++l) { check_ids(del, dev, l, {0, 1, 2, 3}, d_ids, d_fail, d_vis); }
-    const auto after = del.stats();
-    if (after.evictions != before.evictions) {
-        throw std::runtime_error("a cancelled prompt evicted warm decode slots (ev_before=" +
-                                 std::to_string(before.evictions) + " ev_after=" +
-                                 std::to_string(after.evictions) + ")");
-    }
-    // A later prompt session must start clean, not on the cancelled request's transient counts.
-    del.prompt_phase(true);
-    del.prompt_phase(false);
-    for (int l = 0; l < kLayers; ++l) { check_ids(del, dev, l, {0, 1, 2, 3}, d_ids, d_fail, d_vis); }
-    if (del.stats().evictions != before.evictions) {
-        throw std::runtime_error("a prompt after a cancelled prompt evicted warm decode slots");
-    }
-    std::printf("PASS cancellation_without_invalidate\n");
-}
+// Cancellation and positive learning oracles live in test_t3_cache_delivery_phase.cu. The old
+// invalidate()-only/eviction-only cancellation check was removed: it could not distinguish a
+// retired prompt from a disconnected learning path.
 
 // 3. Prompt followed immediately by another unrelated prompt: the second session must not inherit
 //    the first's transient state, and neither may touch the persistent decode counts.
@@ -438,7 +398,6 @@ int main() {
         DeviceContext dev(0);
         test_hostile_wide_and_sweep_isolation(dev, false, path);
         test_hostile_wide_and_sweep_isolation(dev, true, path);
-        test_cancellation_without_invalidate(dev, path);
         test_prompt_then_unrelated_prompt(dev, path);
         test_no_free_slots_and_all_busy(dev, path);
         test_empty_cache_and_reset(dev, path);
