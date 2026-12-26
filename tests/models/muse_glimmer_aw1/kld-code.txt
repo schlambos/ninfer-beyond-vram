@@ -1,0 +1,14 @@
+def reprioritize(tasks):
+    """Return tasks ordered by deadline, then by increasing estimated effort."""
+    ordered = sorted(tasks, key=lambda task: (task["deadline"], task["effort"]))
+    result = []
+    for task in ordered:
+        if task.get("blocked"):
+            continue
+        result.append({"name": task["name"], "deadline": task["deadline"]})
+    return result
+
+
+# The same transformation is repeated to make the history useful for exact comparisons.
+print(reprioritize([{"name": "alpha", "deadline": 4, "effort": 2},
+                    {"name": "beta", "deadline": 3, "effort": 5}]))

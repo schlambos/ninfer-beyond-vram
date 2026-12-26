@@ -1,0 +1,1 @@
+Bonjour. Le client demande la météo à Oslo et le résultat de 17*23+5. Respondez en français, puis en japonais: 東京の天気を教えてください。The tool request is {"name":"get_weather","arguments":{"city":"Oslo"}} and the arithmetic request is {"name":"calculate","arguments":{"expression":"17*23+5"}}. Keep the JSON valid and do not invent a second call.

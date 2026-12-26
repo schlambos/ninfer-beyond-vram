@@ -1,0 +1,1 @@
+A workshop has 17 boxes of screws and 23 boxes of bolts. Each box of screws contains 41 screws, and each box of bolts contains 39 bolts. If 195 screws are used and 207 bolts are used, how many of each remain? Show the subtraction and then give the total number of fasteners remaining. Check the arithmetic before answering.
