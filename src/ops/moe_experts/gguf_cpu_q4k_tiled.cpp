@@ -346,6 +346,7 @@ Q4KTiledRepack q4k_tiled_repack_range(const std::uint8_t* src, std::uint8_t* cod
     out.meta_bytes = blocks * std::size_t(info.meta_stride);
     out.table_entries = table_entries;
     if (layout == Q4KTiledLayout::Interleaved144) {
+        out.meta_bytes = 0; // the header and codes share one 144-byte stream
         for (std::size_t b = 0; b < blocks; ++b) {
             const std::uint8_t* in = src + b * kBlockBytes;
             std::uint8_t* dst      = codes + b * kBlockBytes;
