@@ -9,8 +9,9 @@ E=${E:-$(cat /home/matt/ninfer-lab/evidence/LATEST-GLIMMER-M3.txt)/final}
 mkdir -p $E
 G=/home/matt/ninfer-lab/glimmer-run
 export BIN=${BIN:?candidate ninfer-serve} PORT=8090
-export CFG=$D/glimmer-aw1-m3.ini
+export CFG=${CFG:-$D/glimmer-aw1-m3.ini}
 sha256sum $BIN > $E/candidate-sha256.txt
+sha256sum /home/matt/ninfer-lab/glimmer-run/reference-requests/*-request.json > $E/request-sha256.txt
 cp $D/glimmer-aw1-m3.ini $E/
 $D/telemetry.sh $E/telemetry.csv & TEL=$!
 fail=0
