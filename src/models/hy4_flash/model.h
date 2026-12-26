@@ -74,6 +74,25 @@ struct LayerWeights {
     std::optional<MoeWeights> moe;
 };
 
+struct MmapEmbedding {
+    void* map_base          = nullptr;
+    std::size_t map_bytes   = 0;
+    const std::uint8_t* data = nullptr;
+    QType qtype             = QType::GGUF_Q8_0;
+    int rows                = 0;
+    int k                   = 0;
+    std::int64_t row_bytes  = 0;
+    int fd                  = -1;
+
+    MmapEmbedding() = default;
+    ~MmapEmbedding();
+    MmapEmbedding(const MmapEmbedding&) = delete;
+    MmapEmbedding& operator=(const MmapEmbedding&) = delete;
+    MmapEmbedding(MmapEmbedding&& o) noexcept;
+    MmapEmbedding& operator=(MmapEmbedding&& o) noexcept;
+    [[nodiscard]] bool valid() const noexcept { return data != nullptr; }
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
     WeightId hc_head_fn, hc_head_base, hc_head_scale;
@@ -116,6 +135,7 @@ public:
     [[nodiscard]] const std::vector<std::int32_t>& engram_token_map() const noexcept {
         return engram_token_map_;
     }
+    [[nodiscard]] const MmapEmbedding& mmap_embedding() const noexcept { return mmap_embedding_; }
     [[nodiscard]] const std::optional<EngramTableSource>& engram_table() const noexcept {
         return engram_table_;
     }
@@ -146,6 +166,7 @@ private:
     std::vector<std::filesystem::path> expert_files_;
     std::vector<std::int32_t> engram_token_map_;
     std::optional<EngramTableSource> engram_table_;
+    MmapEmbedding mmap_embedding_;
 };
 
 [[nodiscard]] bool is_hy4_flash(const artifact::Reader& reader);

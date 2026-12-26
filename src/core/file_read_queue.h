@@ -34,9 +34,10 @@ struct QueuedFileRead {
 // then a service worker) while the earlier caller keeps running.
 class FileReadQueue {
 public:
-    // Linux: io_uring; Windows: overlapped reads and IOCP. Returns null when the OS or its
-    // sandbox disables the backend. File/open/allocation failures throw. Direct mode accepts
-    // unaligned logical ranges; the queue owns at most depth aligned bounce buffers.
+    // Linux: io_uring (SINGLE_ISSUER + DEFER_TASKRUN/COOP_TASKRUN + registered files + IORING_OP_READ);
+    // Windows: overlapped reads and IOCP. Returns null when the OS or its sandbox disables the
+    // backend. File/open/allocation failures throw. Direct mode accepts unaligned logical ranges;
+    // the queue owns at most depth aligned bounce buffers.
     [[nodiscard]] static std::unique_ptr<FileReadQueue>
     open(std::span<const std::filesystem::path> paths, bool direct, std::size_t depth);
     ~FileReadQueue();
@@ -44,7 +45,7 @@ public:
     FileReadQueue& operator=(const FileReadQueue&) = delete;
 
     void read(std::span<const QueuedFileRead> reads);
-    // Streaming overload: sorts submissions by (file, offset), keeps up to `depth` reads
+    // Streaming overload: sorts submissions by (offset, file), keeps up to `depth` reads
     // concurrently in flight, and invokes `landed(orig_index)` immediately as each read completes.
     void read(std::span<const QueuedFileRead> reads,
               const std::function<void(std::size_t)>& landed);

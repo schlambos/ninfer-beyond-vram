@@ -103,10 +103,12 @@ inline Dfly21AdaptiveConfig dfly21_adaptive_config_from_env() {
 }
 
 struct Dfly21VramHitTracker {
-    std::uint64_t prev_hits   = 0;
-    std::uint64_t prev_misses = 0;
-    float ema_hit             = 1.0F;
-    bool initialized          = false;
+    std::uint64_t prev_hits       = 0;
+    std::uint64_t prev_misses     = 0;
+    std::uint64_t prev_ram_miss   = 0;
+    std::uint64_t prev_file_miss  = 0;
+    float ema_hit                 = 1.0F;
+    bool initialized              = false;
 
     float update(std::uint64_t hits, std::uint64_t misses, bool valid) noexcept {
         if (!valid) {
@@ -121,6 +123,32 @@ struct Dfly21VramHitTracker {
         const std::uint64_t dt = dh + dm;
         if (dt > 0) {
             const float cur = float(double(dh) / double(dt));
+            ema_hit         = initialized ? (0.35F * cur + 0.65F * ema_hit) : cur;
+            initialized     = true;
+        } else if (!initialized) {
+            return 1.0F;
+        }
+        return std::max(0.0F, std::min(1.0F, ema_hit));
+    }
+
+    // Cost-weighted effective hit rate accounting for RAM hits (~0.25x NVMe cost) vs cold NVMe misses (1.0x).
+    float update_tiered(std::uint64_t hits, std::uint64_t ram_miss, std::uint64_t file_miss,
+                        float ram_weight, bool valid) noexcept {
+        if (!valid) {
+            ema_hit     = 1.0F;
+            initialized = false;
+            return 1.0F;
+        }
+        const std::uint64_t dh = hits >= prev_hits ? (hits - prev_hits) : hits;
+        const std::uint64_t dr = ram_miss >= prev_ram_miss ? (ram_miss - prev_ram_miss) : ram_miss;
+        const std::uint64_t df = file_miss >= prev_file_miss ? (file_miss - prev_file_miss) : file_miss;
+        prev_hits      = hits;
+        prev_ram_miss  = ram_miss;
+        prev_file_miss = file_miss;
+        const std::uint64_t dt = dh + dr + df;
+        if (dt > 0) {
+            const double weighted_miss = (double(df) + double(ram_weight) * double(dr)) / double(dt);
+            const float cur = float(std::max(0.0, std::min(1.0, 1.0 - weighted_miss)));
             ema_hit         = initialized ? (0.35F * cur + 0.65F * ema_hit) : cur;
             initialized     = true;
         } else if (!initialized) {
@@ -194,6 +222,7 @@ struct Dfly21TargetMatrix {
     bool is_bf16                  = false;
     ops::gguf::GgmlType ggml      = ops::gguf::GgmlType::Q4_K;
     const void* data              = nullptr;
+    const std::uint8_t* host_data = nullptr;
     int rows                      = 0;
     int k                         = 0;
     std::int64_t row_bytes        = 0;

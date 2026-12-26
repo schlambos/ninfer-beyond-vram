@@ -190,6 +190,10 @@ struct MlaAttentionArgs {
     int splits                    = 1;
     float* partial                = nullptr; // mla_attention_workspace_floats
     __nv_bfloat16* out            = nullptr; // [T][heads][kv_lora]
+    // Optional Tensor-Core cuBLAS prefill fast path (contiguous single-seq positions [prefill_pos0..+T))
+    int prefill_pos0                  = -1;
+    void* prefill_scratch             = nullptr;
+    std::size_t prefill_scratch_bytes = 0;
 };
 [[nodiscard]] std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora,
                                                          int splits);
@@ -245,6 +249,17 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
                          int top_k, const unsigned long long* fixed, cudaStream_t stream);
 
+void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, unsigned long long* fixed,
+                           cudaStream_t stream);
+void gather_compact_pairs(const std::int32_t* all_ids, const float* all_wt,
+                          const __nv_bfloat16* all_x, const float* all_guard,
+                          const std::int32_t* comp_pairs, int num_pairs, int top_k, int lat,
+                          std::int32_t* comp_ids, float* comp_wt, __nv_bfloat16* comp_x,
+                          float* comp_guard, std::int32_t* comp_tok, cudaStream_t stream);
+void scatter_weighted_rows_add(const float* rows, const std::int32_t* comp_tok,
+                               const float* comp_wt, int num_pairs, int row_values,
+                               unsigned long long* fixed, cudaStream_t stream);
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
 

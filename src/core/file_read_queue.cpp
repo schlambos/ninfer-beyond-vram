@@ -57,6 +57,9 @@ unsigned acquire(unsigned* p) { return std::atomic_ref<unsigned>(*p).load(std::m
 void release(unsigned* p, unsigned value) {
     std::atomic_ref<unsigned>(*p).store(value, std::memory_order_release);
 }
+long current_tid() noexcept {
+    return static_cast<long>(::syscall(__NR_gettid));
+}
 #endif
 } // namespace
 
@@ -64,14 +67,17 @@ struct FileReadQueue::Impl {
     bool direct;
     std::vector<ReadSlot> slots;
     std::vector<std::filesystem::path> paths;
+    std::vector<std::size_t> order;
 #ifdef _WIN32
     HANDLE port = nullptr;
     std::vector<HANDLE> files;
     std::vector<OVERLAPPED> positions;
 #elif defined(__linux__)
     int ring = -1;
+    long ring_tid = -1;
+    bool single_issuer = false;
+    bool fixed_files = false;
     std::vector<int> files;
-    std::vector<iovec> vectors;
     void* sq_map = MAP_FAILED;
     void* cq_map = MAP_FAILED;
     void* entries_map = MAP_FAILED;
@@ -84,45 +90,43 @@ struct FileReadQueue::Impl {
 
     Impl(bool direct_io, std::size_t depth) : direct(direct_io), slots(depth) {}
 
-    ~Impl() {
-#ifdef _WIN32
-        for (const auto file : files) { CloseHandle(file); }
-        if (port != nullptr) { CloseHandle(port); }
-#elif defined(__linux__)
-        if (entries_map != MAP_FAILED) { ::munmap(entries_map, entries_bytes); }
+#if defined(__linux__)
+    void close_ring() noexcept {
+        if (entries_map != MAP_FAILED) { ::munmap(entries_map, entries_bytes); entries_map = MAP_FAILED; }
         if (cq_map != MAP_FAILED && cq_map != sq_map) { ::munmap(cq_map, cq_bytes); }
-        if (sq_map != MAP_FAILED) { ::munmap(sq_map, sq_bytes); }
-        if (ring >= 0) { ::close(ring); }
-        for (const int file : files) { ::close(file); }
-#endif
+        cq_map = MAP_FAILED;
+        if (sq_map != MAP_FAILED) { ::munmap(sq_map, sq_bytes); sq_map = MAP_FAILED; }
+        if (ring >= 0) { ::close(ring); ring = -1; }
+        ring_tid = -1;
+        single_issuer = false;
+        fixed_files = false;
     }
 
-    bool initialize(std::span<const std::filesystem::path> input) {
-        paths.assign(input.begin(), input.end());
-#ifdef _WIN32
-        positions.resize(slots.size());
-        files.reserve(paths.size());
-        port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
-                                      static_cast<DWORD>(std::numeric_limits<LONG>::max()));
-        if (port == nullptr) { throw std::runtime_error("file read queue: cannot create IOCP"); }
-        for (const auto& path : paths) {
-            DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            if (direct) { flags |= FILE_FLAG_NO_BUFFERING; }
-            const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                            OPEN_EXISTING, flags, nullptr);
-            if (file == INVALID_HANDLE_VALUE) {
-                throw std::runtime_error("file read queue: cannot open " + path.string() +
-                                         " (error " + std::to_string(GetLastError()) + ")");
-            }
-            files.push_back(file);
-            if (CreateIoCompletionPort(file, port, 0, 0) == nullptr) {
-                throw std::runtime_error("file read queue: cannot attach " + path.string() + " to IOCP");
-            }
-        }
-        return true;
-#elif defined(__linux__)
+    bool setup_ring_for_current_thread() {
+        close_ring();
         io_uring_params params{};
-        ring = static_cast<int>(::syscall(__NR_io_uring_setup, slots.size(), &params));
+        unsigned try_flags[] = {
+#ifdef IORING_SETUP_DEFER_TASKRUN
+            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
+            IORING_SETUP_COOP_TASKRUN,
+#endif
+            0U,
+        };
+        for (unsigned flags : try_flags) {
+            params = {};
+            params.flags = flags;
+            ring = static_cast<int>(::syscall(__NR_io_uring_setup, slots.size(), &params));
+            if (ring >= 0) {
+#ifdef IORING_SETUP_SINGLE_ISSUER
+                single_issuer = (flags & IORING_SETUP_SINGLE_ISSUER) != 0;
+#endif
+                break;
+            }
+            if (errno != EINVAL) { break; }
+        }
         if (ring < 0) {
             if (errno == EINVAL || errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EOPNOTSUPP) {
                 return false;
@@ -156,7 +160,51 @@ struct FileReadQueue::Impl {
         cq_mask = field(cq_map, params.cq_off.ring_mask);
         entries = static_cast<io_uring_sqe*>(entries_map);
         completions = reinterpret_cast<io_uring_cqe*>(static_cast<std::uint8_t*>(cq_map) + params.cq_off.cqes);
-        vectors.resize(slots.size());
+        ring_tid = current_tid();
+        if (!files.empty()) {
+            if (::syscall(__NR_io_uring_register, ring, IORING_REGISTER_FILES, files.data(),
+                          static_cast<unsigned>(files.size())) == 0) {
+                fixed_files = true;
+            }
+        }
+        return true;
+    }
+#endif
+
+    ~Impl() {
+#ifdef _WIN32
+        for (const auto file : files) { CloseHandle(file); }
+        if (port != nullptr) { CloseHandle(port); }
+#elif defined(__linux__)
+        close_ring();
+        for (const int file : files) { ::close(file); }
+#endif
+    }
+
+    bool initialize(std::span<const std::filesystem::path> input) {
+        paths.assign(input.begin(), input.end());
+#ifdef _WIN32
+        positions.resize(slots.size());
+        files.reserve(paths.size());
+        port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
+                                      static_cast<DWORD>(std::numeric_limits<LONG>::max()));
+        if (port == nullptr) { throw std::runtime_error("file read queue: cannot create IOCP"); }
+        for (const auto& path : paths) {
+            DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+            if (direct) { flags |= FILE_FLAG_NO_BUFFERING; }
+            const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, flags, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                throw std::runtime_error("file read queue: cannot open " + path.string() +
+                                         " (error " + std::to_string(GetLastError()) + ")");
+            }
+            files.push_back(file);
+            if (CreateIoCompletionPort(file, port, 0, 0) == nullptr) {
+                throw std::runtime_error("file read queue: cannot attach " + path.string() + " to IOCP");
+            }
+        }
+        return true;
+#elif defined(__linux__)
         files.reserve(paths.size());
         for (const auto& path : paths) {
             const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (direct ? O_DIRECT : 0));
@@ -167,7 +215,7 @@ struct FileReadQueue::Impl {
             }
             files.push_back(file);
         }
-        return true;
+        return setup_ring_for_current_thread();
 #else
         return false;
 #endif
@@ -190,7 +238,6 @@ struct FileReadQueue::Impl {
             return;
         }
         if (direct && read.direct_buf != nullptr) {
-            // Zero-copy O_DIRECT straight into caller-provided 4096-aligned buffer.
             slot.prefix = read.offset % kAlignment;
             slot.offset = read.offset - slot.prefix;
             slot.needed = slot.prefix + read.destination.size();
@@ -238,40 +285,20 @@ struct FileReadQueue::Impl {
 #elif defined(__linux__)
         const unsigned tail = acquire(sq_tail);
         const unsigned entry = tail & *sq_mask;
-        vectors[index] = {slot.data + slot.have, slot.requested - slot.have};
         auto& sqe = entries[entry];
         sqe = {};
-        sqe.opcode = IORING_OP_READV;
-        sqe.fd = files[file];
+        sqe.opcode = IORING_OP_READ;
+        sqe.fd = fixed_files ? static_cast<int>(file) : files[file];
+        if (fixed_files) { sqe.flags = IOSQE_FIXED_FILE; }
         sqe.off = offset;
-        sqe.addr = reinterpret_cast<std::uintptr_t>(&vectors[index]);
-        sqe.len = 1;
+        sqe.addr = reinterpret_cast<std::uintptr_t>(slot.data + slot.have);
+        sqe.len = static_cast<std::uint32_t>(slot.requested - slot.have);
         sqe.user_data = index;
         sq_array[entry] = entry;
         release(sq_tail, tail + 1);
 #else
         (void)file;
         (void)offset;
-#endif
-    }
-
-    void flush() noexcept {
-#if defined(__linux__)
-        for (;;) {
-            const unsigned head = acquire(sq_head), tail = acquire(sq_tail);
-            if (head == tail) { return; }
-            const long result = ::syscall(__NR_io_uring_enter, ring, tail - head, 0, 0, nullptr, 0);
-            if (result >= 0 || errno == EINTR) { continue; }
-            const int error = errno;
-            const unsigned consumed = acquire(sq_head);
-            for (unsigned item = consumed; item != tail; ++item) {
-                auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
-                slot.error = error;
-                slot.done = true;
-            }
-            release(sq_tail, consumed);
-            return;
-        }
 #endif
     }
 
@@ -290,8 +317,40 @@ struct FileReadQueue::Impl {
         return false;
     }
 
-    std::pair<std::size_t, std::int64_t> complete() noexcept {
+    // Combined submit + optional wait-for-1-CQE in a single io_uring_enter syscall.
+    void submit_and_wait() noexcept {
+#if defined(__linux__)
+        for (;;) {
+            const unsigned shead = acquire(sq_head), stail = acquire(sq_tail);
+            const unsigned to_submit = stail - shead;
+            const bool have_cqe = acquire(cq_head) != acquire(cq_tail);
+            if (to_submit == 0 && have_cqe) { return; }
+            const unsigned min_complete = have_cqe ? 0U : 1U;
+            const unsigned flags = min_complete ? IORING_ENTER_GETEVENTS : 0U;
+            const long result = ::syscall(__NR_io_uring_enter, ring, to_submit, min_complete,
+                                          flags, nullptr, 0);
+            if (result >= 0) {
+                if (acquire(sq_head) == stail && (acquire(cq_head) != acquire(cq_tail) || min_complete == 0)) {
+                    return;
+                }
+                continue;
+            }
+            if (errno == EINTR) { continue; }
+            const int error = errno;
+            const unsigned consumed = acquire(sq_head);
+            for (unsigned item = consumed; item != stail; ++item) {
+                auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
+                slot.error = error;
+                slot.done = true;
+            }
+            release(sq_tail, consumed);
+            return;
+        }
+#endif
+    }
+
 #ifdef _WIN32
+    std::pair<std::size_t, std::int64_t> complete() noexcept {
         for (;;) {
             DWORD bytes = 0;
             ULONG_PTR key = 0;
@@ -304,24 +363,19 @@ struct FileReadQueue::Impl {
             for (const auto file : files) { CancelIoEx(file, nullptr); }
             std::this_thread::yield();
         }
-#elif defined(__linux__)
-        for (;;) {
-            std::pair<std::size_t, std::int64_t> out;
-            if (try_complete(out)) { return out; }
-            if (::syscall(__NR_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
-                errno != EINTR) {
-                std::this_thread::yield();
-            }
-        }
-#else
-        return {};
-#endif
     }
+#endif
 
     void read(std::span<const QueuedFileRead> reads,
               const std::function<void(std::size_t)>& landed) {
         if (reads.empty()) { return; }
-        // Validate everything and pre-size bounce buffers before any submission.
+#if defined(__linux__)
+        if (single_issuer && current_tid() != ring_tid) {
+            if (!setup_ring_for_current_thread()) {
+                throw FileReadError("file read queue: cannot rebind io_uring ring to worker thread");
+            }
+        }
+#endif
         std::size_t max_bounce = 0;
         for (const auto& read : reads) {
             if (read.file >= paths.size() || read.destination.size() > (1U << 30) ||
@@ -361,10 +415,7 @@ struct FileReadQueue::Impl {
             }
         }
 
-        // Sort submission order by (offset, file) so multi-drive striped chunks interleave
-        // across NVMe drives while keeping ascending LBA order on each drive and keeping
-        // each expert's chunks contiguous for immediate landed() H2D overlap.
-        std::vector<std::size_t> order(reads.size());
+        order.resize(reads.size());
         std::iota(order.begin(), order.end(), 0);
         if (reads.size() > 1) {
             std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
@@ -391,7 +442,6 @@ struct FileReadQueue::Impl {
                 }
                 enqueue(s, reads[orig].file);
                 if (slots[s].done) {
-                    // Synchronous enqueue error (Windows)
                     if (slots[s].error != 0 && first_err == 0) {
                         first_err = slots[s].error;
                         err_file = slots[s].file;
@@ -422,7 +472,7 @@ struct FileReadQueue::Impl {
                     slot.done = true;
                 } else {
                     enqueue(idx, slot.file);
-                    return; // still in flight
+                    return;
                 }
             }
             --in_flight;
@@ -447,20 +497,24 @@ struct FileReadQueue::Impl {
         };
 
         while (in_flight > 0) {
-            flush();
-            // Check for any slots marked done by flush() error
+#if defined(__linux__)
+            submit_and_wait();
             for (std::size_t s = 0; s < initial; ++s) {
                 if (slots[s].done && slots[s].error != 0 && first_err == 0) {
                     first_err = slots[s].error;
                     err_file = slots[s].file;
+                    --in_flight;
+                    slots[s].error = 0;
                 }
             }
-            // Wait for at least one completion, then harvest all immediately ready CQEs
-            auto cqe = complete();
-            handle_cqe(cqe.first, cqe.second);
+            std::pair<std::size_t, std::int64_t> cqe;
             while (in_flight > 0 && try_complete(cqe)) {
                 handle_cqe(cqe.first, cqe.second);
             }
+#elif defined(_WIN32)
+            auto cqe = complete();
+            handle_cqe(cqe.first, cqe.second);
+#endif
         }
 
         if (first_err != 0) {

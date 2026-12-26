@@ -80,6 +80,25 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
     return result;
 }
 
+__device__ __forceinline__ float block_max(float v, float* smem) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    v              = warp_max(v);
+    if (lane == 0) { smem[warp] = v; }
+    __syncthreads();
+    const int warps = (blockDim.x + 31) >> 5;
+    float best      = -1e30F;
+    if (warp == 0) {
+        best = lane < warps ? smem[lane] : -1e30F;
+        best = warp_max(best);
+        if (lane == 0) { smem[0] = best; }
+    }
+    __syncthreads();
+    const float result = smem[0];
+    __syncthreads();
+    return result;
+}
+
 __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w,
                                 const float* __restrict__ x, float* __restrict__ out) {
     const int row = blockIdx.x;
@@ -1259,7 +1278,398 @@ std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora, i
     return std::size_t(tokens) * heads * splits * (std::size_t(kv_lora) + 2);
 }
 
+namespace {
+
+// Online softmax for dense/SWA Tensor-Core absorbed MLA prefill (in-place FP32 weights).
+// Grid: TH = tb * heads blocks, Block: 128 threads.
+__global__ void mla_dense_online_softmax_f32_kernel(
+    float* __restrict__ scores_probs,
+    float* __restrict__ m_buf, float* __restrict__ l_buf, float* __restrict__ alpha_buf,
+    int TH, int heads, int p0, int k_start, int bk, int window_size, bool first_block) {
+    const int th = blockIdx.x;
+    if (th >= TH) { return; }
+    const int tid  = threadIdx.x;
+    const int t    = th / heads;
+    const int pos  = p0 + t;
+    const int lo   = (window_size > 0) ? max(0, pos - window_size + 1) : 0;
+    const int j_lo = max(0, lo - k_start);
+    const int j_hi = min(bk, pos - k_start + 1);
+
+    float* row = scores_probs + std::int64_t(th) * bk;
+
+    if (j_lo >= j_hi) {
+        for (int j = tid; j < bk; j += blockDim.x) { row[j] = 0.0F; }
+        if (tid == 0) {
+            if (first_block) {
+                m_buf[th] = -1e30F;
+                l_buf[th] = 0.0F;
+            }
+            alpha_buf[th] = 1.0F;
+        }
+        return;
+    }
+
+    __shared__ float smem[8];
+    float local_m = -1e30F;
+    for (int j = j_lo + tid; j < j_hi; j += blockDim.x) {
+        local_m = fmaxf(local_m, row[j]);
+    }
+    const float m_blk = block_max(local_m, smem);
+    const float m_old = first_block ? -1e30F : m_buf[th];
+    const float m_new = fmaxf(m_old, m_blk);
+    const float alpha = first_block ? 0.0F : expf(m_old - m_new);
+
+    float sum_w = 0.0F;
+    for (int j = tid; j < bk; j += blockDim.x) {
+        if (j >= j_lo && j < j_hi) {
+            const float w = expf(row[j] - m_new);
+            sum_w += w;
+            row[j] = w;
+        } else {
+            row[j] = 0.0F;
+        }
+    }
+    const float total_w = block_sum(sum_w, smem);
+    if (tid == 0) {
+        m_buf[th]     = m_new;
+        l_buf[th]     = (first_block ? 0.0F : l_buf[th] * alpha) + total_w;
+        alpha_buf[th] = first_block ? 1.0F : alpha;
+    }
+}
+
+// Convert contiguous K_blk [bk][lat_dim] (__half) -> V_f32 [bk][kv_lora] (float).
+__global__ void mla_cast_v_f32_kernel(const __half* __restrict__ k_blk,
+                                      float* __restrict__ v_f32,
+                                      int bk, int lat_dim, int kv_lora) {
+    const int j = blockIdx.x;
+    if (j >= bk) { return; }
+    const __half* src = k_blk + std::int64_t(j) * lat_dim;
+    float* dst        = v_f32 + std::int64_t(j) * kv_lora;
+    for (int c = threadIdx.x; c < kv_lora; c += blockDim.x) {
+        dst[c] = __half2float(src[c]);
+    }
+}
+
+// Per-row rescale of FP32 O_acc; skips rows with alpha == 1.0F in 1 load.
+__global__ void mla_rescale_acc_kernel(float* __restrict__ acc,
+                                       const float* __restrict__ alpha_buf,
+                                       int TH, int kv_lora) {
+    const int th = blockIdx.x;
+    if (th >= TH) { return; }
+    const float a = alpha_buf[th];
+    if (a == 1.0F) { return; }
+    float* row = acc + std::int64_t(th) * kv_lora;
+    if ((kv_lora & 3) == 0) {
+        float4* row4 = reinterpret_cast<float4*>(row);
+        const int n4 = kv_lora >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            float4 v = row4[i];
+            v.x *= a;
+            v.y *= a;
+            v.z *= a;
+            v.w *= a;
+            row4[i] = v;
+        }
+    } else {
+        for (int c = threadIdx.x; c < kv_lora; c += blockDim.x) { row[c] *= a; }
+    }
+}
+
+// Final sink-aware normalization and FP32 -> BF16 cast (shared by dense & sparse TC paths).
+__global__ void mla_finalize_bf16_kernel(const float* __restrict__ acc,
+                                         const float* __restrict__ m_buf,
+                                         const float* __restrict__ l_buf,
+                                         const float* __restrict__ sinks,
+                                         __nv_bfloat16* __restrict__ out,
+                                         int TH, int heads, int kv_lora) {
+    const int th = blockIdx.x;
+    if (th >= TH) { return; }
+    const int h       = th % heads;
+    const float m_val = m_buf[th];
+    const float l_val = l_buf[th];
+    const float sink  = sinks[h];
+    const float m_fin = fmaxf(m_val, sink);
+    const float s_old = expf(m_val - m_fin);
+    const float denom = l_val * s_old + expf(sink - m_fin);
+    const float inv   = s_old / denom;
+    const float* src  = acc + std::int64_t(th) * kv_lora;
+    __nv_bfloat16* o  = out + std::int64_t(th) * kv_lora;
+    for (int c = threadIdx.x; c < kv_lora; c += blockDim.x) {
+        o[c] = __float2bfloat16(src[c] * inv);
+    }
+}
+
+// Single-pass gather of sparse top_k KV rows into BOTH K_f16 [tb][top_k][lat_dim] (for FP16 TC Q@K^T)
+// and V_f32 [tb][top_k][kv_lora] (for pure IEEE FP32 P@V).
+// Grid: (top_k, tb), Block: 128 threads.
+__global__ void mla_sparse_gather_kv_f16_f32_kernel(
+    const __half* __restrict__ kc,
+    const std::int32_t* __restrict__ vis_pos,
+    const std::int32_t* __restrict__ vis_count,
+    __half* __restrict__ k_dst_all,
+    float* __restrict__ v_dst_all,
+    int t0, int p0, int top_k, int lat_dim, int kv_lora) {
+    const int j        = blockIdx.x;
+    const int ti       = blockIdx.y;
+    const int t        = t0 + ti;
+    const int vc       = vis_count[t];
+    const bool indexed = (vc > 0);
+    const int vis_n    = indexed ? vc : (p0 + ti + 1);
+    __half* k_dst      = k_dst_all + (std::int64_t(ti) * top_k + j) * lat_dim;
+    float* v_dst       = v_dst_all + (std::int64_t(ti) * top_k + j) * kv_lora;
+
+    if (j < vis_n) {
+        const int kp      = indexed ? vis_pos[std::int64_t(t) * top_k + j] : j;
+        const __half* src = kc + std::int64_t(kp) * lat_dim;
+        for (int c = threadIdx.x; c < lat_dim; c += blockDim.x) {
+            const __half h = src[c];
+            k_dst[c]       = h;
+            if (c < kv_lora) { v_dst[c] = __half2float(h); }
+        }
+    } else {
+        for (int c = threadIdx.x; c < lat_dim; c += blockDim.x) {
+            k_dst[c] = __float2half(0.0F);
+            if (c < kv_lora) { v_dst[c] = 0.0F; }
+        }
+    }
+}
+
+// Single-pass exact in-place FP32 row softmax for sparse Tensor-Core MLA prefill.
+// Grid: TH = tb * heads, Block: 256 threads.
+__global__ void mla_sparse_softmax_f32_kernel(float* __restrict__ scores_probs,
+                                              float* __restrict__ m_buf,
+                                              float* __restrict__ l_buf,
+                                              const std::int32_t* __restrict__ vis_count,
+                                              int TH, int heads, int t0, int p0, int top_k) {
+    const int th = blockIdx.x;
+    if (th >= TH) { return; }
+    const int tid   = threadIdx.x;
+    const int ti    = th / heads;
+    const int t     = t0 + ti;
+    const int vc    = vis_count[t];
+    const int vis_n = min(top_k, vc > 0 ? vc : (p0 + ti + 1));
+
+    float* row = scores_probs + std::int64_t(th) * top_k;
+
+    __shared__ float smem[8];
+    float local_m = -1e30F;
+    for (int j = tid; j < vis_n; j += blockDim.x) { local_m = fmaxf(local_m, row[j]); }
+    const float m_val = block_max(local_m, smem);
+
+    float sum_w = 0.0F;
+    for (int j = tid; j < top_k; j += blockDim.x) {
+        if (j < vis_n) {
+            const float w = expf(row[j] - m_val);
+            sum_w += w;
+            row[j] = w;
+        } else {
+            row[j] = 0.0F;
+        }
+    }
+    const float total_w = block_sum(sum_w, smem);
+    if (tid == 0) {
+        m_buf[th] = m_val;
+        l_buf[th] = total_w;
+    }
+}
+
+inline std::size_t tc_align256(std::size_t n) { return (n + 255ULL) & ~255ULL; }
+
+bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t stream) {
+    static const bool tc_enabled = []() {
+        const char* e = std::getenv("NINFER_HY4_MLA_TC");
+        return !(e && e[0] == '0');
+    }();
+    if (!tc_enabled || a.splits != 1 || a.tokens < 16 || a.prefill_pos0 < 0 ||
+        a.sequences != nullptr || a.prefill_scratch == nullptr ||
+        a.prefill_scratch_bytes < (4ULL << 20)) {
+        return false;
+    }
+
+    const int lat_dim   = a.kv_lora + a.qk_rope;
+    const bool swa      = a.window_size > 0;
+    const bool dense    = swa || a.top_k <= 0 || a.vis_pos == nullptr || a.vis_count == nullptr ||
+                          (a.prefill_pos0 + a.tokens <= a.top_k);
+    const __half* kc    = a.cache + std::int64_t(a.sequence) * a.cache_seq_stride;
+    auto* base          = static_cast<std::uint8_t*>(a.prefill_scratch);
+    const float alpha_s = a.scale;
+    const float one_f   = 1.0F;
+    const float zero_f  = 0.0F;
+
+    if (dense) {
+        auto need_dense = [&](int tb, int bk) -> std::size_t {
+            const std::size_t th = std::size_t(tb) * a.heads;
+            std::size_t off      = 0;
+            off += tc_align256(th * a.kv_lora * sizeof(float));             // O_acc
+            off += tc_align256(th * bk * sizeof(float));                    // S_f32 / P_f32 in-place
+            off += tc_align256(std::size_t(bk) * a.kv_lora * sizeof(float));// V_f32
+            off += tc_align256(th * sizeof(float)) * 3;                     // m, l, alpha
+            return off;
+        };
+        int bk = 512;
+        int tb = std::min(a.tokens, 128);
+        while (tb >= 16 && need_dense(tb, bk) > a.prefill_scratch_bytes) { tb /= 2; }
+        if (tb < 16 || need_dense(tb, bk) > a.prefill_scratch_bytes) {
+            bk = 256;
+            tb = std::min(a.tokens, 128);
+            while (tb >= 16 && need_dense(tb, bk) > a.prefill_scratch_bytes) { tb /= 2; }
+        }
+        if (tb < 16 || need_dense(tb, bk) > a.prefill_scratch_bytes) { return false; }
+
+        for (int t0 = 0; t0 < a.tokens; t0 += tb) {
+            const int cur_tb = std::min(tb, a.tokens - t0);
+            const int TH     = cur_tb * a.heads;
+            const int p0     = a.prefill_pos0 + t0;
+            const int kp_lo  = swa ? std::max(0, p0 - a.window_size + 1) : 0;
+            const int kp_hi  = p0 + cur_tb - 1;
+
+            std::size_t off = 0;
+            auto* O_acc     = reinterpret_cast<float*>(base + off);
+            off += tc_align256(std::size_t(TH) * a.kv_lora * sizeof(float));
+            auto* SP_f32    = reinterpret_cast<float*>(base + off);
+            off += tc_align256(std::size_t(TH) * bk * sizeof(float));
+            auto* V_f32     = reinterpret_cast<float*>(base + off);
+            off += tc_align256(std::size_t(bk) * a.kv_lora * sizeof(float));
+            auto* m_buf     = reinterpret_cast<float*>(base + off);
+            off += tc_align256(std::size_t(TH) * sizeof(float));
+            auto* l_buf     = reinterpret_cast<float*>(base + off);
+            off += tc_align256(std::size_t(TH) * sizeof(float));
+            auto* alpha_buf = reinterpret_cast<float*>(base + off);
+
+            const __half* q_sub = a.q + std::int64_t(t0) * a.heads * lat_dim;
+            bool first_block    = true;
+            for (int k_pos = kp_lo; k_pos <= kp_hi;) {
+                int cur_bk          = std::min(bk, kp_hi - k_pos + 1);
+                const __half* k_blk = nullptr;
+                if (a.ring > 0) {
+                    const int slot0 = k_pos % a.ring;
+                    cur_bk          = std::min(cur_bk, a.ring - slot0);
+                    k_blk           = kc + std::int64_t(slot0) * lat_dim;
+                } else {
+                    k_blk = kc + std::int64_t(k_pos) * lat_dim;
+                }
+
+                // GEMM 1: FP16 Tensor Core w/ FP32 accumulate (exact inputs Q, K are already __half)
+                {
+                    const ops::detail::CublasCall blas(stream);
+                    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, cur_bk, TH, lat_dim,
+                                     &alpha_s, k_blk, CUDA_R_16F, lat_dim, q_sub, CUDA_R_16F,
+                                     lat_dim, &zero_f, SP_f32, CUDA_R_32F, cur_bk,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                        CUBLAS_STATUS_SUCCESS) {
+                        throw std::runtime_error("hy4_flash: dense MLA TC QK cublasGemmEx failed");
+                    }
+                }
+                // In-place exact FP32 online softmax
+                mla_dense_online_softmax_f32_kernel<<<TH, 128, 0, stream>>>(
+                    SP_f32, m_buf, l_buf, alpha_buf, TH, a.heads, p0, k_pos, cur_bk,
+                    a.window_size, first_block);
+                NINFER_CUDA_CHECK(cudaGetLastError());
+
+                if (!first_block) {
+                    mla_rescale_acc_kernel<<<TH, 128, 0, stream>>>(O_acc, alpha_buf, TH, a.kv_lora);
+                    NINFER_CUDA_CHECK(cudaGetLastError());
+                }
+                // Cast cur_bk x kv_lora V slice to FP32 and run exact IEEE FP32 SGEMM
+                mla_cast_v_f32_kernel<<<cur_bk, 128, 0, stream>>>(k_blk, V_f32, cur_bk, lat_dim,
+                                                                  a.kv_lora);
+                NINFER_CUDA_CHECK(cudaGetLastError());
+                {
+                    const ops::detail::CublasCall blas(stream);
+                    const float beta = first_block ? 0.0F : 1.0F;
+                    if (cublasSgemm(blas.handle(), CUBLAS_OP_N, CUBLAS_OP_N, a.kv_lora, TH, cur_bk,
+                                    &one_f, V_f32, a.kv_lora, SP_f32, cur_bk, &beta, O_acc,
+                                    a.kv_lora) != CUBLAS_STATUS_SUCCESS) {
+                        throw std::runtime_error("hy4_flash: dense MLA TC PV cublasSgemm failed");
+                    }
+                }
+                first_block = false;
+                k_pos += cur_bk;
+            }
+            mla_finalize_bf16_kernel<<<TH, 128, 0, stream>>>(
+                O_acc, m_buf, l_buf, a.sinks, a.out + std::int64_t(t0) * a.heads * a.kv_lora, TH,
+                a.heads, a.kv_lora);
+            NINFER_CUDA_CHECK(cudaGetLastError());
+        }
+        return true;
+    }
+
+    // Sparse indexed path: gather K_f16 + V_f32 per token, FP16 TC Q@K^T + exact FP32 softmax + FP32 P@V.
+    auto need_sparse = [&](int tb) -> std::size_t {
+        const std::size_t th = std::size_t(tb) * a.heads;
+        std::size_t off      = 0;
+        off += tc_align256(std::size_t(tb) * a.top_k * lat_dim * sizeof(__half)); // K_f16
+        off += tc_align256(std::size_t(tb) * a.top_k * a.kv_lora * sizeof(float));// V_f32
+        off += tc_align256(th * a.top_k * sizeof(float));                         // SP_f32
+        off += tc_align256(th * a.kv_lora * sizeof(float));                       // O_f32
+        off += tc_align256(th * sizeof(float)) * 2;                               // m, l
+        return off;
+    };
+    int tb = std::min(a.tokens, 16);
+    while (tb >= 1 && need_sparse(tb) > a.prefill_scratch_bytes) { --tb; }
+    if (tb < 1) { return false; }
+
+    for (int t0 = 0; t0 < a.tokens; t0 += tb) {
+        const int cur_tb = std::min(tb, a.tokens - t0);
+        const int TH     = cur_tb * a.heads;
+        const int p0     = a.prefill_pos0 + t0;
+
+        std::size_t off = 0;
+        auto* K_f16     = reinterpret_cast<__half*>(base + off);
+        off += tc_align256(std::size_t(cur_tb) * a.top_k * lat_dim * sizeof(__half));
+        auto* V_f32     = reinterpret_cast<float*>(base + off);
+        off += tc_align256(std::size_t(cur_tb) * a.top_k * a.kv_lora * sizeof(float));
+        auto* SP_f32    = reinterpret_cast<float*>(base + off);
+        off += tc_align256(std::size_t(TH) * a.top_k * sizeof(float));
+        auto* O_f32     = reinterpret_cast<float*>(base + off);
+        off += tc_align256(std::size_t(TH) * a.kv_lora * sizeof(float));
+        auto* m_buf     = reinterpret_cast<float*>(base + off);
+        off += tc_align256(std::size_t(TH) * sizeof(float));
+        auto* l_buf     = reinterpret_cast<float*>(base + off);
+
+        const __half* q_sub = a.q + std::int64_t(t0) * a.heads * lat_dim;
+
+        mla_sparse_gather_kv_f16_f32_kernel<<<dim3(a.top_k, cur_tb), 128, 0, stream>>>(
+            kc, a.vis_pos, a.vis_count, K_f16, V_f32, t0, p0, a.top_k, lat_dim, a.kv_lora);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+
+        {
+            const ops::detail::CublasCall blas(stream);
+            if (cublasGemmStridedBatchedEx(
+                    blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, a.top_k, a.heads, lat_dim, &alpha_s,
+                    K_f16, CUDA_R_16F, lat_dim, std::int64_t(a.top_k) * lat_dim, q_sub,
+                    CUDA_R_16F, lat_dim, std::int64_t(a.heads) * lat_dim, &zero_f, SP_f32,
+                    CUDA_R_32F, a.top_k, std::int64_t(a.heads) * a.top_k, cur_tb,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("hy4_flash: sparse MLA TC QK batched GEMM failed");
+            }
+        }
+        mla_sparse_softmax_f32_kernel<<<TH, 256, 0, stream>>>(
+            SP_f32, m_buf, l_buf, a.vis_count, TH, a.heads, t0, p0, a.top_k);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+
+        {
+            const ops::detail::CublasCall blas(stream);
+            if (cublasSgemmStridedBatched(
+                    blas.handle(), CUBLAS_OP_N, CUBLAS_OP_N, a.kv_lora, a.heads, a.top_k, &one_f,
+                    V_f32, a.kv_lora, std::int64_t(a.top_k) * a.kv_lora, SP_f32, a.top_k,
+                    std::int64_t(a.heads) * a.top_k, &zero_f, O_f32, a.kv_lora,
+                    std::int64_t(a.heads) * a.kv_lora, cur_tb) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("hy4_flash: sparse MLA TC PV batched SGEMM failed");
+            }
+        }
+        mla_finalize_bf16_kernel<<<TH, 128, 0, stream>>>(
+            O_f32, m_buf, l_buf, a.sinks, a.out + std::int64_t(t0) * a.heads * a.kv_lora, TH,
+            a.heads, a.kv_lora);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
+}
+
+} // namespace
+
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
+    if (mla_attention_tensorcore_prefill(args, stream)) { return; }
     const int th = args.tokens * args.heads;
     dim3 grid(th, args.splits);
     mla_attention_split_kernel<<<grid, 128, 0, stream>>>(args);
@@ -1351,6 +1761,98 @@ void moe_combine_replace(float* y, int tokens, int width, const float* rows, con
     const std::int64_t total = std::int64_t(tokens) * width;
     moe_combine_replace_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
         y, tokens, width, rows, weights, top_k, fixed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void moe_weighted_rows_add_kernel(const float* __restrict__ rows,
+                                             const std::int32_t* __restrict__ ids,
+                                             const float* __restrict__ weights, int per_token,
+                                             int row_values, unsigned long long* __restrict__ fixed) {
+    const std::int64_t first = std::int64_t(blockIdx.x) * per_token;
+    for (int r = threadIdx.x; r < row_values; r += blockDim.x) {
+        unsigned long long sum = 0;
+        for (int k = 0; k < per_token; ++k) {
+            const std::int64_t p = first + k;
+            if (ids[p] < 0) { continue; }
+            sum += static_cast<unsigned long long>(
+                ops::fixed_product(rows[p * row_values + r], weights[p]));
+        }
+        fixed[std::int64_t(blockIdx.x) * row_values + r] += sum;
+    }
+}
+
+void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, unsigned long long* fixed,
+                           cudaStream_t stream) {
+    if (tokens <= 0 || per_token <= 0 || row_values <= 0) { return; }
+    moe_weighted_rows_add_kernel<<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token,
+                                                             row_values, fixed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void gather_compact_pairs_kernel(const std::int32_t* __restrict__ all_ids,
+                                            const float* __restrict__ all_wt,
+                                            const __nv_bfloat16* __restrict__ all_x,
+                                            const float* __restrict__ all_guard,
+                                            const std::int32_t* __restrict__ comp_pairs,
+                                            int top_k, int lat,
+                                            std::int32_t* __restrict__ comp_ids,
+                                            float* __restrict__ comp_wt,
+                                            __nv_bfloat16* __restrict__ comp_x,
+                                            float* __restrict__ comp_guard,
+                                            std::int32_t* __restrict__ comp_tok) {
+    const int j   = blockIdx.x;
+    const int p   = comp_pairs[j];
+    const int tok = p / top_k;
+    if (threadIdx.x == 0) {
+        comp_ids[j] = all_ids[p];
+        comp_wt[j]  = all_wt[p];
+        comp_tok[j] = tok;
+        if (comp_guard != nullptr) {
+            comp_guard[j] = all_guard != nullptr ? all_guard[tok] : 1.0F;
+        }
+    }
+    const auto* src = reinterpret_cast<const std::uint32_t*>(all_x + std::int64_t(tok) * lat);
+    auto* dst       = reinterpret_cast<std::uint32_t*>(comp_x + std::int64_t(j) * lat);
+    const int pairs2 = lat >> 1;
+    for (int i = threadIdx.x; i < pairs2; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+void gather_compact_pairs(const std::int32_t* all_ids, const float* all_wt,
+                          const __nv_bfloat16* all_x, const float* all_guard,
+                          const std::int32_t* comp_pairs, int num_pairs, int top_k, int lat,
+                          std::int32_t* comp_ids, float* comp_wt, __nv_bfloat16* comp_x,
+                          float* comp_guard, std::int32_t* comp_tok, cudaStream_t stream) {
+    if (num_pairs <= 0) { return; }
+    gather_compact_pairs_kernel<<<num_pairs, 256, 0, stream>>>(
+        all_ids, all_wt, all_x, all_guard, comp_pairs, top_k, lat,
+        comp_ids, comp_wt, comp_x, comp_guard, comp_tok);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void scatter_weighted_rows_add_kernel(const float* __restrict__ rows,
+                                                 const std::int32_t* __restrict__ comp_tok,
+                                                 const float* __restrict__ comp_wt,
+                                                 int row_values,
+                                                 unsigned long long* __restrict__ fixed) {
+    const int j = blockIdx.x;
+    const std::int64_t tok = comp_tok[j];
+    const float w = comp_wt[j];
+    const float* src = rows + std::int64_t(j) * row_values;
+    unsigned long long* dst = fixed + tok * row_values;
+    for (int r = threadIdx.x; r < row_values; r += blockDim.x) {
+        atomicAdd(dst + r, static_cast<unsigned long long>(ops::fixed_product(src[r], w)));
+    }
+}
+
+void scatter_weighted_rows_add(const float* rows, const std::int32_t* comp_tok,
+                               const float* comp_wt, int num_pairs, int row_values,
+                               unsigned long long* fixed, cudaStream_t stream) {
+    if (num_pairs <= 0 || row_values <= 0) { return; }
+    scatter_weighted_rows_add_kernel<<<num_pairs, 256, 0, stream>>>(
+        rows, comp_tok, comp_wt, row_values, fixed);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

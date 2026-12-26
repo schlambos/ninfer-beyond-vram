@@ -169,6 +169,10 @@ struct ExpertDeliveryOptions {
     // of a wide call (a prompt chunk, a wide verification) arrive while the current one computes;
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
+    // Optional mini-bank capacity (0 = full layer bank; >0 = each bank holds `bank_slots`
+    // experts for sub-batched double-buffered streaming prefill, reclaiming VRAM into the
+    // permanent 2-pool cache while still lending `banks * bank_slots` slots to decode).
+    std::uint32_t bank_slots = 0;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
     // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
     // and the next wide call takes its bank back.
@@ -505,6 +509,19 @@ public:
     std::uint64_t grow_cache();
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
+
+    // Double-buffered mini-bank streaming API for wide/layer-major prefill sweeps.
+    [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
+    void sweep_prepare(cudaStream_t compute_stream);
+    void sweep_plan_layer(std::size_t layer, const std::int32_t* ids_host, std::size_t num_ids,
+                          std::vector<std::int32_t>& out_resident_mask,
+                          std::vector<std::vector<std::int32_t>>& out_chunks);
+    [[nodiscard]] const void* const* sweep_load_chunk(std::size_t layer, int bank_idx,
+                                                      std::span<const std::int32_t> chunk_experts,
+                                                      cudaEvent_t prev_bank_compute_done,
+                                                      cudaEvent_t& out_bank_ready,
+                                                      bool admit_host);
+    void sweep_finish(cudaStream_t compute_stream);
 
 private:
     struct Impl;

@@ -1,9 +1,10 @@
 #pragma once
 
-// Dynamic pinned-RAM S3-FIFO expert cache (HostTier) with multi-size-class pools.
-// Ported and adapted from chonk.cpp (donor-v242: new/src/chonk/host-tier.{h,cpp}, MIT)
-// for NInfer's multi-blob ExpertDelivery layout with zero-copy 4 KiB-aligned O_DIRECT
-// staging and zero D2H traffic.
+// Dynamic pinned-RAM expert cache (HostTier) with multi-size-class pools,
+// THP-backed zero-copy 4 KiB-aligned O_DIRECT staging, strict VRAM exclusivity,
+// and score-gated decaying-LFU+recency or fixed S3-FIFO replacement.
+// S3-FIFO foundation adapted from chonk.cpp (donor-v242: new/src/chonk/host-tier.{h,cpp}, MIT);
+// score-gated admission & THP hugepage registration written for Hy4.1 Milestone 2.
 
 #include <array>
 #include <cstddef>
@@ -15,14 +16,18 @@
 namespace ninfer {
 
 struct HostExpertCacheStats {
-    std::uint64_t hits         = 0;
-    std::uint64_t misses       = 0;
-    std::uint64_t inserts      = 0;
-    std::uint64_t evictions    = 0;
-    std::uint64_t ghost_hits   = 0;
-    std::uint64_t slots_total  = 0;
-    std::uint64_t slots_used   = 0;
-    std::uint64_t pinned_bytes = 0;
+    std::uint64_t hits             = 0;
+    std::uint64_t misses           = 0;
+    std::uint64_t inserts          = 0;
+    std::uint64_t evictions        = 0;
+    std::uint64_t ghost_hits       = 0;
+    std::uint64_t rejected_inserts = 0;
+    std::uint64_t vram_releases    = 0;
+    std::uint64_t slots_total      = 0;
+    std::uint64_t slots_used       = 0;
+    std::uint64_t pinned_bytes     = 0;
+    bool using_thp                 = false;
+    const char* policy_name        = "score";
 };
 
 class HostExpertCache {
@@ -31,8 +36,6 @@ public:
     static constexpr std::size_t kDirectAlign = 4096;
 
     // Multi-size-class constructor: each layer supplies its raw blob sizes.
-    // Layers with identical aligned blob-size tuples share an S3-FIFO pool;
-    // budget_bytes is split across pools proportionally to (layers_in_pool * slot_bytes).
     HostExpertCache(std::uint64_t budget_bytes, std::size_t max_experts,
                     std::span<const std::vector<std::uint64_t>> layer_blob_bytes);
 
@@ -51,6 +54,12 @@ public:
     [[nodiscard]] std::size_t blob_cap(std::int32_t slot, std::size_t blob_idx) const noexcept;
     [[nodiscard]] bool contains(std::size_t layer, std::int32_t expert) const noexcept;
 
+    // Seed long-horizon scores from routing profile counts [layer][expert].
+    void seed_scores(const std::vector<std::vector<std::uint64_t>>& counts) noexcept;
+    // Update score on decode/verify route and decay once per decode pass.
+    void on_route(std::size_t layer, std::int32_t expert, float weight) noexcept;
+    void on_pass_end() noexcept;
+
     void begin_epoch() noexcept;
     void pin_for_rounds(std::int32_t slot) noexcept;
     void release_round_pins() noexcept;
@@ -60,8 +69,11 @@ public:
     [[nodiscard]] const std::byte* blob_data(std::int32_t slot,
                                              std::size_t blob_idx) const noexcept;
 
+    // Returns -1 if already cached, no victim available, or rejected by admission gate
+    // (caller then streams through zero-copy staging without evicting a hot HostTier slot).
     [[nodiscard]] std::int32_t stage_begin(std::size_t layer, std::int32_t expert,
-                                           std::span<const std::uint32_t> prefixes);
+                                           std::span<const std::uint32_t> prefixes,
+                                           bool bypass_gate = false);
     [[nodiscard]] std::uint8_t* stage_buf(std::int32_t slot, std::size_t blob_idx) noexcept;
     void stage_commit(std::int32_t slot, bool force_main = false) noexcept;
     void stage_abort(std::int32_t slot) noexcept;
@@ -76,6 +88,8 @@ private:
     std::vector<std::uint8_t> layer_pool_;
     std::size_t total_capacity_ = 0;
     std::uint64_t pinned_bytes_ = 0;
+    bool using_thp_             = false;
+    bool score_policy_          = true;
 
     static constexpr std::int32_t encode_handle(std::size_t pi, std::int32_t local) noexcept {
         return static_cast<std::int32_t>((pi << 24) | static_cast<std::size_t>(local));

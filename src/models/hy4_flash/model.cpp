@@ -12,8 +12,43 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace ninfer::models::hy4_flash {
+
+MmapEmbedding::~MmapEmbedding() {
+#if defined(__linux__)
+    if (map_base && map_base != MAP_FAILED) { ::munmap(map_base, map_bytes); }
+    if (fd >= 0) { ::close(fd); }
+#endif
+    map_base = nullptr;
+    map_bytes = 0;
+    data = nullptr;
+    fd = -1;
+}
+
+MmapEmbedding::MmapEmbedding(MmapEmbedding&& o) noexcept
+    : map_base(std::exchange(o.map_base, nullptr)),
+      map_bytes(std::exchange(o.map_bytes, 0)),
+      data(std::exchange(o.data, nullptr)),
+      qtype(o.qtype), rows(o.rows), k(o.k), row_bytes(o.row_bytes),
+      fd(std::exchange(o.fd, -1)) {}
+
+MmapEmbedding& MmapEmbedding::operator=(MmapEmbedding&& o) noexcept {
+    if (this != &o) {
+        this->~MmapEmbedding();
+        new (this) MmapEmbedding(std::move(o));
+    }
+    return *this;
+}
+
 namespace {
 
 using qwen3_5::loading::Bindings;
@@ -166,7 +201,48 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t v_dim   = config.v_head_dim;
 
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    bool use_mmap_embed = false;
+#if defined(__linux__)
+    {
+        const char* env = std::getenv("NINFER_HY4_MMAP_EMBED");
+        const bool opt_in = !(env && env[0] == '0');
+        use_mmap_embed = offload && opt_in;
+    }
+#endif
+    std::optional<artifact::ParameterReference> mmap_emb_ref;
+    if (use_mmap_embed) {
+        mmap_emb_ref = binder.parameter("text/token_embedding", {config.vocab_size, h},
+                                        artifact::Residency::Values);
+        // Only single-part contiguous single-segment file tensors can be mmapped directly.
+        if (mmap_emb_ref->binding.parts.size() != 1) {
+            use_mmap_embed = false;
+        } else {
+            const auto& part = mmap_emb_ref->binding.parts.front();
+            const auto& geo  = reader.geometry(part.object);
+            std::uint64_t rb = 0;
+            if (geo.format == QType::BF16) {
+                rb = h * 2;
+            } else if (is_gguf(geo.format)) {
+                const auto blk = gguf_block_shape(geo.format);
+                if (h % blk.elements == 0) { rb = (h / blk.elements) * blk.bytes; }
+            }
+            const std::uint64_t total_b = config.vocab_size * rb;
+            const std::uint64_t obj_off = artifact::object_offset(reader.directory().object(part.object));
+            const std::uint64_t byte_off = (part.begin / h) * rb;
+            if (!is_gguf(geo.format) || rb == 0) {
+                use_mmap_embed = false;
+            } else {
+                const auto segs = reader.segments(obj_off + byte_off, total_b);
+                if (segs.size() != 1 || segs[0].bytes != total_b) { use_mmap_embed = false; }
+            }
+            if (false) {
+                use_mmap_embed = false;
+            }
+        }
+    }
+    if (!use_mmap_embed) {
+        weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    }
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -343,6 +419,47 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     model->engram_token_map_ = std::move(tok_map);
     model->engram_table_     = std::move(engram_src);
+#if defined(__linux__)
+    if (use_mmap_embed && mmap_emb_ref) {
+        const auto& part = mmap_emb_ref->binding.parts.front();
+        const auto& geo  = reader.geometry(part.object);
+        const std::uint64_t rb =
+            geo.format == QType::BF16 ? h * 2
+                                      : (h / gguf_block_shape(geo.format).elements) *
+                                            gguf_block_shape(geo.format).bytes;
+        const std::uint64_t total_b  = config.vocab_size * rb;
+        const std::uint64_t obj_off  = artifact::object_offset(reader.directory().object(part.object));
+        const std::uint64_t byte_off = (part.begin / h) * rb;
+        const auto segs              = reader.segments(obj_off + byte_off, total_b);
+        const auto& file_entry       = reader.directory().files.at(segs[0].file_index);
+        const auto fpath             = file_entry.path ? options.artifact.parent_path() / *file_entry.path
+                                                       : options.artifact;
+        const int fd = ::open(fpath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("hy4_flash: cannot open embedding file " + fpath.string());
+        }
+        const std::uint64_t pg       = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+        const std::uint64_t map_off  = segs[0].file_offset & ~(pg - 1);
+        const std::uint64_t delta    = segs[0].file_offset - map_off;
+        const std::size_t map_len    = static_cast<std::size_t>(delta + total_b);
+        void* base = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(map_off));
+        if (base == MAP_FAILED) {
+            ::close(fd);
+            throw std::runtime_error("hy4_flash: mmap token_embedding failed");
+        }
+        (void)::madvise(base, map_len, MADV_RANDOM);
+        model->mmap_embedding_.map_base  = base;
+        model->mmap_embedding_.map_bytes = map_len;
+        model->mmap_embedding_.data      = static_cast<const std::uint8_t*>(base) + delta;
+        model->mmap_embedding_.qtype     = geo.format;
+        model->mmap_embedding_.rows      = static_cast<int>(config.vocab_size);
+        model->mmap_embedding_.k         = static_cast<int>(h);
+        model->mmap_embedding_.row_bytes = static_cast<std::int64_t>(rb);
+        model->mmap_embedding_.fd        = fd;
+        std::fprintf(stderr, "hy4_flash: mmap token_embedding %.1f MiB (0 MiB VRAM, 0 MiB pinned RAM)\n",
+                     double(total_b) / 1048576.0);
+    }
+#endif
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path

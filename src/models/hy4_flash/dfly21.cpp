@@ -278,6 +278,9 @@ struct Dfly21Drafter::Impl {
     DeviceBuffer d_out_toks, d_out_conf;
     std::unique_ptr<PinnedHostBuffer> h_in_meta;
     std::unique_ptr<PinnedHostBuffer> h_out_res;
+    std::unique_ptr<PinnedHostBuffer> h_emb_raw;
+    DeviceBuffer d_emb_raw;
+    std::size_t emb_raw_cap = 0;
 
     DeviceBuffer alloc(std::size_t bytes) {
         const std::size_t sz = ((std::max<std::size_t>(bytes, 256) + 255) / 256) * 256;
@@ -684,7 +687,29 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                "dfly pos H2D");
 
     auto* d_raw_emb = static_cast<float*>(p.d_raw_emb.p);
-    if (req.token_embedding.is_bf16) {
+    if (req.token_embedding.host_data != nullptr) {
+        const std::size_t rb   = static_cast<std::size_t>(req.token_embedding.row_bytes);
+        const std::size_t need = std::size_t(p.max_q) * rb;
+        if (p.emb_raw_cap < need) {
+            p.h_emb_raw   = std::make_unique<PinnedHostBuffer>(need);
+            p.d_emb_raw   = DeviceBuffer(need);
+            p.emb_raw_cap = need;
+        }
+        auto* dst = static_cast<std::uint8_t*>(p.h_emb_raw->data());
+        for (int i = 0; i < Q; ++i) {
+            const int tid = std::max(0, std::min(req.token_embedding.rows - 1, h_tok[i]));
+            std::memcpy(dst + std::size_t(i) * rb, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
+        }
+        check_cuda(cudaMemcpyAsync(p.d_emb_raw.p, dst, std::size_t(Q) * rb, cudaMemcpyHostToDevice, st),
+                   "dfly mmap emb H2D");
+        if (req.token_embedding.is_bf16) {
+            kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(p.d_emb_raw.p), nullptr,
+                                        Q, H, H, d_raw_emb, st);
+        } else {
+            gguf::dequantize_rows(req.token_embedding.ggml, p.d_emb_raw.p,
+                                  req.token_embedding.row_bytes, H, nullptr, Q, d_raw_emb, H, st);
+        }
+    } else if (req.token_embedding.is_bf16) {
         kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(req.token_embedding.data),
                                     static_cast<const std::int32_t*>(p.d_tokens.p), Q, H, H,
                                     d_raw_emb, st);
@@ -807,7 +832,26 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
             const float* e_prev = d_raw_emb;
             if (s > 0) {
                 auto* ep = static_cast<float*>(p.d_e_prev.p);
-                if (req.token_embedding.is_bf16) {
+                if (req.token_embedding.host_data != nullptr) {
+                    auto* h_tmp = static_cast<std::int32_t*>(p.h_out_res->data());
+                    check_cuda(cudaMemcpyAsync(h_tmp, d_out_toks + (s - 1), 4,
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly e_prev tok D2H");
+                    check_cuda(ninfer::wait_for_stream(st), "dfly e_prev sync");
+                    const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
+                    const int tid = std::max(0, std::min(req.token_embedding.rows - 1, h_tmp[0]));
+                    auto* dst = static_cast<std::uint8_t*>(p.h_emb_raw->data());
+                    std::memcpy(dst, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
+                    check_cuda(cudaMemcpyAsync(p.d_emb_raw.p, dst, rb, cudaMemcpyHostToDevice, st),
+                               "dfly e_prev emb H2D");
+                    if (req.token_embedding.is_bf16) {
+                        kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(p.d_emb_raw.p),
+                                                    nullptr, 1, H, H, ep, st);
+                    } else {
+                        gguf::dequantize_rows(req.token_embedding.ggml, p.d_emb_raw.p,
+                                              req.token_embedding.row_bytes, H, nullptr, 1, ep, H, st);
+                    }
+                } else if (req.token_embedding.is_bf16) {
                     kernels::gather_bf16_to_f32(
                         static_cast<const __nv_bfloat16*>(req.token_embedding.data),
                         d_out_toks + (s - 1), 1, H, H, ep, st);

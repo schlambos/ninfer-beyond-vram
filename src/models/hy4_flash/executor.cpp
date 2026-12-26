@@ -193,11 +193,11 @@ struct Executor::Impl {
     int max_pools  = 0;
     int lat_dim    = 0;
     std::vector<DeviceBuffer> swa_caches;       // [swa_layers] of [S][swa_ring][lat_dim] F16
-    std::vector<DeviceBuffer> swa_checkpoints;  // [swa_layers] of [S][swa_ring][lat_dim] F16
+    std::vector<std::vector<std::byte>> swa_checkpoints; // Host pageable checkpoints (+53 MiB VRAM)
     std::vector<DeviceBuffer> sparse_caches;    // [sparse_layers] of [S][max_ctx][lat_dim] F16
     std::vector<DeviceBuffer> pool_caches;      // [sparse_layers] of [S][max_pools][idx_dim] F16
     std::vector<DeviceBuffer> tail_iv, tail_ig; // [sparse_layers] of [S][tail_ring][idx_dim] F32
-    std::vector<DeviceBuffer> cp_tail_iv, cp_tail_ig;
+    std::vector<std::vector<std::byte>> cp_tail_iv, cp_tail_ig;
 
     // Sequence states
     std::vector<std::uint32_t> positions;
@@ -315,11 +315,26 @@ struct Executor::Impl {
     std::vector<DeviceBuffer> rank_act, rank_route, rank_gu, rank_mid, rank_dn, rank_fixed;
     std::vector<DeviceBuffer> rank_fixed_recv;
     DeviceBuffer d_ep_parts_ptrs;
-    // Output logits
+    // Output logits (compact initial allocation for decode/verify; grows lazily for score())
     static constexpr int kLogitTmpChunk = 32;
-    DeviceBuffer d_head_in;     // [kMaxLogitRows][H] BF16
-    DeviceBuffer d_logits_bf16; // [kMaxLogitRows][vocab] BF16
+    int logit_rows_cap = 0;
+    DeviceBuffer d_head_in;     // [logit_rows_cap][H] BF16
+    DeviceBuffer d_logits_bf16; // [logit_rows_cap][vocab] BF16
     DeviceBuffer d_logits_tmp;  // [kLogitTmpChunk][vocab] F32 (only for wide non-BF16 output_head)
+    // File-backed mmap token_embedding staging (0 MiB VRAM weight, 0 MiB pinned table)
+    bool use_mmap_embed = false;
+    std::unique_ptr<PinnedHostBuffer> h_emb_raw;
+    DeviceBuffer d_emb_raw;
+    // Async Engram overlap state for non-graphed prefill
+    bool engram_async_pending = false;
+    std::size_t engram_async_bytes = 0;
+    // Double-buffered mini-bank & layer-major single-sweep prefill state
+    std::uint32_t sweep_max_tokens = 0;
+    std::uint32_t sweep_min_tokens = 0;
+    DeviceBuffer d_sweep_mask[2]; // [E] int32 active-subset mask per ping-pong bank
+    std::unique_ptr<PinnedHostBuffer> h_sweep_mask[2]; // pinned mask staging (zero sync stall)
+    DeviceBuffer d_sweep_fids;    // [max_t * top_k] int32 filtered ids per tile
+    cudaEvent_t sweep_bank_done[2]{};
     // Pinned host staging for async token/position/sequence copies (3 * max_t * i32)
     std::unique_ptr<PinnedHostBuffer> h_meta;
     // Recorded after a call's copies out of h_meta and the Engram buffers: the next call rewrites
@@ -362,7 +377,19 @@ struct Executor::Impl {
         max_pools = static_cast<int>((options.max_context + cfg.index_kpool - 1) / cfg.index_kpool);
 
         // Bind global weights
-        token_embedding = bind_linear(model, model.weights().token_embedding, false);
+        if (model.mmap_embedding().valid()) {
+            use_mmap_embed            = true;
+            const auto& me            = model.mmap_embedding();
+            token_embedding.is_bf16   = (me.qtype == QType::BF16);
+            token_embedding.rows      = me.rows;
+            token_embedding.k         = me.k;
+            token_embedding.row_bytes = me.row_bytes;
+            if (!token_embedding.is_bf16) {
+                token_embedding.ggml = ops::detail::gguf_type(me.qtype);
+            }
+        } else {
+            token_embedding = bind_linear(model, model.weights().token_embedding, false);
+        }
         output_head     = bind_linear(model, model.weights().output_head, true);
         final_norm      = fp32_ptr(model, model.weights().final_norm, cfg.hidden_size);
         hc_head_fn      = fp32_ptr(model, model.weights().hc_head_fn,
@@ -538,8 +565,7 @@ struct Executor::Impl {
             swa_caches[i]           = DeviceBuffer(bytes);
             kv_bytes_total += bytes;
             if (options.checkpoints) {
-                swa_checkpoints[i] = DeviceBuffer(bytes);
-                kv_bytes_total += bytes;
+                swa_checkpoints[i].assign(bytes, std::byte{0});
             }
         }
         sparse_caches.resize(std::size_t(sparse_count));
@@ -560,9 +586,8 @@ struct Executor::Impl {
             tail_ig[i]               = DeviceBuffer(tail_b);
             kv_bytes_total += kv_b + pool_b + 2 * tail_b;
             if (options.checkpoints) {
-                cp_tail_iv[i] = DeviceBuffer(tail_b);
-                cp_tail_ig[i] = DeviceBuffer(tail_b);
-                kv_bytes_total += 2 * tail_b;
+                cp_tail_iv[i].assign(tail_b, std::byte{0});
+                cp_tail_ig[i].assign(tail_b, std::byte{0});
             }
         }
 
@@ -737,10 +762,16 @@ struct Executor::Impl {
         scratch_base = static_cast<std::byte*>(d_phase_scratch.p);
         layout_phases(true);
 
-        d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
-        d_logits_bf16 = alloc(std::size_t(kMaxLogitRows) * cfg.vocab_size * 2);
+        logit_rows_cap = std::max<int>(kMaxDecodeGraphT, int(options.sequences));
+        d_head_in      = alloc(std::size_t(logit_rows_cap) * H * 2);
+        d_logits_bf16  = alloc(std::size_t(logit_rows_cap) * cfg.vocab_size * 2);
         if (!output_head.is_bf16) {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
+        }
+        if (use_mmap_embed) {
+            const std::size_t eb = std::size_t(max_t) * std::size_t(token_embedding.row_bytes);
+            h_emb_raw = std::make_unique<PinnedHostBuffer>(eb);
+            d_emb_raw = alloc(eb);
         }
         h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(max_t) * 3 * sizeof(std::int32_t));
         staged = std::make_unique<CudaCompletionEvent>(device);
@@ -801,7 +832,7 @@ struct Executor::Impl {
                 layers[il].dfly_idx = int(dl);
                 dfly_sparse_idx[dl] = layers[il].sparse_idx;
             }
-            d_dfly_h_cand = alloc(std::size_t(Executor::kMaxLogitRows) * H * 4);
+            d_dfly_h_cand = alloc(std::size_t(kMaxDecodeGraphT) * H * 4);
             d_dfly_seq_h  = alloc(S * H * 4);
             d_dfly_vis_pos.resize(nl);
             d_dfly_vis_count.resize(nl);
@@ -841,15 +872,28 @@ struct Executor::Impl {
             dopts.lock_primed   = options.lock_primed;
             // Mistral5 cost-aware tier (7aa706fe6). Hidden for the isolation control.
             dopts.tier.cost_aware = std::getenv("NINFER_COST_TIER") != nullptr;
+            std::uint32_t mini_bank = options.expert_fxs ? 0U : 72U;
+            if (const char* env = std::getenv("NINFER_HY4_MINI_BANK"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v == 0) { mini_bank = 0U; }
+                else if (v >= 32 && v <= 256) { mini_bank = std::uint32_t(v); }
+            }
+            if (mini_bank > 0) {
+                dopts.banks      = 2;
+                dopts.bank_slots = mini_bank;
+            }
             if (const char* env = std::getenv("NINFER_HY4_BANKS"); env && env[0]) {
                 const long b = std::strtol(env, nullptr, 10);
-                if (b == 1 || b == 2) { dopts.banks = std::uint32_t(b); }
+                if (b == 1 || b == 2) {
+                    if (mini_bank == 0 || b == 2) { dopts.banks = std::uint32_t(b); }
+                }
             }
             if (const char* env = std::getenv("NINFER_HY4_KEEP_FREE_MIB"); env && env[0]) {
                 const unsigned long long mib = std::strtoull(env, nullptr, 10);
                 if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
             } else {
-                dopts.keep_free_bytes = dfly21 ? (224ULL << 20) : (160ULL << 20);
+                dopts.keep_free_bytes = (mini_bank > 0) ? (dfly21 ? (280ULL << 20) : (232ULL << 20))
+                                                        : (dfly21 ? (224ULL << 20) : (160ULL << 20));
             }
             if (options.expert_fxs) {
                 if (!options.expert_profile || options.lock_primed) {
@@ -913,9 +957,39 @@ struct Executor::Impl {
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }
+        if (delivery && delivery->mini_bank_slots() > 0) {
+            sweep_max_tokens = std::min<std::uint32_t>(options.max_context, 10240U);
+            if (const char* env = std::getenv("NINFER_HY4_SWEEP_MAX"); env && env[0]) {
+                const unsigned long v = std::strtoul(env, nullptr, 10);
+                if (v >= options.prefill_chunk && v <= options.max_context) {
+                    sweep_max_tokens = std::uint32_t(v);
+                }
+            }
+            sweep_min_tokens = options.prefill_chunk + 1;
+            if (const char* env = std::getenv("NINFER_HY4_SWEEP_MIN"); env && env[0]) {
+                const unsigned long v = std::strtoul(env, nullptr, 10);
+                if (v >= 16 && v <= sweep_max_tokens) { sweep_min_tokens = std::uint32_t(v); }
+            }
+            for (int b = 0; b < 2; ++b) {
+                d_sweep_mask[b] = DeviceBuffer(round_up(std::size_t(cfg.num_experts) * 4, kAlign));
+                h_sweep_mask[b] = std::make_unique<PinnedHostBuffer>(std::size_t(cfg.num_experts) * 4);
+                check_cuda(cudaEventCreateWithFlags(&sweep_bank_done[b], cudaEventDisableTiming),
+                           "sweep_bank_done");
+            }
+            d_sweep_fids = DeviceBuffer(round_up(std::size_t(max_t) * cfg.top_k_experts * 4, kAlign));
+            std::fprintf(stderr,
+                         "hy4_flash: mini-bank streaming enabled (2x%u slots, sweep_max=%u, tile=%u)\n",
+                         delivery->mini_bank_slots(), sweep_max_tokens, options.prefill_chunk);
+        }
         // Last, when the host experts have their memory. Disk experts keep the page cache.
         if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
             (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        }
+    }
+
+    ~Impl() {
+        for (int b = 0; b < 2; ++b) {
+            if (sweep_bank_done[b]) { (void)cudaEventDestroy(sweep_bank_done[b]); }
         }
     }
 
@@ -1091,9 +1165,524 @@ struct Executor::Impl {
         }
     }
 
+    void run_experts_subset_gpu(const PreparedLayer& pl, const void* const* tables,
+                                const std::int32_t* active_ids, const float* weights,
+                                const __nv_bfloat16* x_bf16, const float* x_guard, int T,
+                                bool is_wide, unsigned long long* fixed_sums, cudaStream_t st) {
+        const int E     = int(cfg.num_experts);
+        const int K     = int(cfg.top_k_experts);
+        const int lat   = int(cfg.expert_latent_size);
+        const int width = int(cfg.moe_intermediate);
+        const int pairs = T * K;
+        const int max_a = std::min(pairs, E);
+
+        gguf::MoeTable t_gu{tables + 2 * E, pl.exp_gu_rb, 2 * width, lat, true, options.nvfp4_a4};
+        gguf::MoeTable t_dn{tables + 3 * E, pl.exp_dn_rb, lat, width, true, options.nvfp4_a4};
+
+        const bool use_mat_gu =
+            is_wide && gguf::moe_matrix_supported(pl.exp_gu_ggml, 2 * width, lat, true,
+                                                  options.nvfp4_a4);
+        const bool use_mat_dn =
+            is_wide &&
+            gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
+
+        const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, d_moe_route.p, st);
+        if (use_mat_gu) {
+            const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+            gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, d_mat_act.p, st);
+            gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, d_mat_act.p,
+                                     static_cast<float*>(d_moe_gu_out.p), st);
+        } else {
+            gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_mat_act.p, st,
+                                             gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+            gguf::MoeOutput mo;
+            mo.f32 = static_cast<float*>(d_moe_gu_out.p);
+            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+            gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, d_mat_act.p, T, mo,
+                                     chunk, st);
+        }
+
+        if (use_mat_dn) {
+            const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
+            kernels::clamped_swiglu_matrix(static_cast<const float*>(d_moe_gu_out.p), pairs, width,
+                                           cfg.swiglu_limit, x_guard, K, plan, routing, d_mat_act.p, st);
+            gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, d_mat_act.p,
+                                     static_cast<float*>(d_moe_dn_out.p), st);
+            kernels::moe_weighted_rows_add(static_cast<const float*>(d_moe_dn_out.p), active_ids,
+                                           weights, T, K, lat, fixed_sums, st);
+        } else {
+            kernels::clamped_swiglu(static_cast<const float*>(d_moe_gu_out.p),
+                                    std::int64_t(2) * width, pairs, width, cfg.swiglu_limit, x_guard,
+                                    K, static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, st);
+            gguf::quantize_vector_activation(
+                static_cast<const __nv_bfloat16*>(d_moe_mid_bf16.p), width, pairs, nullptr,
+                d_mat_act.p, st, gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
+            gguf::MoeOutput mo;
+            mo.weighted = fixed_sums;
+            mo.weights  = weights;
+            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+            gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, d_mat_act.p, pairs,
+                                     mo, chunk, st);
+        }
+    }
+
+    void run_experts_mini_bank(const PreparedLayer& pl, const std::int32_t* ids_dev,
+                               const float* wt_dev, const __nv_bfloat16* x_dev,
+                               const float* guard_dev, unsigned long long* fixed_dev,
+                               int N_total, int tile_size, bool admit_host) {
+        const int E   = int(cfg.num_experts);
+        const int K   = int(cfg.top_k_experts);
+        const int lat = int(cfg.expert_latent_size);
+        const std::size_t total_pairs = std::size_t(N_total) * std::size_t(K);
+
+        std::vector<std::int32_t> h_ids(total_pairs);
+        check_cuda(cudaMemcpyAsync(h_ids.data(), ids_dev, total_pairs * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "sweep ids D2H");
+        check_cuda(ninfer::wait_for_stream(stream), "sweep ids sync");
+
+        std::vector<std::int32_t> resident_mask;
+        std::vector<std::vector<std::int32_t>> chunks;
+        delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids.data(), total_pairs,
+                                   resident_mask, chunks);
+
+        const auto run_subset_all_tiles = [&](const void* const* tables, const std::int32_t* d_mask) {
+            for (int t0 = 0; t0 < N_total; t0 += tile_size) {
+                const int tn = std::min(tile_size, N_total - t0);
+                const int tp = tn * K;
+                gguf::moe_keep_experts(ids_dev + std::size_t(t0) * K, tp, d_mask,
+                                       static_cast<std::int32_t*>(d_sweep_fids.p), stream);
+                run_experts_subset_gpu(pl, tables, static_cast<const std::int32_t*>(d_sweep_fids.p),
+                                       wt_dev + std::size_t(t0) * K,
+                                       x_dev + std::size_t(t0) * lat,
+                                       guard_dev ? (guard_dev + t0) : nullptr,
+                                       tn, tn > 8, fixed_dev + std::size_t(t0) * lat, stream);
+            }
+        };
+
+        bool any_res = false;
+        for (const auto v : resident_mask) { if (v) { any_res = true; break; } }
+        if (any_res) {
+            std::memcpy(h_sweep_mask[0]->data(), resident_mask.data(), std::size_t(E) * 4);
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[0].p, h_sweep_mask[0]->data(),
+                                       std::size_t(E) * 4, cudaMemcpyHostToDevice, stream),
+                       "sweep resident mask H2D");
+            run_subset_all_tiles(delivery->tables(std::size_t(pl.moe_idx)),
+                                 static_cast<const std::int32_t*>(d_sweep_mask[0].p));
+            check_cuda(cudaEventRecord(sweep_bank_done[0], stream), "sweep res done");
+        }
+        if (chunks.empty()) { return; }
+
+        cudaEvent_t ready[2]{nullptr, nullptr};
+        const void* const* tbls[2]{nullptr, nullptr};
+        bool done_recorded[2]{any_res, false};
+        tbls[0] = delivery->sweep_load_chunk(std::size_t(pl.moe_idx), 0, chunks[0],
+                                             nullptr, ready[0], admit_host);
+
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+            const int b = int(c & 1U);
+            if (done_recorded[b]) {
+                check_cuda(ninfer::wait_for_event(sweep_bank_done[b]), "sweep wait host mask");
+            }
+            auto* hmask = static_cast<std::int32_t*>(h_sweep_mask[b]->data());
+            std::memset(hmask, 0, std::size_t(E) * 4);
+            for (const auto e : chunks[c]) { hmask[std::size_t(e)] = 1; }
+            check_cuda(cudaStreamWaitEvent(stream, ready[b], 0), "sweep wait bank ready");
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[b].p, hmask,
+                                       std::size_t(E) * 4, cudaMemcpyHostToDevice, stream),
+                       "sweep chunk mask H2D");
+            run_subset_all_tiles(tbls[b], static_cast<const std::int32_t*>(d_sweep_mask[b].p));
+            check_cuda(cudaEventRecord(sweep_bank_done[b], stream), "sweep record bank done");
+            done_recorded[b] = true;
+
+            if (c + 1 < chunks.size()) {
+                const int nb = b ^ 1;
+                tbls[nb] = delivery->sweep_load_chunk(
+                    std::size_t(pl.moe_idx), nb, chunks[c + 1],
+                    done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb], admit_host);
+            }
+        }
+    }
+
+    // Compacted single-pass dense MoE over N_total tokens for layer-major prefill_sweep:
+    // Groups all active (token, expert) pairs by mini-bank bucket ONCE on CPU, uploads one
+    // contiguous pair table, and executes dense Matrix MoE batches (M ~ 60-110 tokens/expert)
+    // with 6x fewer weight reads, zero pageable stalls, and bit-exact 2^-32 fixed-point scatter.
+    void run_experts_compacted(const PreparedLayer& pl, const std::int32_t* ids_dev,
+                               const float* wt_dev, const __nv_bfloat16* x_dev,
+                               const float* guard_dev, unsigned long long* fixed_dev,
+                               int N_tok, int tok_offset, bool admit_host,
+                               DeviceBuffer& d_layer_pairs, PinnedHostBuffer& h_layer_pairs,
+                               DeviceBuffer& d_comp_ids, DeviceBuffer& d_comp_wt,
+                               DeviceBuffer& d_comp_x, DeviceBuffer& d_comp_guard,
+                               DeviceBuffer& d_comp_tok, double* out_io_s = nullptr,
+                               double* out_gpu_s = nullptr) {
+        const int E     = int(cfg.num_experts);
+        const int K     = int(cfg.top_k_experts);
+        const int lat   = int(cfg.expert_latent_size);
+        const int width = int(cfg.moe_intermediate);
+        const int batch_cap = max_t * K;
+        const std::size_t total_pairs = std::size_t(N_tok) * std::size_t(K);
+
+        std::vector<std::int32_t> h_ids(total_pairs);
+        check_cuda(cudaMemcpyAsync(h_ids.data(), ids_dev + std::size_t(tok_offset) * K,
+                                   total_pairs * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                   stream),
+                   "comp ids D2H");
+        check_cuda(ninfer::wait_for_stream(stream), "comp ids sync");
+
+        std::vector<std::int32_t> resident_mask;
+        std::vector<std::vector<std::int32_t>> chunks;
+        delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids.data(), total_pairs,
+                                   resident_mask, chunks);
+
+        // Map each expert e -> bucket (0 = resident, 1..chunks.size() = chunk c, -1 = unused).
+        const std::size_t n_buckets = 1 + chunks.size();
+        std::vector<int> exp_bucket(static_cast<std::size_t>(E), -1);
+        for (int e = 0; e < E; ++e) {
+            if (resident_mask[std::size_t(e)]) { exp_bucket[std::size_t(e)] = 0; }
+        }
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+            for (const auto e : chunks[c]) { exp_bucket[std::size_t(e)] = int(c + 1); }
+        }
+        std::vector<std::size_t> bcount(n_buckets, 0);
+        for (std::size_t i = 0; i < total_pairs; ++i) {
+            const int e = h_ids[i];
+            if (e >= 0 && e < E) {
+                const int b = exp_bucket[std::size_t(e)];
+                if (b >= 0) { ++bcount[std::size_t(b)]; }
+            }
+        }
+        std::vector<std::size_t> boff(n_buckets + 1, 0);
+        for (std::size_t b = 0; b < n_buckets; ++b) { boff[b + 1] = boff[b] + bcount[b]; }
+        std::vector<std::size_t> bcur = boff;
+        auto* hpairs = static_cast<std::int32_t*>(h_layer_pairs.data());
+        const std::int32_t pair_base = std::int32_t(tok_offset * K);
+        for (std::size_t i = 0; i < total_pairs; ++i) {
+            const int e = h_ids[i];
+            if (e >= 0 && e < E) {
+                const int b = exp_bucket[std::size_t(e)];
+                if (b >= 0) { hpairs[bcur[std::size_t(b)]++] = pair_base + std::int32_t(i); }
+            }
+        }
+        const std::size_t active_total = boff[n_buckets];
+        if (active_total == 0) { return; }
+        check_cuda(cudaMemcpyAsync(d_layer_pairs.p, hpairs, active_total * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "comp pairs H2D");
+
+        const bool use_mat_gu =
+            gguf::moe_matrix_supported(pl.exp_gu_ggml, 2 * width, lat, true, options.nvfp4_a4);
+        const bool use_mat_dn =
+            gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
+
+        const auto run_bucket = [&](const void* const* tables, std::size_t begin_idx,
+                                    std::size_t count) {
+            if (count == 0) { return; }
+            gguf::MoeTable t_gu{tables + 2 * E, pl.exp_gu_rb, 2 * width, lat, true, options.nvfp4_a4};
+            gguf::MoeTable t_dn{tables + 3 * E, pl.exp_dn_rb, lat, width, true, options.nvfp4_a4};
+            for (std::size_t off = 0; off < count; off += std::size_t(batch_cap)) {
+                const int M = int(std::min<std::size_t>(std::size_t(batch_cap), count - off));
+                const auto* bp = static_cast<const std::int32_t*>(d_layer_pairs.p) + begin_idx + off;
+                kernels::gather_compact_pairs(
+                    ids_dev, wt_dev, x_dev, guard_dev, bp, M, K, lat,
+                    static_cast<std::int32_t*>(d_comp_ids.p), static_cast<float*>(d_comp_wt.p),
+                    static_cast<__nv_bfloat16*>(d_comp_x.p),
+                    guard_dev ? static_cast<float*>(d_comp_guard.p) : nullptr,
+                    static_cast<std::int32_t*>(d_comp_tok.p), stream);
+                const int max_a = std::min(M, E);
+                const auto routing = gguf::moe_sort_routes(
+                    static_cast<const std::int32_t*>(d_comp_ids.p), M, E, d_moe_route.p, stream);
+                if (use_mat_gu) {
+                    const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+                    gguf::quantize_moe_matrix_activation(
+                        plan, static_cast<const __nv_bfloat16*>(d_comp_x.p), routing, M, 1,
+                        d_mat_act.p, stream);
+                    gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, M, true,
+                                             d_mat_act.p, static_cast<float*>(d_moe_gu_out.p),
+                                             stream);
+                } else {
+                    gguf::quantize_vector_activation(
+                        static_cast<const __nv_bfloat16*>(d_comp_x.p), lat, M, nullptr, d_mat_act.p,
+                        stream, gguf::vector_activation_transposed(pl.exp_gu_ggml, M));
+                    gguf::MoeOutput mo;
+                    mo.f32 = static_cast<float*>(d_moe_gu_out.p);
+                    gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, 1, 1,
+                                             d_mat_act.p, M, mo, std::min(M, 8), stream);
+                }
+                if (use_mat_dn) {
+                    const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
+                    kernels::clamped_swiglu_matrix(
+                        static_cast<const float*>(d_moe_gu_out.p), M, width, cfg.swiglu_limit,
+                        guard_dev ? static_cast<const float*>(d_comp_guard.p) : nullptr, 1, plan,
+                        routing, d_mat_act.p, stream);
+                    gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, M, true,
+                                             d_mat_act.p, static_cast<float*>(d_moe_dn_out.p),
+                                             stream);
+                } else {
+                    kernels::clamped_swiglu(
+                        static_cast<const float*>(d_moe_gu_out.p), std::int64_t(2) * width, M,
+                        width, cfg.swiglu_limit,
+                        guard_dev ? static_cast<const float*>(d_comp_guard.p) : nullptr, 1,
+                        static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, stream);
+                    gguf::quantize_vector_activation(
+                        static_cast<const __nv_bfloat16*>(d_moe_mid_bf16.p), width, M, nullptr,
+                        d_mat_act.p, stream, gguf::vector_activation_transposed(pl.exp_dn_ggml, M));
+                    gguf::MoeOutput mo;
+                    mo.f32 = static_cast<float*>(d_moe_dn_out.p);
+                    gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, 1,
+                                             d_mat_act.p, M, mo, std::min(M, 8), stream);
+                }
+                kernels::scatter_weighted_rows_add(
+                    static_cast<const float*>(d_moe_dn_out.p),
+                    static_cast<const std::int32_t*>(d_comp_tok.p),
+                    static_cast<const float*>(d_comp_wt.p), M, lat, fixed_dev, stream);
+            }
+        };
+
+        // 1. Launch resident permanent-VRAM experts on GPU asynchronously FIRST.
+        if (bcount[0] > 0) {
+            run_bucket(delivery->tables(std::size_t(pl.moe_idx)), boff[0], bcount[0]);
+        }
+        if (chunks.empty()) { return; }
+
+        // 2. Preload chunk 0 into Mini-Bank 0 WHILE GPU runs resident experts!
+        cudaEvent_t ready[2]{nullptr, nullptr};
+        const void* const* tbls[2]{nullptr, nullptr};
+        bool done_recorded[2]{false, false};
+        const auto t_io0 = std::chrono::steady_clock::now();
+        tbls[0] = delivery->sweep_load_chunk(std::size_t(pl.moe_idx), 0, chunks[0],
+                                             nullptr, ready[0], admit_host);
+        if (out_io_s) {
+            *out_io_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_io0).count();
+        }
+
+        // 3. Zero-stall ping-pong loop: GPU computes chunk c while CPU+copies loads chunk c+1!
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+            const int b = int(c & 1U);
+            check_cuda(cudaStreamWaitEvent(stream, ready[b], 0), "comp wait bank ready");
+            run_bucket(tbls[b], boff[c + 1], bcount[c + 1]);
+            check_cuda(cudaEventRecord(sweep_bank_done[b], stream), "comp record bank done");
+            done_recorded[b] = true;
+
+            if (c + 1 < chunks.size()) {
+                const int nb = b ^ 1;
+                const auto t_i = std::chrono::steady_clock::now();
+                tbls[nb] = delivery->sweep_load_chunk(
+                    std::size_t(pl.moe_idx), nb, chunks[c + 1],
+                    done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb], admit_host);
+                if (out_io_s) {
+                    *out_io_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_i).count();
+                }
+            }
+        }
+        if (out_gpu_s) {
+            const auto t_g = std::chrono::steady_clock::now();
+            check_cuda(ninfer::wait_for_stream(stream), "comp profile sync");
+            *out_gpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g).count();
+        }
+    }
+
+    void run_layer_attention(const PreparedLayer& pl, float* h_ptr, const std::int32_t* d_pos,
+                             const std::int32_t* d_seq, int T, int single_seq,
+                             const std::int32_t* slots_override, bool is_prefill,
+                             bool capture_dfly_prefill_vis, int prefill_pos0 = -1) {
+        const int H     = int(cfg.hidden_size);
+        const int S     = int(cfg.hc_mult);
+        const int kv_l  = int(cfg.kv_lora_rank);
+        const int qk_r  = int(cfg.qk_rope_head_dim);
+        const int qk_n  = int(cfg.qk_nope_head_dim);
+        const int v_dim = int(cfg.v_head_dim);
+        const int idx_h = int(cfg.index_heads);
+        const int idx_d = int(cfg.index_dim);
+        const int kpool = int(cfg.index_kpool);
+
+        kernels::ihc_mix_split(
+            {h_ptr, pl.hc_attn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
+             pl.hc_attn.scale, pl.hc_attn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
+             static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
+            stream);
+        kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.input_norm, T, S, H,
+                              cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                              static_cast<float*>(d_norm_f32.p), stream);
+
+        const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+        const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
+        const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
+
+        project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
+        kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
+                          int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
+                          static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
+        project_f32(pl.q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
+                    static_cast<float*>(d_q_b.p));
+        kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r,
+                                d_pos, freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
+                                static_cast<float*>(d_q_pe.p), stream);
+
+        const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
+        kernels::batched_head_gemm_bf16_f32(
+            T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
+            pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
+            stream);
+        kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
+                                 static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
+                                 static_cast<__half*>(d_q_packed.p), stream);
+
+        project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
+        __half* kv_cache = static_cast<__half*>(
+            pl.is_swa ? swa_caches[pl.swa_idx].p : sparse_caches[pl.sparse_idx].p);
+        const std::int64_t kv_seq_stride =
+            std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
+        kernels::mla_kv_post(
+            {static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
+             cfg.rms_norm_eps, d_pos, slots_override, freq, kv_cache, kv_seq_stride, d_seq,
+             single_seq, pl.is_swa ? swa_ring : 0},
+            stream);
+
+        if (!pl.is_swa) {
+            const int si = pl.sparse_idx;
+            project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
+                        static_cast<float*>(d_idx_q.p));
+            kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r,
+                                      d_pos, freq, stream);
+            project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
+            kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T,
+                              pl.idx_k_norm, cfg.rms_norm_eps, nullptr,
+                              static_cast<float*>(d_idx_k.p), stream);
+            kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_value,
+                              static_cast<const float*>(d_idx_k.p),
+                              static_cast<float*>(d_idx_iv.p), stream);
+            kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_gate,
+                              static_cast<const float*>(d_idx_k.p),
+                              static_cast<float*>(d_idx_ig.p), stream);
+            kernels::indexer_pool_update(
+                {static_cast<const float*>(d_idx_iv.p), static_cast<const float*>(d_idx_ig.p),
+                 T, idx_d, qk_r, kpool, tail_ring, d_pos, d_seq, single_seq, pl.idx_comp_ape,
+                 pl.idx_comp_norm, cfg.rms_norm_eps, freq,
+                 static_cast<float*>(tail_iv[si].p), static_cast<float*>(tail_ig[si].p),
+                 std::int64_t(tail_ring) * idx_d, static_cast<__half*>(pool_caches[si].p),
+                 std::int64_t(max_pools) * idx_d},
+                stream);
+            kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
+                              stream);
+            const float w_scale = 1.0F / std::sqrt(float(idx_d * idx_h));
+            kernels::indexer_scores(
+                {static_cast<const float*>(d_idx_q.p), static_cast<const float*>(d_idx_w.p),
+                 w_scale, T, idx_h, idx_d, kpool, max_pools, d_pos, d_seq, single_seq,
+                 static_cast<const __half*>(pool_caches[si].p),
+                 std::int64_t(max_pools) * idx_d, static_cast<float*>(d_idx_scores.p)},
+                stream);
+            kernels::indexer_select_pools(
+                static_cast<const float*>(d_idx_scores.p), max_pools, T, d_pos, kpool,
+                int(cfg.index_topk), cfg.index_select_tail,
+                static_cast<std::int32_t*>(d_vis_pos.p),
+                static_cast<std::int32_t*>(d_vis_count.p), stream);
+            if (dfly21 && pl.dfly_idx >= 0) {
+                const int dl = pl.dfly_idx;
+                if (!is_prefill && T <= kMaxDecodeGraphT) {
+                    check_cuda(cudaMemcpyAsync(d_dfly_vis_pos[dl].p, d_vis_pos.p,
+                                               std::size_t(T) * cfg.index_topk * 4,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "dfly vis_pos");
+                    check_cuda(cudaMemcpyAsync(d_dfly_vis_count[dl].p, d_vis_count.p,
+                                               std::size_t(T) * 4, cudaMemcpyDeviceToDevice,
+                                               stream),
+                               "dfly vis_count");
+                } else if (capture_dfly_prefill_vis && T > 0) {
+                    check_cuda(cudaMemcpyAsync(
+                                   static_cast<std::int32_t*>(d_dfly_seq_vis_pos[dl].p) +
+                                       std::size_t(single_seq) * cfg.index_topk,
+                                   static_cast<const std::int32_t*>(d_vis_pos.p) +
+                                       std::size_t(T - 1) * cfg.index_topk,
+                                   std::size_t(cfg.index_topk) * 4, cudaMemcpyDeviceToDevice,
+                                   stream),
+                               "dfly prefill vis_pos");
+                    check_cuda(cudaMemcpyAsync(
+                                   static_cast<std::int32_t*>(d_dfly_seq_vis_count[dl].p) +
+                                       single_seq,
+                                   static_cast<const std::int32_t*>(d_vis_count.p) + (T - 1),
+                                   4, cudaMemcpyDeviceToDevice, stream),
+                               "dfly prefill vis_count");
+                }
+            }
+        }
+
+        const int splits = (T <= 8) ? 4 : 1;
+        const int tc_pos0 =
+            (is_prefill && d_seq == nullptr && prefill_pos0 >= 0 &&
+             (pl.is_swa || cfg.index_select_tail || prefill_pos0 + T <= int(cfg.index_topk) ||
+              prefill_pos0 >= int(cfg.index_topk) + kpool))
+                ? prefill_pos0
+                : -1;
+        const std::size_t tc_scratch_bytes =
+            (tc_pos0 >= 0 && d_q_packed.p > d_q_a.p)
+                ? std::size_t(static_cast<const char*>(d_q_packed.p) -
+                              static_cast<const char*>(d_q_a.p))
+                : 0ULL;
+        kernels::mla_attention(
+            {static_cast<const __half*>(d_q_packed.p), T, pl.heads, kv_l, qk_r, d_pos, d_seq,
+             single_seq, kv_cache, kv_seq_stride, pl.is_swa ? swa_ring : 0,
+             pl.is_swa ? int(cfg.sliding_window) : 0,
+             pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
+             pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
+             int(cfg.index_topk), pl.sinks, 1.0F / std::sqrt(float(cfg.qk_head_dim())), splits,
+             static_cast<float*>(d_attn_partial.p), static_cast<__nv_bfloat16*>(d_attn_lat.p),
+             tc_pos0, tc_pos0 >= 0 ? d_q_a.p : nullptr, tc_scratch_bytes},
+            stream);
+
+        const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
+        kernels::batched_head_gemm_bf16_f32(
+            T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
+            pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
+            stream);
+
+        project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
+        kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
+                              static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
+                              static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
+        project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
+                    static_cast<float*>(d_sub_out.p));
+        kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
+                                    pl.post_attention_norm, static_cast<const float*>(d_post.p),
+                                    T, S, H, cfg.rms_norm_eps, stream);
+    }
+
+    void ensure_logits_cap(int need_rows) {
+        if (need_rows <= logit_rows_cap) { return; }
+        const int target = std::min<int>(int(Executor::kMaxLogitRows), std::max(need_rows, logit_rows_cap * 2));
+        check_cuda(ninfer::wait_for_stream(stream), "grow logits sync");
+        d_head_in     = DeviceBuffer(round_up(std::size_t(target) * cfg.hidden_size * 2, kAlign));
+        d_logits_bf16 = DeviceBuffer(round_up(std::size_t(target) * cfg.vocab_size * 2, kAlign));
+        logit_rows_cap = target;
+    }
+
+    void stage_embed_rows(std::span<const std::int32_t> tokens) {
+        if (!use_mmap_embed || tokens.empty()) { return; }
+        const auto& me        = model.mmap_embedding();
+        const std::size_t rb  = static_cast<std::size_t>(me.row_bytes);
+        auto* dst             = static_cast<std::uint8_t*>(h_emb_raw->data());
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const int tid = std::max(0, std::min(me.rows - 1, tokens[i]));
+            std::memcpy(dst + i * rb, me.data + std::size_t(tid) * rb, rb);
+        }
+        check_cuda(cudaMemcpyAsync(d_emb_raw.p, dst, tokens.size() * rb, cudaMemcpyHostToDevice, stream),
+                   "mmap embed H2D");
+    }
+
+    void finish_async_engram() {
+        if (!engram_async_pending) { return; }
+        engram_reader->wait();
+        check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(), engram_async_bytes,
+                                   cudaMemcpyHostToDevice, stream),
+                   "engram async raw H2D");
+        engram_async_pending = false;
+    }
+
     // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
-                      const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0) {
+                      const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
+                      int prefill_pos0 = -1) {
         const int H       = int(cfg.hidden_size);
         const int S       = int(cfg.hc_mult);
         const int kv_l    = int(cfg.kv_lora_rank);
@@ -1110,7 +1699,10 @@ struct Executor::Impl {
         auto* h_ptr       = static_cast<float*>(d_h.p);
 
         // 1. Token embeddings -> stream 0, then replicate across S streams
-        if (token_embedding.is_bf16) {
+        if (use_mmap_embed) {
+            gguf::dequantize_rows(token_embedding.ggml, d_emb_raw.p, token_embedding.row_bytes, H,
+                                  nullptr, T, h_ptr, std::int64_t(S) * H, stream);
+        } else if (token_embedding.is_bf16) {
             kernels::gather_bf16_to_f32(token_embedding.bf16,
                                         static_cast<const std::int32_t*>(d_tokens.p), T, H,
                                         std::int64_t(S) * H, h_ptr, stream);
@@ -1124,11 +1716,14 @@ struct Executor::Impl {
 
         // 2. Layers
         const bool offload = delivery != nullptr;
+        const bool mini_bank_wide = offload && (T > 8) && (delivery->mini_bank_slots() > 0);
+        if (mini_bank_wide) { delivery->sweep_prepare(stream); }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             const auto& pl = layers[il];
 
-            // 2a. Engram
+            // 2a. Engram (wait for async submit started before Layer 0 on non-graphed prefill)
             if (pl.engram_idx >= 0 && engram_reader != nullptr) {
+                if (engram_async_pending) { finish_async_engram(); }
                 const int n_cols = int(cfg.engram.columns());
                 const int hd     = int(cfg.engram.head_dim);
                 const std::size_t blk_stride =
@@ -1270,6 +1865,17 @@ struct Executor::Impl {
 
             // Absorbed MLA attention
             const int splits = (T <= 8) ? 4 : 1;
+            const int tc_pos0 =
+                (is_prefill && !multi_seq && prefill_pos0 >= 0 &&
+                 (pl.is_swa || cfg.index_select_tail || prefill_pos0 + T <= int(cfg.index_topk) ||
+                  prefill_pos0 >= int(cfg.index_topk) + kpool))
+                    ? prefill_pos0
+                    : -1;
+            const std::size_t tc_scratch_bytes =
+                (tc_pos0 >= 0 && d_q_packed.p > d_q_a.p)
+                    ? std::size_t(static_cast<const char*>(d_q_packed.p) -
+                                  static_cast<const char*>(d_q_a.p))
+                    : 0ULL;
             kernels::mla_attention(
                 {static_cast<const __half*>(d_q_packed.p), T, pl.heads, kv_l, qk_r, d_pos, d_seq,
                  single_seq, kv_cache, kv_seq_stride, pl.is_swa ? swa_ring : 0,
@@ -1277,7 +1883,8 @@ struct Executor::Impl {
                  pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
                  pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
                  int(cfg.index_topk), pl.sinks, 1.0F / std::sqrt(float(cfg.qk_head_dim())), splits,
-                 static_cast<float*>(d_attn_partial.p), static_cast<__nv_bfloat16*>(d_attn_lat.p)},
+                 static_cast<float*>(d_attn_partial.p), static_cast<__nv_bfloat16*>(d_attn_lat.p),
+                 tc_pos0, tc_pos0 >= 0 ? d_q_a.p : nullptr, tc_scratch_bytes},
                 stream);
 
             // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T -> [T][heads][v_dim]
@@ -1334,6 +1941,21 @@ struct Executor::Impl {
                     static_cast<std::int32_t*>(d_exp_ids.p), static_cast<float*>(d_exp_wt.p),
                     stream, held_bias);
 
+                const bool wide  = T > 8;
+                const int pairs  = T * top_k;
+                const bool early_delivery = offload && !mini_bank_wide &&
+                                            (cpu_experts == nullptr || wide ||
+                                             T > CpuExperts::kMaxTokens ||
+                                             !cpu_experts->supports(std::size_t(pl.moe_idx)));
+                std::optional<ExpertDelivery::Call> early_call;
+                if (early_delivery) {
+                    // Kick off split_routes + CPU NVMe/HostTier delivery immediately after router,
+                    // overlapping routed_down GEMM, BF16 cast, guard, and memset with NVMe dispatch!
+                    early_call = delivery->begin(std::size_t(pl.moe_idx),
+                                                 static_cast<const std::int32_t*>(d_exp_ids.p),
+                                                 std::uint32_t(pairs), stream, {});
+                }
+
                 // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
                 project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p));
                 kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
@@ -1352,13 +1974,15 @@ struct Executor::Impl {
                 check_cuda(cudaMemsetAsync(d_moe_fixed.p, 0, std::size_t(T) * lat * 8, stream),
                            "zero moe_fixed");
                 auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
-                const bool wide  = T > 8;
 
-                if (offload) {
-                    const int pairs = T * top_k;
+                if (mini_bank_wide) {
+                    run_experts_mini_bank(pl, static_cast<const std::int32_t*>(d_exp_ids.p),
+                                          static_cast<const float*>(d_exp_wt.p),
+                                          static_cast<const __nv_bfloat16*>(d_routed_bf16.p),
+                                          exp_guard, fixed_sums, T, T, /*admit_host=*/T <= 256);
+                } else if (offload) {
                     std::vector<ExpertDelivery::Input> cpu_in;
-                    if (cpu_experts != nullptr && !wide && T <= CpuExperts::kMaxTokens &&
-                        cpu_experts->supports(std::size_t(pl.moe_idx))) {
+                    if (!early_delivery) {
                         gguf::quantize_vector_activation(
                             static_cast<const __nv_bfloat16*>(d_routed_bf16.p), lat, T, nullptr,
                             d_cpu_input_buf.p, stream,
@@ -1368,9 +1992,11 @@ struct Executor::Impl {
                         cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,
                                           CpuExperts::scale_bytes(T)});
                     }
-                    auto call = delivery->begin(std::size_t(pl.moe_idx),
-                                                static_cast<const std::int32_t*>(d_exp_ids.p),
-                                                std::uint32_t(pairs), stream, cpu_in);
+                    auto call = early_delivery
+                                    ? *early_call
+                                    : delivery->begin(std::size_t(pl.moe_idx),
+                                                      static_cast<const std::int32_t*>(d_exp_ids.p),
+                                                      std::uint32_t(pairs), stream, cpu_in);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
                     const bool overlap_shared = (!wide && T <= kMaxDecodeGraphT);
                     std::function<void()> run_shared_overlapped;
@@ -1499,12 +2125,13 @@ struct Executor::Impl {
                                             T, S, H, cfg.rms_norm_eps, stream);
             }
         }
+        if (mini_bank_wide) { delivery->sweep_finish(stream); }
 
         // 3. Output iHC collapse + final norm + output head for the last `logit_rows` tokens
         if (logit_rows > 0) {
             const int first_row = T - logit_rows;
             const float* h_tail = h_ptr + std::int64_t(first_row) * S * H;
-            float* head_f32 = dfly21 ? static_cast<float*>(d_dfly_h_cand.p) : nullptr;
+            float* head_f32 = (dfly21 && logit_rows <= kMaxDecodeGraphT) ? static_cast<float*>(d_dfly_h_cand.p) : nullptr;
             kernels::ihc_head_norm(h_tail, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
                                    static_cast<float*>(d_hc_scratch.p), logit_rows, S, H,
                                    cfg.rms_norm_eps, cfg.hc_eps,
@@ -1517,7 +2144,7 @@ struct Executor::Impl {
 
     // Prepare Engram rows in layer-major [n_e][T][n_cols] layout on device.
     void prepare_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
-                        bool advance) {
+                        bool advance, bool async_submit = false) {
         if (engram_reader == nullptr || hasher == nullptr) { return; }
         const std::size_t T      = toks.size();
         const std::size_t n_e    = cfg.engram.layers.size();
@@ -1569,25 +2196,471 @@ struct Executor::Impl {
             for (std::size_t i = 0; i < total_rows; ++i) {
                 if (map[i].x >= 0) { cache_tags[map[i].x] = h_engram_ids[i]; }
             }
+        } else if (async_submit) {
+            engram_async_bytes = total_rows * engram_row_bytes;
+            engram_reader->submit(std::span<const std::uint64_t>(h_engram_ids.data(), total_rows),
+                                  std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
+                                                          engram_async_bytes));
+            engram_async_pending = true;
         } else {
-        engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data(), total_rows),
-                                 std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
-                                                         total_rows * engram_row_bytes));
-        check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(),
-                                   total_rows * engram_row_bytes, cudaMemcpyHostToDevice, stream),
-                   "engram raw H2D");
+            engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data(), total_rows),
+                                     std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
+                                                             total_rows * engram_row_bytes));
+            check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(),
+                                       total_rows * engram_row_bytes, cudaMemcpyHostToDevice, stream),
+                       "engram raw H2D");
         }
         check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(), T,
                                    cudaMemcpyHostToDevice, stream),
                    "engram valid H2D");
     }
 
+    void prefill_sweep(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows, int logit_dst_row) {
+        device.activate_rank(0);
+        const bool prof = std::getenv("NINFER_HY4_SWEEP_PROFILE") != nullptr;
+        const auto t_all0 = std::chrono::steady_clock::now();
+        double t_emb = 0, t_dense = 0, t_fused_ac = 0, t_b_io = 0, t_b_gpu = 0, t_head = 0;
+
+        const int N     = int(tokens.size());
+        const int tile  = int(options.prefill_chunk);
+        const int H     = int(cfg.hidden_size);
+        const int S     = int(cfg.hc_mult);
+        const int lat   = int(cfg.expert_latent_size);
+        const int top_k = int(cfg.top_k_experts);
+        const int batch_cap = max_t * top_k;
+        const std::uint32_t pos0 = positions.at(sequence);
+        if (pos0 + std::uint32_t(N) > options.max_context) {
+            throw std::invalid_argument("Hy4-Flash prefill_sweep: context exceeded");
+        }
+        if (logit_rows > 0) { ensure_logits_cap(logit_dst_row + int(logit_rows)); }
+        // OOM-proof auto-split: verify temporary sweep GPU buffers fit in currently free VRAM.
+        {
+            std::size_t free_b = 0, total_b = 0;
+            check_cuda(cudaMemGetInfo(&free_b, &total_b), "sweep meminfo");
+            const std::size_t comp_overhead =
+                std::size_t(batch_cap) * (std::size_t(lat) * 2 + 16) + (12ULL << 20);
+            const std::size_t per_tok =
+                std::size_t(lat) * 10 + std::size_t(top_k) * 12 + 16;
+            const std::size_t need = std::size_t(N) * per_tok + comp_overhead;
+            if (need > free_b && N > tile) {
+                const int max_fit = free_b > comp_overhead
+                                        ? std::max(tile, int((free_b - comp_overhead) / per_tok / tile) * tile)
+                                        : tile;
+                if (max_fit < N) {
+                    int off = 0;
+                    while (off < N) {
+                        const int take = std::min(max_fit, N - off);
+                        const bool last = (off + take == N);
+                        const std::uint32_t lr = last ? logit_rows : 0U;
+                        const auto sub = tokens.subspan(std::size_t(off), std::size_t(take));
+                        if (take >= int(sweep_min_tokens)) {
+                            prefill_sweep(sequence, sub, lr, last ? logit_dst_row : 0);
+                        } else {
+                            forward_into(sequence, sub, lr, last ? logit_dst_row : 0);
+                        }
+                        off += take;
+                    }
+                    return;
+                }
+            }
+        }
+        staged->synchronize();
+
+        const std::size_t n_e    = cfg.engram.layers.size();
+        const std::size_t n_cols = cfg.engram.columns();
+        std::vector<std::vector<std::uint64_t>> sweep_eng_ids;
+        std::vector<std::uint8_t> sweep_eng_valid;
+        if (engram_reader != nullptr && hasher != nullptr && n_e > 0) {
+            sweep_eng_ids.resize(n_e);
+            for (std::size_t e = 0; e < n_e; ++e) { sweep_eng_ids[e].resize(std::size_t(N) * n_cols); }
+            sweep_eng_valid.resize(std::size_t(N), 0);
+            std::vector<std::uint64_t> tmp_ids(n_e * n_cols);
+            for (int t = 0; t < N; ++t) {
+                hasher->rows(histories[sequence], tokens.subspan(std::size_t(t), 1),
+                             tmp_ids.data(), &sweep_eng_valid[std::size_t(t)], /*advance=*/true);
+                compressed_ledger[sequence].push_back(hasher->compressed(tokens[std::size_t(t)]));
+                for (std::size_t e = 0; e < n_e; ++e) {
+                    std::memcpy(sweep_eng_ids[e].data() + std::size_t(t) * n_cols,
+                                tmp_ids.data() + e * n_cols, n_cols * sizeof(std::uint64_t));
+                }
+            }
+        }
+
+        // Temporary sweep buffers (freed on return -> 0 permanent VRAM/pinned cost during decode!).
+        std::vector<float> h_H_all(static_cast<std::size_t>(N) * S * H);
+        const std::size_t tile_h_bytes = std::size_t(tile) * std::size_t(S) * std::size_t(H) * sizeof(float);
+        PinnedHostBuffer h_tile_pinned(tile_h_bytes);
+        PinnedHostBuffer h_layer_pairs(std::size_t(N) * std::size_t(top_k) * sizeof(std::int32_t));
+        DeviceBuffer d_sweep_pos(round_up(std::size_t(N) * 4, kAlign));
+        {
+            std::vector<std::int32_t> h_pos(static_cast<std::size_t>(N));
+            for (int t = 0; t < N; ++t) { h_pos[std::size_t(t)] = std::int32_t(pos0) + t; }
+            check_cuda(cudaMemcpyAsync(d_sweep_pos.p, h_pos.data(), std::size_t(N) * 4,
+                                       cudaMemcpyHostToDevice, stream),
+                       "sweep pos H2D");
+            check_cuda(ninfer::wait_for_stream(stream), "sweep pos sync");
+        }
+        DeviceBuffer d_sweep_ids(round_up(std::size_t(N) * std::size_t(top_k) * 4, kAlign));
+        DeviceBuffer d_sweep_wt(round_up(std::size_t(N) * std::size_t(top_k) * 4, kAlign));
+        DeviceBuffer d_sweep_x(round_up(std::size_t(N) * std::size_t(lat) * 2, kAlign));
+        DeviceBuffer d_sweep_guard(round_up(std::size_t(N) * 4, kAlign));
+        DeviceBuffer d_sweep_fixed(round_up(std::size_t(N) * std::size_t(lat) * 8, kAlign));
+        DeviceBuffer d_layer_pairs(round_up(std::size_t(N) * std::size_t(top_k) * 4, kAlign));
+        DeviceBuffer d_comp_ids(round_up(std::size_t(batch_cap) * 4, kAlign));
+        DeviceBuffer d_comp_wt(round_up(std::size_t(batch_cap) * 4, kAlign));
+        DeviceBuffer d_comp_x(round_up(std::size_t(batch_cap) * std::size_t(lat) * 2, kAlign));
+        DeviceBuffer d_comp_guard(round_up(std::size_t(batch_cap) * 4, kAlign));
+        DeviceBuffer d_comp_tok(round_up(std::size_t(batch_cap) * 4, kAlign));
+
+        auto* h_ptr = static_cast<float*>(d_h.p);
+        const auto* d_pos_all = static_cast<const std::int32_t*>(d_sweep_pos.p);
+        const bool admit_host = (N <= 256);
+
+        const auto load_h_tile = [&](int t0, int tn) {
+            const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
+            std::memcpy(h_tile_pinned.data(), h_H_all.data() + std::size_t(t0) * S * H, bytes);
+            check_cuda(cudaMemcpyAsync(h_ptr, h_tile_pinned.data(), bytes,
+                                       cudaMemcpyHostToDevice, stream),
+                       "sweep tile H2D");
+        };
+        const auto store_h_tile = [&](int t0, int tn) {
+            const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
+            check_cuda(cudaMemcpyAsync(h_tile_pinned.data(), h_ptr, bytes,
+                                       cudaMemcpyDeviceToHost, stream),
+                       "sweep tile D2H");
+            check_cuda(ninfer::wait_for_stream(stream), "sweep tile D2H sync");
+            std::memcpy(h_H_all.data() + std::size_t(t0) * S * H, h_tile_pinned.data(), bytes);
+        };
+
+        delivery->sweep_prepare(stream);
+
+        // Step 1: Fused Embeddings + Dense Layer 0 in ONE tile pass (zero extra h_H_all roundtrip!).
+        {
+            const auto t0_clk = std::chrono::steady_clock::now();
+            const bool has_dense0 = (cfg.num_hidden_layers > 0 && layers[0].is_dense);
+            for (int t0 = 0; t0 < N; t0 += tile) {
+                const int tn = std::min(tile, N - t0);
+                const auto tspan = tokens.subspan(std::size_t(t0), std::size_t(tn));
+                staged->synchronize();
+                if (use_mmap_embed) {
+                    stage_embed_rows(tspan);
+                    gguf::dequantize_rows(token_embedding.ggml, d_emb_raw.p,
+                                          token_embedding.row_bytes, H, nullptr, tn, h_ptr,
+                                          std::int64_t(S) * H, stream);
+                } else {
+                    auto* meta = static_cast<std::int32_t*>(h_meta->data());
+                    std::memcpy(meta, tspan.data(), std::size_t(tn) * 4);
+                    check_cuda(cudaMemcpyAsync(d_tokens.p, meta, std::size_t(tn) * 4,
+                                               cudaMemcpyHostToDevice, stream),
+                               "sweep tok H2D");
+                    if (token_embedding.is_bf16) {
+                        kernels::gather_bf16_to_f32(token_embedding.bf16,
+                                                    static_cast<const std::int32_t*>(d_tokens.p),
+                                                    tn, H, std::int64_t(S) * H, h_ptr, stream);
+                    } else {
+                        gguf::dequantize_rows(token_embedding.ggml, token_embedding.w.qdata,
+                                              token_embedding.row_bytes, H,
+                                              static_cast<const std::int32_t*>(d_tokens.p), tn,
+                                              h_ptr, std::int64_t(S) * H, stream);
+                    }
+                }
+                kernels::expand_streams(h_ptr, tn, S, H, stream);
+                staged->record(stream);
+                if (has_dense0) {
+                    const auto& pl = layers[0];
+                    run_layer_attention(pl, h_ptr, d_pos_all + t0, nullptr, tn, int(sequence),
+                                        nullptr, true, t0 + tn == N, int(pos0) + t0);
+                    kernels::ihc_mix_split(
+                        {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
+                         pl.hc_ffn.scale, pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                         cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                         static_cast<float*>(d_post.p)},
+                        stream);
+                    kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm, tn,
+                                          S, H, cfg.rms_norm_eps,
+                                          static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                          static_cast<float*>(d_norm_f32.p), stream);
+                    const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+                    project_f32(pl.mlp_gate, cur_bf16, tn, static_cast<float*>(d_mlp_gate.p));
+                    project_f32(pl.mlp_up, cur_bf16, tn, static_cast<float*>(d_mlp_up.p));
+                    kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
+                                    static_cast<const float*>(d_mlp_up.p), tn,
+                                    int(cfg.intermediate_size),
+                                    static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
+                    project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), tn,
+                                static_cast<float*>(d_sub_out.p));
+                    kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                                nullptr, pl.post_ffw_norm,
+                                                static_cast<const float*>(d_post.p), tn, S, H,
+                                                cfg.rms_norm_eps, stream);
+                }
+                store_h_tile(t0, tn);
+            }
+            t_dense = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_clk).count();
+        }
+
+        // Helper: run Phase C (post-MoE routed_up + shared_mlp + moe_post_ihc_fused) for layer `prev_il` on d_h
+        const auto run_phase_c_tile = [&](const PreparedLayer& prev_pl, int t0, int tn) {
+            kernels::ihc_mix_split(
+                {h_ptr, prev_pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
+                 prev_pl.hc_ffn.scale, prev_pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                 cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                 static_cast<float*>(d_post.p)},
+                stream);
+            kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), prev_pl.ffn_norm, tn, S,
+                                  H, cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                  static_cast<float*>(d_norm_f32.p), stream);
+            const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+            kernels::moe_combine_replace(
+                static_cast<float*>(d_moe_lat_f32.p), tn, lat, nullptr, nullptr, top_k,
+                static_cast<const unsigned long long*>(d_sweep_fixed.p) + std::size_t(t0) * lat,
+                stream);
+            kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
+                                 static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
+                                 std::int64_t(tn) * lat, stream);
+            project_f32(prev_pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), tn,
+                        static_cast<float*>(d_moe_up_f32.p));
+            project_f32(prev_pl.shared_gate, cur_bf16, tn, static_cast<float*>(d_sh_wide_gate.p));
+            project_f32(prev_pl.shared_up, cur_bf16, tn, static_cast<float*>(d_sh_wide_up.p));
+            kernels::swiglu(static_cast<const float*>(d_sh_wide_gate.p),
+                            static_cast<const float*>(d_sh_wide_up.p), tn,
+                            int(cfg.shared_intermediate()),
+                            static_cast<__nv_bfloat16*>(d_sh_wide_mid.p), stream);
+            project_f32(prev_pl.shared_down, static_cast<const __nv_bfloat16*>(d_sh_wide_mid.p), tn,
+                        static_cast<float*>(d_shared_f32.p));
+            kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_moe_up_f32.p),
+                                        static_cast<const float*>(d_shared_f32.p),
+                                        prev_pl.post_ffw_norm,
+                                        static_cast<const float*>(d_post.p), tn, S, H,
+                                        cfg.rms_norm_eps, stream);
+        };
+
+        // Step 2: MoE layers with FUSED Phase C(il-1) + Phase A(il) (2x less h_H_all traffic!)
+        // and compacted dense Phase B (each uncached expert loaded ONCE, M ~ 60-110 tokens/expert).
+        bool prev_was_moe = false;
+        std::uint32_t prev_moe_il = 0;
+        const std::uint32_t start_il = (cfg.num_hidden_layers > 0 && layers[0].is_dense) ? 1U : 0U;
+
+        for (std::uint32_t il = start_il; il < cfg.num_hidden_layers; ++il) {
+            const auto& pl = layers[il];
+            const bool is_last_layer = (il + 1 == cfg.num_hidden_layers);
+            const bool need_guard = !pl.is_dense &&
+                                    (gguf::vector_activation_f16_sums(pl.exp_gu_ggml) ||
+                                     gguf::matrix_activation_f16_sums(pl.exp_gu_ggml));
+
+            // Fused Phase C(prev_moe_il) + Phase A(il) over tiles
+            {
+                const auto tac0 = std::chrono::steady_clock::now();
+                for (int t0 = 0; t0 < N; t0 += tile) {
+                    const int tn = std::min(tile, N - t0);
+                    load_h_tile(t0, tn);
+                    if (prev_was_moe) {
+                        run_phase_c_tile(layers[prev_moe_il], t0, tn);
+                    }
+                    if (pl.engram_idx >= 0 && engram_reader != nullptr && !sweep_eng_ids.empty()) {
+                        staged->synchronize();
+                        const std::size_t rcnt = std::size_t(tn) * n_cols;
+                        const std::size_t rbytes = rcnt * engram_row_bytes;
+                        engram_reader->read_rows(
+                            std::span<const std::uint64_t>(
+                                sweep_eng_ids[std::size_t(pl.engram_idx)].data() +
+                                    std::size_t(t0) * n_cols,
+                                rcnt),
+                            std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
+                                                    rbytes));
+                        std::memcpy(h_engram_valid->data(), sweep_eng_valid.data() + t0,
+                                    std::size_t(tn));
+                        check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(), rbytes,
+                                                   cudaMemcpyHostToDevice, stream),
+                                   "sweep engram raw H2D");
+                        check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(),
+                                                   std::size_t(tn), cudaMemcpyHostToDevice, stream),
+                                   "sweep engram valid H2D");
+                        staged->record(stream);
+                        kernels::engram_decode_norm(
+                            options.engram_format, static_cast<const std::uint8_t*>(d_engram_raw.p),
+                            int(engram_row_bytes), tn, int(n_cols), int(cfg.engram.head_dim),
+                            pl.eng_lookup_norm, static_cast<const std::uint8_t*>(d_engram_valid.p),
+                            static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
+                        project_f32(pl.eng_kv, static_cast<const __nv_bfloat16*>(d_eng_rows.p), tn,
+                                    static_cast<float*>(d_eng_kv.p));
+                        kernels::engram_apply(
+                            {h_ptr, static_cast<const float*>(d_eng_kv.p), pl.eng_kv_b, pl.eng_gate,
+                             pl.eng_pre_gamma, pl.eng_hc_scale,
+                             static_cast<const std::uint8_t*>(d_engram_valid.p), tn, S, H},
+                            stream);
+                    }
+                    run_layer_attention(pl, h_ptr, d_pos_all + t0, nullptr, tn, int(sequence),
+                                        nullptr, true, t0 + tn == N, int(pos0) + t0);
+                    if (is_last_layer && logit_rows == 0) {
+                        // KV-only final layer: no FFN or logits needed.
+                        continue;
+                    }
+                    if (!is_last_layer || (t0 + tn > N - int(logit_rows))) {
+                        store_h_tile(t0, tn);
+                    }
+                    if (pl.is_dense) {
+                        kernels::ihc_mix_split(
+                            {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
+                             pl.hc_ffn.scale, pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                             cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                             static_cast<float*>(d_post.p)},
+                            stream);
+                        kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm,
+                                              tn, S, H, cfg.rms_norm_eps,
+                                              static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                              static_cast<float*>(d_norm_f32.p), stream);
+                        const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+                        project_f32(pl.mlp_gate, cur_bf16, tn, static_cast<float*>(d_mlp_gate.p));
+                        project_f32(pl.mlp_up, cur_bf16, tn, static_cast<float*>(d_mlp_up.p));
+                        kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
+                                        static_cast<const float*>(d_mlp_up.p), tn,
+                                        int(cfg.intermediate_size),
+                                        static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
+                        project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), tn,
+                                    static_cast<float*>(d_sub_out.p));
+                        kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                                    nullptr, pl.post_ffw_norm,
+                                                    static_cast<const float*>(d_post.p), tn, S, H,
+                                                    cfg.rms_norm_eps, stream);
+                        store_h_tile(t0, tn);
+                    } else if (!is_last_layer || (t0 + tn > N - int(logit_rows))) {
+                        kernels::ihc_mix_split(
+                            {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
+                             pl.hc_ffn.scale, pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                             cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                             static_cast<float*>(d_post.p)},
+                            stream);
+                        kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm,
+                                              tn, S, H, cfg.rms_norm_eps,
+                                              static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                              static_cast<float*>(d_norm_f32.p), stream);
+                        const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+                        const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
+                        kernels::gemm_f32(int(cfg.num_experts), tn, H, pl.router, cur_f32,
+                                          static_cast<float*>(d_router_lg.p), stream);
+                        ExpertRouteBias held_bias{};
+                        if (options.expert_route_bias != 0.0F && options.expert_route_bias_prompts) {
+                            held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
+                                                             options.expert_route_bias);
+                        }
+                        kernels::route_sigmoid_bias(
+                            static_cast<const float*>(d_router_lg.p), pl.router_bias, tn,
+                            int(cfg.num_experts), top_k, cfg.routed_scaling_factor,
+                            static_cast<std::int32_t*>(d_sweep_ids.p) + std::size_t(t0) * top_k,
+                            static_cast<float*>(d_sweep_wt.p) + std::size_t(t0) * top_k, stream,
+                            held_bias);
+                        project_f32(pl.routed_down, cur_bf16, tn,
+                                    static_cast<float*>(d_routed_in.p));
+                        auto* dst_x = static_cast<__nv_bfloat16*>(d_sweep_x.p) + std::size_t(t0) * lat;
+                        kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p), dst_x,
+                                             std::int64_t(tn) * lat, stream);
+                        if (need_guard) {
+                            kernels::guard_columns(dst_x, lat, tn,
+                                                   static_cast<float*>(d_sweep_guard.p) + t0,
+                                                   stream);
+                        }
+                    }
+                }
+                t_fused_ac += std::chrono::duration<double>(std::chrono::steady_clock::now() - tac0).count();
+            }
+
+            if (pl.is_dense) {
+                prev_was_moe = false;
+                continue;
+            }
+            if (is_last_layer && logit_rows == 0) {
+                prev_was_moe = false;
+                break;
+            }
+
+            // Phase B: Compacted dense MoE! On the final layer, ONLY compute the last `logit_rows` tokens!
+            const int b_tok_off = is_last_layer ? (N - int(logit_rows)) : 0;
+            const int b_tok_cnt = is_last_layer ? int(logit_rows) : N;
+            check_cuda(cudaMemsetAsync(
+                           static_cast<unsigned long long*>(d_sweep_fixed.p) +
+                               std::size_t(b_tok_off) * lat,
+                           0, std::size_t(b_tok_cnt) * std::size_t(lat) * 8, stream),
+                       "sweep zero fixed");
+            run_experts_compacted(
+                pl, static_cast<const std::int32_t*>(d_sweep_ids.p),
+                static_cast<const float*>(d_sweep_wt.p),
+                static_cast<const __nv_bfloat16*>(d_sweep_x.p),
+                need_guard ? static_cast<const float*>(d_sweep_guard.p) : nullptr,
+                static_cast<unsigned long long*>(d_sweep_fixed.p), b_tok_cnt, b_tok_off, admit_host,
+                d_layer_pairs, h_layer_pairs, d_comp_ids, d_comp_wt, d_comp_x, d_comp_guard,
+                d_comp_tok, prof ? &t_b_io : nullptr, prof ? &t_b_gpu : nullptr);
+            prev_was_moe = true;
+            prev_moe_il  = il;
+        }
+
+        // Step 3: Final layer Phase C (ONLY the last `logit_rows` tokens!) + output head!
+        {
+            const auto th0 = std::chrono::steady_clock::now();
+            if (logit_rows > 0) {
+                const int lr = int(logit_rows);
+                const int tail_off = N - lr;
+                load_h_tile(tail_off, lr);
+                if (prev_was_moe) {
+                    run_phase_c_tile(layers[prev_moe_il], tail_off, lr);
+                }
+                float* head_f32 = (dfly21 && lr <= kMaxDecodeGraphT)
+                                      ? static_cast<float*>(d_dfly_h_cand.p)
+                                      : nullptr;
+                kernels::ihc_head_norm(h_ptr, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
+                                       static_cast<float*>(d_hc_scratch.p), lr, S, H,
+                                       cfg.rms_norm_eps, cfg.hc_eps,
+                                       static_cast<__nv_bfloat16*>(d_head_in.p), head_f32, stream);
+                project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), lr,
+                             static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
+                                 std::int64_t(logit_dst_row) * cfg.vocab_size);
+            }
+            delivery->sweep_finish(stream);
+            check_cuda(ninfer::wait_for_stream(stream), "sweep end sync");
+            t_head = std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
+        }
+
+        if (prof) {
+            const double tot = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_all0).count();
+            std::fprintf(stderr,
+                         "hy4_flash prefill_sweep(N=%d, tile=%d): total=%.2fs (%.1f tok/s) "
+                         "[dense0=%.2fs fused_AC=%.2fs B_io=%.2fs B_gpu_tail=%.2fs head=%.2fs]\n",
+                         N, tile, tot, double(N) / std::max(1e-6, tot),
+                         t_dense, t_fused_ac, t_b_io, t_b_gpu, t_head);
+        }
+        (void)t_emb;
+
+        positions[sequence]     = pos0 + std::uint32_t(N);
+        rewind_floors[sequence] = positions[sequence];
+        if (dfly21) {
+            if (logit_rows > 0 && int(logit_rows) <= kMaxDecodeGraphT) {
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<float*>(d_dfly_seq_h.p) + std::size_t(sequence) * H,
+                               static_cast<const float*>(d_dfly_h_cand.p) +
+                                   std::size_t(logit_rows - 1) * H,
+                               std::size_t(H) * 4, cudaMemcpyDeviceToDevice, stream),
+                           "dfly sweep h_prev");
+                dfly_state_pos[sequence] = positions[sequence];
+            } else {
+                dfly_state_pos[sequence] = UINT32_MAX;
+            }
+        }
+    }
+
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row) {
         if (tokens.empty()) { return; }
-        if (tokens.size() > options.prefill_chunk || logit_rows > Executor::kMaxLogitRows ||
+        const std::uint32_t max_step =
+            sweep_max_tokens > 0 ? sweep_max_tokens : options.prefill_chunk;
+        if (tokens.size() > max_step || logit_rows > Executor::kMaxLogitRows ||
             logit_rows > tokens.size()) {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
+        }
+        if (delivery && delivery->mini_bank_slots() > 0 && tokens.size() >= sweep_min_tokens) {
+            prefill_sweep(sequence, tokens, logit_rows, logit_dst_row);
+            return;
         }
         device.activate_rank(0);
         const std::uint32_t pos0 = positions.at(sequence);
@@ -1595,6 +2668,7 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
         const int T = int(tokens.size());
+        if (logit_rows > 0) { ensure_logits_cap(int(logit_dst_row) + int(logit_rows)); }
         staged->synchronize();
         auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
         auto* h_pos = h_tok + max_t;
@@ -1606,14 +2680,16 @@ struct Executor::Impl {
         check_cuda(cudaMemcpyAsync(d_positions.p, h_pos, std::size_t(T) * 4, cudaMemcpyHostToDevice,
                                    stream),
                    "forward pos");
+        stage_embed_rows(tokens);
         std::uint32_t seq_arr[1] = {sequence};
-        prepare_engram(seq_arr, tokens, true);
+        prepare_engram(seq_arr, tokens, true, /*async_submit=*/true);
+        execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
+                     int(pos0));
         staged->record(stream);
-        execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row);
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
         if (dfly21) {
-            if (logit_rows > 0) {
+            if (logit_rows > 0 && int(logit_rows) <= kMaxDecodeGraphT) {
                 const std::size_t H = cfg.hidden_size;
                 check_cuda(cudaMemcpyAsync(
                                static_cast<float*>(d_dfly_seq_h.p) + std::size_t(sequence) * H,
@@ -1706,15 +2782,37 @@ struct Executor::Impl {
                 rows(i, begin, begin + kImageBlockTokens);
             }
         }
+        const auto copy_host = [&](std::vector<std::byte>& buf, std::size_t offset, std::size_t bytes) {
+            std::byte* state = buf.data() + offset;
+            while (bytes > 0) {
+                const std::size_t piece = std::min(bytes, page_bytes - at % page_bytes);
+                std::byte* host         = pages[at / page_bytes] + at % page_bytes;
+                if (at / page_bytes >= first_page) {
+                    if (save) { std::memcpy(host, state, piece); }
+                    else { std::memcpy(state, host, piece); }
+                }
+                state += piece;
+                at += piece;
+                bytes -= piece;
+            }
+        };
         const std::size_t swa_b  = std::size_t(swa_ring) * row_b;
         const std::size_t tail_b = std::size_t(tail_ring) * cfg.index_dim * 4;
-        for (const auto& ring : checkpoint ? swa_checkpoints : swa_caches) {
-            copy(ring, sequence * swa_b, swa_b);
-        }
-        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
-            rows(i, whole, position);
-            copy((checkpoint ? cp_tail_iv : tail_iv)[i], sequence * tail_b, tail_b);
-            copy((checkpoint ? cp_tail_ig : tail_ig)[i], sequence * tail_b, tail_b);
+        if (checkpoint) {
+            check_cuda(ninfer::wait_for_stream(stream), "copy_image host checkpoint sync");
+            for (auto& ring : swa_checkpoints) { copy_host(ring, sequence * swa_b, swa_b); }
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                rows(i, whole, position);
+                copy_host(cp_tail_iv[i], sequence * tail_b, tail_b);
+                copy_host(cp_tail_ig[i], sequence * tail_b, tail_b);
+            }
+        } else {
+            for (const auto& ring : swa_caches) { copy(ring, sequence * swa_b, swa_b); }
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                rows(i, whole, position);
+                copy(tail_iv[i], sequence * tail_b, tail_b);
+                copy(tail_ig[i], sequence * tail_b, tail_b);
+            }
         }
     }
 };
@@ -1787,7 +2885,9 @@ std::string Executor::expert_cpu_description() const {
     return impl_->delivery ? impl_->delivery->cpu_description() : std::string{};
 }
 
-std::uint32_t Executor::prompt_step() const noexcept { return impl_->options.prefill_chunk; }
+std::uint32_t Executor::prompt_step() const noexcept {
+    return impl_->sweep_max_tokens > 0 ? impl_->sweep_max_tokens : impl_->options.prefill_chunk;
+}
 
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {
@@ -1867,6 +2967,8 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "decode seqs");
+    impl_->ensure_logits_cap(T);
+    impl_->stage_embed_rows(tokens);
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
@@ -1936,18 +3038,21 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
                        std::size_t(sequence) * impl_->cfg.index_topk;
         vcnt[dl]     = static_cast<const std::int32_t*>(impl_->d_dfly_seq_vis_count[dl].p) + sequence;
     }
-    auto make_ref = [](const LinearMatrix& m) {
+    auto make_ref = [](const LinearMatrix& m, const std::uint8_t* hdata = nullptr) {
         return Dfly21TargetMatrix{
             .is_bf16   = m.is_bf16,
             .ggml      = m.ggml,
             .data      = m.is_bf16 ? static_cast<const void*>(m.bf16) : static_cast<const void*>(m.w.qdata),
+            .host_data = hdata,
             .rows      = m.rows,
             .k         = m.k,
             .row_bytes = m.row_bytes,
         };
     };
+    const std::uint8_t* mmap_emb_ptr =
+        impl_->use_mmap_embed ? impl_->model.mmap_embedding().data : nullptr;
     Dfly21DraftRequest req{
-        .token_embedding = make_ref(impl_->token_embedding),
+        .token_embedding = make_ref(impl_->token_embedding, mmap_emb_ptr),
         .output_head     = make_ref(impl_->output_head),
         .freq_sparse     = static_cast<const float*>(impl_->freq_sparse.p),
         .hist_caches     = hist,
@@ -2012,6 +3117,8 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "verify seqs");
+    impl_->ensure_logits_cap(T);
+    impl_->stage_embed_rows(tokens);
     // Advance temporary histories for the verify rows without mutating compressed_ledger;
     // commit() restores and advances only accepted.
     std::vector<std::size_t> ledger_sizes(sequences.size());
@@ -2103,23 +3210,24 @@ void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
     const std::size_t tail_bytes = std::size_t(impl_->tail_ring) * impl_->cfg.index_dim * 4;
     for (std::size_t i = 0; i < impl_->swa_caches.size(); ++i) {
         check_cuda(cudaMemcpyAsync(
-                       static_cast<std::byte*>(impl_->swa_checkpoints[i].p) + sequence * swa_bytes,
+                       impl_->swa_checkpoints[i].data() + sequence * swa_bytes,
                        static_cast<const std::byte*>(impl_->swa_caches[i].p) + sequence * swa_bytes,
-                       swa_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "snapshot swa");
+                       swa_bytes, cudaMemcpyDeviceToHost, impl_->stream),
+                   "snapshot swa host");
     }
     for (std::size_t i = 0; i < impl_->tail_iv.size(); ++i) {
         check_cuda(cudaMemcpyAsync(
-                       static_cast<std::byte*>(impl_->cp_tail_iv[i].p) + sequence * tail_bytes,
+                       impl_->cp_tail_iv[i].data() + sequence * tail_bytes,
                        static_cast<const std::byte*>(impl_->tail_iv[i].p) + sequence * tail_bytes,
-                       tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "snapshot tail_iv");
+                       tail_bytes, cudaMemcpyDeviceToHost, impl_->stream),
+                   "snapshot tail_iv host");
         check_cuda(cudaMemcpyAsync(
-                       static_cast<std::byte*>(impl_->cp_tail_ig[i].p) + sequence * tail_bytes,
+                       impl_->cp_tail_ig[i].data() + sequence * tail_bytes,
                        static_cast<const std::byte*>(impl_->tail_ig[i].p) + sequence * tail_bytes,
-                       tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "snapshot tail_ig");
+                       tail_bytes, cudaMemcpyDeviceToHost, impl_->stream),
+                   "snapshot tail_ig host");
     }
+    check_cuda(ninfer::wait_for_stream(impl_->stream), "snapshot host sync");
     out = {impl_->positions.at(sequence), impl_->histories.at(sequence)};
 }
 
@@ -2133,25 +3241,23 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
     for (std::size_t i = 0; i < impl_->swa_caches.size(); ++i) {
         check_cuda(cudaMemcpyAsync(
                        static_cast<std::byte*>(impl_->swa_caches[i].p) + sequence * swa_bytes,
-                       static_cast<const std::byte*>(impl_->swa_checkpoints[i].p) +
-                           sequence * swa_bytes,
-                       swa_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "restore swa");
+                       impl_->swa_checkpoints[i].data() + sequence * swa_bytes,
+                       swa_bytes, cudaMemcpyHostToDevice, impl_->stream),
+                   "restore swa host");
     }
     for (std::size_t i = 0; i < impl_->tail_iv.size(); ++i) {
         check_cuda(cudaMemcpyAsync(
                        static_cast<std::byte*>(impl_->tail_iv[i].p) + sequence * tail_bytes,
-                       static_cast<const std::byte*>(impl_->cp_tail_iv[i].p) +
-                           sequence * tail_bytes,
-                       tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "restore tail_iv");
+                       impl_->cp_tail_iv[i].data() + sequence * tail_bytes,
+                       tail_bytes, cudaMemcpyHostToDevice, impl_->stream),
+                   "restore tail_iv host");
         check_cuda(cudaMemcpyAsync(
                        static_cast<std::byte*>(impl_->tail_ig[i].p) + sequence * tail_bytes,
-                       static_cast<const std::byte*>(impl_->cp_tail_ig[i].p) +
-                           sequence * tail_bytes,
-                       tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
-                   "restore tail_ig");
+                       impl_->cp_tail_ig[i].data() + sequence * tail_bytes,
+                       tail_bytes, cudaMemcpyHostToDevice, impl_->stream),
+                   "restore tail_ig host");
     }
+    check_cuda(ninfer::wait_for_stream(impl_->stream), "restore host sync");
     impl_->positions.at(sequence)     = snap.position;
     impl_->rewind_floors.at(sequence) = snap.position;
     impl_->image_floors.lower(sequence, snap.position);

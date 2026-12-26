@@ -286,8 +286,14 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         executor.engram_read   = {
               .residency    = table.residency,
               .io           = table.io,
-              .budget_bytes = table.ram_budget_bytes.value_or(
-                table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
+              .budget_bytes = table.ram_budget_bytes.value_or([&]() -> std::uint64_t {
+                  if (table.residency == NgramResidency::RamHot) { return std::uint64_t{4} << 30U; }
+                  if (const char* e = std::getenv("NINFER_ENGRAM_CACHE_MIB"); e && e[0]) {
+                      const unsigned long long mb = std::strtoull(e, nullptr, 10);
+                      if (mb > 0 && mb <= 4096) { return std::uint64_t(mb) << 20U; }
+                  }
+                  return 0;
+              }()),
               .hot_rows  = std::move(hot_rows),
               .lock      = table.lock,
               .depth     = table.io_depth,
@@ -2516,8 +2522,22 @@ struct Hy4FlashCore::Impl {
                             float vram_hit = 1.0F;
                             if (dfly_adaptive.enabled) {
                                 const auto es = instance.executor->expert_stats();
-                                vram_hit      = dfly_hit_tracker.update(
-                                    es.hits, es.misses, (es.hits + es.misses) > 0);
+                                static const bool use_tiered = [] {
+                                    const char* e = std::getenv("NINFER_DFLY_COST_TRACK");
+                                    return e && e[0] && std::strcmp(e, "0") != 0;
+                                }();
+                                if (use_tiered) {
+                                    static const float rw = [] {
+                                        const char* e = std::getenv("NINFER_DFLY_RAM_WEIGHT");
+                                        return (e && e[0]) ? std::strtof(e, nullptr) : 0.28F;
+                                    }();
+                                    vram_hit = dfly_hit_tracker.update_tiered(
+                                        es.hits, es.ram_miss_count, es.file_miss_count, rw,
+                                        (es.hits + es.ram_miss_count + es.file_miss_count) > 0);
+                                } else {
+                                    vram_hit = dfly_hit_tracker.update(
+                                        es.hits, es.misses, (es.hits + es.misses) > 0);
+                                }
                             }
                             take = models::hy4_flash::dfly21_choose_verify_len(
                                 conf, take, dfly_adaptive, vram_hit);
