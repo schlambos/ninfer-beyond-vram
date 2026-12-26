@@ -91,8 +91,10 @@ public:
 private:
     struct Job {
         std::vector<ops::GgufCpuMatrix> parts;
-        // The same matrices repacked for q4k_tiled_rows (empty: gguf_cpu_rows).
-        std::vector<ops::GgufCpuMatrix> tiled;
+        // The same matrices repacked for q4k_tiled_rows (empty: gguf_cpu_rows), in the layout
+        // NINFER_HOST_ROWS_LAYOUT names (default split134), or the 144-byte layout where a matrix
+        // has a block the compact one cannot hold.
+        std::vector<ops::Q4KTiledMatrix> tiled;
         // The GPU's rows of each part (its first ones), and each part's mapped Weight.
         std::vector<int> gpu_rows;
         std::vector<Weight> mapped;
@@ -107,6 +109,9 @@ private:
 
     void run();
     void serve(const CudaHostHandshake::Request& request);
+    // Repacks one matrix into the chosen layout, on the pool; the caller keeps the buffer alive in
+    // repacked_. Logs the layout, its bytes and any matrix that fell back.
+    ops::Q4KTiledMatrix repack(const ops::GgufCpuMatrix& part);
 
     HostRowsOptions options_;
     int device_ = 0;
@@ -116,6 +121,9 @@ private:
     std::map<int, ops::GgufCpuActivation> activations_; // by k
     // Tiled Q4_K rows: whether they run, the repacked weights, the interleaved codes (by k).
     bool tiled_ = false;
+    ops::Q4KTiledLayout layout_ = ops::Q4KTiledLayout::Split134;
+    std::uint64_t repacked_bytes_ = 0, stored_bytes_ = 0, nonuniform_blocks_ = 0;
+    std::uint64_t fallback_matrices_ = 0;
     double gpu_share_ = 0.08;
     int spin_us_ = 2000;
     std::vector<std::unique_ptr<PinnedHostBuffer>> repacked_;

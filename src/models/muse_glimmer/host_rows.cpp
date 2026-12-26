@@ -7,6 +7,7 @@
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@ namespace {
 // Calls of at least this many columns take the tiled Q4_K rows: measured on the i9-14900HX at
 // 0.88-0.90 of gguf_cpu_rows' speed at 2-4 columns, 1.28 at 8 and 1.45-1.64 at 12-32.
 constexpr int kTiledColumns = 6;
+constexpr int kHeader = 16;
 
 std::int64_t row_bytes(const Weight& w) {
     const auto block = gguf_block_shape(w.qtype);
@@ -53,6 +55,17 @@ HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, 
     pool_   = std::make_unique<CpuSpinPool>(options_.threads, true);
     const char* tiled = std::getenv("NINFER_HOST_ROWS_TILED");
     tiled_ = ops::q4k_tiled_available() && !(tiled != nullptr && tiled[0] == '0');
+    // The execution layout of the host matrices (gguf_cpu_q4k_tiled.h). The default is the
+    // byte-exact 134-byte split view; NINFER_HOST_ROWS_LAYOUT names another.
+    if (const char* name = std::getenv("NINFER_HOST_ROWS_LAYOUT")) {
+        const std::string want(name);
+        if (want == "interleaved144") { layout_ = ops::Q4KTiledLayout::Interleaved144; }
+        else if (want == "split144") { layout_ = ops::Q4KTiledLayout::Split144; }
+        else if (want == "split136") { layout_ = ops::Q4KTiledLayout::Split136; }
+        else if (want == "split134") { layout_ = ops::Q4KTiledLayout::Split134; }
+        else if (want == "split132") { layout_ = ops::Q4KTiledLayout::Split132; }
+        else { throw std::invalid_argument("NINFER_HOST_ROWS_LAYOUT: " + want); }
+    }
     if (const char* share = std::getenv("NINFER_HOST_GPU_SHARE")) { gpu_share_ = std::atof(share); }
     if (const char* spin = std::getenv("NINFER_HOST_ROWS_SPIN_US")) { spin_us_ = std::atoi(spin); }
     staged_ = DeviceBuffer(std::size_t(max_rows) * std::size_t(options_.max_tokens) * 4);
@@ -63,6 +76,13 @@ HostRows::~HostRows() {
     stopping_.store(true, std::memory_order_release);
     if (worker_.joinable()) { worker_.join(); }
     if (std::getenv("NINFER_HOST_ROWS_STATS") != nullptr) {
+        std::fprintf(stderr,
+                     "host rows layout: %.2f MiB repacked for %.2f MiB stored (%.2f%%), %llu "
+                     "non-uniform blocks, %llu matrices on the 144-byte layout\n",
+                     double(repacked_bytes_) / 1048576.0, double(stored_bytes_) / 1048576.0,
+                     stored_bytes_ == 0 ? 0.0 : 100.0 * double(repacked_bytes_) / double(stored_bytes_),
+                     static_cast<unsigned long long>(nonuniform_blocks_),
+                     static_cast<unsigned long long>(fallback_matrices_));
         const HostRowsStats s = stats();
         std::fprintf(stderr,
                      "host rows: %llu calls, %llu columns, %.2f GiB of weights read, %.3f s on "
@@ -71,6 +91,71 @@ HostRows::~HostRows() {
                      static_cast<unsigned long long>(s.columns),
                      double(s.weight_bytes) / double(1ULL << 30), s.cpu_seconds);
     }
+}
+
+ops::Q4KTiledMatrix HostRows::repack(const ops::GgufCpuMatrix& part) {
+    const std::size_t blocks = std::size_t(part.rows) * std::size_t(part.k / 256);
+    stored_bytes_ += blocks * 144;
+    // How many blocks of this matrix are not uniform: the compact layouts need every block's eight
+    // scales and eight minimums to agree. One pass, counted here so the log can publish it.
+    std::uint64_t nonuniform = 0;
+    std::vector<std::uint32_t> table;
+    std::size_t entries = 0;
+    ops::Q4KTiledLayout layout = layout_;
+    if (ops::q4k_tiled_layout_info(layout).needs_uniform) {
+        table.assign(65536, 0);
+        entries = ops::q4k_tiled_tuple_table(part.data, blocks, table.data(), table.size(),
+                                             &nonuniform);
+        if (nonuniform != 0 || entries > table.size()) {
+            std::fprintf(stderr,
+                         "host rows: a %d x %d matrix has %llu non-uniform blocks or %zu tuples: "
+                         "the 144-byte layout\n",
+                         part.rows, part.k, static_cast<unsigned long long>(nonuniform), entries);
+            layout = ops::Q4KTiledLayout::Interleaved144;
+            ++fallback_matrices_;
+            table.clear();
+            entries = 0;
+        }
+    }
+    nonuniform_blocks_ += nonuniform;
+    const auto info       = ops::q4k_tiled_layout_info(layout);
+    const std::size_t code_bytes = blocks * std::size_t(info.code_stride);
+    const std::size_t meta_bytes =
+        layout == ops::Q4KTiledLayout::Interleaved144 ? 0 : blocks * std::size_t(info.meta_stride);
+    repacked_.push_back(std::make_unique<PinnedHostBuffer>(code_bytes + meta_bytes + 64));
+    auto* base  = static_cast<std::uint8_t*>(repacked_.back()->data());
+    auto* codes = base + ((64 - (reinterpret_cast<std::uintptr_t>(base) & 63)) & 63);
+    auto* meta  = layout == ops::Q4KTiledLayout::Interleaved144 ? nullptr : codes + code_bytes;
+    // Repack on the pool: a layer's matrices are hundreds of MiB.
+    const std::size_t pieces = std::size_t(pool_->threads()) * 4;
+    std::atomic<bool> fits{true};
+    pool_->run(
+        pieces,
+        [&](std::size_t i) {
+            const std::size_t a = blocks * i / pieces, b = blocks * (i + 1) / pieces;
+            const auto r = ops::q4k_tiled_repack_range(
+                part.data + a * 144, codes + a * std::size_t(info.code_stride),
+                meta != nullptr ? meta + a * std::size_t(info.meta_stride) : nullptr,
+                table.empty() ? nullptr : table.data(), entries, b - a, layout);
+            if (!r.fits) { fits.store(false, std::memory_order_relaxed); }
+        },
+        [] {}, false);
+    if (!fits.load()) { throw std::runtime_error("host rows: a compact repack did not fit"); }
+    repacked_bytes_ += code_bytes + meta_bytes + entries * 4;
+    ops::Q4KTiledMatrix w;
+    w.codes       = layout == ops::Q4KTiledLayout::Interleaved144 ? codes + kHeader : codes;
+    w.meta        = layout == ops::Q4KTiledLayout::Interleaved144 ? codes : meta;
+    w.table       = table.empty() ? nullptr : table.data();
+    w.rows        = part.rows;
+    w.k           = part.k;
+    w.blocks      = part.k / 256;
+    w.code_stride = info.code_stride;
+    w.meta_stride = info.meta_stride;
+    w.layout      = layout;
+    // The table must outlive this call: keep it beside the buffer.
+    tables_.push_back(std::move(table));
+    w.table = tables_.back().empty() ? nullptr : tables_.back().data();
+    return w;
 }
 
 int HostRows::add(std::span<const Weight* const> parts) {
@@ -110,24 +195,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
         task.end += job.gpu_rows[task.part];
     }
     if (tiled_ && job.format == QType::GGUF_Q4_K) {
-        for (const auto& part : job.parts) {
-            const std::size_t bytes = std::size_t(part.row_bytes) * std::size_t(part.rows);
-            repacked_.push_back(std::make_unique<PinnedHostBuffer>(bytes));
-            auto* to = static_cast<std::uint8_t*>(repacked_.back()->data());
-            const std::size_t blocks = bytes / 144;
-            // Repack on the pool: a layer's matrices are hundreds of MiB.
-            const std::size_t pieces = std::size_t(pool_->threads()) * 4;
-            pool_->run(
-                pieces,
-                [&](std::size_t i) {
-                    const std::size_t a = blocks * i / pieces, b = blocks * (i + 1) / pieces;
-                    ops::q4k_tiled_repack(part.data + a * 144, to + a * 144, b - a);
-                },
-                [] {}, false);
-            ops::GgufCpuMatrix t = part;
-            t.data               = to;
-            job.tiled.push_back(t);
-        }
+        for (const auto& part : job.parts) { job.tiled.push_back(repack(part)); }
         interleaved_[job.k].resize(std::size_t(job.k) * std::size_t(options_.max_tokens));
     }
     if (!activations_.contains(job.k)) {
