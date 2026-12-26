@@ -1,0 +1,23 @@
+[Unit]
+Description=NInfer Muse Glimmer 1.5 30B + DFlash2 (AW1 glimmer-aw1 build, host-row CPU layers) - loopback
+After=network.target
+
+[Service]
+Type=simple
+User=matt
+Group=matt
+WorkingDirectory=/home/matt/ninfer-lab
+Environment=HOME=/home/matt
+Environment=PATH=/usr/local/cuda-13.4/bin:/usr/bin:/bin
+Environment=NINFER_DEVICE_PROFILES=/home/matt/ninfer-lab/glimmer-run/device-profiles.json
+ExecStart=/home/matt/ninfer-lab/bin-glimmer/ninfer-serve --config /home/matt/ninfer-lab/config/glimmer-aw1.ini --host 127.0.0.1 --port 8080 --max-context 131072 --host-layers-from 6
+LimitMEMLOCK=infinity
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

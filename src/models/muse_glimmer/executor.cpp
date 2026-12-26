@@ -815,8 +815,8 @@ struct Executor::Impl {
         {
             // What the workspace leaves room for: the drafter's state and the media rows, allocated
             // after it, and the CUDA graphs and kernels.
-            const std::size_t beside =
-                drafter_bytes() + (receives_media ? media_io_bytes : 0) + launch_reserve();
+            const std::size_t beside = drafter_bytes() + (receives_media ? media_io_bytes : 0) +
+                                       launch_reserve() + stream_slot_bytes();
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
             if (cublas_slabs && workspace_bytes + beside > free_bytes) {
@@ -1556,7 +1556,7 @@ struct Executor::Impl {
         }
         std::size_t free_bytes = 0, total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t keep = launch_reserve() + (std::size_t(256) << 20);
+        const std::size_t keep = 0; // the workspace's budget already left launch_reserve()
         if (2 * widest + keep > free_bytes) {
             std::fprintf(stderr, "muse host layers: no room for two %zu MiB prefill slots (%zu MiB "
                                  "free); wide prompt passes stay on the CPU\n",
@@ -1571,6 +1571,30 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventCreateWithFlags(&slot_free[i], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventRecord(slot_free[i], stream));
         }
+    }
+
+    // Bytes of the two slots streaming needs (0: no host layers or streaming off).
+    [[nodiscard]] std::size_t stream_slot_bytes() const {
+        if (model.host_layers_from() >= layers.size() || team != nullptr) { return 0; }
+        int rows = 256;
+        if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { rows = std::atoi(v); }
+        if (rows <= 0) { return 0; }
+        std::size_t widest = 0;
+        for (std::size_t li = model.host_layers_from(); li < layers.size(); ++li) {
+            const LayerPlan& lp = layers[li];
+            std::size_t bytes = 0;
+            const auto add = [&](const Weight& w) {
+                const std::size_t b = std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
+                                      gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
+                bytes += (b + 255) / 256 * 256;
+            };
+            for (const auto& part : lp.qkvg.parts) { add(part.weight); }
+            add(lp.output.weight);
+            for (const auto& part : lp.gate_up.parts) { add(part.weight); }
+            add(lp.down.weight);
+            widest = std::max(widest, bytes);
+        }
+        return 2 * widest;
     }
 
     [[nodiscard]] bool streams(std::size_t li, int rows) const {
