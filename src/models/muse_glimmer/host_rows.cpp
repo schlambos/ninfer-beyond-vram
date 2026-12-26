@@ -86,9 +86,9 @@ HostRows::~HostRows() {
         const HostRowsStats s = stats();
         std::fprintf(stderr,
                      "host rows: %llu calls, %llu columns, %.3f s on the CPU\n"
-                     "  read by the CPU from host DRAM:      %.2f GiB (%.1f GB/s over the CPU time)\n"
-                     "  read by the GPU over the bus:        %.2f GiB\n"
-                     "  read by the GPU from its own memory: %.2f GiB\n"
+                     "  CPU path bytes (layout-aware estimate): %.2f GiB (%.1f GB/s over measured CPU time)\n"
+                     "  GPU mapped-path bytes (estimate):     %.2f GiB\n"
+                     "  GPU resident-path bytes (estimate):   %.2f GiB\n"
                      "  the whole matrix, whoever read it:   %.2f GiB (the M2 counter, not traffic)\n",
                      static_cast<unsigned long long>(s.calls),
                      static_cast<unsigned long long>(s.columns), s.cpu_seconds,

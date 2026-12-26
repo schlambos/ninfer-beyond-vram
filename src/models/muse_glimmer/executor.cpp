@@ -1674,7 +1674,7 @@ struct Executor::Impl {
     // The loan: whole matrices, in placement order, while the KV page pool has granules no
     // sequence reaches. NINFER_FFN_LOAN_MIB caps it (0: off).
     void plan_loan() {
-        if (host_rows == nullptr || pages == nullptr) { return; }
+        if (loan != nullptr || host_rows == nullptr || pages == nullptr) { return; }
         std::size_t want = 0;
         if (const char* v = std::getenv("NINFER_FFN_LOAN_MIB")) {
             want = std::size_t(std::atoll(v)) << 20;
@@ -3442,6 +3442,9 @@ struct Executor::Impl {
         if (!pages) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         pages->trim(sequence, std::max(tokens, positions.at(sequence)));
+        // A shorter context can lend the granules it just returned. This is outside capture, and
+        // plan_loan() takes the same worker lock and stream drain as the initial loan.
+        plan_loan();
     }
 
     // A few rows of a matrix whose prompt passes go through cuBLAS, in each form that some pass
