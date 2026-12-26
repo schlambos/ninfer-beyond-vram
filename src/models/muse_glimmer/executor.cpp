@@ -1679,6 +1679,20 @@ struct Executor::Impl {
     // sequence reaches. NINFER_FFN_LOAN_MIB caps it (0: off).
     void plan_loan() {
         if (loan != nullptr || host_rows == nullptr || pages == nullptr) { return; }
+        // A full prompt grant is not a short-context residency opportunity. In particular, do not
+        // copy FFNs back into the pool immediately after admission recalled them for that grant.
+        std::uint32_t largest_grant = 0;
+        for (std::uint32_t sequence = 0; sequence < options.sequences; ++sequence) {
+            largest_grant = std::max(largest_grant, pages->granted(sequence));
+            if (sequence < positions.size()) {
+                largest_grant = std::max(largest_grant, positions[sequence]);
+            }
+        }
+        std::uint32_t max_positions = 8192;
+        if (const char* v = std::getenv("NINFER_FFN_LOAN_MAX_POSITIONS")) {
+            max_positions = std::uint32_t(std::stoul(v));
+        }
+        if (largest_grant > max_positions) { return; }
         std::size_t want = 0;
         if (const char* v = std::getenv("NINFER_FFN_LOAN_MIB")) {
             want = std::size_t(std::atoll(v)) << 20;
