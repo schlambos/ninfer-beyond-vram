@@ -478,9 +478,21 @@ void MuseToolCallDecoder::end_call(bool ended_by_model, std::string& content) {
 
 MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
+    // A hard output cap is not permission to publish the next call's protocol fragment as user
+    // text. Restrict this to a real call in progress (or its partial opener) after a valid call;
+    // malformed-call text with no valid call and Markdown literal examples keep their old behavior.
+    const bool cut_call = !ended_by_model && !calls_.empty() &&
+                          (in_call_ || partial_suffix(pending_, kCallsOpen) != 0 ||
+                           partial_suffix(pending_, kCallsOpen.slip) != 0);
+    const bool literal_code = text_.in_code();
     if (in_call_) { end_call(ended_by_model, out.content); }
     text_.finish_text(std::exchange(pending_, {}), ended_by_model,
                       {out.content, calls_, diagnostics_});
+    if (cut_call && !literal_code) {
+        if (const std::size_t at = out.content.rfind("<atem"); at != std::string::npos) {
+            out.content.resize(at);
+        }
+    }
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;
