@@ -170,7 +170,9 @@ struct SpanPlan {
         plan.choice = SpanChoice::Direct;
         return plan;
     }
-    const std::uint64_t need = sweep_bytes(shape, want).device + bank + reserve;
+    const SpanBudget budget{
+        .buffers = sweep_bytes(shape, want).device, .bank = bank, .reserve = reserve};
+    const std::uint64_t need = budget.total();
     if (need <= room) {
         plan.choice = SpanChoice::Run;
         plan.take   = want;
@@ -195,7 +197,10 @@ struct SpanPlan {
     }
     plan.choice = SpanChoice::Lend;
     plan.take   = std::min(lent_take, want);
-    plan.lend   = sweep_bytes(shape, plan.take).device + bank + reserve - room;
+    plan.lend   = SpanBudget{.buffers = sweep_bytes(shape, plan.take).device,
+                             .bank    = bank,
+                             .reserve = reserve}
+                      .total() - room;
     return plan;
 }
 
