@@ -274,6 +274,14 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                                     std::to_string(options_.max_tokens));
     }
     check();
+    if (std::getenv("NINFER_LOAN_DEBUG") != nullptr) {
+        static std::vector<bool> seen(jobs_.size(), false);
+        if (!seen[std::size_t(tag)]) {
+            seen[std::size_t(tag)] = true;
+            std::fprintf(stderr, "loan debug project: tag %d t %d split %d cpu_rows %d resident0 %p\n",
+                         tag, t, int(job.split), job.cpu_rows, job.resident.empty() ? nullptr : job.resident[0]);
+        }
+    }
     if (job.split && job.cpu_rows == 0 && workspace != nullptr && t >= 2 &&
         t <= ops::gguf::kWideVectorColumns) {
         // Every row of this projection is the GPU's, from the card's own memory: the product runs
@@ -488,6 +496,10 @@ void HostRows::set_resident(int tag, std::size_t part, int rows, const void* dev
     resident_bytes_ += std::uint64_t(job.parts[part].row_bytes) * std::uint64_t(rows);
     job.resident[part]      = device_qdata;
     job.resident_rows[part] = rows;
+    if (std::getenv("NINFER_LOAN_DEBUG") != nullptr) {
+        std::fprintf(stderr, "loan debug: tag %d part %zu rows %d gpu_rows %d cpu_rows %d resident %p\n",
+                     tag, part, rows, job.gpu_rows[part], job.cpu_rows, device_qdata);
+    }
 }
 
 void HostRows::release_resident() {

@@ -6,7 +6,7 @@
 # Set SKIP_M2=1 to retain the already captured authoritative M2 controls and run only M3.
 set -o pipefail
 cd "$(dirname "$0")"
-E=$(cat /home/matt/ninfer-lab/evidence/LATEST-GLIMMER-M3.txt)/sustained
+E=${M3_SCREEN_DIR:-$(cat /home/matt/ninfer-lab/evidence/LATEST-GLIMMER-M3.txt)/sustained}
 mkdir -p $E
 export OUT=$E NEW=1024 PCHUNK=512 CTX=131072
 export PROMPT="Write a long, detailed numbered list of 120 short practical tips for organizing a home workshop, one tip per line, no introduction."
