@@ -378,7 +378,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.max_concurrency      = 1;
         options.max_concurrency_auto = false;
         options.max_pending_requests = 1;
-        options.prefill_chunk        = 1024;
+        // AW1 M2: an explicit chunk scores the served prompt path (ninfer-perplexity --prefill-chunk).
+        if (options.prefill_chunk == 0) { options.prefill_chunk = 1024; }
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;

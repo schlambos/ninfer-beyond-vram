@@ -59,6 +59,7 @@ struct Options {
     std::optional<std::filesystem::path> text;
     std::optional<std::filesystem::path> output;
     std::uint32_t context     = 4096;
+    std::uint32_t prefill_chunk = 0; // AW1 M2: the served chunk (0: the engine chooses)
     std::uint32_t stride      = 2048;
     bool disjoint             = false;
     int device                = 0;
@@ -136,6 +137,7 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       (<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face\n"
            "        repository's artifact, fetched once into the Hub's cache)\n"
+           "       [--prefill-chunk N]\n"
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
@@ -240,6 +242,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.text = std::filesystem::path(value("--text"));
         } else if (ninfer::product::switch_option(option, "quick",
                                                    [&](bool on) { out.quick = on; })) {
+        } else if (option == "--prefill-chunk") {
+            out.prefill_chunk = parse_integer<std::uint32_t>(value("--prefill-chunk"), "prefill-chunk");
         } else if (option == "--context") {
             out.context = parse_integer<std::uint32_t>(value("--context"), "context");
         } else if (option == "--stride") {
@@ -586,6 +590,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
+    engine_options.prefill_chunk    = options.prefill_chunk;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
@@ -806,7 +811,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"fast_prefill_kernel", options.fast_prefill_kernel},
           {"stride_tokens", options.disjoint ? options.context : options.stride},
           {"windows", options.disjoint ? "disjoint" : "sliding"},
-          {"prefill_chunk_tokens", 1024},
+          {"prefill_chunk_tokens", options.prefill_chunk != 0 ? options.prefill_chunk : 1024},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
           {"qsa_indexer_dtype", ninfer::qsa_indexer_dtype_name(options.qsa_indexer_dtype)},

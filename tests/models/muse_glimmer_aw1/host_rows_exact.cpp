@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <random>
 #include <string>
@@ -235,6 +236,116 @@ int main(int argc, char** argv) {
         }
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
+    }
+    // AW1 M2 mixed projection: [Q; K; V; gate] with Q and gate on the device and K and V on the
+    // host (a job of the host parts only, its rows staged and placed as the executor's routed()
+    // does), the device parts issued through project()'s `beside` hook while the CPU computes.
+    // Against the all-device product: memcmp at decode and verification widths.
+    {
+        const Built& b = built[0];
+        std::vector<const Weight*> host_parts = {&b.host[1], &b.host[2]};
+        const int host_n = b.host[1].n + b.host[2].n;
+        models::muse_glimmer::HostRows mixed(device.rank(0), o, max_k, host_n);
+        const int tag = mixed.add(host_parts);
+        for (const int t : {1, 2, 5, 6, 8, 16}) {
+            std::vector<__nv_bfloat16> x(std::size_t(b.k) * t);
+            for (auto& v : x) { v = __float2bfloat16(normal(rng)); }
+            DeviceBuffer dx(x.size() * 2), dmix(std::size_t(b.rows) * t * 4),
+                dgpu(std::size_t(b.rows) * t * 4), staged(std::size_t(host_n) * t * 4);
+            dx.copy_from_host(x.data(), x.size() * 2);
+            const Tensor in(dx.p, DType::BF16, {b.k, t});
+            const auto products_into = [&](float* out, bool device_only) {
+                std::vector<ops::detail::GgufProduct> products;
+                std::int32_t row = 0;
+                for (std::size_t i = 0; i < b.dev.size(); ++i) {
+                    if (!device_only || i == 0 || i == 3) {
+                        ops::detail::GgufProduct pr;
+                        pr.weight   = &b.dev[i];
+                        pr.row      = row;
+                        pr.f32      = out;
+                        pr.f32_rows = b.rows;
+                        products.push_back(pr);
+                    }
+                    row += b.dev[i].n;
+                }
+                ops::detail::gguf_project(in, products, workspace, stream);
+            };
+            products_into(static_cast<float*>(dgpu.p), false);
+            const std::function<void()> beside = [&] {
+                products_into(static_cast<float*>(dmix.p), true);
+            };
+            mixed.project(tag, static_cast<const __nv_bfloat16*>(dx.p), t,
+                          static_cast<float*>(staged.p), stream, &workspace, &beside);
+            int row = b.dev[0].n, at = 0;
+            for (int i = 1; i <= 2; ++i) {
+                CUDA_CHECK(cudaMemcpy2DAsync(static_cast<float*>(dmix.p) + row,
+                                             std::size_t(b.rows) * 4,
+                                             static_cast<float*>(staged.p) + at,
+                                             std::size_t(host_n) * 4, std::size_t(b.dev[i].n) * 4,
+                                             std::size_t(t), cudaMemcpyDeviceToDevice, stream));
+                row += b.dev[i].n;
+                at += b.dev[i].n;
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            mixed.check();
+            std::vector<float> a(std::size_t(b.rows) * t), g(a.size());
+            dmix.copy_to_host(a.data(), a.size() * 4);
+            dgpu.copy_to_host(g.data(), g.size() * 4);
+            ++checks;
+            if (std::memcmp(a.data(), g.data(), a.size() * 4) != 0) {
+                ++failures;
+                std::printf("MISMATCH mixed qkvg t=%d\n", t);
+            }
+        }
+    }
+    // AW1 M2 streaming: a wide pass's product of a ring copy (the host bytes copied to another
+    // device buffer, as stream_ring holds them) against the resident device matrix, matrix route.
+    {
+        const ops::detail::GgufColumnsAlone matrix(false);
+        for (std::size_t j = 0; j < built.size(); ++j) {
+            const Built& b = built[j];
+            std::vector<DeviceBuffer> ring;
+            std::vector<Weight> copies;
+            for (std::size_t i = 0; i < b.host.size(); ++i) {
+                ring.emplace_back(std::size_t(b.host[i].payload_bytes));
+                CUDA_CHECK(cudaMemcpyAsync(ring.back().p, b.host[i].qdata, b.host[i].payload_bytes,
+                                           cudaMemcpyHostToDevice, stream));
+                Weight w  = b.dev[i];
+                w.qdata   = ring.back().p;
+                w.payload = w.qdata;
+                copies.push_back(w);
+            }
+            for (const int t : {9, 64, 255, 256, 257, 512}) {
+                std::vector<__nv_bfloat16> x(std::size_t(b.k) * t);
+                for (auto& v : x) { v = __float2bfloat16(normal(rng)); }
+                DeviceBuffer dx(x.size() * 2), d1(std::size_t(b.rows) * t * 4),
+                    d2(std::size_t(b.rows) * t * 4);
+                dx.copy_from_host(x.data(), x.size() * 2);
+                const Tensor in(dx.p, DType::BF16, {b.k, t});
+                for (int pass = 0; pass < 2; ++pass) {
+                    const auto& ws = pass == 0 ? b.dev : copies;
+                    std::vector<ops::detail::GgufProduct> products(ws.size());
+                    std::int32_t row = 0;
+                    for (std::size_t i = 0; i < ws.size(); ++i) {
+                        products[i].weight   = &ws[i];
+                        products[i].row      = row;
+                        products[i].f32      = static_cast<float*>(pass == 0 ? d1.p : d2.p);
+                        products[i].f32_rows = b.rows;
+                        row += ws[i].n;
+                    }
+                    ops::detail::gguf_project(in, products, workspace, stream);
+                }
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                std::vector<float> a(std::size_t(b.rows) * t), g(a.size());
+                d1.copy_to_host(a.data(), a.size() * 4);
+                d2.copy_to_host(g.data(), g.size() * 4);
+                ++checks;
+                if (std::memcmp(a.data(), g.data(), a.size() * 4) != 0) {
+                    ++failures;
+                    std::printf("MISMATCH streamed projection %zu t=%d\n", j, t);
+                }
+            }
+        }
     }
     const auto s = host.stats();
     std::printf("host rows exact gate, layer %d: %d of %d memcmp checks equal (%llu calls, %.2f "
