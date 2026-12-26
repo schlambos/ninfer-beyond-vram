@@ -1697,10 +1697,6 @@ struct Executor::Impl {
         if (const char* v = std::getenv("NINFER_FFN_LOAN_MAX_POSITIONS")) {
             max_positions = std::uint32_t(std::stoul(v));
         }
-        if (std::getenv("NINFER_LOAN_DEBUG") != nullptr) {
-            std::fprintf(stderr, "loan debug plan: largest_grant %u max_positions %u available %u loan %d\n",
-                         largest_grant, max_positions, pages->available(), int(loan != nullptr));
-        }
         if (largest_grant > max_positions) { return; }
         std::size_t want = 0;
         if (const char* v = std::getenv("NINFER_FFN_LOAN_MIB")) {
