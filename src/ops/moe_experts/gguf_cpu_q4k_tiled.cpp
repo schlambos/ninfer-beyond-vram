@@ -443,7 +443,7 @@ void q4k_tiled_header(const Q4KTiledMatrix& w, int row, int block, std::uint8_t*
         return;
     case Q4KTiledLayout::Split134:
         std::memcpy(out, meta, 4);
-        pack_uniform(out + 4, int(meta[4]), int(meta[5]));
+        pack_uniform(out, int(meta[4]), int(meta[5]));
         return;
     case Q4KTiledLayout::Split132: {
         const std::uint32_t tuple = w.table[load16(meta + 2)];
@@ -451,7 +451,7 @@ void q4k_tiled_header(const Q4KTiledMatrix& w, int row, int block, std::uint8_t*
         out[1] = std::uint8_t(tuple >> 24);
         out[2] = meta[1];
         out[3] = std::uint8_t(tuple >> 16);
-        pack_uniform(out + 4, int((tuple >> 8) & 0xFFU), int(tuple & 0xFFU));
+        pack_uniform(out, int((tuple >> 8) & 0xFFU), int(tuple & 0xFFU));
         return;
     }
     case Q4KTiledLayout::Split136:

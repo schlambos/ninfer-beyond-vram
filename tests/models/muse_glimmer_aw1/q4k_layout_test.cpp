@@ -208,8 +208,17 @@ int main(int argc, char** argv) {
                     ++recovery_checks;
                     if (std::memcmp(header, want, 16) != 0) {
                         if (++recovery_failures <= 4) {
-                            std::printf("HEADER RECOVERY MISMATCH %s row %d block %d\n",
+                            std::printf("HEADER RECOVERY MISMATCH %s row %d block %d\n  want:",
                                         kLayouts[li].name, row, g);
+                            for (int i = 0; i < 16; ++i) { std::printf(" %02x", want[i]); }
+                            std::printf("\n  got: ");
+                            for (int i = 0; i < 16; ++i) { std::printf(" %02x", header[i]); }
+                            std::printf("\n  meta: ");
+                            for (int i = 0; i < 6; ++i) {
+                                std::printf(" %02x", r.view.meta[(std::size_t(row) * m.blocks + g) *
+                                                                  r.view.meta_stride + i]);
+                            }
+                            std::printf("\n");
                         }
                     }
                 }
