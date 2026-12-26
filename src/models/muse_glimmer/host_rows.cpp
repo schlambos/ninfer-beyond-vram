@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/host_rows.h"
+#include "models/muse_glimmer/kernels.h"
 
 #include "core/device_wait.h"
 #include "core/qtype.h"
@@ -69,6 +70,11 @@ HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, 
     if (const char* share = std::getenv("NINFER_HOST_GPU_SHARE")) { gpu_share_ = std::atof(share); }
     if (const char* spin = std::getenv("NINFER_HOST_ROWS_SPIN_US")) { spin_us_ = std::atoi(spin); }
     staged_ = DeviceBuffer(std::size_t(max_rows) * std::size_t(options_.max_tokens) * 4);
+    if (std::getenv("NINFER_HOST_ROWS_DEVICE_STATS") != nullptr) {
+        device_stats_ = true;
+        device_counters_ = DeviceBuffer(std::size_t(kDeviceStatJobs) * 5 * sizeof(unsigned long long));
+        device_counters_.fill(0);
+    }
     worker_ = std::thread([this] { run(); });
 }
 
@@ -97,6 +103,21 @@ HostRows::~HostRows() {
                      double(s.gpu_mapped_bytes) / double(1ULL << 30),
                      double(s.gpu_resident_bytes) / double(1ULL << 30),
                      double(s.logical_bytes) / double(1ULL << 30));
+        if (device_stats_) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<unsigned long long> values(std::size_t(kDeviceStatJobs) * 5);
+            CUDA_CHECK(cudaMemcpy(values.data(), device_counters_.p,
+                                  values.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+            for (int tag = 0; tag < kDeviceStatJobs; ++tag) {
+                const unsigned long long* at = values.data() + std::size_t(tag) * 5;
+                if (at[0] == 0) { continue; }
+                std::fprintf(stderr,
+                             "host rows device tag %d: %llu calls, %llu columns, mapped %.2f GiB, "
+                             "resident %.2f GiB, logical %.2f GiB (includes graph replays)\n",
+                             tag, at[0], at[1], double(at[2]) / double(1ULL << 30),
+                             double(at[3]) / double(1ULL << 30), double(at[4]) / double(1ULL << 30));
+            }
+        }
         if (std::getenv("NINFER_HOST_ROWS_WIDTH_STATS") != nullptr) {
             for (int t = 1; t <= kWidthStats; ++t) {
                 const auto calls = width_calls_[std::size_t(t)].load();
@@ -316,6 +337,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         }
         ops::detail::gguf_project(in, products, *workspace, stream);
         if (beside != nullptr) { (*beside)(); }
+        account_device(tag, t, 0, job.bytes, job.bytes, stream);
         calls_.fetch_add(1, std::memory_order_relaxed);
         columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
         logical_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
@@ -353,6 +375,15 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         }
         ops::detail::gguf_project(in, products, *workspace, stream);
         if (beside != nullptr) { (*beside)(); }
+        std::uint64_t device_resident = 0;
+        for (std::size_t i = 0; i < job.parts.size(); ++i) {
+            if (job.resident[i] != nullptr) {
+                device_resident += std::uint64_t(job.parts[i].row_bytes) *
+                                   std::uint64_t(job.resident_rows[i]);
+            }
+        }
+        account_device(tag, t, job.share_bytes - device_resident, device_resident, job.bytes,
+                       stream);
         handshake_->wait_prepared(stream);
         // The CPU's rows: the whole plane lands in staging, then each part's CPU rows into `out`.
         CUDA_CHECK(cudaMemcpyAsync(staged_.p, output_->data(),
@@ -445,6 +476,17 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
             .count());
     account_width(t, accounted_cpu, accounted_mapped, accounted_resident, job.bytes, elapsed_ns);
     cpu_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+}
+
+void HostRows::account_device(int tag, int tokens, std::uint64_t mapped_bytes,
+                              std::uint64_t resident_bytes, std::uint64_t logical_bytes,
+                              cudaStream_t stream) {
+    if (!device_stats_) { return; }
+    if (tag < 0 || tag >= kDeviceStatJobs) {
+        throw std::out_of_range("host rows: device accounting tag");
+    }
+    kernels::account_host_rows(static_cast<unsigned long long*>(device_counters_.p), tag, tokens,
+                               mapped_bytes, resident_bytes, logical_bytes, stream);
 }
 
 void HostRows::account_width(int tokens, std::uint64_t cpu_bytes, std::uint64_t mapped_bytes,

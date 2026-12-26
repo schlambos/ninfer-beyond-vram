@@ -151,6 +151,9 @@ private:
 
     void run();
     void serve(const CudaHostHandshake::Request& request);
+    void account_device(int tag, int tokens, std::uint64_t mapped_bytes,
+                        std::uint64_t resident_bytes, std::uint64_t logical_bytes,
+                        cudaStream_t stream);
     void account_width(int tokens, std::uint64_t cpu_bytes, std::uint64_t mapped_bytes,
                        std::uint64_t resident_bytes, std::uint64_t logical_bytes,
                        std::uint64_t cpu_ns) noexcept;
@@ -182,6 +185,9 @@ private:
     DeviceBuffer activation_; // the GPU's quantized input
     std::unique_ptr<PinnedHostBuffer> input_, output_;
     DeviceBuffer staged_; // the CPU's rows, copied in before the merge
+    DeviceBuffer device_counters_; // opt-in accounting, five uint64 values per tag
+    bool device_stats_ = false;
+    static constexpr int kDeviceStatJobs = 256;
     std::size_t input_bytes_ = 0;
     std::unique_ptr<CudaHostHandshake> handshake_;
     std::unique_ptr<CpuSpinPool> pool_;

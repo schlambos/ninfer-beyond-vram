@@ -991,4 +991,26 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     check_launch("kv_load");
 }
 
+namespace {
+__global__ void account_host_rows_kernel(unsigned long long* counters, int tag, int columns,
+                                         unsigned long long mapped_bytes,
+                                         unsigned long long resident_bytes,
+                                         unsigned long long logical_bytes) {
+    unsigned long long* at = counters + static_cast<std::size_t>(tag) * 5;
+    atomicAdd(at + 0, 1ULL);
+    atomicAdd(at + 1, static_cast<unsigned long long>(columns));
+    atomicAdd(at + 2, mapped_bytes);
+    atomicAdd(at + 3, resident_bytes);
+    atomicAdd(at + 4, logical_bytes);
+}
+} // namespace
+
+void account_host_rows(unsigned long long* counters, int tag, int columns,
+                       unsigned long long mapped_bytes, unsigned long long resident_bytes,
+                       unsigned long long logical_bytes, cudaStream_t stream) {
+    account_host_rows_kernel<<<1, 1, 0, stream>>>(counters, tag, columns, mapped_bytes,
+                                                  resident_bytes, logical_bytes);
+    check_launch("account_host_rows");
+}
+
 } // namespace ninfer::models::muse_glimmer::kernels

@@ -205,4 +205,11 @@ void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, int strid
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,
              __nv_bfloat16* out, int out_stride, cudaStream_t stream);
 
+// Diagnostic accounting for HostRows products, including CUDA graph replays. Five uint64 values
+// per tag: calls, columns, mapped bytes, resident bytes, logical bytes. No product value is read or
+// written by this kernel.
+void account_host_rows(unsigned long long* counters, int tag, int columns,
+                       unsigned long long mapped_bytes, unsigned long long resident_bytes,
+                       unsigned long long logical_bytes, cudaStream_t stream);
+
 } // namespace ninfer::models::muse_glimmer::kernels
