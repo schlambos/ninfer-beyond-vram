@@ -282,8 +282,21 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                          tag, t, int(job.split), job.cpu_rows, job.resident.empty() ? nullptr : job.resident[0]);
         }
     }
+    if (std::getenv("NINFER_LOAN_DEBUG") != nullptr && t == 6 && tag == 0) {
+        static int debug_calls = 0;
+        if (debug_calls++ < 12) {
+            std::fprintf(stderr, "loan debug width6: split %d cpu_rows %d workspace %p resident0 %p bytes %llu\n",
+                         int(job.split), job.cpu_rows, static_cast<void*>(workspace),
+                         job.resident.empty() ? nullptr : job.resident[0],
+                         static_cast<unsigned long long>(job.bytes));
+        }
+    }
     if (job.split && job.cpu_rows == 0 && workspace != nullptr && t >= 2 &&
         t <= ops::gguf::kWideVectorColumns) {
+        if (std::getenv("NINFER_LOAN_DEBUG") != nullptr && tag == 0) {
+            std::fprintf(stderr, "loan debug FAST tag %d t %d bytes %llu\n", tag, t,
+                         static_cast<unsigned long long>(job.bytes));
+        }
         // Every row of this projection is the GPU's, from the card's own memory: the product runs
         // here with the bits of a one-column call and nothing crosses to the host.
         const ops::detail::GgufColumnsAlone alone(true);
