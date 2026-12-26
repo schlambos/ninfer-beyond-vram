@@ -271,6 +271,7 @@ std::string usage_text(const char* argv0) {
            "                                pool past the device by N MiB of pinned host\n"
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
+           "  --kv-page-budget N            pool context-sized KV in N MiB (default off)\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -665,6 +666,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,
                                                     [&] { return value(arg); })) {
+        } else if (arg == "--kv-page-budget") {
+            options.kv_page_budget_mib = parse_u32(value(arg), "kv-page-budget");
         } else if (arg == "--kv-dtype") {
             options.kv_cache   = parse_kv_cache(value(arg));
             kv_dtype_explicit  = true;
