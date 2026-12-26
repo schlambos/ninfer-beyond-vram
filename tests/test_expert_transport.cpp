@@ -4,6 +4,7 @@
 // accounting and a mixed Q4_K/Q6_K schedule replay. Pure CPU, no CUDA, no model files.
 
 #include "core/expert_transport.h"
+#include "core/expert_prefetch_pins.h"
 
 #include <algorithm>
 #include <array>
@@ -709,6 +710,113 @@ void test_subset_reaches_adapter_while_later_stripe_pending() {
     require(adapter.poll_device().size() == 1, "second projection not delivered");
 }
 
+
+// Correction 1: the seal decision. A destination that still expects device work, or that more
+// than one piece of the same flush writes, must not be sealed.
+void test_device_work_expectation_gates_sealing() {
+    CompletionTracker tracker;
+    const auto req = tracker.begin_request();
+    const TransferKey key{req, 1, 2, 60, Projection::GateUp};
+    tracker.declare(key, 4096, /*table_required=*/false,
+                    DestinationRef{DestinationKind::Slot, 4, 1}, {},
+                    /*expected_payload_bytes=*/4096, /*expected_padding_bytes=*/1024,
+                    /*single_writer=*/true);
+    tracker.add_range(key, RangeSpec{0, 0, 0, 0, 4096, 0, 4096, false, false, true, 0});
+    require(tracker.state(key).host_ready, "preloaded projection not host ready");
+    require(!tracker.device_work_complete(key), "work reported complete before any was queued");
+    require(!projection_sealable(tracker, key), "projection sealable before its work was queued");
+    require(!tracker.seal_device_work(key), "seal accepted a destination that still expects work");
+    require(tracker.note_device_work(key, 4096, DeviceWorkKind::Payload), "payload note refused");
+    require(!projection_sealable(tracker, key), "sealable with the zero tail still outstanding");
+    require(!tracker.seal_device_work(key), "seal accepted a missing zero tail");
+    require(tracker.note_device_work(key, 1024, DeviceWorkKind::Padding), "padding note refused");
+    require(tracker.device_work_complete(key), "work not complete after every byte was queued");
+    require(projection_sealable(tracker, key), "projection not sealable when genuinely complete");
+    require(tracker.seal_device_work(key), "seal refused a complete destination");
+    require(!tracker.seal_device_work(key), "seal accepted twice");
+
+    // A destination written by more than one piece of the same flush is never sealed early.
+    const TransferKey shared{req, 1, 2, 61, Projection::GateUp};
+    tracker.declare(shared, 4096, /*table_required=*/false,
+                    DestinationRef{DestinationKind::Slot, 5, 1}, {}, 4096, 0,
+                    /*single_writer=*/false);
+    tracker.add_range(shared, RangeSpec{0, 0, 0, 0, 4096, 0, 4096, false, false, true, 0});
+    require(tracker.note_device_work(shared, 4096, DeviceWorkKind::Payload), "payload note");
+    require(tracker.device_work_complete(shared), "work complete");
+    require(!projection_sealable(tracker, shared),
+            "a multi-writer destination was offered for an early seal");
+    // The producer still seals it at the end of the flush, when every writer has been queued.
+    require(tracker.seal_device_work(shared), "tail seal refused for a multi-writer destination");
+}
+
+// Correction 3: the prefetch-pin rollback must take the pin lock exactly once. The previous shape
+// released a pin inside a lock scope and then called a lock-taking release helper, which
+// self-deadlocks on a non-recursive mutex.
+struct ProbeMutex {
+    int acquisitions = 0;
+    bool held = false;
+    bool reentered = false;
+    void lock() {
+        if (held) { reentered = true; return; }
+        held = true;
+        ++acquisitions;
+    }
+    void unlock() { held = false; }
+};
+
+struct ProbePinTable {
+    ProbeMutex mu;
+    std::vector<std::uint32_t> counts;
+    explicit ProbePinTable(std::size_t slots) : counts(slots, 0) {}
+    ProbeMutex& mutex() { return mu; }
+    std::uint32_t& count(std::int16_t slot) { return counts.at(std::size_t(slot)); }
+};
+
+void test_pin_rollback_takes_the_lock_once() {
+    ProbePinTable table(4);
+    table.counts[1] = 2; // the expert took a serve pin and a deferred-admission pin
+    table.counts[2] = 1; // another expert's pin must survive the rollback
+    std::vector<std::int16_t> pins{2, 1};
+    rollback_pin_registration(table, pins, 1, /*references=*/2);
+    require(table.mu.acquisitions == 1, "the rollback took the pin lock more than once");
+    require(!table.mu.reentered, "the rollback re-entered the pin lock");
+    require(table.counts[1] == 0, "the rolled-back references were not released");
+    require(table.counts[2] == 1, "another expert's reference was released by the rollback");
+    require(pins.size() == 1 && pins[0] == 2, "the rollback removed the wrong registration");
+
+    // The defective shape: release inside a held lock through a lock-taking helper.
+    ProbePinTable legacy(4);
+    legacy.counts[1] = 1;
+    std::vector<std::int16_t> legacy_pins{1};
+    {
+        std::lock_guard held(legacy.mu);
+        release_pin_registrations(legacy, legacy_pins); // takes the lock again
+    }
+    require(legacy.mu.reentered, "the fixture did not detect the recursive-lock shape");
+}
+
+// Correction 4: a join is only useful when demand really consumed and validated prefetched bytes.
+void test_join_accounting_is_honest() {
+    TransportAccounting acct;
+    // A prefetch that completed physically but that no demand projection ever used.
+    acct.record_prefetch_join(4096, /*arrived_before_use=*/true, false);
+    acct.record_prefetch_unused(4096);
+    // A join that demand consumed and validated.
+    acct.record_prefetch_join(2048, false, /*joined_inflight=*/true);
+    acct.record_prefetch_consumed(2048, false, true);
+    // A join that fell back to a cold read: the projection completes, but not from prefetch.
+    acct.record_prefetch_join(1024, true, false);
+    acct.record_prefetch_join_failed(1024);
+    const auto snap = acct.snapshot();
+    require(snap.prefetch.join_candidate_bytes == 4096 + 2048 + 1024, "join candidates wrong");
+    require(snap.prefetch.consumed_bytes == 2048, "consumed bytes wrong");
+    require(snap.prefetch.join_failed_bytes == 1024, "failed joins wrong");
+    require(snap.prefetch.unused_bytes == 4096, "unused prefetch bytes wrong");
+    require(snap.prefetch.consumed_bytes <= snap.prefetch.join_candidate_bytes,
+            "more bytes consumed than joined");
+    require(check_conservation(snap).ok, "conservation failed for join accounting");
+}
+
 void test_slot_lifetimes() {
     SlotLifetimeTable table;
     table.add_slot(4);
@@ -1094,6 +1202,9 @@ int main() {
         test_device_seal_padding_and_visibility();
         test_fence_table_ownership();
         test_subset_reaches_adapter_while_later_stripe_pending();
+        test_device_work_expectation_gates_sealing();
+        test_pin_rollback_takes_the_lock_once();
+        test_join_accounting_is_honest();
         test_slot_lifetimes();
         test_bounded_stage_ring();
         test_prefetch_gate();

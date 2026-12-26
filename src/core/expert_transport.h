@@ -499,6 +499,12 @@ struct ProjectionState {
     std::uint64_t device_padding_bytes = 0;
     std::uint64_t device_table_bytes = 0;
     std::uint64_t device_range_bytes = 0;
+    // How much device work this destination still expects before it may be sealed. The producer
+    // declares the expectation from the pieces and zero tails it owns for the destination, so a
+    // projection cannot be sealed while a later copy or tail can still touch it.
+    std::uint64_t expected_payload_bytes = 0;
+    std::uint64_t expected_padding_bytes = 0;
+    bool single_writer = true; // exactly one piece of this flush writes this destination
     DestinationRef destination;
 };
 
@@ -607,7 +613,8 @@ public:
     // ranges must tile. An empty `coverage` means one interval [0, expected_bytes).
     void declare(const TransferKey& key, std::uint64_t expected_bytes,
                  bool table_required = true, DestinationRef destination = {},
-                 std::vector<Interval> coverage = {}) {
+                 std::vector<Interval> coverage = {}, std::uint64_t expected_payload_bytes = 0,
+                 std::uint64_t expected_padding_bytes = 0, bool single_writer = true) {
         std::lock_guard lock(mu_);
         ensure_request_locked(key.request);
         auto& rec = projections_[key];
@@ -618,6 +625,9 @@ public:
         st.table_required = table_required;
         st.required_table_generation = table_required ? 1 : 0;
         st.destination = destination;
+        st.expected_payload_bytes = expected_payload_bytes;
+        st.expected_padding_bytes = expected_padding_bytes;
+        st.single_writer = single_writer;
         if (coverage.empty()) { coverage.push_back(Interval{0, expected_bytes}); }
         bool overlap = false;
         normalize_intervals(coverage, overlap);
@@ -897,6 +907,18 @@ public:
 
     // Declares that no further device work will touch this destination. Only a sealed projection
     // may publish device readiness.
+    // True when every byte of device work this destination expects has actually been queued.
+    // A destination that still expects work can still be touched by a later copy or zero tail, so
+    // it must not be sealed.
+    [[nodiscard]] bool device_work_complete(const TransferKey& key) const {
+        std::lock_guard lock(mu_);
+        auto it = projections_.find(key);
+        if (it == projections_.end() || !it->second.st.declared) { return false; }
+        const auto& st = it->second.st;
+        return st.device_payload_bytes >= st.expected_payload_bytes &&
+               st.device_padding_bytes >= st.expected_padding_bytes;
+    }
+
     bool seal_device_work(const TransferKey& key) {
         std::vector<ProjectionReadyEvent> events;
         bool ok = false;
@@ -909,6 +931,12 @@ public:
             if (st.failed || st.cancelled || st.sealed) { return false; }
             if (st.declared_range_bytes != st.expected_bytes) { return false; }
             if (st.ranges_completed != st.ranges_total) { return false; }
+            if (st.device_payload_bytes < st.expected_payload_bytes ||
+                st.device_padding_bytes < st.expected_padding_bytes) {
+                // Later work can still touch this destination: refuse rather than publish a fence
+                // that does not cover the final bytes.
+                return false;
+            }
             st.sealed = true;
             ++sealed_total_;
             ok = true;
@@ -1516,6 +1544,19 @@ private:
     std::map<std::uint64_t, Entry> by_id_;
     bool shutdown_ = false;
 };
+
+// The producer's seal decision, shared by `flush_pieces` and its per-read callbacks. A projection
+// may be sealed as soon as its host bytes are validated and every byte of device work its
+// destination expects has been queued; a destination written by more than one piece of the same
+// flush is never sealed early, because its zero tails are only ordered at the end of the flush.
+[[nodiscard]] inline bool projection_sealable(const CompletionTracker& tracker,
+                                              const TransferKey& key) {
+    const auto st = tracker.state(key);
+    if (!st.declared || st.failed || st.cancelled || st.sealed) { return false; }
+    if (!st.host_ready) { return false; }
+    if (!st.single_writer) { return false; }
+    return tracker.device_work_complete(key);
+}
 
 // Consumer-facing producer adapter (T2 lifetime contract):
 //  - poll_host() returns projections whose required host bytes are validated (not GPU-ready);

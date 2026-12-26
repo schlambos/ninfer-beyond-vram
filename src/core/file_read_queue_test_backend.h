@@ -49,6 +49,10 @@ struct FakeRing {
     bool cancel_honored = true;     // a cancel turns the read into -ECANCELED
     std::int64_t read_result = -1;  // -1: full length; otherwise the completion result
     std::function<void(FakeRing&)> on_enter; // scripted per-enter behaviour
+    // Completions of the operations this predicate selects are withheld, modelling an unrelated
+    // delayed read that is still outstanding while earlier reads land.
+    std::function<bool(const FakeOp&)> defer;
+    std::vector<std::uint64_t> deferred_tags;
 
     // Observations.
     std::vector<std::pair<unsigned, unsigned>> enter_calls; // (to_submit, min_complete)
@@ -61,6 +65,15 @@ struct FakeRing {
     void complete_read(const FakeOp& op) {
         std::int64_t res = read_result < 0 ? static_cast<std::int64_t>(op.len) : read_result;
         cq.emplace_back(op.tag, res);
+    }
+
+    // Completes every withheld operation.
+    void release_deferred() {
+        while (!inflight.empty()) {
+            const FakeOp op = inflight.front();
+            inflight.pop_front();
+            complete_read(op);
+        }
     }
 };
 
@@ -140,11 +153,18 @@ inline int enter(void* ctx, unsigned to_submit, unsigned min_complete, bool wait
         ring->inflight.push_back(op);
     }
     if (ring->complete_on_enter) {
+        std::deque<FakeOp> held;
         while (!ring->inflight.empty()) {
             const FakeOp op = ring->inflight.front();
             ring->inflight.pop_front();
+            if (ring->defer && ring->defer(op)) {
+                ring->deferred_tags.push_back(op.tag);
+                held.push_back(op);
+                continue;
+            }
             ring->complete_read(op);
         }
+        ring->inflight.swap(held);
     }
     if (wait && min_complete > 0 && ring->cq.empty() && ring->inflight.empty() &&
         ring->sq.empty()) {
