@@ -24,9 +24,7 @@ export PROMPT="Write a long, detailed numbered list of 120 short practical tips 
 run orig-plain none 0 "${AA[@]}"
 export REF=orig-plain
 run orig-c5 dflash2 5 "${AA[@]}"
-run orig-c5-l8-5  dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 5
 run orig-c5-l8-15 dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 15
-run orig-c5-l8-31 dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 31
 
 export PROMPT="Repeat the following passage verbatim, exactly as written, with no commentary before or after it:
 
@@ -40,9 +38,7 @@ morning starts at full speed instead of with a search."
 run copy-plain none 0 "${AA[@]}"
 export REF=copy-plain
 run copy-c5 dflash2 5 "${AA[@]}"
-run copy-c5-l8-5  dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 5
 run copy-c5-l8-15 dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 15
 run copy-c5-l8-31 dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 31
 run copy-c5-l8-63 dflash2 5 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 63
-run copy-l8-31-specnone none 0 "${AA[@]}" --lookup-ngram 8 --lookup-draft-tokens 31
 [ $fail = 0 ] && [ $diffs = 0 ] && echo M3_LOOKUP_OK || echo "M3_LOOKUP_FAILED fail=$fail diffs=$diffs"

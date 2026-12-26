@@ -127,6 +127,9 @@ private:
     double gpu_share_ = 0.08;
     int spin_us_ = 2000;
     std::vector<std::unique_ptr<PinnedHostBuffer>> repacked_;
+    // Split132 tables, one per repacked matrix; their buffers do not move when this vector
+    // grows, so a Q4KTiledMatrix may keep pointing at one.
+    std::vector<std::vector<std::uint32_t>> tables_;
     std::map<int, std::vector<std::int8_t>> interleaved_;
     DeviceBuffer sequence_;   // the handshake's device word
     DeviceBuffer activation_; // the GPU's quantized input
