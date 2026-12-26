@@ -1731,10 +1731,7 @@ struct Executor::Impl {
     void release_loan() {
         if (!loan) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        host_rows->clear_resident();
-        for (const auto& [tag, part] : loaned) {
-            host_rows->set_share(tag, part, 0);
-        }
+        host_rows->release_resident();
         loaned.clear();
         loan.reset();
         loan_bytes = 0;

@@ -107,8 +107,9 @@ public:
     // A device copy of the first `rows` rows of `part` of `tag` at `device_qdata` (`rows` *
     // row_bytes bytes, already there). Those rows leave the CPU's share.
     void set_resident(int tag, std::size_t part, int rows, const void* device_qdata);
-    // Gives every device copy back: the GPU reads the mapped host rows again.
-    void clear_resident();
+    // Gives every device copy back and restores the default GPU row share, atomically with
+    // respect to the worker's serve().
+    void release_resident();
     // The rows of `part` of `tag` the GPU takes (0..its rows). A whole matrix on the GPU leaves the
     // CPU nothing to do for it, and project() then skips the handshake altogether.
     void set_share(int tag, std::size_t part, int rows);
@@ -128,6 +129,7 @@ private:
         std::vector<ops::Q4KTiledMatrix> tiled;
         // The GPU's rows of each part (its first ones), and each part's mapped Weight.
         std::vector<int> gpu_rows;
+        std::vector<int> default_gpu_rows;
         std::vector<Weight> mapped;
         // A device copy of each part's first `resident_rows` rows, or nullptr: the GPU product
         // reads those from its own memory and the CPU never reads them from host DRAM.
@@ -186,6 +188,7 @@ private:
     std::atomic<std::uint64_t> calls_{0}, columns_{0}, cpu_bytes_{0}, gpu_mapped_bytes_{0},
         gpu_resident_bytes_{0}, logical_bytes_{0}, cpu_ns_{0};
     std::uint64_t resident_bytes_ = 0;
+    mutable std::mutex state_mutex_;
 };
 
 } // namespace ninfer::models::muse_glimmer

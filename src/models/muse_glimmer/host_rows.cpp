@@ -199,6 +199,7 @@ void HostRows::rebuild_tasks(Job& job) {
 }
 
 void HostRows::set_share(int tag, std::size_t part, int rows) {
+    std::lock_guard lock(state_mutex_);
     Job& job = jobs_.at(std::size_t(tag));
     if (part >= job.parts.size()) {
         throw std::invalid_argument("host rows: no such part");
@@ -223,6 +224,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
         job.mapped.push_back(*w);
         const int g = gpu_share_ > 0 ? int(double(w->n) * gpu_share_) / 32 * 32 : 0;
         job.gpu_rows.push_back(std::min(g, w->n));
+        job.default_gpu_rows.push_back(job.gpu_rows.back());
         job.resident.push_back(nullptr);
         job.resident_rows.push_back(0);
         job.cpu_row_bytes.push_back(rb);
@@ -235,7 +237,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
     if (tiled_ && job.format == QType::GGUF_Q4_K) {
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             ops::Q4KTiledMatrix view = repack(job.parts[i]);
-            job.cpu_row_bytes[i] = std::int64_t(view.blocks) * q4k_tiled_block_bytes(view.layout);
+            job.cpu_row_bytes[i] = std::int64_t(view.blocks) * ops::q4k_tiled_block_bytes(view.layout);
             job.tiled.push_back(view);
         }
         // The row tasks were derived before the compact row sizes were known.
@@ -337,6 +339,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
 }
 
 void HostRows::serve(const CudaHostHandshake::Request& request) {
+    std::lock_guard lock(state_mutex_);
     const auto started = std::chrono::steady_clock::now();
     const Job& job     = jobs_.at(request.tag);
     const int t        = int(request.width);
@@ -443,6 +446,7 @@ void HostRows::run() {
 }
 
 void HostRows::set_resident(int tag, std::size_t part, int rows, const void* device_qdata) {
+    std::lock_guard lock(state_mutex_);
     Job& job = jobs_.at(std::size_t(tag));
     if (part >= job.parts.size() || rows <= 0 || rows > job.gpu_rows[part]) {
         throw std::invalid_argument("host rows: a device copy must cover the GPU's rows of a part");
@@ -452,13 +456,16 @@ void HostRows::set_resident(int tag, std::size_t part, int rows, const void* dev
     job.resident_rows[part] = rows;
 }
 
-void HostRows::clear_resident() {
+void HostRows::release_resident() {
+    std::lock_guard lock(state_mutex_);
     resident_bytes_ = 0;
     for (Job& job : jobs_) {
         for (std::size_t i = 0; i < job.resident.size(); ++i) {
             job.resident[i]      = nullptr;
             job.resident_rows[i] = 0;
+            job.gpu_rows[i]      = job.default_gpu_rows[i];
         }
+        rebuild_tasks(job);
     }
 }
 
