@@ -889,6 +889,7 @@ struct Executor::Impl {
 
     ~Impl() {
         ninfer::wait_for_stream(stream);
+        if (pages != nullptr) { pages->set_recall({}); }
         if (std::getenv("NINFER_HOST_ROWS_STATS") != nullptr) { log_routes(); }
         if (copy_stream != nullptr) {
             ninfer::wait_for_stream(copy_stream);
@@ -1668,6 +1669,9 @@ struct Executor::Impl {
         o.max_tokens = std::max(decode_rows(), 64);
         host_rows    = std::make_unique<HostRows>(device.rank(rank), o, max_k, max_rows);
         for (const Job& job : jobs) { placement_routes.at(job.key).tag = host_rows->add(job.parts); }
+        if (pages != nullptr) {
+            pages->set_recall([this](std::uint32_t) { release_loan(); });
+        }
         plan_loan();
     }
 

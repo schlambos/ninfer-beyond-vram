@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,6 +53,11 @@ public:
     // elastic lender maps a second GrowableRegion from it (the FFN device loan), so its granules
     // come out of the same physical memory the KV grows into and go back when it unmaps.
     [[nodiscard]] GranulePool* granule_pool() const noexcept { return granules_.get(); }
+    // Called before a reserve that cannot be satisfied with the granules actually free. An
+    // external lender (the FFN device loan) drops its mappings; the reserve then rechecks.
+    void set_recall(std::function<void(std::uint32_t)> recall) noexcept {
+        recall_ = std::move(recall);
+    }
     // The granules no sequence's rows reach right now.
     [[nodiscard]] std::uint32_t available() const noexcept {
         return static_cast<std::uint32_t>(granules_->available());
@@ -95,6 +101,7 @@ private:
     std::vector<GrowableRegion*> regions_;
     std::vector<std::uint32_t> granted_, held_;
     std::uint64_t counted_ = 0;
+    std::function<void(std::uint32_t)> recall_;
 };
 
 } // namespace ninfer::models

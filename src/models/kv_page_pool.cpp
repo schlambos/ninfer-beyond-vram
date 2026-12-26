@@ -134,7 +134,13 @@ bool KvPagePool::reserve(std::uint32_t owner, std::uint32_t positions, cudaStrea
     positions = round(positions);
     if (positions <= granted_.at(owner)) { return true; }
     const std::uint32_t need = pages_for(owner, positions);
-    if (counted_ - held_[owner] + need > pages()) { return false; }
+    const auto unavailable = [&]() {
+        const std::uint32_t additional = need > held_[owner] ? need - held_[owner] : 0;
+        return counted_ - held_[owner] + need > pages() ||
+               granules_->available() < additional;
+    };
+    if (unavailable() && recall_) { recall_(need); }
+    if (unavailable()) { return false; }
     for (const Rows& r : owners_[owner]) {
         const std::size_t bytes = r.extent(positions);
         if (bytes == 0) { continue; }
