@@ -529,6 +529,7 @@ struct ExpertDelivery::Impl {
     transport::TransportAccounting xport_acct;
     transport::CompletionTracker xport_tracker;
     transport::PrefetchGate xport_pf_gate;
+    transport::FenceTable xport_fence_table;
     transport::TrafficClass xport_class = transport::TrafficClass::Internal;
     bool xport_enabled = true;
     bool xport_track_enabled = false;
@@ -541,9 +542,29 @@ struct ExpertDelivery::Impl {
     std::size_t xport_event_cap = 2048;
     std::vector<transport::ProjectionLayout> xport_layouts;
     std::vector<std::uint64_t> xport_table_generation;
+    std::vector<std::uint64_t> xport_range_generation;
+    // Bounded, synchronized fence ownership: the producer creates, records, queries and destroys
+    // its CUDA events; T2 polls through xport_poll_fences() and never touches this state.
     std::vector<std::pair<std::uint64_t, cudaEvent_t>> xport_fences;
+    std::mutex xport_fence_mu;
+    std::vector<transport::TransferKey> xport_pending_projections; // sealed at the flush's end
+    struct XportJoin {
+        std::uint32_t layer = 0;
+        std::uint32_t expert = 0;
+        std::uint64_t bytes = 0;
+        bool arrived = false;
+    };
+    std::vector<XportJoin> xport_pending_joins; // resolved at the end of the flush
+    std::uint64_t xport_unsealed_work = 0;
     cudaStream_t xport_ready_stream = nullptr;
     std::uint64_t pf_deadline_us = 5000;
+    // Explicit, auditable producer-side outcomes.
+    std::uint64_t xport_request_refused = 0;      // a flush refused to start while work was live
+    std::uint64_t xport_fence_cap_hits = 0;       // event cap reached: whole-expert fallback
+    std::uint64_t xport_fence_errors = 0;          // create/record/query failures
+    std::uint64_t xport_unidentified_destinations = 0; // no stable destination generation
+    std::uint64_t xport_whole_fallbacks = 0;      // projections T2 must not consume as split
+    std::uint64_t xport_joined_fallbacks = 0;     // a joined prefetch fell back to a cold read
     struct XportClassGuard {
         Impl& owner;
         transport::TrafficClass previous;
@@ -553,8 +574,10 @@ struct ExpertDelivery::Impl {
     };
     struct XportReadId {
         transport::TransferKey key{};
+        transport::DestinationRef destination{};
         std::uint32_t blob = 0;
         bool valid = false;
+        bool split_ok = false; // a stable destination generation exists for this piece
     };
     std::vector<XportReadId> batch_xport;
     // Direct reads (core/expert_direct.h): the window holds the two staging halves, then the round
@@ -1323,6 +1346,7 @@ struct ExpertDelivery::Impl {
                 layers[li].source.aliases, blobs);
         }
         xport_table_generation.assign(layers.size(), 0);
+        xport_range_generation.assign(layers.size(), 0);
         if (const char* e = std::getenv("NINFER_T4_TRANSPORT"); e && e[0] == '0') {
             xport_enabled = false;
         }
@@ -1846,23 +1870,33 @@ struct ExpertDelivery::Impl {
         }
         if (const char* e = std::getenv("NINFER_T4_TRANSPORT_LOG"); e && e[0] && e[0] != '0') {
             const auto s = xport_acct.snapshot();
+            const auto conservation = transport::check_conservation(s);
             std::fprintf(stderr,
-                         "expert delivery: T4 transport summary: demand_read=%llu/%llu "
-                         "issued_cover=%llu prefetch_read=%llu/%llu prefetch_outcome="
-                         "arrived:%llu joined:%llu unused:%llu duplicate:%llu cancelled:%llu "
-                         "failed:%llu | h2d_demand=%llu h2d_prefetch=%llu d2h=%llu d2d=%llu "
-                         "projections_host=%llu device=%llu span_ns=%llu\n",
+                         "expert delivery: T4 transport summary: demand requested=%llu submitted=%llu "
+                         "accepted=%llu accepted_cover=%llu returned=%llu validated=%llu "
+                         "cancelled_before=%llu cancelled_after=%llu outstanding=%llu | "
+                         "prefetch accepted=%llu validated=%llu joins=%llu consumed=%llu "
+                         "join_failed=%llu unused=%llu duplicate=%llu | h2d_demand=%llu h2d_prefetch=%llu "
+                         "d2h=%llu d2d=%llu projections_host=%llu device=%llu span_ns=%llu | "
+                         "request_refused=%llu fence_cap=%llu fence_errors=%llu unsealed=%llu "
+                         "whole_fallback=%llu joined_fallback=%llu unidentified_dest=%llu "
+                         "conservation=%s\n",
                          static_cast<unsigned long long>(s.demand_reads.requested_bytes),
-                         static_cast<unsigned long long>(s.demand_reads.completed_bytes),
-                         static_cast<unsigned long long>(s.demand_reads.issued_cover_bytes),
-                         static_cast<unsigned long long>(s.prefetch_reads.requested_bytes),
-                         static_cast<unsigned long long>(s.prefetch_reads.completed_bytes),
-                         static_cast<unsigned long long>(s.prefetch.arrived_before_use_bytes),
-                         static_cast<unsigned long long>(s.prefetch.joined_inflight_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.submitted_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.accepted_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.accepted_cover_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.returned_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.validated_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.cancelled_before_issue_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.cancelled_after_issue_bytes),
+                         static_cast<unsigned long long>(s.demand_reads.outstanding_bytes),
+                         static_cast<unsigned long long>(s.prefetch_reads.accepted_bytes),
+                         static_cast<unsigned long long>(s.prefetch_reads.validated_bytes),
+                         static_cast<unsigned long long>(s.prefetch.join_candidate_bytes),
+                         static_cast<unsigned long long>(s.prefetch.consumed_bytes),
+                         static_cast<unsigned long long>(s.prefetch.join_failed_bytes),
                          static_cast<unsigned long long>(s.prefetch.unused_bytes),
                          static_cast<unsigned long long>(s.prefetch.duplicate_bytes),
-                         static_cast<unsigned long long>(s.prefetch.cancelled_bytes),
-                         static_cast<unsigned long long>(s.prefetch.failed_bytes),
                          static_cast<unsigned long long>(
                              s.copies.demand_h2d_bytes + s.copies.background_h2d_bytes +
                              s.copies.internal_h2d_bytes),
@@ -1875,7 +1909,18 @@ struct ExpertDelivery::Impl {
                              s.copies.background_d2d_bytes + s.copies.internal_d2d_bytes),
                          static_cast<unsigned long long>(s.projection_host_ready),
                          static_cast<unsigned long long>(s.projection_device_ready),
-                         static_cast<unsigned long long>(s.observed_span_ns));
+                         static_cast<unsigned long long>(s.observed_span_ns),
+                         static_cast<unsigned long long>(xport_request_refused),
+                         static_cast<unsigned long long>(xport_fence_cap_hits),
+                         static_cast<unsigned long long>(xport_fence_errors),
+                         static_cast<unsigned long long>(xport_unsealed_work),
+                         static_cast<unsigned long long>(xport_whole_fallbacks),
+                         static_cast<unsigned long long>(xport_joined_fallbacks),
+                         static_cast<unsigned long long>(xport_unidentified_destinations),
+                         conservation.ok ? "ok" : "VIOLATION");
+            for (const auto& violation : conservation.violations) {
+                std::fprintf(stderr, "expert delivery: T4 conservation: %s\n", violation.c_str());
+            }
         }
         pf_stop.store(true, std::memory_order_release);
         stopping.store(true, std::memory_order_release);
@@ -4321,65 +4366,178 @@ struct ExpertDelivery::Impl {
         key.layer = li;
         key.expert = expert;
         key.projection = transport::blob_projection(xport_layouts[li], blob);
+        // A stable destination identity: which kind, which index, which generation. A slot
+        // re-admitted for a smaller blob keeps its address but advances its generation, so the
+        // zero tail of the larger earlier blob must be queued before anything reads it.
+        transport::DestinationRef dest;
         const std::int32_t s = layers[li].slot_of[expert];
+        const std::int32_t l = layers[li].lent_of[expert];
         if (s >= 0 && std::size_t(s) < slots.size()) {
-            key.generation = slots[std::size_t(s)].generation;
+            dest.kind = transport::DestinationKind::Slot;
+            dest.index = std::uint32_t(s);
+            dest.generation = slots[std::size_t(s)].generation;
+        } else if (l >= 0 && std::size_t(l) < lent_slots.size()) {
+            dest.kind = transport::DestinationKind::Lent;
+            dest.index = std::uint32_t(l);
+            dest.generation = lent_slots[std::size_t(l)].generation;
         } else {
-            const std::int32_t l = layers[li].lent_of[expert];
-            if (l >= 0 && std::size_t(l) < lent_slots.size()) {
-                key.generation = lent_slots[std::size_t(l)].generation;
-            }
+            // A bank/scratch/promoted destination has no stable generation here. It is tracked
+            // for accounting only and never published as split-ready.
+            dest.kind = decode_scratch_mode ? transport::DestinationKind::Scratch
+                                             : transport::DestinationKind::Bank;
+            dest.index = expert;
+            dest.generation = 0;
         }
+        key.generation = dest.generation;
         out.key = key;
+        out.destination = dest;
         out.blob = blob;
         out.valid = true;
+        out.split_ok = dest.kind == transport::DestinationKind::Slot ||
+                       dest.kind == transport::DestinationKind::Lent;
         return true;
     }
 
+    // Device work attribution. Every queued copy, zero tail and visibility upload that touches a
+    // destination must be noted before that destination is sealed, otherwise a fence recorded
+    // earlier would claim readiness for bytes it does not cover.
+    void xport_note_work(const transport::TransferKey& key, std::uint64_t bytes,
+                         transport::DeviceWorkKind kind) {
+        if (bytes == 0) { return; }
+        if (!xport_tracker.note_device_work(key, bytes, kind)) {
+            ++xport_unsealed_work;
+        }
+    }
+
+    // A prefetch join is only useful once demand actually consumed and validated its bytes.
+    void xport_resolve_joins() {
+        for (const auto& join : xport_pending_joins) {
+            bool declared = false, ready = false;
+            for (const auto& key : xport_pending_projections) {
+                if (key.layer != join.layer || key.expert != join.expert) { continue; }
+                declared = true;
+                const auto st = xport_tracker.state(key);
+                if (st.host_ready && !st.failed && !st.cancelled) { ready = true; }
+            }
+            if (declared && ready) {
+                xport_acct.record_prefetch_consumed(join.bytes, join.arrived, !join.arrived);
+            } else {
+                xport_acct.record_prefetch_join_failed(join.bytes);
+                ++xport_joined_fallbacks;
+            }
+        }
+        xport_pending_joins.clear();
+    }
+
+    // Fence ownership: the producer records one ordered event per sealed, host-ready projection
+    // after all of that destination's device work is queued. It never records an event from a
+    // completion callback.
+    void xport_seal_and_fence() {
+        const std::vector<transport::TransferKey> keys = xport_pending_projections;
+        for (const auto& key : keys) {
+            const auto st = xport_tracker.state(key);
+            if (!st.declared || st.failed || st.cancelled || st.device_submitted) { continue; }
+            if (!st.host_ready) { continue; }
+            if (!xport_tracker.seal_device_work(key)) { continue; }
+            // A destination without a stable generation is tracked for accounting only: T2 must
+            // never receive a split-ready event for it.
+            const bool split_ok = st.destination.kind == transport::DestinationKind::Slot ||
+                                  st.destination.kind == transport::DestinationKind::Lent;
+            if (!split_ok) { continue; }
+            if (!xport_split_ready || !xport_fence_allowed || xport_ready_stream == nullptr) {
+                continue;
+            }
+            std::lock_guard lk(xport_fence_mu);
+            if (xport_fence_table.size() >= xport_event_cap) {
+                // The event budget is exhausted: fall back to whole-expert readiness explicitly
+                // instead of silently dropping a projection T2 might wait for.
+                ++xport_fence_cap_hits;
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            cudaEvent_t event = nullptr;
+            if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ++xport_fence_errors;
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            if (cudaEventRecord(event, xport_ready_stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                cudaEventDestroy(event);
+                ++xport_fence_errors;
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            const std::uint64_t fence = xport_next_fence++;
+            if (!xport_tracker.mark_device_submitted(key, fence)) {
+                cudaEventDestroy(event);
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            if (xport_fence_table.publish(fence, reinterpret_cast<std::uint64_t>(event)) !=
+                transport::FenceTable::Insert::Ok) {
+                cudaEventDestroy(event);
+                ++xport_whole_fallbacks;
+                continue;
+            }
+            xport_fences.emplace_back(fence, event);
+        }
+        xport_pending_projections.clear();
+    }
+
     void xport_on_ready(const transport::ProjectionReadyEvent& ev) {
+        // Accounting only. No CUDA call and no shared-state mutation may happen from a completion
+        // callback: the fence is recorded by the owning producer at the seal point.
         xport_acct.record_projection_ready(ev.device_ready, ev.ready_ns);
-        if (ev.device_ready || !xport_split_ready || !xport_fence_allowed) { return; }
-        if (xport_fences.size() >= xport_event_cap || xport_ready_stream == nullptr) { return; }
-        cudaEvent_t event = nullptr;
-        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
-        if (cudaEventRecord(event, xport_ready_stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            cudaEventDestroy(event);
-            return;
-        }
-        const std::uint64_t fence = xport_next_fence++;
-        if (!xport_tracker.mark_device_submitted(ev.key, fence)) {
-            cudaEventDestroy(event);
-            return;
-        }
-        xport_fences.emplace_back(fence, event);
     }
 
     void xport_poll_fences() {
+        std::lock_guard lk(xport_fence_mu);
         if (xport_fences.empty()) { return; }
-        std::vector<std::size_t> done;
-        for (std::size_t i = 0; i < xport_fences.size(); ++i) {
-            const cudaError_t status = cudaEventQuery(xport_fences[i].second);
-            if (status == cudaSuccess) {
-                xport_tracker.mark_fence_signaled(xport_fences[i].first,
-                                                  transport::monotonic_ns());
-                done.push_back(i);
-            } else if (status != cudaErrorNotReady) {
-                CUDA_CHECK(status);
+        std::vector<std::uint64_t> signalled, failed;
+        xport_fence_table.poll(
+            [](std::uint64_t handle) {
+                const auto status = cudaEventQuery(reinterpret_cast<cudaEvent_t>(handle));
+                if (status == cudaSuccess) { return transport::FenceTable::Query::Signalled; }
+                if (status == cudaErrorNotReady) { return transport::FenceTable::Query::Pending; }
+                (void)cudaGetLastError();
+                return transport::FenceTable::Query::Error;
+            },
+            signalled, failed);
+        for (const auto id : signalled) {
+            xport_tracker.mark_fence_signaled(id, transport::monotonic_ns());
+            for (auto it = xport_fences.begin(); it != xport_fences.end(); ++it) {
+                if (it->first != id) { continue; }
+                std::uint64_t handle = 0;
+                xport_fence_table.retire(id, &handle);
+                cudaEventDestroy(it->second);
+                xport_fences.erase(it);
+                break;
             }
         }
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            const std::size_t i = *it;
-            cudaEventDestroy(xport_fences[i].second);
-            xport_fences.erase(xport_fences.begin() + std::ptrdiff_t(i));
+        for (const auto id : failed) {
+            // A fence whose query failed can never be shown signalled: retire it and fall back to
+            // whole-expert readiness instead of leaving T2 waiting on an event that cannot fire.
+            ++xport_fence_errors;
+            ++xport_whole_fallbacks;
+            for (auto it = xport_fences.begin(); it != xport_fences.end(); ++it) {
+                if (it->first != id) { continue; }
+                std::uint64_t handle = 0;
+                xport_fence_table.retire(id, &handle);
+                cudaEventDestroy(it->second);
+                xport_fences.erase(it);
+                break;
+            }
         }
     }
 
     void xport_clear_fences() noexcept {
-        for (auto& entry : xport_fences) { cudaEventDestroy(entry.second); }
+        std::lock_guard lk(xport_fence_mu);
+        xport_fence_table.shutdown();
+        for (const auto handle : xport_fence_table.drain()) {
+            cudaEventDestroy(reinterpret_cast<cudaEvent_t>(handle));
+        }
         xport_fences.clear();
     }
 
@@ -4639,18 +4797,24 @@ struct ExpertDelivery::Impl {
             std::vector<std::uint64_t> slot_success(alloc_slots.size(), 0);
             std::vector<bool> slot_failed(alloc_slots.size(), false);
             bool cancelled = false, failed = false;
+            // NINFER_T4_TRANSPORT=0 must reproduce M4's prefetch: one submission of the whole
+            // slot group, no deadline or demand interruption between groups, no cancellation.
             const std::size_t max_group =
-                cold_subchunk_bytes > 0
+                !xport_enabled ? sub_reads.size()
+                : cold_subchunk_bytes > 0
                     ? std::max<std::size_t>(1, (1ULL << 20) / cold_subchunk_bytes)
                     : std::size_t(4);
             for (std::size_t at = 0; at < sub_reads.size();) {
                 const auto now_ns = transport::monotonic_ns();
-                bool stop_now = pf_stop.load(std::memory_order_acquire) ||
-                                demand_io_active.load(std::memory_order_acquire) ||
-                                (xport_enabled && xport_pf_gate.demand_active());
-                for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                    const auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
-                    if (ps.deadline_ns && now_ns >= ps.deadline_ns) { stop_now = true; }
+                bool stop_now = xport_enabled &&
+                                (pf_stop.load(std::memory_order_acquire) ||
+                                 demand_io_active.load(std::memory_order_acquire) ||
+                                 xport_pf_gate.demand_active());
+                if (xport_enabled) {
+                    for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
+                        const auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
+                        if (ps.deadline_ns && now_ns >= ps.deadline_ns) { stop_now = true; }
+                    }
                 }
                 if (stop_now) {
                     cancelled = true;
@@ -4679,7 +4843,7 @@ struct ExpertDelivery::Impl {
                             : std::uint8_t(0);
                         sub_tickets[i] = xport_acct.begin_read(
                             transport::TrafficClass::Prefetch, pr, built_ns);
-                        xport_acct.issue_read(sub_tickets[i], issue_ns);
+                        xport_acct.submit_read(sub_tickets[i], issue_ns);
                     }
                 }
                 try {
@@ -4709,15 +4873,30 @@ struct ExpertDelivery::Impl {
                             }
                             const auto now = transport::monotonic_ns();
                             if (xport_enabled) {
-                                xport_acct.complete_read(sub_tickets[gi], logical, res.bytes_read,
-                                                         res.error != 0, false,
-                                                         res.attempts > 1, now);
+                                transport::TransportAccounting::ReadResult ar;
+                                ar.bytes_returned = res.bytes_read;
+                                ar.cover_returned = res.bytes_read;
+                                ar.bytes_validated = res.error == 0 ? logical : 0;
+                                ar.cover_validated = res.error == 0 ? res.bytes_read : 0;
+                                ar.failed = res.error != 0;
+                                ar.cancelled = res.fate == QueuedReadFate::Cancelled;
+                                ar.retried = res.attempts > 1;
+                                ar.exact_cover = res.bytes_read == q.destination.size();
+                                ar.tail_short = res.error == 0 &&
+                                                res.bytes_read < q.destination.size();
+                                ar.completed_ns = now;
+                                xport_acct.complete_read(sub_tickets[gi], ar);
                             }
                             if (res.error != 0) {
                                 slot_failed[p_idx] = true;
                             } else {
                                 slot_success[p_idx] += logical;
                             }
+                        },
+                        [&](std::size_t local) {
+                            const std::size_t gi = at + local;
+                            if (!xport_enabled || gi >= sub_tickets.size()) { return; }
+                            xport_acct.accept_read(sub_tickets[gi], transport::monotonic_ns());
                         });
                 } catch (...) {
                     const auto now = transport::monotonic_ns();
@@ -4932,23 +5111,44 @@ struct ExpertDelivery::Impl {
                             ps_idx = s;
                             if (!pslot.outcome_counted) {
                                 pslot.outcome_counted = true;
-                                xport_acct.record_prefetch_served_demand(
-                                    pslot.valid_bytes, ps_st == 2, ps_st == 1, false);
+                                // A join is only a candidate until its bytes are validated by
+                                // demand; consumption is recorded at the end of the flush.
+                                xport_pending_joins.push_back(
+                                    {std::uint32_t(li), std::uint32_t(e), pslot.valid_bytes,
+                                     ps_st == 2});
                             } else {
-                                xport_acct.record_prefetch_served_demand(
-                                    pslot.valid_bytes, false, false, true);
+                                xport_acct.record_prefetch_duplicate_use(pslot.valid_bytes);
                             }
                         }
                     }
                 }
                 if (ps_idx >= 0) {
-                    serve_pf_pins.push_back(ps_idx);
+                    // Every reference is released exactly once: a throw while registering the
+                    // pin must not leave the slot pinned forever.
+                    try {
+                        serve_pf_pins.push_back(ps_idx);
+                    } catch (...) {
+                        std::lock_guard lk(pf_mu);
+                        if (pf_slots[std::size_t(ps_idx)].pin_count > 0) {
+                            --pf_slots[std::size_t(ps_idx)].pin_count;
+                        }
+                        throw;
+                    }
                     if (admit_host && host_cache) {
                         {
                             std::lock_guard lk(pf_mu);
                             ++pf_slots[std::size_t(ps_idx)].pin_count;
                         }
-                        post_pf_host_admits.push_back({ps_idx, li, e});
+                        try {
+                            post_pf_host_admits.push_back({ps_idx, li, e});
+                        } catch (...) {
+                            std::lock_guard lk(pf_mu);
+                            if (pf_slots[std::size_t(ps_idx)].pin_count > 0) {
+                                --pf_slots[std::size_t(ps_idx)].pin_count;
+                            }
+                            release_pf_pins(serve_pf_pins);
+                            throw;
+                        }
                     }
                     if (ps_st == 2) {
                         ++serve_la_nvme_hits;
@@ -4973,7 +5173,16 @@ struct ExpertDelivery::Impl {
                         w.dst[b]   = target_fn(b);
                         w.bytes[b] = blobs[b].bytes;
                     }
-                    serve_pf_waits.push_back(w);
+                    try {
+                        serve_pf_waits.push_back(w);
+                    } catch (...) {
+                        std::lock_guard lk(pf_mu);
+                        if (pf_slots[std::size_t(ps_idx)].pin_count > 0) {
+                            --pf_slots[std::size_t(ps_idx)].pin_count;
+                        }
+                        release_pf_pins(serve_pf_pins);
+                        throw;
+                    }
                     return;
                 }
             }
@@ -4994,7 +5203,14 @@ struct ExpertDelivery::Impl {
                     const std::int32_t st = host_cache->stage_begin(
                         li, e, std::span<const std::uint32_t>(prefixes, blobs.size()));
                     if (st >= 0) {
-                        host_stage_pending.push_back({st, std::uint32_t(blobs.size())});
+                        // Register the staged slot before any piece is added: a throw before the
+                        // pending entry exists would strand the slot in the staging state.
+                        try {
+                            host_stage_pending.push_back({st, std::uint32_t(blobs.size())});
+                        } catch (...) {
+                            host_cache->stage_abort(st);
+                            throw;
+                        }
                         for (std::size_t b = 0; b < blobs.size(); ++b) {
                             add_piece(target_fn(b), blobs[b], tier_key_of(li, e, b),
                                       st, std::uint8_t(b), prefixes[b]);
@@ -5162,7 +5378,9 @@ struct ExpertDelivery::Impl {
         }
         transport::ColdReadPlanConfig cfg;
         cfg.artifact_files = artifact_files;
-        cfg.max_subchunk = xport_enabled ? cold_subchunk_bytes : 0;
+        // M4 sub-chunks every cold read at `cold_subchunk_bytes`; keeping that when the T4
+        // transport is disabled is what makes NINFER_T4_TRANSPORT=0 reproduce M4's read set.
+        cfg.max_subchunk = cold_subchunk_bytes;
         cfg.direct = true;
         cfg.gate_up_first = xport_enabled && xport_gate_up_first;
         cfg.max_gate_up_lead = cfg.gate_up_first ? xport_gate_up_lead : 0;
@@ -5254,8 +5472,9 @@ struct ExpertDelivery::Impl {
         }
         if (sub_reads.empty()) { return; }
         if (xport_enabled) {
+            // The plan is handed to the queue here; only the queue can say what it accepted.
             const auto now = transport::monotonic_ns();
-            for (auto& ticket : sub_tickets) { xport_acct.issue_read(ticket, now); }
+            for (auto& ticket : sub_tickets) { xport_acct.submit_read(ticket, now); }
         }
         auto landed_cb = [&](std::size_t sub_idx) {
             const std::size_t p = parent_of[sub_idx];
@@ -5263,7 +5482,17 @@ struct ExpertDelivery::Impl {
             if (sub_landed) {
                 sub_landed(p, sub_off_of[sub_idx], sub_len_of[sub_idx]);
             }
+            // The H2D copy for this stripe is queued inside sub_landed: it is device work for the
+            // projection's destination and must be noted before that destination is sealed.
+            if (sub_tokens[sub_idx] != 0 && ids && p < ids->size() && (*ids)[p].valid) {
+                xport_note_work((*ids)[p].key, sub_len_of[sub_idx],
+                                transport::DeviceWorkKind::Payload);
+            }
             if (remaining[p] > 0 && --remaining[p] == 0 && landed) { landed(p); }
+        };
+        auto submitted_cb = [&](std::size_t sub_idx) {
+            if (!xport_enabled || sub_idx >= sub_tickets.size()) { return; }
+            xport_acct.accept_read(sub_tickets[sub_idx], transport::monotonic_ns());
         };
         auto result_cb = [&](const QueuedReadResult& res) {
             if (res.index >= sub_reported.size() || sub_reported[res.index]) { return; }
@@ -5280,14 +5509,26 @@ struct ExpertDelivery::Impl {
             }
             const std::uint64_t cover_read = res.bytes_read;
             const auto now = transport::monotonic_ns();
+            const bool never_submitted = res.fate == QueuedReadFate::NeverSubmitted;
+            // A successful physical read whose H2D callback was skipped after an earlier failure
+            // (FileReadQueue latches the first error) must not publish readiness.
+            const bool failed = res.error != 0 || never_submitted ||
+                                !sub_landed_seen[res.index];
             if (xport_enabled) {
-                xport_acct.complete_read(sub_tickets[res.index], logical_read, cover_read,
-                                         res.error != 0, false, res.attempts > 1, now);
+                transport::TransportAccounting::ReadResult ar;
+                ar.bytes_returned = cover_read;
+                ar.cover_returned = cover_read;
+                ar.bytes_validated = failed ? 0 : logical_read;
+                ar.cover_validated = failed ? 0 : cover_read;
+                ar.failed = res.error != 0;
+                ar.cancelled = res.fate == QueuedReadFate::Cancelled;
+                ar.retried = res.attempts > 1;
+                ar.exact_cover = cover_read == q.destination.size();
+                ar.tail_short = res.error == 0 && cover_read < q.destination.size();
+                ar.completed_ns = now;
+                xport_acct.complete_read(sub_tickets[res.index], ar);
             }
             if (sub_tokens[res.index] != 0) {
-                // A successful physical read whose H2D callback was skipped after an earlier
-                // failure (FileReadQueue latches the first error) must not publish readiness.
-                const bool failed = res.error != 0 || !sub_landed_seen[res.index];
                 transport::RangeCompletion rc;
                 rc.bytes_read = failed ? 0 : logical_read;
                 rc.cover_bytes_read = failed ? 0 : cover_read;
@@ -5296,12 +5537,12 @@ struct ExpertDelivery::Impl {
                 rc.completed_ns = now;
                 const auto outcome = xport_tracker.complete_range(sub_tokens[res.index], rc);
                 if (outcome == transport::CompletionOutcome::Duplicate) {
-                    xport_acct.record_duplicate_callback();
+                    xport_acct.record_duplicate_callback(transport::TrafficClass::Demand);
                 }
             }
         };
         try {
-            cold_queue->read(sub_reads, landed_cb, result_cb);
+            cold_queue->read(sub_reads, landed_cb, result_cb, submitted_cb);
         } catch (...) {
             const auto now = transport::monotonic_ns();
             for (std::size_t i = 0; i < sub_reported.size(); ++i) {
@@ -5782,19 +6023,59 @@ struct ExpertDelivery::Impl {
                 : transport::TrafficClass::Demand;
         XportClassGuard dg(*this, copy_class);
         std::vector<XportReadId> piece_ids;
+        // Destination spans of this flush, used to attribute zero tails and visibility uploads to
+        // the projection whose destination they touch.
+        struct DestSpan {
+            std::byte* base = nullptr;
+            std::uint64_t bytes = 0;
+            transport::TransferKey key{};
+        };
+        std::vector<DestSpan> dest_spans;
+        bool tracking = false;
         if (xport_track_enabled) {
             xport_fence_allowed = xport_split_ready && stream == copies && !call_wide;
-            ++xport_request;
-            xport_tracker.begin_request(xport_request);
+            // A later flush must not silently discard a completion the consumer still needs:
+            // drain the fences first and refuse the new generation if work is still live.
+            if (!xport_tracker.can_begin_request()) { xport_poll_fences(); }
+            if (!xport_tracker.can_begin_request()) {
+                ++xport_request_refused;
+                tracking = false;
+            } else {
+                ++xport_request;
+                tracking = xport_tracker.begin_request(xport_request) != 0;
+            }
+        } else {
+            xport_fence_allowed = false;
+        }
+        xport_pending_projections.clear();
+        if (tracking) {
             piece_ids.resize(pieces.size());
             std::map<transport::TransferKey, std::uint64_t> expected;
+            std::map<transport::TransferKey, bool> split_ok;
+            std::map<transport::TransferKey, transport::DestinationRef> destinations;
             for (std::size_t i = 0; i < pieces.size(); ++i) {
-                if (xport_decode_piece(pieces[i], piece_ids[i])) {
-                    expected[piece_ids[i].key] += pieces[i].bytes;
-                }
+                if (!xport_decode_piece(pieces[i], piece_ids[i])) { continue; }
+                expected[piece_ids[i].key] += pieces[i].bytes;
+                split_ok[piece_ids[i].key] = split_ok[piece_ids[i].key] || piece_ids[i].split_ok;
+                destinations[piece_ids[i].key] = piece_ids[i].destination;
+                if (!piece_ids[i].split_ok) { ++xport_unidentified_destinations; }
+                DestSpan span;
+                span.base = piece_ids[i].destination.kind == transport::DestinationKind::Bank
+                                ? nullptr
+                                : pieces[i].target;
+                const std::uint32_t blob = piece_ids[i].blob;
+                span.bytes = piece_ids[i].destination.kind == transport::DestinationKind::Bank
+                                 ? 0
+                                 : (blob < slot_size.size() ? slot_size[blob] : pieces[i].bytes);
+                span.key = piece_ids[i].key;
+                if (span.base != nullptr) { dest_spans.push_back(span); }
             }
             for (const auto& [key, bytes] : expected) {
-                xport_tracker.declare(key, bytes, /*table_required=*/true);
+                const bool ok = split_ok[key];
+                xport_tracker.declare(key, bytes, /*table_required=*/true,
+                                      destinations[key], {});
+                if (!ok) { ++xport_whole_fallbacks; }
+                xport_pending_projections.push_back(key);
             }
             // Queue the pointer table before weight copies on the same ordered stream so a
             // projection fence covers both payload and address table; the M4 consumer still
@@ -5803,8 +6084,6 @@ struct ExpertDelivery::Impl {
                 XportClassGuard ig(*this, transport::TrafficClass::Internal);
                 upload_tables();
             }
-        } else {
-            xport_fence_allowed = false;
         }
         std::vector<StagedCopy> pinned;
         pinned.reserve(pieces.size());
@@ -5839,7 +6118,7 @@ struct ExpertDelivery::Impl {
             pinned_merged.push_back(copy);
         }
         transfer_batch(stream, pinned_merged, cudaMemcpyHostToDevice);
-        if (xport_track_enabled) {
+        if (tracking) {
             for (std::size_t i = 0; i < pieces.size(); ++i) {
                 const auto& piece = pieces[i];
                 if (!piece_ids[i].valid || piece.stored || !piece.pinned) { continue; }
@@ -5848,13 +6127,27 @@ struct ExpertDelivery::Impl {
                 spec.bytes = piece.bytes;
                 spec.cover_bytes = piece.bytes;
                 spec.preloaded = true;
+                spec.destination_offset = 0;
                 (void)xport_tracker.add_range(piece_ids[i].key, spec);
+                // The copy is queued before the range is declared ready: note it as device work.
+                xport_note_work(piece_ids[i].key, piece.bytes,
+                                transport::DeviceWorkKind::Payload);
             }
         }
         if (!serve_d2d_copies.empty()) {
             for (const auto& d2d : serve_d2d_copies) {
                 transfer(stream, d2d.dst, d2d.src, d2d.src, std::size_t(d2d.bytes),
                          cudaMemcpyDeviceToDevice);
+                if (tracking) {
+                    for (const auto& span : dest_spans) {
+                        const auto* base = static_cast<const std::byte*>(d2d.dst);
+                        if (base >= span.base && base < span.base + span.bytes) {
+                            xport_note_work(span.key, d2d.bytes,
+                                            transport::DeviceWorkKind::Payload);
+                            break;
+                        }
+                    }
+                }
             }
             serve_d2d_copies.clear();
         }
@@ -5895,15 +6188,47 @@ struct ExpertDelivery::Impl {
                         delta.copied_bytes += blobs[b].bytes;
                     }
                     any_fallback = true;
+                    ++xport_joined_fallbacks;
                 }
             }
             serve_pf_waits.clear();
             if (any_fallback) { flush_reads(stream, nullptr); }
         }
         if (any_rans) { launch_decode(stream, rans_stage(stream)); }
-        for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
+        for (const auto& [target, bytes] : zeroes) {
+            zero(stream, target, bytes);
+            if (tracking) {
+                // A zero tail belongs to the destination it re-zeroes, not to the payload.
+                for (const auto& span : dest_spans) {
+                    if (target >= span.base && target < span.base + span.bytes) {
+                        xport_note_work(span.key, bytes, transport::DeviceWorkKind::Padding);
+                        break;
+                    }
+                }
+            }
+        }
         launch(stream); // the CPU's products and file reads that follow overlap the copies
-        if (xport_track_enabled) { (void)xport_tracker.finalize_all(); }
+        if (tracking) {
+            // Every operation touching a destination is queued by now, so the destinations can be
+            // sealed and their fences recorded in stream order. A fence recorded earlier (from a
+            // pinned or SSD callback) would have claimed readiness for bytes the zero tail had not
+            // written yet. The address table is NOT uploaded here: M4's own call site still owns
+            // that ordering, and a layer whose table is already current is marked as uploaded.
+            for (std::size_t li = 0; li < layers.size(); ++li) {
+                if (!layers[li].dirty && xport_table_generation[li] == 0) {
+                    xport_table_generation[li] = 1;
+                }
+                if (!layers[li].dirty) {
+                    xport_tracker.mark_table_uploaded(std::uint32_t(li),
+                                                      xport_table_generation[li]);
+                }
+                xport_tracker.mark_range_visibility(std::uint32_t(li),
+                                                    ++xport_range_generation[li]);
+            }
+            (void)xport_tracker.finalize_all();
+            xport_resolve_joins();
+            xport_seal_and_fence();
+        }
         abort_host_stages();
         pieces.clear();
         zeroes.clear();
@@ -7973,8 +8298,16 @@ struct ExpertDelivery::Impl {
         pieces.clear();
         zeroes.clear();
         staging_cursor = 0;
+        xport_pending_projections.clear();
+        for (const auto& join : xport_pending_joins) {
+            xport_acct.record_prefetch_join_failed(join.bytes);
+        }
+        xport_pending_joins.clear();
         if (xport_enabled) {
             (void)xport_tracker.cancel_request();
+            // A discarded call must not leave live ranges behind: retire them explicitly so a
+            // late callback is rejected instead of silently dropped.
+            (void)xport_tracker.abandon_request();
             xport_acct.discard_unfinished();
         }
         if (copy_kernel) {
@@ -8281,6 +8614,15 @@ struct ExpertDelivery::Impl {
                                     }
                                 }
                                 if (ok) {
+                                    // Register the pending entry before the copies are queued: a
+                                    // throw partway through submission must not leave a staged
+                                    // host slot with an in-flight D2H and no owner.
+                                    try {
+                                        pending_demotes.push_back({-1, 0, hslot, nullptr});
+                                    } catch (...) {
+                                        host_cache->stage_abort(hslot);
+                                        throw;
+                                    }
                                     XportClassGuard bg(*this,
                                                        transport::TrafficClass::Background);
                                     for (std::size_t b = 0; b < vblobs.size(); ++b) {
@@ -8289,7 +8631,6 @@ struct ExpertDelivery::Impl {
                                                  std::size_t(vblobs[b].bytes),
                                                  cudaMemcpyDeviceToHost);
                                     }
-                                    pending_demotes.push_back({-1, 0, hslot, nullptr});
                                 } else {
                                     host_cache->stage_abort(hslot);
                                 }

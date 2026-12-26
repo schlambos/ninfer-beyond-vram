@@ -31,6 +31,16 @@ struct QueuedFileRead {
     std::uint32_t priority = 0;
 };
 
+// How one queued read actually ended. A read that the queue never handed to the kernel is
+// reported as NeverSubmitted, never as a failed transfer of bytes that were never requested.
+enum class QueuedReadFate : std::uint8_t {
+    Pending = 0,
+    Completed = 1,
+    Failed = 2,
+    Cancelled = 3,
+    NeverSubmitted = 4
+};
+
 // Physical completion of one queued read (adapted from QSA's explicit completion state and
 // upstream #1428's completion accounting). `bytes_read` is the raw bytes returned by the
 // positioned reads including any direct prefix/padding; `requested_bytes` is the logical
@@ -45,6 +55,13 @@ struct QueuedReadResult {
     std::uint32_t attempts = 0;
     bool direct = false;
     bool padding_complete = false;
+    QueuedReadFate fate = QueuedReadFate::Pending;
+    std::uint32_t accepted_ops = 0;        // submissions the kernel took
+    std::uint32_t completed_ops = 0;       // completions attributed to this read
+    std::uint32_t cancelled_ops = 0;       // cancellations attributed to this read
+    std::uint32_t never_submitted_ops = 0; // submissions the kernel never took
+    std::uint32_t late_ops = 0;            // completions for a superseded submission, discarded
+    bool kernel_owns_buffer = false;       // a submission may still target this read's buffer
 };
 
 // A bounded OS queue for positioned reads into host memory. Call read() from the owning
@@ -67,13 +84,20 @@ public:
     void read(std::span<const QueuedFileRead> reads);
     // Streaming overload: sorts submissions by (priority, offset, file), keeps up to `depth`
     // reads concurrently in flight, and invokes `landed(orig_index)` immediately as each read
-    // completes. `completed` (if set) receives one physical completion record per read,
+    // completes. `completed` (if set) receives exactly one physical completion record per read,
     // including short/failed reads and the aligned cover/payload actually returned.
     void read(std::span<const QueuedFileRead> reads,
               const std::function<void(std::size_t)>& landed);
     void read(std::span<const QueuedFileRead> reads,
               const std::function<void(std::size_t)>& landed,
               const std::function<void(const QueuedReadResult&)>& completed);
+    // `submitted(orig_index)` fires when the queue has actually handed that read's submission to
+    // the kernel, so a producer can attribute issued bytes at the real queue boundary instead of
+    // at plan creation. It fires once per accepted submission.
+    void read(std::span<const QueuedFileRead> reads,
+              const std::function<void(std::size_t)>& landed,
+              const std::function<void(const QueuedReadResult&)>& completed,
+              const std::function<void(std::size_t)>& submitted);
     [[nodiscard]] const char* backend() const noexcept;
 
 private:

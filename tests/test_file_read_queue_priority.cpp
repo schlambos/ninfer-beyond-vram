@@ -53,14 +53,16 @@ int run() {
     reads.push_back({0, 32 * 1024, out[2], false, nullptr, 0, 1});
     reads.push_back({0, 48 * 1024, out[3], false, nullptr, 0, 0});
     std::vector<std::size_t> landed;
+    std::vector<std::size_t> submitted;
     std::vector<ninfer::QueuedReadResult> results;
     queue->read(
         reads,
         [&](std::size_t i) { landed.push_back(i); },
-        [&](const ninfer::QueuedReadResult& r) { results.push_back(r); });
+        [&](const ninfer::QueuedReadResult& r) { results.push_back(r); },
+        [&](std::size_t i) { submitted.push_back(i); });
     const std::size_t want_order[] = {1, 3, 2, 0};
-    require(landed.size() == 4 && results.size() == 4,
-            "missing landed/completion records");
+    require(landed.size() == 4 && results.size() == 4 && submitted.size() == 4,
+            "missing landed/completion/boundary records");
     for (std::size_t i = 0; i < 4; ++i) {
         require(landed[i] == want_order[i], "priority wave or spatial order wrong");
         const auto& r = results[i];
@@ -68,6 +70,10 @@ int run() {
                     r.requested_bytes == 1024 && r.bytes_read == 1024 &&
                     r.padding_complete,
                 "completion payload wrong");
+        // T4.1: the queue reports the real fate and never claims a buffer the kernel still owns.
+        require(r.fate == ninfer::QueuedReadFate::Completed && r.accepted_ops >= 1 &&
+                    r.completed_ops >= 1 && !r.kernel_owns_buffer && r.late_ops == 0,
+                "completion fate/ownership wrong");
         const auto& q = reads[want_order[i]];
         require(std::equal(q.destination.begin(), q.destination.end(),
                            fixture.bytes.begin() + std::ptrdiff_t(q.offset)),
