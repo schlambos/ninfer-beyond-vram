@@ -907,6 +907,10 @@ struct EngineOptions {
     // pinned host memory mapped into the device (--host-layers-from N); earlier layers, the head and
     // the drafter keep their own placement. 0 or unset: every layer on the device.
     std::optional<std::uint32_t> host_layers_from;
+    // Muse Glimmer (AW1 M2): per-matrix residency rules after host_layers_from,
+    // "[global:|swa:]REGEX=host|device" over the GGUF names blk.N.<attn_q|attn_k|attn_v|attn_gate|
+    // attn_output|ffn_gate|ffn_up|ffn_down>.weight, first match wins (--tensor-residency).
+    std::vector<std::string> tensor_residency;
     // Qwen3.6-35B-A3B only: the MTP draft layer's routed experts are stored W8 in the artifact;
     // transcode them to the text layers' formats (Q4 gate_up, Q6 down) at load. Drafts are
     // verified exactly, so this can change acceptance but never the output distribution.

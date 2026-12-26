@@ -19,6 +19,8 @@
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/weight_input.h"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -100,6 +102,44 @@ struct RankDrafter {
     dflash2::Operands operands;
 };
 
+// AW1 M2: where each text layer matrix lives, independently of the others (tensor-class
+// residency). The matrices of a layer in execution order; the executor runs them as four
+// projections: [query; key; value; gate], output, [mlp gate; up] and down, each of whose matrices
+// must share one residency.
+enum class LayerMatrix : std::uint8_t {
+    Query, Key, Value, AttentionGate, Output, MlpGate, MlpUp, MlpDown
+};
+inline constexpr std::size_t kLayerMatrices = 8;
+
+// The matrix's GGUF tensor name stem (blk.N.<stem>.weight), which the residency rules match.
+[[nodiscard]] const char* layer_matrix_stem(LayerMatrix m) noexcept;
+
+struct LayerPlacement {
+    std::array<bool, kLayerMatrices> host{}; // true: mapped pinned host memory
+    [[nodiscard]] bool on_host(LayerMatrix m) const noexcept { return host[std::size_t(m)]; }
+    [[nodiscard]] bool any_host() const noexcept;
+};
+
+// One `--tensor-residency` rule: matrices whose name the pattern finds (std::regex_search, as
+// llama.cpp's --override-tensor does) go to the host or stay on the device; the first rule that
+// matches a matrix decides. `layers` restricts a rule to the global (full-attention) or the
+// sliding-window blocks.
+struct ResidencyRule {
+    enum class Layers : std::uint8_t { All, Global, Sliding };
+    std::string pattern;
+    bool host   = false;
+    Layers layers = Layers::All;
+};
+
+// "[global:|swa:]REGEX=host|device[,...]" (host also as cpu, device also as gpu or cuda), each
+// string possibly several comma-separated rules.
+[[nodiscard]] std::vector<ResidencyRule> parse_residency_rules(std::span<const std::string> specs);
+
+// Every layer's placement: --host-layers-from's contiguous suffix as the default, then the rules.
+[[nodiscard]] std::vector<LayerPlacement> plan_placement(const TextConfig& config,
+                                                         std::uint32_t host_layers_from,
+                                                         std::span<const ResidencyRule> rules);
+
 struct LoadOptions {
     std::filesystem::path artifact;
     // Binds the artifact's vision tower (its `vision` component).
@@ -117,6 +157,8 @@ struct LoadOptions {
     bool host_embedding = false;
     // Layers from this index on live in mapped host memory (EngineOptions::host_layers_from).
     std::uint32_t host_layers_from = 0xFFFFFFFFu;
+    // Per-matrix residency rules applied after host_layers_from (parse_residency_rules).
+    std::vector<ResidencyRule> residency_rules;
     // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
     // weight per device (empty: one device). The vision tower stays on rank 0.
     std::vector<double> tensor_split;
@@ -164,6 +206,11 @@ public:
     // The first text layer whose matrices are in mapped host memory (LoadOptions::host_layers_from);
     // the number of layers when every layer is on the device.
     [[nodiscard]] std::uint32_t host_layers_from() const noexcept { return host_layers_from_; }
+    // Each text layer's matrices' residency (LoadOptions::host_layers_from, residency_rules); all
+    // false where every layer is on the device.
+    [[nodiscard]] const std::vector<LayerPlacement>& placement() const noexcept {
+        return placement_;
+    }
 
     // The DFlash2 drafter's config, whole (LoadOptions::dflash2), and what `rank` runs of it: null
     // on a rank past the first unless the ranks divide it.
@@ -202,6 +249,7 @@ private:
     std::optional<VisionWeights> vision_;
     bool vision_overlay_ = false;
     std::uint32_t host_layers_from_ = 0xFFFFFFFFu;
+    std::vector<LayerPlacement> placement_;
     std::optional<dflash2::Config> dflash2_config_;
     std::vector<RankDrafter> drafters_;
     std::vector<DeviceBuffer> drafter_copies_; // the other ranks' copies of its BF16 tensors

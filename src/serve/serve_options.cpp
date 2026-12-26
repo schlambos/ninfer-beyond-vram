@@ -1909,6 +1909,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.host_layers_from = std::uint32_t(std::stoul(require_value("--host-layers-from")));
             continue;
         }
+        if (arg == "--tensor-residency") {
+            options.tensor_residency.push_back(require_value("--tensor-residency"));
+            continue;
+        }
         if (arg == "--embedding-residency") {
             const std::string residency = require_value("--embedding-residency");
             if (residency == "auto") {

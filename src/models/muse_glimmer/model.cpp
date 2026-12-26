@@ -10,7 +10,10 @@
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <regex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -315,6 +318,99 @@ ops::WeightInput Model::input(WeightId id) const {
     return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
 }
 
+const char* layer_matrix_stem(LayerMatrix m) noexcept {
+    switch (m) {
+    case LayerMatrix::Query: return "attn_q";
+    case LayerMatrix::Key: return "attn_k";
+    case LayerMatrix::Value: return "attn_v";
+    case LayerMatrix::AttentionGate: return "attn_gate";
+    case LayerMatrix::Output: return "attn_output";
+    case LayerMatrix::MlpGate: return "ffn_gate";
+    case LayerMatrix::MlpUp: return "ffn_up";
+    case LayerMatrix::MlpDown: return "ffn_down";
+    }
+    return "";
+}
+
+bool LayerPlacement::any_host() const noexcept {
+    return std::any_of(host.begin(), host.end(), [](bool h) { return h; });
+}
+
+std::vector<ResidencyRule> parse_residency_rules(std::span<const std::string> specs) {
+    std::vector<ResidencyRule> rules;
+    for (const std::string& spec : specs) {
+        std::size_t at = 0;
+        while (at <= spec.size()) {
+            const std::size_t comma = spec.find(',', at);
+            std::string item = spec.substr(at, comma == std::string::npos ? std::string::npos
+                                                                          : comma - at);
+            at = comma == std::string::npos ? spec.size() + 1 : comma + 1;
+            if (item.empty()) { continue; }
+            ResidencyRule rule;
+            if (item.starts_with("global:")) {
+                rule.layers = ResidencyRule::Layers::Global;
+                item        = item.substr(7);
+            } else if (item.starts_with("swa:")) {
+                rule.layers = ResidencyRule::Layers::Sliding;
+                item        = item.substr(4);
+            }
+            const std::size_t eq = item.rfind('=');
+            if (eq == std::string::npos || eq == 0) {
+                throw std::invalid_argument("--tensor-residency: '" + item +
+                                            "' is not [global:|swa:]PATTERN=host|device");
+            }
+            std::string where = item.substr(eq + 1);
+            std::transform(where.begin(), where.end(), where.begin(),
+                           [](unsigned char c) { return char(std::tolower(c)); });
+            if (where == "host" || where == "cpu") {
+                rule.host = true;
+            } else if (where == "device" || where == "gpu" || where == "cuda") {
+                rule.host = false;
+            } else {
+                throw std::invalid_argument("--tensor-residency: '" + where +
+                                            "' is neither host nor device");
+            }
+            rule.pattern = item.substr(0, eq);
+            try {
+                (void)std::regex(rule.pattern);
+            } catch (const std::regex_error& e) {
+                throw std::invalid_argument("--tensor-residency: bad pattern '" + rule.pattern +
+                                            "': " + e.what());
+            }
+            rules.push_back(std::move(rule));
+        }
+    }
+    return rules;
+}
+
+std::vector<LayerPlacement> plan_placement(const TextConfig& config, std::uint32_t host_layers_from,
+                                           std::span<const ResidencyRule> rules) {
+    std::vector<LayerPlacement> plan(config.num_hidden_layers);
+    std::vector<std::regex> patterns;
+    for (const ResidencyRule& r : rules) { patterns.emplace_back(r.pattern); }
+    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        const bool global = config.full_attention[i];
+        for (std::size_t m = 0; m < kLayerMatrices; ++m) {
+            bool host = i >= host_layers_from;
+            const std::string name = "blk." + std::to_string(i) + "." +
+                                     layer_matrix_stem(LayerMatrix(m)) + ".weight";
+            for (std::size_t r = 0; r < rules.size(); ++r) {
+                const auto layers = rules[r].layers;
+                if ((layers == ResidencyRule::Layers::Global && !global) ||
+                    (layers == ResidencyRule::Layers::Sliding && global)) {
+                    continue;
+                }
+                if (std::regex_search(name, patterns[r])) {
+                    host = rules[r].host;
+                    break;
+                }
+            }
+            plan[i].host[m] = host;
+        }
+    }
+    return plan;
+}
+
 bool is_muse_glimmer(const artifact::Reader& reader) {
     return component_is(reader, "text", "MuseGlimmerForCausalLM");
 }
@@ -429,6 +525,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         weights.layers = rank_weights[0].layers;
     }
     if (!head_plan) { shares[0].head_end = rows; }
+    std::vector<LayerPlacement> placement =
+        plan_placement(config, options.host_layers_from, options.residency_rules);
+    if (ranks > 1 && std::any_of(placement.begin(), placement.end(),
+                                 [](const LayerPlacement& p) { return p.any_host(); })) {
+        throw std::invalid_argument("--host-layers-from / --tensor-residency: one GPU only");
+    }
     for (std::uint32_t i = 0; ranks == 1 && i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         const std::string a = p + "attention/";
@@ -437,16 +539,23 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
         layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
         layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
-        const auto res = i >= options.host_layers_from ? artifact::Residency::Mapped
-                                                       : artifact::Residency::Device;
-        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"}, {}, res);
-        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"}, {}, res);
-        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"}, {}, res);
-        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"}, {}, res);
-        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"}, {}, res);
-        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"}, {}, res);
-        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"}, {}, res);
-        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"}, {}, res);
+        // AW1 M2: each matrix's own residency (plan_placement), not the layer's.
+        const auto res = [&](LayerMatrix m) {
+            return placement[i].on_host(m) ? artifact::Residency::Mapped
+                                           : artifact::Residency::Device;
+        };
+        using M        = LayerMatrix;
+        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"}, {}, res(M::Query));
+        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"}, {}, res(M::Key));
+        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"}, {}, res(M::Value));
+        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"}, {},
+                                     res(M::AttentionGate));
+        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"}, {}, res(M::Output));
+        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"}, {},
+                                     res(M::MlpGate));
+        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"}, {}, res(M::MlpUp));
+        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"}, {},
+                                     res(M::MlpDown));
         weights.layers.push_back(layer);
     }
     std::optional<VisionConfig> vision_config;
@@ -602,6 +711,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_          = std::move(vision);
     model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;
     model->host_layers_from_ = std::min(options.host_layers_from, model->config().num_hidden_layers);
+    model->placement_        = std::move(placement);
     model->ablation_config_ = std::move(ablation_config);
     model->ablation_        = std::move(ablation);
     model->shares_          = std::move(shares);

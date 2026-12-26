@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -77,8 +78,11 @@ public:
 
     // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
     // [t][k(tag)]), for t columns. Capturable. With a GPU share, `workspace` holds its scratch.
+    // `beside` (AW1 M2: a mixed projection's device matrices) is issued on `stream` after the
+    // request is published, so the GPU runs it while the CPU computes.
     void project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream,
-                 WorkspaceArena* workspace = nullptr);
+                 WorkspaceArena* workspace = nullptr,
+                 const std::function<void()>* beside = nullptr);
 
     [[nodiscard]] HostRowsStats stats() const;
     // Rethrows a worker failure.

@@ -243,6 +243,9 @@ std::string usage_text(const char* argv0) {
            "                                host beside Mistral 5 Nano's host or disk experts)\n"
            "  --host-layers-from N          Muse Glimmer: layers N.. read from mapped pinned\n"
            "                                host memory (AW1 low-VRAM placement)\n"
+           "  --tensor-residency RULES      Muse Glimmer: [global:|swa:]REGEX=host|device,...\n"
+           "                                over blk.N.<attn_q|..|ffn_down>.weight, first match\n"
+           "                                wins, after --host-layers-from (repeatable)\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -630,6 +633,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             }
         } else if (arg == "--host-layers-from") {
             options.host_layers_from = parse_u32(value(arg), "host-layers-from", true);
+        } else if (arg == "--tensor-residency") {
+            options.tensor_residency.push_back(value(arg));
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
             if (residency == "auto") {

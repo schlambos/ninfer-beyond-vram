@@ -43,7 +43,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <functional>
 #include <map>
+#include <unordered_map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -354,22 +357,50 @@ struct Executor::Impl {
     // weight's data pointer of each projection; null where every layer is on the device.
     std::unique_ptr<HostRows> host_rows;
     bool gguf_text_blocks = false; // the text blocks are GGUF matrices
-    // Wide prefill streaming: per host layer, its matrices' (host bytes, bytes) in order and the
-    // offset of each in a slot; two device slots, a copy stream and events.
-    struct StreamLayer {
-        std::vector<std::pair<const void*, std::size_t>> parts;
-        std::vector<std::size_t> offsets;
-        std::size_t bytes = 0;
+    // AW1 M2 tensor-class residency (Model::placement()): one route per block projection, by the
+    // projection object's address in `layers` (never by a weight pointer): the HostRows job of its
+    // host matrices (-1: none), each part's stream unit (-1: on the device), and its class.
+    enum class ProjectionClass : std::uint8_t { Qkvg, Output, GateUp, Down };
+    struct Route {
+        int tag = -1;
+        std::vector<bool> host; // per part
+        std::vector<int> units; // per part
+        bool any_host = false, all_host = false;
+        ProjectionClass cls = ProjectionClass::Qkvg;
+        int layer = 0;
     };
-    std::vector<StreamLayer> stream_layers;   // by layer index (empty below host_layers_from)
-    std::array<DeviceBuffer, 2> stream_slots;
+    std::unordered_map<const void*, Route> placement_routes;
+    // Wide prompt passes stream the host matrices through a device ring (adapted from M1's two
+    // layer slots, themselves the vision overlay's pinned->device window): a unit is one host
+    // matrix in execution order, copied on copy_stream as far ahead as the ring has room, and
+    // released once its product has been issued.
+    struct StreamUnit {
+        const void* host = nullptr;
+        std::size_t bytes = 0;
+        cudaEvent_t landed = nullptr, done = nullptr;
+    };
+    struct RingEntry {
+        int unit = -1;
+        std::size_t offset = 0, bytes = 0;
+        bool released = false;
+    };
+    std::vector<StreamUnit> stream_units;
+    DeviceBuffer stream_ring;
+    std::size_t ring_bytes = 0, ring_head = 0;
+    std::deque<RingEntry> held; // the ring's matrices, oldest first
+    int next_issue = 0;         // the next unit a pass copies ahead
+    bool streaming = false, stream_logged = false;
+    std::uint64_t ring_restarts = 0;
+    // NINFER_M1_PROMPT_ORDER=1: M1's mixed prompt order (device matrices on their own route at
+    // every width), the regression control against the M1 executable.
+    bool m1_prompt_order = std::getenv("NINFER_M1_PROMPT_ORDER") != nullptr;
+    cudaEvent_t ring_idle = nullptr;
     cudaStream_t copy_stream = nullptr;
-    std::array<cudaEvent_t, 2> slot_landed{}, slot_free{};
-    int stream_rows = 256;
-    // During a streamed pass: host data pointer -> device copy, for the layer being computed.
-    std::map<const void*, const void*> streamed;
-    int streamed_layer = -1;
-    std::map<const void*, int> host_tags;
+    int stream_rows = ops::gguf::kMaxVectorColumns + 1;
+    // Per class: [host-row calls, streamed calls, device calls of a class with host matrices],
+    // and streamed bytes (NINFER_HOST_ROWS_STATS prints them).
+    std::array<std::array<std::uint64_t, 3>, 4> route_calls{};
+    std::uint64_t streamed_bytes = 0;
     std::size_t workspace_bytes = 0;
     // Whether the workspace holds BF16 rows for cuBLAS (nvfp4_cublas_exact), the one part of it that
     // prompt passes can do without.
@@ -816,7 +847,7 @@ struct Executor::Impl {
             // What the workspace leaves room for: the drafter's state and the media rows, allocated
             // after it, and the CUDA graphs and kernels.
             const std::size_t beside = drafter_bytes() + (receives_media ? media_io_bytes : 0) +
-                                       launch_reserve() + stream_slot_bytes();
+                                       launch_reserve() + stream_plan_bytes();
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
             if (cublas_slabs && workspace_bytes + beside > free_bytes) {
@@ -835,9 +866,10 @@ struct Executor::Impl {
             }
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
-        plan_host_rows();
+        plan_routes();
         gguf_text_blocks = !layers.empty() && is_gguf(layers.front().down.weight.qtype);
         plan_streaming();
+        log_placement();
         if (drafter() != nullptr) { make_spine(); }
         if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
@@ -847,12 +879,14 @@ struct Executor::Impl {
 
     ~Impl() {
         ninfer::wait_for_stream(stream);
+        if (std::getenv("NINFER_HOST_ROWS_STATS") != nullptr) { log_routes(); }
         if (copy_stream != nullptr) {
             ninfer::wait_for_stream(copy_stream);
-            for (int i = 0; i < 2; ++i) {
-                cudaEventDestroy(slot_landed[i]);
-                cudaEventDestroy(slot_free[i]);
+            for (StreamUnit& u : stream_units) {
+                cudaEventDestroy(u.landed);
+                cudaEventDestroy(u.done);
             }
+            cudaEventDestroy(ring_idle);
             cudaStreamDestroy(copy_stream);
         }
     }
@@ -1363,6 +1397,7 @@ struct Executor::Impl {
             }
         }
         add(linear);
+        add(mixed_staging_bytes()); // a mixed projection's host rows (routed)
         if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
             add(std::size_t(decode_rows()) * 2 * kv_heads * head_dim * sizeof(__half));
         }
@@ -1482,38 +1517,137 @@ struct Executor::Impl {
         }
     }
 
-    // out FP32 [T][N] = w x for BF16 rows x [T][K].
-    // AW1 host rows: every projection of the layers past Model::host_layers_from() on CPU threads.
-    void plan_host_rows() {
-        const std::uint32_t first = model.host_layers_from();
-        if (first >= layers.size() || team != nullptr) { return; }
-        // NINFER_HOST_ROWS=0 leaves the host layers to the GPU, which reads them over the bus:
+    // ---- AW1 M2: tensor-class residency ---------------------------------------------------------
+    //
+    // Model::placement() says where each layer matrix lives; one plan derived from it here placement_routes
+    // every block projection: entirely on the device, entirely on the host (HostRows on CPU
+    // threads, M1's mechanism), or mixed, each part by its own residency. A wide prompt pass
+    // streams exactly the host matrices through a device ring instead (stream_*). The placement_routes are
+    // keyed by the projection object in `layers`, never by a weight pointer, and every part's
+    // address space is checked against the plan before anything reads it.
+
+    // One block projection of layer li: its object, parts, class and the layer matrices it holds.
+    struct ProjectionRef {
+        const void* key = nullptr;
+        std::vector<const ops::SingleProjectionWeight*> parts;
+        ProjectionClass cls = ProjectionClass::Qkvg;
+        std::vector<LayerMatrix> matrices;
+    };
+
+    [[nodiscard]] std::vector<ProjectionRef> block_projections(std::size_t li) const {
+        const LayerPlan& p = layers[li];
+        using M            = LayerMatrix;
+        std::vector<ProjectionRef> out;
+        if (kv_heads > 0) {
+            ProjectionRef q{&p.qkvg, {}, ProjectionClass::Qkvg,
+                            {M::Query, M::Key, M::Value, M::AttentionGate}};
+            for (const auto& part : p.qkvg.parts) { q.parts.push_back(&part); }
+            out.push_back(std::move(q));
+            out.push_back({&p.output, {&p.output}, ProjectionClass::Output, {M::Output}});
+        }
+        ProjectionRef g{&p.gate_up, {}, ProjectionClass::GateUp, {M::MlpGate, M::MlpUp}};
+        for (const auto& part : p.gate_up.parts) { g.parts.push_back(&part); }
+        out.push_back(std::move(g));
+        out.push_back({&p.down, {&p.down}, ProjectionClass::Down, {M::MlpDown}});
+        return out;
+    }
+
+    // Each part's residency from the plan: a part per matrix (a GGUF's), or one stored parent
+    // whose matrices must agree.
+    [[nodiscard]] std::vector<bool> part_hosts(const ProjectionRef& pr, std::size_t li) const {
+        const auto& placement = model.placement();
+        std::vector<bool> host(pr.parts.size(), false);
+        if (placement.empty()) { return host; }
+        const LayerPlacement& lp = placement[li];
+        if (pr.parts.size() == pr.matrices.size()) {
+            for (std::size_t i = 0; i < host.size(); ++i) { host[i] = lp.on_host(pr.matrices[i]); }
+            return host;
+        }
+        const bool first = lp.on_host(pr.matrices.front());
+        for (const LayerMatrix m : pr.matrices) {
+            if (lp.on_host(m) != first) {
+                throw std::invalid_argument(
+                    "--tensor-residency: layer " + std::to_string(li) +
+                    " stores these matrices as one parent; they take one residency");
+            }
+        }
+        host.assign(host.size(), first);
+        return host;
+    }
+
+    [[nodiscard]] static std::size_t matrix_bytes(const Weight& w) {
+        return std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
+               gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
+    }
+
+    static const char* class_name(ProjectionClass c) {
+        switch (c) {
+        case ProjectionClass::Qkvg: return "qkvg";
+        case ProjectionClass::Output: return "output";
+        case ProjectionClass::GateUp: return "gate_up";
+        case ProjectionClass::Down: return "down";
+        }
+        return "?";
+    }
+
+    // The matrix is where the plan says: mapped pinned host memory the CPU reads at the same
+    // address, or device memory. No CPU thread dereferences a device pointer.
+    void check_space(const Weight& w, bool host, std::size_t li, ProjectionClass cls) const {
+        cudaPointerAttributes a{};
+        CUDA_CHECK(cudaPointerGetAttributes(&a, w.qdata));
+        const bool ok = host ? a.type == cudaMemoryTypeHost : a.type == cudaMemoryTypeDevice;
+        if (!ok) {
+            throw std::logic_error("muse placement: layer " + std::to_string(li) + " " +
+                                   class_name(cls) + " matrix is not in " +
+                                   (host ? "CPU-addressable mapped host" : "device") +
+                                   " memory as planned");
+        }
+    }
+
+    void plan_routes() {
+        if (team != nullptr || model.placement().empty()) { return; }
+        // NINFER_HOST_ROWS=0 leaves the host matrices to the GPU, which reads them over the bus:
         // the reference the CPU's rows are compared with.
-        if (const char* v = std::getenv("NINFER_HOST_ROWS"); v != nullptr && v[0] == '0') { return; }
+        const char* cpu = std::getenv("NINFER_HOST_ROWS");
+        const bool on_cpu = !(cpu != nullptr && cpu[0] == '0');
+        struct Job {
+            const void* key;
+            std::vector<const Weight*> parts;
+        };
+        std::vector<Job> jobs;
         int max_k = 0, max_rows = 0;
-        std::vector<std::vector<const Weight*>> projections;
-        for (std::size_t li = first; li < layers.size(); ++li) {
-            const LayerPlan& p = layers[li];
-            for (const JointProjection* j : {&p.qkvg, &p.gate_up}) {
-                std::vector<const Weight*> parts;
-                for (const auto& part : j->parts) { parts.push_back(&part.weight); }
-                projections.push_back(std::move(parts));
-            }
-            projections.push_back({&p.output.weight});
-            projections.push_back({&p.down.weight});
-        }
-        for (const auto& parts : projections) {
-            int rows = 0;
-            for (const Weight* w : parts) {
-                if (!HostRows::takes(*w)) {
-                    throw std::invalid_argument("--host-layers-from: a host layer's matrix has no "
-                                                "CPU rows (GGUF blocks of a CPU format needed)");
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                const std::vector<bool> host = part_hosts(pr, li);
+                Route r;
+                r.cls   = pr.cls;
+                r.layer = int(li);
+                r.host  = host;
+                r.units.assign(pr.parts.size(), -1);
+                Job job{pr.key, {}};
+                int rows = 0;
+                for (std::size_t i = 0; i < pr.parts.size(); ++i) {
+                    const Weight& w = pr.parts[i]->weight;
+                    check_space(w, host[i], li, pr.cls);
+                    if (!host[i]) { continue; }
+                    if (!HostRows::takes(w)) {
+                        throw std::invalid_argument(
+                            "--host-layers-from / --tensor-residency: a host matrix has no CPU "
+                            "rows (GGUF blocks of a CPU format needed)");
+                    }
+                    job.parts.push_back(&w);
+                    rows += w.n;
+                    max_k = std::max(max_k, w.k);
                 }
-                rows += w->n;
-                max_k = std::max(max_k, w->k);
+                if (job.parts.empty()) { continue; }
+                r.any_host = true;
+                r.all_host = job.parts.size() == pr.parts.size();
+                max_rows   = std::max(max_rows, rows);
+                placement_routes.emplace(pr.key, std::move(r));
+                jobs.push_back(std::move(job));
             }
-            max_rows = std::max(max_rows, rows);
         }
+        if (placement_routes.empty() || !on_cpu) { return; }
         HostRowsOptions o;
         if (const char* v = std::getenv("NINFER_HOST_ROWS_THREADS")) {
             o.threads = std::uint32_t(std::atoi(v));
@@ -1523,159 +1657,400 @@ struct Executor::Impl {
         }
         o.max_tokens = std::max(decode_rows(), 64);
         host_rows    = std::make_unique<HostRows>(device.rank(rank), o, max_k, max_rows);
-        for (const auto& parts : projections) {
-            host_tags.emplace(parts.front()->qdata, host_rows->add(parts));
-        }
+        for (const Job& job : jobs) { placement_routes.at(job.key).tag = host_rows->add(job.parts); }
     }
 
-    // Two device slots the size of the largest host layer, for wide prompt passes. Planned only
-    // where the device has room for them beside everything else; otherwise wide passes stay on
-    // the CPU's rows.
-    void plan_streaming() {
-        if (!host_rows) { return; }
-        if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { stream_rows = std::atoi(v); }
-        if (stream_rows <= 0) { return; }
-        stream_layers.resize(layers.size());
-        std::size_t widest = 0;
-        for (std::size_t li = model.host_layers_from(); li < layers.size(); ++li) {
-            StreamLayer& sl     = stream_layers[li];
-            const LayerPlan& lp = layers[li];
-            const auto add = [&](const Weight& w) {
-                const std::size_t bytes =
-                    std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
-                    gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
-                sl.parts.push_back({w.qdata, bytes});
-                sl.offsets.push_back(sl.bytes);
-                sl.bytes += (bytes + 255) / 256 * 256;
-            };
-            for (const auto& part : lp.qkvg.parts) { add(part.weight); }
-            add(lp.output.weight);
-            for (const auto& part : lp.gate_up.parts) { add(part.weight); }
-            add(lp.down.weight);
-            widest = std::max(widest, sl.bytes);
-        }
-        std::size_t free_bytes = 0, total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t keep = 0; // the workspace's budget already left launch_reserve()
-        if (2 * widest + keep > free_bytes) {
-            std::fprintf(stderr, "muse host layers: no room for two %zu MiB prefill slots (%zu MiB "
-                                 "free); wide prompt passes stay on the CPU\n",
-                         widest >> 20, free_bytes >> 20);
-            stream_layers.clear();
-            return;
-        }
-        for (auto& slot : stream_slots) { slot = DeviceBuffer(widest); }
-        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-        for (int i = 0; i < 2; ++i) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&slot_landed[i], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&slot_free[i], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventRecord(slot_free[i], stream));
-        }
+    [[nodiscard]] const Route* route_of(const void* key) const {
+        if (placement_routes.empty()) { return nullptr; }
+        const auto found = placement_routes.find(key);
+        return found == placement_routes.end() ? nullptr : &found->second;
     }
 
-    // Bytes of the two slots streaming needs (0: no host layers or streaming off).
-    [[nodiscard]] std::size_t stream_slot_bytes() const {
-        if (model.host_layers_from() >= layers.size() || team != nullptr) { return 0; }
-        int rows = 256;
+    // Device bytes of the prompt streaming ring (0: no host matrices or streaming off): the most
+    // any one projection needs at once, plus room to copy the next matrix beside it.
+    [[nodiscard]] std::size_t stream_plan_bytes() const {
+        if (team != nullptr || model.placement().empty()) { return 0; }
+        int rows = ops::gguf::kMaxVectorColumns + 1;
         if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { rows = std::atoi(v); }
         if (rows <= 0) { return 0; }
-        std::size_t widest = 0;
-        for (std::size_t li = model.host_layers_from(); li < layers.size(); ++li) {
-            const LayerPlan& lp = layers[li];
-            std::size_t bytes = 0;
-            const auto add = [&](const Weight& w) {
-                const std::size_t b = std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
-                                      gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
-                bytes += (b + 255) / 256 * 256;
-            };
-            for (const auto& part : lp.qkvg.parts) { add(part.weight); }
-            add(lp.output.weight);
-            for (const auto& part : lp.gate_up.parts) { add(part.weight); }
-            add(lp.down.weight);
-            widest = std::max(widest, bytes);
+        std::size_t widest = 0, largest = 0;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                const std::vector<bool> host = part_hosts(pr, li);
+                std::size_t bytes = 0;
+                for (std::size_t i = 0; i < pr.parts.size(); ++i) {
+                    if (!host[i]) { continue; }
+                    const std::size_t b = round_up(matrix_bytes(pr.parts[i]->weight), kAlign);
+                    bytes += b;
+                    largest = std::max(largest, b);
+                }
+                widest = std::max(widest, bytes);
+            }
         }
-        return 2 * widest;
+        if (widest == 0) { return 0; }
+        // The startup budget holds the least ring that works (one projection's host matrices);
+        // plan_streaming adds look-ahead from what is actually free.
+        return widest;
     }
 
-    [[nodiscard]] bool streams(std::size_t li, int rows) const {
-        return !stream_layers.empty() && li < stream_layers.size() &&
-               !stream_layers[li].parts.empty() && rows >= stream_rows;
-    }
-
-    // Layer li's bytes into slot li % 2 on the copy stream, once the slot's previous layer is done.
-    void stream_copy(std::size_t li) {
-        const int s = int(li % 2);
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, slot_free[s], 0));
-        const StreamLayer& sl = stream_layers[li];
-        for (std::size_t i = 0; i < sl.parts.size(); ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stream_slots[s].p) + sl.offsets[i],
-                                       sl.parts[i].first, sl.parts[i].second,
-                                       cudaMemcpyHostToDevice, copy_stream));
+    // Bytes of FP32 staging a mixed projection's host rows take (0: no mixed projection).
+    [[nodiscard]] std::size_t mixed_staging_bytes() const {
+        if (team != nullptr || model.placement().empty()) { return 0; }
+        std::size_t rows = 0;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                const std::vector<bool> host = part_hosts(pr, li);
+                const auto count = std::count(host.begin(), host.end(), true);
+                if (count == 0 || std::size_t(count) == host.size()) { continue; }
+                std::size_t r = 0;
+                for (std::size_t i = 0; i < host.size(); ++i) {
+                    if (host[i]) { r += std::size_t(pr.parts[i]->weight.n); }
+                }
+                rows = std::max(rows, r);
+            }
         }
-        CUDA_CHECK(cudaEventRecord(slot_landed[s], copy_stream));
+        return rows == 0 ? 0 : round_up(staging_rows() * rows * 4, kAlign);
     }
 
-    // Before layer li of a streamed pass: wait for its copy, start the next layer's, and point its
-    // matrices at the slot.
-    void stream_begin(std::size_t li, int rows) {
-        if (!streams(li, rows)) { return; }
-        if (li == 0 || !streams(li - 1, rows)) { stream_copy(li); }
-        const int s = int(li % 2);
-        CUDA_CHECK(cudaStreamWaitEvent(stream, slot_landed[s], 0));
-        if (li + 1 < layers.size() && streams(li + 1, rows)) { stream_copy(li + 1); }
-        streamed.clear();
-        const StreamLayer& sl = stream_layers[li];
-        for (std::size_t i = 0; i < sl.parts.size(); ++i) {
-            streamed[sl.parts[i].first] =
-                static_cast<const std::byte*>(stream_slots[s].p) + sl.offsets[i];
+    // The ring, its copy stream and each host matrix's events, in the order a pass reads them.
+    // Without room for the ring wide prompt passes stay on the CPU's rows, which the log says.
+    void plan_streaming() {
+        if (placement_routes.empty()) { return; }
+        if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { stream_rows = std::atoi(v); }
+        if (stream_rows <= 0) { return; }
+        // A pass too wide for the vector kernels' one-column form (GgufColumnsAlone) must stream,
+        // or its device matrices would take the matrix kernels' order beside the CPU's.
+        if (!m1_prompt_order) { stream_rows = std::min(stream_rows, gguf::kWideVectorColumns + 1); }
+        const std::size_t least = stream_plan_bytes();
+        std::size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        // Look-ahead (copies of the next matrices while a projection computes) from the memory
+        // left once what startup reserves beside the workspace (the drafter's state, media rows,
+        // the CUDA graphs and kernels) is set aside: at most NINFER_STREAM_RING_MIB (default
+        // 1 GiB), never below `least`, never what that reserve needs.
+        const std::size_t beside = drafter_bytes() + (receives_media ? media_io_bytes : 0) +
+                                   launch_reserve();
+        std::size_t want = std::size_t(1) << 30;
+        if (const char* v = std::getenv("NINFER_STREAM_RING_MIB")) {
+            want = std::size_t(std::atoll(v)) << 20;
         }
-        streamed_layer = int(li);
+        const std::size_t spare = free_bytes > beside ? free_bytes - beside : 0;
+        const std::size_t bytes =
+            std::max(least, round_up(std::min(want, spare), std::size_t(2) << 20));
+        // The startup check already counted `least` beside that reserve.
+        if (least == 0 || bytes > free_bytes) {
+            std::fprintf(stderr,
+                         "muse placement: NO ROOM for the %zu MiB prompt streaming ring (%zu MiB "
+                         "free); wide prompt passes stay on the CPU\n",
+                         bytes >> 20, free_bytes >> 20);
+            return;
+        }
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                auto found = placement_routes.find(pr.key);
+                if (found == placement_routes.end()) { continue; }
+                for (std::size_t i = 0; i < pr.parts.size(); ++i) {
+                    if (!found->second.host[i]) { continue; }
+                    const Weight& w = pr.parts[i]->weight;
+                    found->second.units[i] = int(stream_units.size());
+                    stream_units.push_back({w.qdata, matrix_bytes(w)});
+                }
+            }
+        }
+        ring_bytes  = bytes;
+        stream_ring = DeviceBuffer(ring_bytes);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        for (StreamUnit& u : stream_units) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&u.landed, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&u.done, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&ring_idle, cudaEventDisableTiming));
     }
 
-    // After layer li of a streamed pass: its slot is free once the layer's kernels have run.
-    void stream_end(std::size_t li, int rows) {
-        if (!streams(li, rows)) { return; }
-        CUDA_CHECK(cudaEventRecord(slot_free[li % 2], stream));
-        streamed.clear();
-        streamed_layer = -1;
+    // A wide prompt pass streams its host matrices from its start to its end (or failure).
+    struct StreamPass {
+        Impl& impl;
+        StreamPass(Impl& i, int rows) : impl(i) { impl.stream_pass_begin(rows); }
+        ~StreamPass() { impl.stream_pass_end(); }
+        StreamPass(const StreamPass&)            = delete;
+        StreamPass& operator=(const StreamPass&) = delete;
+    };
+
+    void stream_pass_begin(int rows) {
+        streaming = !stream_units.empty() && rows >= stream_rows;
+        held.clear();
+        ring_head  = 0;
+        next_issue = 0;
+        if (!streaming) { return; }
+        // No copy of this pass overwrites ring bytes the previous one's kernels may still read.
+        CUDA_CHECK(cudaEventRecord(ring_idle, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ring_idle, 0));
+        issue_ahead();
+        if (!stream_logged) {
+            stream_logged = true;
+            std::fprintf(stderr,
+                         "muse placement: first streamed prompt pass of %d rows: %zu host matrices "
+                         "through a %zu MiB ring\n",
+                         rows, stream_units.size(), ring_bytes >> 20);
+        }
     }
 
-    // The device copy of a host matrix during its streamed layer, or null.
-    [[nodiscard]] const void* streamed_copy(const Weight& w) const {
-        if (streamed.empty()) { return nullptr; }
-        const auto found = streamed.find(w.qdata);
-        return found == streamed.end() ? nullptr : found->second;
+    // Matrices copied ahead and never read (a pass that stops before the last block's MLP) need
+    // nothing: the next pass's copies wait for this pass's kernels (ring_idle).
+    void stream_pass_end() {
+        streaming = false;
+        held.clear();
     }
 
-    // The CPU's tag of a projection whose first matrix is `w`, or -1.
-    [[nodiscard]] int host_tag(const Weight& w) const {
-        if (!host_rows) { return -1; }
-        const auto found = host_tags.find(w.qdata);
-        return found == host_tags.end() ? -1 : found->second;
+    // Copies the next matrix into the ring if its bytes are free of matrices still to be read.
+    bool try_issue() {
+        if (next_issue >= int(stream_units.size())) { return false; }
+        const StreamUnit& su = stream_units[std::size_t(next_issue)];
+        const std::size_t b  = round_up(su.bytes, kAlign);
+        if (b > ring_bytes) { throw std::logic_error("muse placement: ring below a matrix"); }
+        std::size_t off = ring_head + b > ring_bytes ? 0 : ring_head;
+        const auto overlapping = [&] {
+            return std::any_of(held.begin(), held.end(), [&](const RingEntry& e) {
+                return e.offset < off + b && off < e.offset + e.bytes;
+            });
+        };
+        while (overlapping()) {
+            if (!held.front().released) { return false; }
+            CUDA_CHECK(cudaStreamWaitEvent(copy_stream,
+                                           stream_units[std::size_t(held.front().unit)].done, 0));
+            held.pop_front();
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stream_ring.p) + off, su.host, su.bytes,
+                                   cudaMemcpyHostToDevice, copy_stream));
+        CUDA_CHECK(cudaEventRecord(su.landed, copy_stream));
+        held.push_back({next_issue, off, b, false});
+        ring_head = off + b;
+        streamed_bytes += su.bytes;
+        ++next_issue;
+        return true;
     }
 
-    // A host projection of t columns, in calls of at most the CPU's widest.
-    void host_project(int tag, const __nv_bfloat16* x, float* out, int t) {
+    void issue_ahead() {
+        while (try_issue()) {}
+    }
+
+    // Matrices before `unit` are free once the kernels issued so far have run: a projection's
+    // matrices stay in the ring until the next host projection starts, so a projection that runs
+    // in several calls (mlp_middle's planes) reads them each time.
+    void release_before(int unit) {
+        bool any = false;
+        for (RingEntry& e : held) {
+            if (e.unit < unit && !e.released) {
+                CUDA_CHECK(cudaEventRecord(stream_units[std::size_t(e.unit)].done, stream));
+                e.released = true;
+                any        = true;
+            }
+        }
+        if (any) { issue_ahead(); }
+    }
+
+    // Every matrix before `unit` is free (release_before) and none past it is in the ring: the
+    // ring starts over at its first byte from `unit`, copying again any of the projection's
+    // matrices it already holds, which the stream has not read yet.
+    void restart_at(int unit) {
+        for (const RingEntry& e : held) {
+            if (e.unit >= unit) { continue; }
+            CUDA_CHECK(cudaStreamWaitEvent(copy_stream, stream_units[std::size_t(e.unit)].done, 0));
+        }
+        held.clear();
+        ring_head  = 0;
+        next_issue = unit;
+        ++ring_restarts;
+    }
+
+    // The device copies of one projection's host matrices `units` (ascending), which the stream
+    // waits for; the ring holds them all at once.
+    [[nodiscard]] std::vector<const void*> acquire(std::span<const int> units) {
+        release_before(units.front());
+        for (int attempt = 0;; ++attempt) {
+            bool fits = true;
+            while (fits && next_issue <= units.back()) { fits = try_issue(); }
+            if (fits) { break; }
+            if (attempt > 0) {
+                throw std::logic_error("muse placement: the streaming ring cannot hold a "
+                                       "projection's host matrices at once");
+            }
+            restart_at(units.front());
+        }
+        std::vector<const void*> out;
+        for (const int unit : units) {
+            const auto entry = std::find_if(held.begin(), held.end(), [&](const RingEntry& e) {
+                return e.unit == unit && !e.released;
+            });
+            if (entry == held.end()) {
+                throw std::logic_error("muse placement: a streamed matrix left the ring early");
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, stream_units[std::size_t(unit)].landed, 0));
+            out.push_back(static_cast<const std::byte*>(stream_ring.p) + entry->offset);
+        }
+        return out;
+    }
+
+    // A host projection of t columns, in calls of at most the CPU's widest. `beside` runs once on
+    // the stream while the CPU computes the first call (a mixed projection's device parts).
+    void host_project(int tag, const __nv_bfloat16* x, float* out, int t,
+                      const std::function<void()>* beside = nullptr) {
         const int k = host_rows->k(tag), rows = host_rows->rows(tag);
         for (int at = 0; at < t; at += host_rows->max_tokens()) {
             const int n = std::min(host_rows->max_tokens(), t - at);
             host_rows->project(tag, x + std::int64_t(at) * k, n, out + std::int64_t(at) * rows,
-                               stream, workspace.get());
+                               stream, workspace.get(), at == 0 ? beside : nullptr);
         }
+    }
+
+    // The products of `parts` (rows one part after another, `rows` in all) on the device, each
+    // part read from `weights` (its own, a streamed copy, or a mapped host block); parts not in
+    // `which` are skipped. The same kernels as an all-device projection: each part's product is
+    // its own.
+    void device_parts(const __nv_bfloat16* x, std::span<const ops::SingleProjectionWeight> parts,
+                      std::span<const Weight> weights, int rows, float* out, int t,
+                      const std::vector<bool>* skip = nullptr) {
+        const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {parts.front().weight.k, t});
+        if (parts.size() == 1) {
+            Tensor o(out, DType::FP32, {weights.front().n, t});
+            ops::linear(in, weights.front(), o, parts.front().policy, *workspace, stream);
+            return;
+        }
+        std::vector<ops::detail::GgufProduct> products;
+        std::int32_t row = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (skip == nullptr || !(*skip)[i]) {
+                ops::detail::GgufProduct p;
+                p.weight   = &weights[i];
+                p.row      = row;
+                p.f32      = out;
+                p.f32_rows = rows;
+                products.push_back(p);
+            }
+            row += parts[i].weight.n;
+        }
+        if (!products.empty()) { ops::detail::gguf_project(in, products, *workspace, stream); }
+    }
+
+    void routed(const __nv_bfloat16* x, std::span<const ops::SingleProjectionWeight> parts,
+                int rows, const Route& r, float* out, int t) {
+        auto& calls = route_calls[std::size_t(r.cls)];
+        std::vector<Weight> weights;
+        for (const auto& part : parts) { weights.push_back(part.weight); }
+        if (streaming) {
+            std::vector<int> units;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                if (r.host[i]) { units.push_back(r.units[i]); }
+            }
+            const std::vector<const void*> copies = acquire(units);
+            for (std::size_t i = 0, u = 0; i < parts.size(); ++i) {
+                if (!r.host[i]) { continue; }
+                weights[i].qdata   = copies[u];
+                weights[i].payload = copies[u++];
+            }
+            device_parts(x, parts, weights, rows, out, t);
+            ++calls[1];
+            return;
+        }
+        if (r.tag < 0) { // NINFER_HOST_ROWS=0: the GPU reads the mapped blocks over the bus
+            device_parts(x, parts, weights, rows, out, t);
+            ++calls[2];
+            return;
+        }
+        ++calls[0];
+        if (r.all_host) { return host_project(r.tag, x, out, t); }
+        // Mixed: the device parts run while the CPU computes the host parts' rows, which then go
+        // to their rows of `out`.
+        auto scope        = workspace->scope();
+        const int host_n  = host_rows->rows(r.tag);
+        auto* staged      = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * host_n * 4).data);
+        const std::function<void()> beside = [&] {
+            device_parts(x, parts, weights, rows, out, t, &r.host);
+        };
+        host_project(r.tag, x, staged, t, &beside);
+        int row = 0, at = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const int n = parts[i].weight.n;
+            if (r.host[i]) {
+                CUDA_CHECK(cudaMemcpy2DAsync(out + row, std::size_t(rows) * 4, staged + at,
+                                             std::size_t(host_n) * 4, std::size_t(n) * 4,
+                                             std::size_t(t), cudaMemcpyDeviceToDevice, stream));
+                at += n;
+            }
+            row += n;
+        }
+    }
+
+    // The plan as it took effect: what is where, by tensor class, and the route each takes.
+    void log_placement() const {
+        if (team != nullptr || model.placement().empty()) { return; }
+        std::size_t dev_g = 0, host_g = 0, dev_s = 0, host_s = 0, dev_f = 0, host_f = 0;
+        std::string attention_map, ffn_map;
+        int mixed = 0;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            bool a_host = false, a_dev = false, f_host = false, f_dev = false;
+            for (const ProjectionRef& pr : block_projections(li)) {
+                const std::vector<bool> host = part_hosts(pr, li);
+                const bool ffn = pr.cls == ProjectionClass::GateUp || pr.cls == ProjectionClass::Down;
+                for (std::size_t i = 0; i < pr.parts.size(); ++i) {
+                    const std::size_t b = matrix_bytes(pr.parts[i]->weight);
+                    if (ffn) {
+                        (host[i] ? host_f : dev_f) += b;
+                        (host[i] ? f_host : f_dev) = true;
+                    } else if (layers[li].full) {
+                        (host[i] ? host_g : dev_g) += b;
+                        (host[i] ? a_host : a_dev) = true;
+                    } else {
+                        (host[i] ? host_s : dev_s) += b;
+                        (host[i] ? a_host : a_dev) = true;
+                    }
+                }
+                const Route* r = route_of(pr.key);
+                if (r != nullptr && !r->all_host) { ++mixed; }
+            }
+            attention_map += a_host ? (a_dev ? 'm' : 'H') : (layers[li].full ? 'G' : 'D');
+            ffn_map += f_host ? (f_dev ? 'm' : 'H') : 'D';
+        }
+        const auto mib = [](std::size_t b) { return double(b) / double(1 << 20); };
+        std::fprintf(stderr,
+                     "muse placement: attention global device %.1f MiB host %.1f MiB | sliding "
+                     "device %.1f MiB host %.1f MiB | FFN device %.1f MiB host %.1f MiB | mixed "
+                     "projections %d\n",
+                     mib(dev_g), mib(host_g), mib(dev_s), mib(host_s), mib(dev_f), mib(host_f),
+                     mixed);
+        std::fprintf(stderr, "muse placement: attention by layer %s (G/D device, H host, m mixed)\n",
+                     attention_map.c_str());
+        std::fprintf(stderr, "muse placement: FFN       by layer %s\n", ffn_map.c_str());
+        std::fprintf(stderr,
+                     "muse placement: host projections %zu on %s; prompt passes of %d+ rows %s "
+                     "(ring %zu MiB, %zu matrices)\n",
+                     placement_routes.size(), host_rows ? "CPU HostRows" : "the GPU over the bus",
+                     stream_rows, stream_units.empty() ? "DO NOT STREAM" : "stream",
+                     ring_bytes >> 20, stream_units.size());
+    }
+
+    void log_routes() const {
+        if (placement_routes.empty()) { return; }
+        std::fprintf(stderr, "muse routes:");
+        for (std::size_t c = 0; c < route_calls.size(); ++c) {
+            std::fprintf(stderr, " %s cpu %llu streamed %llu gpu-mapped %llu;",
+                         class_name(ProjectionClass(c)),
+                         static_cast<unsigned long long>(route_calls[c][0]),
+                         static_cast<unsigned long long>(route_calls[c][1]),
+                         static_cast<unsigned long long>(route_calls[c][2]));
+        }
+        std::fprintf(stderr, " streamed %.2f GiB, ring restarts %llu\n",
+                     double(streamed_bytes) / double(1ULL << 30),
+                     static_cast<unsigned long long>(ring_restarts));
     }
 
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
-        if (const void* copy = streamed_copy(w.weight)) {
-            ops::SingleProjectionWeight d = w;
-            d.weight.qdata                = copy;
-            d.weight.payload              = copy;
-            const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {d.weight.k, t});
-            Tensor o(out, DType::FP32, {d.weight.n, t});
-            ops::linear(in, d.weight, o, d.policy, *workspace, stream);
-            return;
+        if (const Route* r = route_of(&w)) {
+            return routed(x, std::span<const ops::SingleProjectionWeight>(&w, 1), w.weight.n, *r,
+                          out, t);
         }
-        if (const int tag = host_tag(w.weight); tag >= 0) { return host_project(tag, x, out, t); }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
         if (gemv_order && t > 1) {
@@ -1690,23 +2065,13 @@ struct Executor::Impl {
     // once for all of a GGUF's.
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
+        if (const Route* r = route_of(&w)) { return routed(x, w.parts, w.rows, *r, out, t); }
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
-        std::vector<Weight> copies;
-        if (streamed_copy(w.parts.front().weight) != nullptr) {
-            for (const auto& part : w.parts) {
-                Weight d   = part.weight;
-                d.qdata    = streamed_copy(part.weight);
-                d.payload  = d.qdata;
-                copies.push_back(d);
-            }
-        } else if (const int tag = host_tag(w.parts.front().weight); tag >= 0) {
-            return host_project(tag, x, out, t);
-        }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
         std::vector<ops::detail::GgufProduct> products(w.parts.size());
         std::int32_t row = 0;
         for (std::size_t i = 0; i < products.size(); ++i) {
-            products[i].weight   = copies.empty() ? &w.parts[i].weight : &copies[i];
+            products[i].weight   = &w.parts[i].weight;
             products[i].row      = row;
             products[i].f32      = out;
             products[i].f32_rows = w.rows;
@@ -2544,15 +2909,24 @@ struct Executor::Impl {
             }
         }
         bool finished = true;
-        for (std::size_t li = 0; li < layers.size(); ++li) {
-            stream_begin(li, t);
-            const bool ran = run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full,
-                                       windows, widest, d_pos, kv_only, last_tap, branches, shared,
-                                       tap_first, tap_rows);
-            stream_end(li, t);
-            if (!ran) {
-                finished = false;
-                break;
+        {
+            // AW1 M2, one rule for every placement: a pass of stream_rows rows or more streams its
+            // host matrices and multiplies every matrix on the device's matrix kernels, the bits
+            // of an all-device pass; a narrower one gives every matrix the vector kernels' bits of
+            // a one-column call (GgufColumnsAlone), which the CPU's rows reproduce column for
+            // column. So no pass mixes the two orders, and the placement changes no value.
+            const StreamPass streamed(*this, t);
+            const ops::detail::GgufColumnsAlone alone(
+                !placement_routes.empty() && !streaming && t <= gguf::kWideVectorColumns &&
+                std::getenv("NINFER_NO_ALONE") == nullptr && !m1_prompt_order);
+            for (std::size_t li = 0; li < layers.size(); ++li) {
+                const bool ran = run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring,
+                                           mask_full, windows, widest, d_pos, kv_only, last_tap,
+                                           branches, shared, tap_first, tap_rows);
+                if (!ran) {
+                    finished = false;
+                    break;
+                }
             }
         }
         settle();

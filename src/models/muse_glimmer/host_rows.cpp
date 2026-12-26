@@ -138,7 +138,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
 }
 
 void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream,
-                       WorkspaceArena* workspace) {
+                       WorkspaceArena* workspace, const std::function<void()>* beside) {
     const Job& job = jobs_.at(std::size_t(tag));
     if (t <= 0 || t > options_.max_tokens) {
         throw std::invalid_argument("host rows: " + std::to_string(t) + " columns exceed " +
@@ -171,6 +171,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
             products.push_back(p);
         }
         ops::detail::gguf_project(in, products, *workspace, stream);
+        if (beside != nullptr) { (*beside)(); }
         handshake_->wait_prepared(stream);
         // The CPU's rows: the whole plane lands in staging, then each part's CPU rows into `out`.
         CUDA_CHECK(cudaMemcpyAsync(staged_.p, output_->data(),
@@ -187,6 +188,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         }
         return;
     }
+    if (beside != nullptr) { (*beside)(); }
     handshake_->wait_prepared(stream);
     CUDA_CHECK(cudaMemcpyAsync(out, output_->data(), std::size_t(job.rows) * std::size_t(t) * 4,
                                cudaMemcpyHostToDevice, stream));
