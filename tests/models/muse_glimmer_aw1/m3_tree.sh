@@ -6,7 +6,7 @@ set -o pipefail
 cd "$(dirname "$0")"
 E=$(cat /home/matt/ninfer-lab/evidence/LATEST-GLIMMER-M3.txt)/tree
 mkdir -p $E
-export BIN=${1:-/home/matt/ninfer-lab/build/glimmer-m2/apps/ninfer}
+export BIN=${1:-/home/matt/ninfer-lab/build/glimmer-m3/apps/ninfer}
 export OUT=$E NEW=1024 PCHUNK=512 CTX=131072
 export PROMPT="Write a long, detailed numbered list of 120 short practical tips for organizing a home workshop, one tip per line, no introduction."
 ./telemetry.sh $E/telemetry.csv & TEL=$!; trap "kill $TEL" EXIT

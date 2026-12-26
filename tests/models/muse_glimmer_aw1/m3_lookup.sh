@@ -9,7 +9,7 @@ set -o pipefail
 cd "$(dirname "$0")"
 E=$(cat /home/matt/ninfer-lab/evidence/LATEST-GLIMMER-M3.txt)/lookup
 mkdir -p $E
-export BIN=${1:-/home/matt/ninfer-lab/build/glimmer-m2/apps/ninfer}
+export BIN=${1:-/home/matt/ninfer-lab/build/glimmer-m3/apps/ninfer}
 export OUT=$E NEW=1024 PCHUNK=512 CTX=131072
 ./telemetry.sh $E/telemetry.csv & TEL=$!; trap "kill $TEL" EXIT
 fail=0; diffs=0

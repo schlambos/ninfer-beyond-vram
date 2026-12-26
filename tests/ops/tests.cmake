@@ -474,3 +474,10 @@ ninfer_internal_includes(ninfer_aw1_host_rows_exact)
 add_executable(ninfer_aw1_q4k_tiled_test "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/q4k_tiled_test.cpp")
 target_link_libraries(ninfer_aw1_q4k_tiled_test PRIVATE ninfer_ops ninfer_core)
 ninfer_internal_includes(ninfer_aw1_q4k_tiled_test)
+# AW1 Glimmer M3: all compact execution layouts, byte recovery and product memcmp.
+add_executable(ninfer_aw1_q4k_layout_test "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/q4k_layout_test.cpp")
+target_link_libraries(ninfer_aw1_q4k_layout_test PRIVATE ninfer_ops ninfer_core)
+ninfer_internal_includes(ninfer_aw1_q4k_layout_test)
+# AW1 Glimmer M3: the adaptive tree-cap controller adapted from Basalt PR #4889.
+add_executable(ninfer_aw1_tree_cap_test "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/tree_cap_test.cpp")
+ninfer_internal_includes(ninfer_aw1_tree_cap_test)

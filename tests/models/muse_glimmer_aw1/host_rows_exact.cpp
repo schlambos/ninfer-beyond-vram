@@ -204,6 +204,85 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // AW1 M3 elastic residency: whole matrices on the device, then released back to the normal
+    // CPU+GPU row split. Both directions must reproduce the all-device product bit for bit.
+    {
+        const std::size_t j = 2; // [ffn_gate; ffn_up], the paired FFN projection
+        const Built& b = built[j];
+        for (std::size_t i = 0; i < b.host.size(); ++i) {
+            host.set_share(tags[j], i, b.host[i].n);
+            host.set_resident(tags[j], i, b.host[i].n, b.dev[i].qdata);
+        }
+        for (const int t : {1, 2, 6, 16}) {
+            std::vector<__nv_bfloat16> x(std::size_t(b.k) * t);
+            for (auto& v : x) { v = __float2bfloat16(normal(rng)); }
+            DeviceBuffer dx(x.size() * 2), dcpu(std::size_t(b.rows) * t * 4),
+                dgpu(std::size_t(b.rows) * t * 4);
+            dx.copy_from_host(x.data(), x.size() * 2);
+            const Tensor in(dx.p, DType::BF16, {b.k, t});
+            std::vector<ops::detail::GgufProduct> products(b.dev.size());
+            std::int32_t row = 0;
+            for (std::size_t i = 0; i < b.dev.size(); ++i) {
+                products[i].weight = &b.dev[i];
+                products[i].row = row;
+                products[i].f32 = static_cast<float*>(dgpu.p);
+                products[i].f32_rows = b.rows;
+                row += b.dev[i].n;
+            }
+            ops::detail::gguf_project(in, products, workspace, stream);
+            host.project(tags[j], static_cast<const __nv_bfloat16*>(dx.p), t,
+                         static_cast<float*>(dcpu.p), stream, &workspace);
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            host.check();
+            std::vector<float> a(std::size_t(b.rows) * t), g(a.size());
+            dcpu.copy_to_host(a.data(), a.size() * 4);
+            dgpu.copy_to_host(g.data(), g.size() * 4);
+            ++checks;
+            if (std::memcmp(a.data(), g.data(), a.size() * 4) != 0) {
+                ++failures;
+                std::printf("MISMATCH resident projection %zu t=%d\n", j, t);
+            }
+        }
+        host.release_resident();
+        for (std::size_t i = 0; i < b.host.size(); ++i) {
+            ++checks;
+            if (host.share(tags[j], i) != int(b.host[i].n * 0.08) / 32 * 32) {
+                ++failures;
+                std::printf("MISMATCH restored share part %zu\n", i);
+            }
+        }
+        for (const int t : {2, 6}) {
+            std::vector<__nv_bfloat16> x(std::size_t(b.k) * t);
+            for (auto& v : x) { v = __float2bfloat16(normal(rng)); }
+            DeviceBuffer dx(x.size() * 2), dcpu(std::size_t(b.rows) * t * 4),
+                dgpu(std::size_t(b.rows) * t * 4);
+            dx.copy_from_host(x.data(), x.size() * 2);
+            const Tensor in(dx.p, DType::BF16, {b.k, t});
+            std::vector<ops::detail::GgufProduct> products(b.dev.size());
+            std::int32_t row = 0;
+            for (std::size_t i = 0; i < b.dev.size(); ++i) {
+                products[i].weight = &b.dev[i];
+                products[i].row = row;
+                products[i].f32 = static_cast<float*>(dgpu.p);
+                products[i].f32_rows = b.rows;
+                row += b.dev[i].n;
+            }
+            ops::detail::gguf_project(in, products, workspace, stream);
+            host.project(tags[j], static_cast<const __nv_bfloat16*>(dx.p), t,
+                         static_cast<float*>(dcpu.p), stream, &workspace);
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            host.check();
+            std::vector<float> a(std::size_t(b.rows) * t), g(a.size());
+            dcpu.copy_to_host(a.data(), a.size() * 4);
+            dgpu.copy_to_host(g.data(), g.size() * 4);
+            ++checks;
+            if (std::memcmp(a.data(), g.data(), a.size() * 4) != 0) {
+                ++failures;
+                std::printf("MISMATCH released projection %zu t=%d\n", j, t);
+            }
+        }
+    }
+
     // The same in a captured graph: the stream waits for the CPU on the device.
     {
         const Built& b = built[0];
