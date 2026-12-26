@@ -40,3 +40,5 @@ set_tests_properties(${_ninfer_all_tests} PROPERTIES SKIP_RETURN_CODE 77 SKIP_RE
 # there once so they resolve their imports (the Windows loader only searches the executable's own
 # directory, the system directories and PATH).
 ninfer_stage_test_runtime_dlls(ninfer_tests)
+
+include(models/raon1/tests.cmake)

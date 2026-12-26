@@ -53,6 +53,9 @@ from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
 from .hy4_flash import Hy4GGUFShards
 from .hy4_flash import build_model as build_hy4_flash
+from .raon1 import ARCHITECTURES as RAON1_ARCHITECTURES
+from .raon1 import RECIPES as RAON1_RECIPES
+from .raon1 import build_model as build_raon1
 from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
@@ -167,7 +170,7 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
+               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **RAON1_RECIPES, **DSPINE_RECIPES,
                **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
@@ -494,6 +497,33 @@ def main(argv=None):
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
+        if architectures[0] in RAON1_ARCHITECTURES:
+            wanted = tuple((args.components or "text").split(","))
+            if args.layers or "gguf" not in paths:
+                raise ValueError("Raon-1 Mini converts from --source gguf=MODEL.gguf [--source dflash2=DRAFT.gguf]")
+            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            dflash2 = stack.enter_context(GGUFFile(paths["dflash2"])) if "dflash2" in paths else None
+            model = build_raon1(base, gguf, components=wanted, dflash2=dflash2, resource_overrides=overrides)
+            recipe = Recipe(model)
+            raon_sources = {"base": base, "gguf": gguf} | ({"dflash2": dflash2} if dflash2 else {})
+            _function(args.recipe)(model, recipe, raon_sources)
+            if args.override:
+                _function(args.override)(model, recipe, raon_sources)
+            provenance = {
+                "converter": f"ninfer-v{args.artifact_version}",
+                "recipe": args.recipe,
+                "sources": {k: str(v) for k, v in paths.items()},
+            }
+            report = convert(
+                model, recipe, args.out, name=args.name, provenance=provenance,
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes, artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")

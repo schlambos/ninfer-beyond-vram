@@ -28,6 +28,7 @@
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
+#include "runtime/engine/raon1_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
@@ -61,6 +62,7 @@ namespace {
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
            runtime::is_mistral5_artifact(path) || runtime::is_muse_glimmer_artifact(path) ||
+           runtime::is_raon1_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
@@ -115,14 +117,16 @@ EngineOptions with_family_embedding(EngineOptions options) {
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
     const bool muse       = runtime::is_muse_glimmer_artifact(options.artifact_path);
+    const bool raon1      = runtime::is_raon1_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5 || muse) { return options; }
+        if (flash_next || mistral5 || muse || raon1) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
     }
     const bool host = (mistral5 && options.expert_residency != ExpertResidency::Device) ||
-                      (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
+                      (muse && runtime::muse_glimmer_host_embedding(options.artifact_path)) ||
+                      (raon1 && runtime::raon1_host_embedding(options.artifact_path));
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;
 }
@@ -246,6 +250,7 @@ EngineOptions with_family_attention(EngineOptions options) {
     }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_muse_glimmer_artifact(options.artifact_path) ||
+                                       runtime::is_raon1_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
@@ -421,6 +426,21 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // proposes only where the sequence repeats itself.
         if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
+    if (runtime::is_raon1_artifact(options.artifact_path)) {
+        if (options.max_concurrency > 2) { return options; }
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        if (const auto it = components.find("dflash2"); it != components.end()) {
+            const auto block          = it->second.config.value("block_size", 0U);
+            const std::uint32_t max_w = block > 1 ? std::min<std::uint32_t>(7U, block - 1) : 7U;
+            speculative.backend       = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens  = max_w;
         }
         return options;
     }
@@ -974,6 +994,7 @@ public:
     using FlintCore = runtime::FlintCore;
     using Mistral5Core = runtime::Mistral5Core;
     using MuseGlimmerCore = runtime::MuseGlimmerCore;
+    using Raon1Core       = runtime::Raon1Core;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
     using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
@@ -982,7 +1003,7 @@ public:
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
-                              std::unique_ptr<MuseGlimmerCore>>;
+                              std::unique_ptr<MuseGlimmerCore>, std::unique_ptr<Raon1Core>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(prepared_engine_options(engine_options)),
@@ -1211,6 +1232,23 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Mistral5Core>(*mistral5, device, options);
+            finalize_phase.complete();
+            return;
+        }
+        if (runtime::is_raon1_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Raon-1 Mini", kMaximumConcurrency);
+            auto constructed    = runtime::construct_raon1(options, device);
+            raon1               = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = raon1->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(raon1->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Raon1Core>(*raon1, device, options);
             finalize_phase.complete();
             return;
         }
@@ -1460,6 +1498,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Mistral5Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Raon1Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
@@ -1493,6 +1532,7 @@ public:
         return gemma      ? gemma->frontend
                : mistral5 ? mistral5->frontend
                : muse     ? muse->frontend
+               : raon1    ? raon1->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
                : hy4      ? hy4->frontend
@@ -1505,6 +1545,7 @@ public:
         return gemma      ? gemma->capacity
                : mistral5 ? mistral5->capacity
                : muse     ? muse->capacity
+               : raon1    ? raon1->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
                : hy4      ? hy4->capacity
@@ -1531,6 +1572,7 @@ public:
     std::unique_ptr<runtime::FlintInstance> flint;
     std::unique_ptr<runtime::Mistral5Instance> mistral5;
     std::unique_ptr<runtime::MuseGlimmerInstance> muse;
+    std::unique_ptr<runtime::Raon1Instance> raon1;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
@@ -1793,6 +1835,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Mistral5Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Raon1Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {

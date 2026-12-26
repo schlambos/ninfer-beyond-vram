@@ -28,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1146,6 +1147,17 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::Raon1) {
+        // KRAFTON Raon-1 Mini generation_config.json (temp 1.0, top_p 0.95, top_k 20, presence_penalty 1.5).
+        sampling.thinking = {.temperature       = 1.0F,
+                             .top_k             = 20,
+                             .top_p             = 0.95F,
+                             .min_p             = 0.0F,
+                             .presence_penalty  = 1.5F,
+                             .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::MuseGlimmer) {
         // Muse Glimmer 1.5's generation_config.json (temperature 1.0, top_p 0.95, top_k 64),
         // whether or not it reasons (it decides that itself).
@@ -1195,7 +1207,8 @@ public:
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
                                         options.architecture != Architecture::Hy4Flash &&
-                                        options.architecture != Architecture::MuseGlimmer)),
+                                        options.architecture != Architecture::MuseGlimmer &&
+                                        options.architecture != Architecture::Raon1)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
@@ -1204,13 +1217,15 @@ public:
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Raon1       ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
           grafts(std::move(options.grafts)), steering(std::move(options.steering)),
-          loop_cd(options.loop_cd) {
+          loop_cd(options.loop_cd), effort_alpha_fn(std::move(options.effort_alpha_fn)),
+          effort_default_alpha(options.effort_default_alpha) {
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
@@ -1427,6 +1442,16 @@ public:
                                                           fi::kHy4ThinkClose, hy4->think_close);
             return;
         }
+        if (options.architecture == Architecture::Raon1) {
+            const std::vector<TokenId> close = tokenizer->encode(std::string(kThinkClose));
+            if (close.size() != 1) {
+                throw std::invalid_argument("Raon-1's tokenizer lacks its </think> marker");
+            }
+            compact_close           = close.front();
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          kThinkClose, *compact_close);
+            return;
+        }
         if (options.architecture == Architecture::DeepSeekV41) {
             // DeepSeek-V4.1's prompt opens its reasoning as Qwen's does, and its tool calls are
             // DSML. A reached thinking budget closes the reasoning with Qwen's guidance (or
@@ -1577,6 +1602,25 @@ public:
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
+    std::function<float(std::optional<ReasoningEffort>, bool)> effort_alpha_fn;
+    std::optional<float> effort_default_alpha;
+
+    void assign_effort(PreparedPromptData& prompt, std::optional<ReasoningEffort> effort,
+                       bool thinking) const {
+        if (!effort_alpha_fn) { return; }
+        apply_effort_alpha(prompt, effort_alpha_fn(effort, thinking));
+    }
+
+    static void apply_effort_alpha(PreparedPromptData& prompt, float alpha) noexcept {
+        prompt.lora_scales[0] = alpha;
+        if (alpha == 0.0F) {
+            prompt.lora_key = {};
+        } else {
+            constexpr std::uint64_t kRaonEffortMagic = 0x52414F4E45464654ULL;
+            prompt.lora_key = {kRaonEffortMagic,
+                               static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(alpha))};
+        }
+    }
 
     // A chat prompt that does not start in reasoning runs without LoopCD-Hidden; its states differ
     // from the same tokens' with it, so its cache identity does too. After assign_lora.
@@ -1884,6 +1928,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.starts_in_reasoning   = processed.starts_in_reasoning;
         result.model_opens_reasoning = processed.model_opens_reasoning;
         impl_->assign_loop_cd(result);
+        impl_->assign_effort(result, options.reasoning_effort, result.starts_in_reasoning);
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
@@ -1926,6 +1971,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.starts_in_reasoning   = rendered.starts_in_reasoning;
         result.model_opens_reasoning = rendered.model_opens_reasoning;
         impl_->assign_loop_cd(result);
+        impl_->assign_effort(result, options.reasoning_effort, result.starts_in_reasoning);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
             *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U,
@@ -2134,6 +2180,9 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
+    if (impl_->effort_default_alpha) {
+        Frontend::Impl::apply_effort_alpha(result, *impl_->effort_default_alpha);
+    }
     if (impl_->ngram_sources_enabled && speculative_drafting) {
         result.ngram_boundaries = impl_->ngram_boundaries;
         build_ngram_index(result);

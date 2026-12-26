@@ -1,6 +1,7 @@
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
+#include "runtime/engine/raon1_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
@@ -24,6 +25,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/draft_policy.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/draft_sampling.h"
@@ -322,6 +324,9 @@ struct SequenceCore<Instance>::Impl {
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
     // its first draft's survival, and lost 1-3% on other prompts.
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
+    // Adaptive block-draft width & plain-vs-draft gate (Basalt-Ada DraftPolicy) for Raon-1.
+    std::optional<runtime::DraftPolicy> raon_policy;
+    std::vector<float> raon_last_conf;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -433,6 +438,12 @@ struct SequenceCore<Instance>::Impl {
             mtp_controller->reset(model_drafts, 1);
             if constexpr (requires { i.costly_drafts; }) {
                 mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
+            }
+        }
+        if constexpr (std::is_same_v<Instance, Raon1Instance>) {
+            if (model_drafts > 0 && draft_probes && draft_floor == 0.0F) {
+                raon_policy.emplace(int(model_drafts) + 1, 0.03, /*timed=*/true,
+                                    /*off_card_share=*/0.85, /*stabilize_width=*/true);
             }
         }
         if (reuse_prefixes) {
@@ -2847,7 +2858,8 @@ struct SequenceCore<Instance>::Impl {
     // Model proposals of `steps` drafts for each request of `rows` at once, each cut after its
     // first draft at or below the floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
-        const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
+        const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps,
+        std::vector<float>* conf_out = nullptr) {
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
         for (const auto& request : rows) {
@@ -2896,6 +2908,7 @@ struct SequenceCore<Instance>::Impl {
             out[j].assign(drafted.begin() + std::ptrdiff_t(j * steps),
                           drafted.begin() + std::ptrdiff_t(j * steps + length));
         }
+        if (conf_out != nullptr) { *conf_out = std::move(confidence); }
         return out;
     }
 
@@ -2979,7 +2992,24 @@ struct SequenceCore<Instance>::Impl {
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = draft_probes && deferred.empty() && alone.empty() &&
+        const bool raon_lone = raon_policy.has_value() && decoding == 1 && deferred.empty() &&
+                               alone.empty() && batch.empty() && speculative.empty() &&
+                               drafting.size() == 1;
+        bool raon_plain_round   = false;
+        bool raon_drafted_round = false;
+        int raon_chosen_t       = 1;
+        std::size_t raon_gen0   = 0;
+        std::shared_ptr<Request> raon_req;
+        if (raon_lone) {
+            raon_req  = drafting.front();
+            raon_gen0 = raon_req->generated.size();
+            if (!raon_policy->draft_next()) {
+                raon_plain_round = true;
+                batch.push_back(raon_req);
+                drafting.clear();
+            }
+        }
+        const bool batch_gated = !raon_lone && draft_probes && deferred.empty() && alone.empty() &&
                                  batch.empty() && speculative.size() + drafting.size() == decoding;
         if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
@@ -3040,7 +3070,21 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
             }
-            if (!tree) { drafted = drafter_proposals(drafting, window); }
+            if (!tree) { drafted = drafter_proposals(drafting, window, raon_lone ? &raon_last_conf : nullptr); }
+            if (raon_lone && !tree && !drafted.empty() && raon_last_conf.size() >= window) {
+                raon_drafted_round = true;
+                const auto rem     = raon_req->output.model_token_budget_remaining(raon_req->budget->remaining());
+                const int max_n    = int(std::min<std::size_t>(window, rem > 0 ? rem - 1 : 0));
+                raon_chosen_t      = max_n > 0 ? raon_policy->window(raon_last_conf.data(), max_n) : 1;
+                if (raon_chosen_t <= 1) {
+                    // Best expected tok/ms is 1-token verify (skip multi-token MoE fan-out!).
+                    batch.push_back(raon_req);
+                    drafting.clear();
+                    drafted.clear();
+                } else if (std::size_t(raon_chosen_t - 1) < drafted[0].size()) {
+                    drafted[0].resize(std::size_t(raon_chosen_t - 1));
+                }
+            }
             for (std::size_t j = 0; j < drafting.size(); ++j) {
                 const auto& r = *drafting[j];
                 model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
@@ -3108,7 +3152,7 @@ struct SequenceCore<Instance>::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) {
-            if (alone.empty() && speculative.empty() && deferred.empty() && batch.size() == 1 &&
+            if (!raon_lone && alone.empty() && speculative.empty() && deferred.empty() && batch.size() == 1 &&
                 decoding == 1 && can_async_chain(*batch[0])) {
                 auto& request = batch[0];
                 std::array<std::uint32_t, 1> seqs{request->slot};
@@ -3151,6 +3195,26 @@ struct SequenceCore<Instance>::Impl {
                 tokens += request->generated.size() > before ? request->generated.size() - before : 0;
             }
             batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
+        if (raon_lone && step_seconds > 0.0) {
+            const double round_ms = step_seconds * 1e3;
+            const int committed   = int(raon_req->generated.size() > raon_gen0
+                                            ? raon_req->generated.size() - raon_gen0
+                                            : 1);
+            if (raon_plain_round) {
+                raon_policy->observe_cost(1, round_ms);
+                raon_policy->observe_round(/*verified=*/false, /*drafted=*/false, 1, 1, round_ms);
+            } else if (raon_drafted_round) {
+                if (raon_chosen_t <= 1) {
+                    raon_policy->observe_cost(1, round_ms);
+                    raon_policy->observe_round(/*verified=*/true, /*drafted=*/true, 1, 1, round_ms);
+                } else {
+                    const int accepted = std::clamp(committed - 1, 0, raon_chosen_t - 1);
+                    raon_policy->observe_window(raon_last_conf.data(), raon_chosen_t, accepted, round_ms);
+                    raon_policy->observe_round(/*verified=*/true, /*drafted=*/true, raon_chosen_t,
+                                               std::max(1, committed), round_ms);
+                }
+            }
         }
         if (gate_sampling && step_seconds > 0) {
             const auto gate_after = instance.executor->expert_stats();
@@ -4239,6 +4303,30 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     stats.experts.fxs_bg_skip_budget      = experts.fxs_bg_skip_budget;
     stats.experts.fxs_bg_skip_no_host_slot = experts.fxs_bg_skip_no_host_slot;
     stats.experts.fxs_bg_pending          = memory.fxs_bg_pending;
+    stats.experts.demand_admissions = experts.demand_admissions;
+    stats.experts.round_admissions = experts.round_admissions;
+    stats.experts.round_issued = experts.round_issued;
+    stats.experts.demand_copied_bytes = experts.demand_copied_bytes;
+    stats.experts.round_copied_bytes = experts.round_copied_bytes;
+    stats.experts.cpu_bg_copied_bytes = experts.cpu_bg_copied_bytes;
+    stats.experts.cpu_bg_nominations = experts.cpu_bg_nominations;
+    stats.experts.cpu_bg_candidates = experts.cpu_bg_candidates;
+    stats.experts.cpu_bg_issued = experts.cpu_bg_issued;
+    stats.experts.cpu_bg_completed = experts.cpu_bg_completed;
+    stats.experts.cpu_bg_cancelled = experts.cpu_bg_cancelled;
+    stats.experts.cpu_bg_skip_one_off = experts.cpu_bg_skip_one_off;
+    stats.experts.cpu_bg_skip_resident = experts.cpu_bg_skip_resident;
+    stats.experts.cpu_bg_skip_pending = experts.cpu_bg_skip_pending;
+    stats.experts.cpu_bg_skip_lent = experts.cpu_bg_skip_lent;
+    stats.experts.cpu_bg_skip_duplicate = experts.cpu_bg_skip_duplicate;
+    stats.experts.cpu_bg_skip_unprofitable = experts.cpu_bg_skip_unprofitable;
+    stats.experts.cpu_bg_skip_busy_victim = experts.cpu_bg_skip_busy_victim;
+    stats.experts.cpu_bg_skip_rounds_busy = experts.cpu_bg_skip_rounds_busy;
+    stats.experts.cpu_bg_skip_no_slack = experts.cpu_bg_skip_no_slack;
+    stats.experts.cpu_bg_skip_budget = experts.cpu_bg_skip_budget;
+    stats.experts.cpu_bg_useful_hits = experts.cpu_bg_useful_hits;
+    stats.experts.cpu_bg_useful_fills = experts.cpu_bg_useful_fills;
+    stats.experts.cpu_bg_unused_evictions = experts.cpu_bg_unused_evictions;
     if constexpr (requires { impl_->instance.executor->step_host_timings(); }) {
         const auto h = impl_->instance.executor->step_host_timings();
         stats.host_work.decode_graph_launch_ns    = h.graph_launch_ns;
@@ -4265,5 +4353,6 @@ bool SequenceCore<Instance>::has_failed() const {
 template class SequenceCore<FlintInstance>;
 template class SequenceCore<Mistral5Instance>;
 template class SequenceCore<MuseGlimmerInstance>;
+template class SequenceCore<Raon1Instance>;
 
 } // namespace ninfer::runtime

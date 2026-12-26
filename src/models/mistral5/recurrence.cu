@@ -282,13 +282,17 @@ std::size_t wy_workspace_bytes(int n) {
     return w_bytes + u_bytes + g_bytes + o_bytes;
 }
 
-#if !defined(NINFER_PRE_SM80_DEVICE)
+#if defined(NINFER_TIER_AMPERE) || defined(NINFER_TIER_ADA) || defined(NINFER_TIER_HOPPER) || defined(NINFER_TIER_BLACKWELL)
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)c; (void)a; (void)b;
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_h2(__half a, __half b) {
@@ -826,7 +830,7 @@ void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace
         d, l.q_conv, l.k_conv, l.v_conv, edges, conv, n);
     auto* records = reinterpret_cast<Record*>(base);
     record_kernel<<<(n * heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n);
-#if !defined(NINFER_PRE_SM80_DEVICE)
+#if defined(NINFER_TIER_AMPERE) || defined(NINFER_TIER_ADA) || defined(NINFER_TIER_HOPPER) || defined(NINFER_TIER_BLACKWELL)
     const auto tier = ops::current_device_tier();
     // sm89 uses the sequential scan after the WY path produced NaNs in the
     // 130-token large-state regression. WY converts initial FP32 state to FP16

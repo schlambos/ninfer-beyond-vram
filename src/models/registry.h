@@ -20,7 +20,8 @@ enum class Architecture {
     Inkling2,
     Hy4Flash,
     Mistral5,
-    MuseGlimmer
+    MuseGlimmer,
+    Raon1
 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,

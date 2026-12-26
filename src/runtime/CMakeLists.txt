@@ -59,9 +59,11 @@ add_library(ninfer_engine STATIC
   engine/sequence_core.cpp
   engine/mistral5_core.cpp
   engine/muse_glimmer_core.cpp
+  engine/raon1_core.cpp
   engine/inkling2_core.cpp
   engine/deepseek_v41_core.cpp
   engine/hy4_flash_core.cpp
+  contract/draft_policy.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )
