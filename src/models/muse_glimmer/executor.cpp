@@ -5,6 +5,7 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/growable_region.h"
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/paged_kv_page.h"
@@ -325,6 +326,13 @@ struct Executor::Impl {
     // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the full blocks'
     // areas, which give their granules back to it before it goes.
     std::unique_ptr<KvPagePool> pages;
+    // Track B: device copies of whole host FFN matrices, mapped from the KV page pool's granules.
+    // The pool's free granules are the memory no sequence's rows have reached, so a short context
+    // lends them and a growing one takes them back; the GPU then reads those matrices from its own
+    // memory and the CPU never reads those bytes from host DRAM.
+    std::unique_ptr<GrowableRegion> loan;
+    std::size_t loan_bytes = 0;
+    std::vector<std::pair<int, std::size_t>> loaned;
     std::vector<LayerPlan> layers;
     kernels::TokenRows embedding;
     std::optional<Weight>
@@ -1660,6 +1668,69 @@ struct Executor::Impl {
         o.max_tokens = std::max(decode_rows(), 64);
         host_rows    = std::make_unique<HostRows>(device.rank(rank), o, max_k, max_rows);
         for (const Job& job : jobs) { placement_routes.at(job.key).tag = host_rows->add(job.parts); }
+        plan_loan();
+    }
+
+    // The loan: whole matrices, in placement order, while the KV page pool has granules no
+    // sequence reaches. NINFER_FFN_LOAN_MIB caps it (0: off).
+    void plan_loan() {
+        if (host_rows == nullptr || pages == nullptr) { return; }
+        std::size_t want = 0;
+        if (const char* v = std::getenv("NINFER_FFN_LOAN_MIB")) {
+            want = std::size_t(std::atoll(v)) << 20;
+        }
+        if (want == 0) { return; }
+        const std::size_t granule = pages->page_bytes();
+        want = std::min(want, std::size_t(pages->available()) * granule);
+        std::vector<std::pair<int, std::size_t>> pick;
+        std::size_t bytes = 0;
+        for (const auto& [key, route] : placement_routes) {
+            for (std::size_t part = 0; part < host_rows->parts(route.tag); ++part) {
+                const std::uint64_t b = host_rows->part_bytes(route.tag, part);
+                if (bytes + b > want) { continue; }
+                pick.emplace_back(route.tag, part);
+                bytes += std::size_t(b);
+            }
+        }
+        if (pick.empty() || bytes < granule) { return; }
+        bytes = (bytes + granule - 1) / granule * granule;
+        loan  = std::make_unique<GrowableRegion>(
+            bytes, GrowableRegion::Options{device_id, {}, pages->granule_pool()});
+        if (!loan->map(0, bytes, stream)) {
+            loan.reset();
+            return;
+        }
+        loan_bytes = bytes;
+        std::size_t at = 0;
+        for (const auto& [tag, part] : pick) {
+            const std::uint64_t b = host_rows->part_bytes(tag, part);
+            auto* into           = static_cast<std::uint8_t*>(loan->data()) + at;
+            CUDA_CHECK(cudaMemcpyAsync(into, host_rows->part_host(tag, part), b,
+                                       cudaMemcpyHostToDevice, stream));
+            host_rows->set_share(tag, part, host_rows->part_rows(tag, part));
+            host_rows->set_resident(tag, part, host_rows->part_rows(tag, part), into);
+            loaned.emplace_back(tag, part);
+            at += std::size_t(b);
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        std::fprintf(stderr,
+                     "muse placement: FFN device loan %.1f MiB in %zu whole matrices, mapped from "
+                     "the KV page pool's free granules\n",
+                     double(bytes) / 1048576.0, pick.size());
+    }
+
+    // The loan goes back to the pool before the KV grows into it.
+    void release_loan() {
+        if (!loan) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        host_rows->clear_resident();
+        for (const auto& [tag, part] : loaned) {
+            host_rows->set_share(tag, part, 0);
+        }
+        loaned.clear();
+        loan.reset();
+        loan_bytes = 0;
+        std::fprintf(stderr, "muse placement: the FFN device loan went back to the KV page pool\n");
     }
 
     [[nodiscard]] const Route* route_of(const void* key) const {
@@ -3349,7 +3420,11 @@ struct Executor::Impl {
     // full blocks' rows are mapped through the 256-slot tile that holds `end`. Admission granted a
     // request's positions already; a call past them takes pages the pool has left.
     void back(std::uint32_t sequence, std::uint32_t end) {
-        if (pages && !pages->reserve(sequence, end, stream)) {
+        if (!pages) { return; }
+        if (pages->reserve(sequence, end, stream)) { return; }
+        // The loan holds granules the pool now needs: it goes back first, then the KV takes them.
+        release_loan();
+        if (!pages->reserve(sequence, end, stream)) {
             throw InsufficientMemory("Muse Glimmer: the KV page pool has no pages left for " +
                                      std::to_string(end) + " positions of sequence " +
                                      std::to_string(sequence) + "; raise --kv-page-budget");
@@ -3435,7 +3510,8 @@ struct Executor::Impl {
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> tokens;
         for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
-            const bool held = pages == nullptr || pages->reserve(b - 1, 1, stream);
+            const bool held = pages == nullptr || pages->reserve(b - 1, 1, stream) ||
+                              (release_loan(), pages->reserve(b - 1, 1, stream));
             if (!(team != nullptr ? team->all(rank, held) : held)) { break; }
             sequences.push_back(b - 1);
             tokens.push_back(2);

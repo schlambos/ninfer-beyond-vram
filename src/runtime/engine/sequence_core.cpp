@@ -1,4 +1,5 @@
 #include "models/dspine/proposal_tree.h"
+#include "runtime/contract/tree_cap.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
@@ -323,6 +324,9 @@ struct SequenceCore<Instance>::Impl {
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
     // its first draft's survival, and lost 1-3% on other prompts.
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
+    // --draft-tree auto: the draft-tree node budget of the next round (runtime/contract/tree_cap.h).
+    // Empty under a fixed --draft-tree, which keeps the fixed budget as its own control.
+    std::optional<runtime::TreeCapController> tree_cap;
     // The drafts each request verifies in a round of several, where shared_rows allows them.
     runtime::SharedRoundPlanner shared_plan;
     mutable std::mutex stats_mutex;
@@ -2706,7 +2710,10 @@ struct SequenceCore<Instance>::Impl {
                 mtp_controller->select(signals, available, room, cohort), 1, steps);
         }
         std::optional<models::dspine::ProposalTree> tree;
-        double draft_seconds = 0.0;
+        std::shared_ptr<Request> tree_request;
+        int tree_cap_used       = 0;
+        std::size_t tree_before = 0;
+        double draft_seconds    = 0.0;
         std::vector<std::vector<TokenId>> drafted;
         std::vector<float> confidence;
         if (!drafting.empty()) {
@@ -2716,8 +2723,18 @@ struct SequenceCore<Instance>::Impl {
                     const auto row = sample_row(r);
                     if (row.params->temperature == 0 && !row.counts && !row.logprobs &&
                         !r.constrained && r.options.execution.bad_words.empty()) {
-                        tree.emplace().budget = int(std::min(instance.executor->options().draft_tree,
-                                                             max_context - r.position - 1));
+                        // --draft-tree auto: the controller's current budget, inside what the
+                        // executor sized its verification for; a fixed budget is that budget.
+                        const bool adaptive = instance.executor->options().draft_tree_auto;
+                        if (adaptive && !tree_cap) { tree_cap.emplace(); }
+                        const int widest = int(instance.executor->options().draft_tree);
+                        const int wanted =
+                            adaptive ? tree_cap->current_cap() : widest;
+                        tree_cap_used = std::max(1, std::min({wanted, widest,
+                                                             int(max_context - r.position - 1)}));
+                        tree.emplace().budget = tree_cap_used;
+                        tree_request          = drafting.front();
+                        tree_before           = tree_request->generated.size();
                         // Only the greedy path is a contiguous suffix for copy extension.
                         auto& chain = drafted.emplace_back(copy_steps > 15 ? window : 0);
                         instance.executor->draft_tree(r.feed.front(), window, *tree, chain);
@@ -2785,6 +2802,28 @@ struct SequenceCore<Instance>::Impl {
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) {
             speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+            if (tree && tree_cap && tree_request) {
+                // The whole round's wall time, not device events: on this host the critical path is
+                // the CPU's FFN product, the handshake's queue waits and the host copy back.
+                const int advanced =
+                    int(tree_request->generated.size() > tree_before
+                            ? tree_request->generated.size() - tree_before
+                            : 0);
+                runtime::TreeCapObservation o;
+                o.cap            = tree_cap_used;
+                o.accepted_draft = std::max(0, advanced - 1);
+                o.offered        = tree->count;
+                o.wall_ms        = step_seconds * 1000.0;
+                const int next   = tree_cap->observe(o);
+                for (const runtime::TreeCapEvent& ev : tree_cap->take_events()) {
+                    std::fprintf(stderr,
+                                 "tree-nodes auto: cap %d -> %d (%.2f -> %.2f tok/s, %+.1f%%, %d "
+                                 "windows)\n",
+                                 ev.old_cap, ev.new_cap, ev.prior_rate, ev.observed_rate,
+                                 ev.delta_pct, ev.windows);
+                }
+                (void)next;
+            }
         }
         const double step_seconds = seconds(start, Clock::now());
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing

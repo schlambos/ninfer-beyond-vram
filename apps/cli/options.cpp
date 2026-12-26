@@ -1,3 +1,4 @@
+#include "runtime/contract/tree_cap.h"
 #include "options.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
@@ -683,7 +684,14 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--batch-draft-tokens") {
             options.speculative.batch_draft_tokens = product::parse_batch_draft_tokens(value(arg));
         } else if (arg == "--draft-tree") {
-            options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
+            if (value(arg) == "auto") {
+                options.speculative.draft_tree_auto = true;
+                options.speculative.draft_tree =
+                    runtime::tree_cap_resolve(runtime::kTreeCapAuto);
+                options.speculative.draft_tree = runtime::kTreeCapMax;
+            } else {
+                options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
+            }
         } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
                        options.speculative.draft_gemv_order = on;
                    })) {

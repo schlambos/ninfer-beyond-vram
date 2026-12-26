@@ -118,6 +118,10 @@ struct SpeculativeOptions {
     bool draft_gemv_order = false;
     // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
     std::uint32_t draft_tree = 0;
+    // --draft-tree auto: the engine's tree-cap controller picks the budget of every round from
+    // ordinary decode windows (runtime/contract/tree_cap.h). `draft_tree` then holds the widest
+    // budget the executor sizes its verification for; a fixed budget leaves this false.
+    bool draft_tree_auto = false;
     // Optional target-verified copy proposals, and the next rows of tables, with MTP, DFlash or
     // DFlash2, C1 only.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.

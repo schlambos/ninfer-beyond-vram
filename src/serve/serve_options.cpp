@@ -1,3 +1,4 @@
+#include "runtime/contract/tree_cap.h"
 #include "serve/serve_options.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
@@ -1651,9 +1652,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--draft-tree") {
-            options.speculative.draft_tree = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--draft-tree"), "draft-tree"));
-            if (!options.speculative.draft_tree) { throw std::invalid_argument("--draft-tree needs 1..31 nodes"); }
+            const std::string want(require_value("--draft-tree"));
+            if (want == "auto") {
+                options.speculative.draft_tree_auto = true;
+                options.speculative.draft_tree = runtime::kTreeCapMax;
+            } else {
+                options.speculative.draft_tree =
+                    static_cast<std::uint32_t>(parse_nonnegative_int(want, "draft-tree"));
+                if (!options.speculative.draft_tree) {
+                    throw std::invalid_argument("--draft-tree needs 1..31 nodes or auto");
+                }
+            }
             continue;
         }
         if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {

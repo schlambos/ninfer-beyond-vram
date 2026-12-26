@@ -159,6 +159,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     if (options.draft_tree > 31) {
         throw OptionConflict({"draft-tree"}, "--draft-tree needs 1..31 nodes");
     }
+    if (options.draft_tree_auto && options.draft_tree == 0) {
+        throw OptionConflict({"draft-tree"}, "--draft-tree auto needs a widest budget");
+    }
     if (options.draft_tree && (options.backend != SpeculativeBackend::DFlash2 ||
                                options.mtp_policy != MtpDraftPolicy::Fixed ||
                                options.draft_min_p || options.draft_min_joint_p)) {

@@ -54,7 +54,14 @@ struct HostRowsOptions {
 };
 
 struct HostRowsStats {
-    std::uint64_t calls = 0, columns = 0, weight_bytes = 0;
+    std::uint64_t calls = 0, columns = 0;
+    // The bytes each execution path actually read, counted per call from the rows that path took.
+    // `logical_bytes` is the whole matrix whoever reads it, which is what the M2 counter reported;
+    // it is not a DRAM traffic figure and no ceiling may be read from it.
+    std::uint64_t cpu_bytes = 0;          // read from host DRAM by the CPU threads
+    std::uint64_t gpu_mapped_bytes = 0;   // read by the GPU over the bus from mapped host memory
+    std::uint64_t gpu_resident_bytes = 0; // read by the GPU from its own memory
+    std::uint64_t logical_bytes = 0;
     double cpu_seconds = 0;
 };
 
@@ -85,6 +92,30 @@ public:
                  const std::function<void()>* beside = nullptr);
 
     [[nodiscard]] HostRowsStats stats() const;
+    // The matrices of a projection, for the caller that sizes a device loan.
+    [[nodiscard]] std::size_t parts(int tag) const { return jobs_.at(std::size_t(tag)).parts.size(); }
+    [[nodiscard]] int part_rows(int tag, std::size_t part) const {
+        return jobs_.at(std::size_t(tag)).parts.at(part).rows;
+    }
+    [[nodiscard]] std::uint64_t part_bytes(int tag, std::size_t part) const {
+        return static_cast<std::uint64_t>(jobs_.at(std::size_t(tag)).parts.at(part).row_bytes) *
+               static_cast<std::uint64_t>(jobs_.at(std::size_t(tag)).parts.at(part).rows);
+    }
+    [[nodiscard]] const std::uint8_t* part_host(int tag, std::size_t part) const {
+        return jobs_.at(std::size_t(tag)).parts.at(part).data;
+    }
+    // A device copy of the first `rows` rows of `part` of `tag` at `device_qdata` (`rows` *
+    // row_bytes bytes, already there). Those rows leave the CPU's share.
+    void set_resident(int tag, std::size_t part, int rows, const void* device_qdata);
+    // Gives every device copy back: the GPU reads the mapped host rows again.
+    void clear_resident();
+    // The rows of `part` of `tag` the GPU takes (0..its rows). A whole matrix on the GPU leaves the
+    // CPU nothing to do for it, and project() then skips the handshake altogether.
+    void set_share(int tag, std::size_t part, int rows);
+    [[nodiscard]] int share(int tag, std::size_t part) const {
+        return jobs_.at(std::size_t(tag)).gpu_rows.at(part);
+    }
+    [[nodiscard]] std::uint64_t resident_bytes() const noexcept { return resident_bytes_; }
     // Rethrows a worker failure.
     void check() const;
 
@@ -98,6 +129,12 @@ private:
         // The GPU's rows of each part (its first ones), and each part's mapped Weight.
         std::vector<int> gpu_rows;
         std::vector<Weight> mapped;
+        // A device copy of each part's first `resident_rows` rows, or nullptr: the GPU product
+        // reads those from its own memory and the CPU never reads them from host DRAM.
+        std::vector<const void*> resident;
+        std::vector<int> resident_rows;
+        std::uint64_t cpu_bytes = 0;   // the rows the CPU takes when the GPU takes its share
+        std::uint64_t share_bytes = 0; // the rows the GPU takes
         bool split = false;
         std::vector<int> offsets;
         std::vector<RowTask> tasks;
@@ -109,6 +146,8 @@ private:
 
     void run();
     void serve(const CudaHostHandshake::Request& request);
+    // Derives the offsets, the byte counts and the row tasks from each part's GPU share.
+    void rebuild_tasks(Job& job);
     // Repacks one matrix into the chosen layout, on the pool; the caller keeps the buffer alive in
     // repacked_. Logs the layout, its bytes and any matrix that fell back.
     ops::Q4KTiledMatrix repack(const ops::GgufCpuMatrix& part);
@@ -142,7 +181,9 @@ private:
     std::atomic<bool> stopping_{false};
     mutable std::mutex failure_mutex_;
     std::exception_ptr failure_;
-    std::atomic<std::uint64_t> calls_{0}, columns_{0}, weight_bytes_{0}, cpu_ns_{0};
+    std::atomic<std::uint64_t> calls_{0}, columns_{0}, cpu_bytes_{0}, gpu_mapped_bytes_{0},
+        gpu_resident_bytes_{0}, logical_bytes_{0}, cpu_ns_{0};
+    std::uint64_t resident_bytes_ = 0;
 };
 
 } // namespace ninfer::models::muse_glimmer

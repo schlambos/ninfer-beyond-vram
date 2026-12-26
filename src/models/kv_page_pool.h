@@ -48,6 +48,14 @@ public:
     void require_sequence(const std::string& family) const;
 
     [[nodiscard]] std::uint32_t pages() const noexcept;
+    // The granule pool behind the pages, which outlives every region that maps from it. An
+    // elastic lender maps a second GrowableRegion from it (the FFN device loan), so its granules
+    // come out of the same physical memory the KV grows into and go back when it unmaps.
+    [[nodiscard]] GranulePool* granule_pool() const noexcept { return granules_.get(); }
+    // The granules no sequence's rows reach right now.
+    [[nodiscard]] std::uint32_t available() const noexcept {
+        return static_cast<std::uint32_t>(granules_->available());
+    }
     [[nodiscard]] std::size_t page_bytes() const noexcept { return granules_->granule(); }
     // The pages `owner`'s rows reach with `positions` positions, counted alone: a granule two
     // owners share counts for both, so the pages the owners hold never undercount the mapped ones.
