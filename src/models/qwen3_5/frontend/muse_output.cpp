@@ -503,7 +503,15 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
                       {out.content, calls_, diagnostics_});
     if (cut_call && !literal_code) {
         if (const std::size_t at = out.content.rfind("<atem"); at != std::string::npos) {
+            if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
+                std::fprintf(stderr, "parser trim: at %zu size %zu\n", at, out.content.size());
+            }
             out.content.resize(at);
+            if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
+                std::fprintf(stderr, "parser trimmed size %zu\n", out.content.size());
+            }
+        } else if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
+            std::fprintf(stderr, "parser trim: no <atem in size %zu\n", out.content.size());
         }
     }
     if (std::getenv("NINFER_PARSER_DEBUG") != nullptr) {
