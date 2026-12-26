@@ -32,6 +32,7 @@
 namespace ninfer {
 namespace {
 constexpr std::size_t kAlignment = 4096;
+[[maybe_unused]] constexpr std::uint64_t kCancelCompletion = std::uint64_t{1} << 63;
 
 struct AlignedFree {
     void operator()(std::uint8_t* p) const noexcept {
@@ -45,11 +46,16 @@ struct ReadSlot {
     std::uint8_t* data = nullptr;
     std::uint64_t offset = 0;
     std::size_t requested = 0, needed = 0, have = 0, prefix = 0;
+    std::size_t dest_bytes = 0, aligned_bytes = 0;
     std::size_t orig_index = 0;
     std::size_t file = 0;
     int error = 0;
+    std::uint32_t attempts = 0;
     bool done = false;
+    bool active = false;
     bool needs_copy = false;
+    bool direct = false;
+    bool result_reported = false;
 };
 
 #if defined(__linux__)
@@ -88,7 +94,9 @@ struct FileReadQueue::Impl {
     io_uring_cqe* completions = nullptr;
 #endif
 
-    Impl(bool direct_io, std::size_t depth) : direct(direct_io), slots(depth) {}
+    Impl(bool direct_io, std::size_t depth) : direct(direct_io), slots(depth) {
+        for (auto& slot : slots) { slot.done = true; }
+    }
 
 #if defined(__linux__)
     void close_ring() noexcept {
@@ -227,8 +235,14 @@ struct FileReadQueue::Impl {
         slot.file = read.file;
         slot.have = 0;
         slot.error = 0;
+        slot.attempts = 0;
+        slot.active = false;
         slot.done = read.destination.empty();
         slot.needs_copy = false;
+        slot.direct = direct;
+        slot.result_reported = false;
+        slot.dest_bytes = read.destination.size();
+        slot.aligned_bytes = 0;
         if (slot.done) {
             slot.prefix = 0;
             slot.offset = read.offset;
@@ -243,6 +257,7 @@ struct FileReadQueue::Impl {
             slot.needed = slot.prefix + read.destination.size();
             slot.requested = (slot.needed + kAlignment - 1) & ~(kAlignment - 1);
             slot.data = read.direct_buf;
+            slot.aligned_bytes = slot.requested;
             slot.needs_copy = false;
             return;
         }
@@ -254,6 +269,7 @@ struct FileReadQueue::Impl {
         slot.offset = read.offset - slot.prefix;
         slot.needed = slot.prefix + read.destination.size();
         slot.requested = direct && !exact ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
+        slot.aligned_bytes = slot.requested;
         if (direct && !inplace) {
             if (slot.requested > slot.capacity) {
                 slot.bounce.reset(static_cast<std::uint8_t*>(
@@ -270,6 +286,7 @@ struct FileReadQueue::Impl {
 
     void enqueue(std::size_t index, std::size_t file) noexcept {
         auto& slot = slots[index];
+        ++slot.attempts;
         const auto offset = slot.offset + slot.have;
 #ifdef _WIN32
         auto& position = positions[index];
@@ -304,10 +321,11 @@ struct FileReadQueue::Impl {
 
     bool try_complete(std::pair<std::size_t, std::int64_t>& out) noexcept {
 #if defined(__linux__)
-        const unsigned head = acquire(cq_head);
-        if (head != acquire(cq_tail)) {
+        while (acquire(cq_head) != acquire(cq_tail)) {
+            const unsigned head = acquire(cq_head);
             const auto cqe = completions[head & *cq_mask];
             release(cq_head, head + 1);
+            if ((cqe.user_data & kCancelCompletion) != 0) { continue; }
             out = {static_cast<std::size_t>(cqe.user_data), cqe.res};
             return true;
         }
@@ -318,7 +336,10 @@ struct FileReadQueue::Impl {
     }
 
     // Combined submit + optional wait-for-1-CQE in a single io_uring_enter syscall.
-    void submit_and_wait() noexcept {
+    // On a persistent enter error, live reads are cancelled by user_data and both read and
+    // cancellation completions are drained before read() releases any caller/bounce buffer
+    // (adapted from 13thblade/ninfer-all-QSA qsa-lookahead 91af426b5).
+    void submit_and_wait(bool& cancel_issued) noexcept {
 #if defined(__linux__)
         for (;;) {
             const unsigned shead = acquire(sq_head), stail = acquire(sq_tail);
@@ -339,13 +360,53 @@ struct FileReadQueue::Impl {
             const int error = errno;
             const unsigned consumed = acquire(sq_head);
             for (unsigned item = consumed; item != stail; ++item) {
-                auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
+                const std::uint64_t data = entries[sq_array[item & *sq_mask]].user_data;
+                if ((data & kCancelCompletion) != 0) { continue; }
+                auto& slot = slots[data];
                 slot.error = error;
                 slot.done = true;
             }
             release(sq_tail, consumed);
-            return;
+            if (!cancel_issued) {
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    if (slots[i].done) { continue; }
+                    const unsigned tail = acquire(sq_tail);
+                    const unsigned entry = tail & *sq_mask;
+                    auto& sqe = entries[entry];
+                    sqe = {};
+                    sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                    sqe.addr = i;
+                    sqe.user_data = kCancelCompletion | i;
+                    sq_array[entry] = entry;
+                    release(sq_tail, tail + 1);
+                }
+                const unsigned cshend = acquire(sq_head), cstail = acquire(sq_tail);
+                if (cstail != cshend) {
+                    const long cr = ::syscall(__NR_io_uring_enter, ring, cstail - cshend, 0, 0,
+                                              nullptr, 0);
+                    if (cr < 0) {
+                        for (unsigned item = cshend; item != cstail; ++item) {
+                            const std::uint64_t data = entries[sq_array[item & *sq_mask]].user_data;
+                            if ((data & kCancelCompletion) == 0) {
+                                auto& slot = slots[data];
+                                if (!slot.done) {
+                                    slot.error = error;
+                                    slot.done = true;
+                                }
+                            }
+                        }
+                        release(sq_tail, cshend);
+                    }
+                }
+                cancel_issued = true;
+            }
+            if (have_cqe) { return; }
+            if (acquire(sq_head) == acquire(sq_tail) && acquire(cq_head) == acquire(cq_tail)) {
+                std::this_thread::yield();
+            }
         }
+#else
+        (void)cancel_issued;
 #endif
     }
 
@@ -367,7 +428,8 @@ struct FileReadQueue::Impl {
 #endif
 
     void read(std::span<const QueuedFileRead> reads,
-              const std::function<void(std::size_t)>& landed) {
+              const std::function<void(std::size_t)>& landed,
+              const std::function<void(const QueuedReadResult&)>& completed) {
         if (reads.empty()) { return; }
 #if defined(__linux__)
         if (single_issuer && current_tid() != ring_tid) {
@@ -418,9 +480,15 @@ struct FileReadQueue::Impl {
         order.resize(reads.size());
         std::iota(order.begin(), order.end(), 0);
         if (reads.size() > 1) {
+            // Projection priority waves first; within a wave each file/drive sees sequential
+            // offsets (qsa-lookahead f63c1b660 ordering adapted to Matt's io_uring queue).
             std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                if (reads[a].priority != reads[b].priority) {
+                    return reads[a].priority < reads[b].priority;
+                }
+                if (reads[a].file != reads[b].file) { return reads[a].file < reads[b].file; }
                 if (reads[a].offset != reads[b].offset) { return reads[a].offset < reads[b].offset; }
-                return reads[a].file < reads[b].file;
+                return a < b;
             });
         }
 
@@ -428,13 +496,43 @@ struct FileReadQueue::Impl {
         std::size_t in_flight = 0;
         int first_err = 0;
         std::size_t err_file = 0;
-        std::exception_ptr callback_err;
+        std::exception_ptr callback_err, result_err;
 
-        auto submit_slot = [&](std::size_t s) {
-            while (next < order.size() && first_err == 0 && !callback_err) {
+        auto report_result = [&](std::size_t s) {
+            auto& slot = slots[s];
+            if (slot.result_reported) { return; }
+            slot.result_reported = true;
+            if (!completed) { return; }
+            QueuedReadResult r;
+            r.index = slot.orig_index;
+            r.destination_bytes = slot.dest_bytes;
+            r.requested_bytes = slot.dest_bytes;
+            r.aligned_bytes = slot.aligned_bytes;
+            r.bytes_read = slot.error ? 0 : slot.have;
+            r.error = slot.error;
+            r.attempts = slot.attempts;
+            r.direct = slot.direct;
+            if (slot.dest_bytes == 0) {
+                r.padding_complete = slot.error == 0;
+            } else if (slot.direct) {
+                r.padding_complete = slot.error == 0 && slot.have >= slot.aligned_bytes;
+            } else {
+                r.padding_complete = slot.error == 0 && slot.have >= slot.dest_bytes;
+            }
+            try {
+                completed(r);
+            } catch (...) {
+                if (!result_err) { result_err = std::current_exception(); }
+            }
+        };
+
+        std::function<void(std::size_t)> submit_slot;
+        submit_slot = [&](std::size_t s) {
+            while (next < order.size() && first_err == 0 && !callback_err && !result_err) {
                 const std::size_t orig = order[next++];
                 prepare_one(s, orig, reads[orig]);
                 if (slots[s].done) {
+                    report_result(s);
                     if (landed) {
                         try { landed(orig); } catch (...) { callback_err = std::current_exception(); }
                     }
@@ -446,8 +544,10 @@ struct FileReadQueue::Impl {
                         first_err = slots[s].error;
                         err_file = slots[s].file;
                     }
+                    report_result(s);
                     continue;
                 }
+                slots[s].active = true;
                 ++in_flight;
                 break;
             }
@@ -458,7 +558,38 @@ struct FileReadQueue::Impl {
             submit_slot(s);
         }
 
-        auto handle_cqe = [&](std::size_t idx, std::int64_t result) {
+        auto finish_slot = [&](std::size_t idx) {
+            auto& slot = slots[idx];
+            if (slot.active) {
+                slot.active = false;
+                if (in_flight > 0) { --in_flight; }
+            }
+            if (slot.error != 0) {
+                if (first_err == 0) {
+                    first_err = slot.error;
+                    err_file = slot.file;
+                }
+            } else if (first_err == 0 && !callback_err && !result_err) {
+                if (slot.needs_copy) {
+                    const auto& r = reads[slot.orig_index];
+                    if (!r.destination.empty()) {
+                        std::memcpy(r.destination.data(), slot.data + slot.prefix,
+                                    r.destination.size());
+                    }
+                }
+                if (landed) {
+                    try {
+                        landed(slot.orig_index);
+                    } catch (...) {
+                        callback_err = std::current_exception();
+                    }
+                }
+            }
+            report_result(idx);
+            submit_slot(idx);
+        };
+
+        [[maybe_unused]] auto handle_cqe = [&](std::size_t idx, std::int64_t result) {
             auto& slot = slots[idx];
             if (result <= 0) {
                 slot.error = result < 0 ? static_cast<int>(-result) : -1;
@@ -475,37 +606,15 @@ struct FileReadQueue::Impl {
                     return;
                 }
             }
-            --in_flight;
-            if (slot.error != 0) {
-                if (first_err == 0) {
-                    first_err = slot.error;
-                    err_file = slot.file;
-                }
-            } else if (first_err == 0 && !callback_err) {
-                if (slot.needs_copy) {
-                    const auto& r = reads[slot.orig_index];
-                    if (!r.destination.empty()) {
-                        std::memcpy(r.destination.data(), slot.data + slot.prefix,
-                                    r.destination.size());
-                    }
-                }
-                if (landed) {
-                    try { landed(slot.orig_index); } catch (...) { callback_err = std::current_exception(); }
-                }
-            }
-            submit_slot(idx);
+            finish_slot(idx);
         };
 
+        [[maybe_unused]] bool cancel_flag = false;
         while (in_flight > 0) {
 #if defined(__linux__)
-            submit_and_wait();
-            for (std::size_t s = 0; s < initial; ++s) {
-                if (slots[s].done && slots[s].error != 0 && first_err == 0) {
-                    first_err = slots[s].error;
-                    err_file = slots[s].file;
-                    --in_flight;
-                    slots[s].error = 0;
-                }
+            submit_and_wait(cancel_flag);
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                if (slots[s].active && slots[s].done) { finish_slot(s); }
             }
             std::pair<std::size_t, std::int64_t> cqe;
             while (in_flight > 0 && try_complete(cqe)) {
@@ -529,6 +638,7 @@ struct FileReadQueue::Impl {
                                                        std::to_string(first_err) + ")"));
         }
         if (callback_err) { std::rethrow_exception(callback_err); }
+        if (result_err) { std::rethrow_exception(result_err); }
     }
 };
 
@@ -542,10 +652,17 @@ std::unique_ptr<FileReadQueue> FileReadQueue::open(
 
 FileReadQueue::FileReadQueue(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 FileReadQueue::~FileReadQueue() = default;
-void FileReadQueue::read(std::span<const QueuedFileRead> reads) { impl_->read(reads, {}); }
+void FileReadQueue::read(std::span<const QueuedFileRead> reads) {
+    impl_->read(reads, {}, {});
+}
 void FileReadQueue::read(std::span<const QueuedFileRead> reads,
                          const std::function<void(std::size_t)>& landed) {
-    impl_->read(reads, landed);
+    impl_->read(reads, landed, {});
+}
+void FileReadQueue::read(std::span<const QueuedFileRead> reads,
+                         const std::function<void(std::size_t)>& landed,
+                         const std::function<void(const QueuedReadResult&)>& completed) {
+    impl_->read(reads, landed, completed);
 }
 const char* FileReadQueue::backend() const noexcept {
 #ifdef _WIN32

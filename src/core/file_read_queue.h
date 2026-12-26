@@ -25,6 +25,26 @@ struct QueuedFileRead {
     // logical bytes start at `direct_buf + (offset & 4095)`.
     std::uint8_t* direct_buf = nullptr;
     std::size_t direct_cap = 0;
+    // Submission priority groups: lower values are submitted first; within a group reads are
+    // ordered by (file, offset) so each drive sees near-sequential offsets while a projection
+    // wave stays ahead of later waves. Default 0 preserves the historical single-group path.
+    std::uint32_t priority = 0;
+};
+
+// Physical completion of one queued read (adapted from QSA's explicit completion state and
+// upstream #1428's completion accounting). `bytes_read` is the raw bytes returned by the
+// positioned reads including any direct prefix/padding; `requested_bytes` is the logical
+// destination payload; `aligned_bytes` is the O_DIRECT cover the queue asked the kernel for.
+struct QueuedReadResult {
+    std::size_t index = 0;
+    std::uint64_t destination_bytes = 0;
+    std::uint64_t requested_bytes = 0;
+    std::uint64_t aligned_bytes = 0;
+    std::uint64_t bytes_read = 0;
+    int error = 0;
+    std::uint32_t attempts = 0;
+    bool direct = false;
+    bool padding_complete = false;
 };
 
 // A bounded OS queue for positioned reads into host memory. Call read() from the owning
@@ -45,10 +65,15 @@ public:
     FileReadQueue& operator=(const FileReadQueue&) = delete;
 
     void read(std::span<const QueuedFileRead> reads);
-    // Streaming overload: sorts submissions by (offset, file), keeps up to `depth` reads
-    // concurrently in flight, and invokes `landed(orig_index)` immediately as each read completes.
+    // Streaming overload: sorts submissions by (priority, file, offset), keeps up to `depth`
+    // reads concurrently in flight, and invokes `landed(orig_index)` immediately as each read
+    // completes. `completed` (if set) receives one physical completion record per read,
+    // including short/failed reads and the aligned cover/payload actually returned.
     void read(std::span<const QueuedFileRead> reads,
               const std::function<void(std::size_t)>& landed);
+    void read(std::span<const QueuedFileRead> reads,
+              const std::function<void(std::size_t)>& landed,
+              const std::function<void(const QueuedReadResult&)>& completed);
     [[nodiscard]] const char* backend() const noexcept;
 
 private:
