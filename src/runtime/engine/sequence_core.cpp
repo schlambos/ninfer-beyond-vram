@@ -2710,6 +2710,9 @@ struct SequenceCore<Instance>::Impl {
                 mtp_controller->select(signals, available, room, cohort), 1, steps);
         }
         std::optional<models::dspine::ProposalTree> tree;
+        // The round's wall clock starts with the draft: the cap is chosen on committed tokens per
+        // elapsed millisecond of the whole round, not of the verification alone.
+        const auto tree_t0 = Clock::now();
         std::shared_ptr<Request> tree_request;
         int tree_cap_used       = 0;
         std::size_t tree_before = 0;
@@ -2725,7 +2728,7 @@ struct SequenceCore<Instance>::Impl {
                         !r.constrained && r.options.execution.bad_words.empty()) {
                         // --draft-tree auto: the controller's current budget, inside what the
                         // executor sized its verification for; a fixed budget is that budget.
-                        const bool adaptive = instance.executor->options().draft_tree_auto;
+                        const bool adaptive = options.speculative.draft_tree_auto;
                         if (adaptive && !tree_cap) { tree_cap.emplace(); }
                         const int widest = int(instance.executor->options().draft_tree);
                         const int wanted =
@@ -2813,7 +2816,7 @@ struct SequenceCore<Instance>::Impl {
                 o.cap            = tree_cap_used;
                 o.accepted_draft = std::max(0, advanced - 1);
                 o.offered        = tree->count;
-                o.wall_ms        = step_seconds * 1000.0;
+                o.wall_ms        = seconds(tree_t0, Clock::now()) * 1000.0;
                 const int next   = tree_cap->observe(o);
                 for (const runtime::TreeCapEvent& ev : tree_cap->take_events()) {
                     std::fprintf(stderr,
