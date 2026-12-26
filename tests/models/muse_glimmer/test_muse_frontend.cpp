@@ -1156,6 +1156,23 @@ void test_tool_calls() {
                "unterminated block without its invoke close: " + streamed);
     }
     {
+        // A hard output cap after one complete call must not publish the next call's partial
+        // protocol opener as visible content. The generated call and the cap are unchanged.
+        std::string streamed;
+        const std::string partial = "<atem:function_calls>\n<atem:";
+        const auto terminal = run(atem_call("get_weather", city) + partial, streamed, {}, false);
+        expect(terminal.tool_calls.size() == 1 && streamed.find("<atem") == std::string::npos,
+               "a capped follow-up call leaks no protocol fragment: " + streamed);
+    }
+    {
+        // The same cut beside a Markdown literal is text, not a protocol fragment to suppress.
+        std::string streamed;
+        const std::string literal = "`<atem:function_calls>`";
+        const auto terminal = run(atem_call("get_weather", city) + literal, streamed, {}, false);
+        expect(terminal.tool_calls.size() == 1 && streamed.find(literal) != std::string::npos,
+               "a capped Markdown literal remains visible: " + streamed);
+    }
+    {
         // A forced call starts in its invoke; another function's name is not that call.
         std::string streamed;
         auto terminal = run(city + "</atem:invoke>\n</atem:function_calls>", streamed, "get_weather");
