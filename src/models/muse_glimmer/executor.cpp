@@ -1675,6 +1675,11 @@ struct Executor::Impl {
         plan_loan();
     }
 
+    void invalidate_loan_graphs() {
+        graphs.clear();
+        if (spine != nullptr) { spine->clear_graphs(); }
+    }
+
     // The loan: whole matrices, in placement order, while the KV page pool has granules no
     // sequence reaches. NINFER_FFN_LOAN_MIB caps it (0: off).
     void plan_loan() {
@@ -1720,6 +1725,8 @@ struct Executor::Impl {
         }
         if (pick.empty() || bytes < granule) { return; }
         bytes = (bytes + granule - 1) / granule * granule;
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        invalidate_loan_graphs();
         loan  = std::make_unique<GrowableRegion>(
             bytes, GrowableRegion::Options{device_id, {}, pages->granule_pool()});
         if (!loan->map(0, bytes, stream)) {
@@ -1749,6 +1756,7 @@ struct Executor::Impl {
     void release_loan() {
         if (!loan) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        invalidate_loan_graphs();
         host_rows->release_resident();
         loaned.clear();
         loan.reset();

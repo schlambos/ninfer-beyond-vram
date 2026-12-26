@@ -188,6 +188,13 @@ public:
         std::size_t context_piece = 0, context_rows = 0;
     };
 
+    // A target residency transition can change device pointers captured in a draft or commit
+    // graph. Drop both caches; the next call warms and captures afresh.
+    void clear_graphs() noexcept {
+        draft_graphs_.clear();
+        commit_graphs_.clear();
+    }
+
 private:
     void allocate(const Plan& plan);
     void materialize(const ContextCall& call, cudaStream_t stream);
