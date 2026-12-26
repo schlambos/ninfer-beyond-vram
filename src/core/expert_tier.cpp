@@ -180,16 +180,26 @@ void ExpertTier::spec_route(std::size_t layer, std::uint32_t column,
         return;
     }
     const std::size_t at = (layer * spec_columns_ + column) * spec_ppc_;
-    for (std::uint32_t p = 0; p < spec_ppc_; ++p) { spec_ids_[at + p] = ids[p]; }
     std::uint8_t& seen = spec_seen_[layer * spec_columns_ + column];
-    if (!seen) {
-        seen = 1;
-        if (++spec_filled_ == 1) {
-            // The pass and the replacement ages the round's routes belong to: spec_commit applies
-            // them only while both are still the tier's own.
-            spec_pass_ = decode_pass_ + 1U;
-            spec_inflation_.assign(inflation_.begin(), inflation_.end());
+    if (seen) {
+        // Graph capture/retry may repeat an identical record. A conflicting duplicate is not an
+        // idempotent replay: drop the round rather than letting the last writer choose history.
+        for (std::uint32_t p = 0; p < spec_ppc_; ++p) {
+            if (spec_ids_[at + p] != ids[p]) {
+                close_journal();
+                ++stats_.spec_rounds_incomplete;
+                return;
+            }
         }
+        return;
+    }
+    for (std::uint32_t p = 0; p < spec_ppc_; ++p) { spec_ids_[at + p] = ids[p]; }
+    seen = 1;
+    if (++spec_filled_ == 1) {
+        // The pass and the replacement ages the round's routes belong to: spec_commit applies
+        // them only while both are still the tier's own.
+        spec_pass_ = decode_pass_ + 1U;
+        spec_inflation_.assign(inflation_.begin(), inflation_.end());
     }
 }
 

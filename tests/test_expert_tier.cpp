@@ -779,14 +779,17 @@ void tier_t3_speculative_journal() {
         (void)t->end_pass();
         return t;
     };
-    const auto journal_all = [&](ExpertTier& t) {
-        require(t.spec_begin(rows, kK), "the round fits the bounded journal");
+    const auto record_all = [&](ExpertTier& t) {
         for (std::uint32_t l = 0; l < kL; ++l) {
             for (std::uint32_t c = 0; c < kCols; ++c) {
                 const auto& ids = round_ids[l * kCols + c];
                 t.spec_route(l, c, std::span<const std::int32_t>(ids.data(), ids.size()));
             }
         }
+    };
+    const auto journal_all = [&](ExpertTier& t) {
+        require(t.spec_begin(rows, kK), "the round fits the bounded journal");
+        record_all(t);
     };
     const auto learn_columns = [&](ExpertTier& t, const std::vector<std::uint32_t>& keep) {
         for (std::uint32_t l = 0; l < kL; ++l) {
@@ -862,6 +865,33 @@ void tier_t3_speculative_journal() {
         (void)control->end_pass();
         learn_columns(*control, committed);
         same_state(*t, *control, "a round across its own pass boundary equals committed-only");
+    }
+
+    // Identical duplicate records are idempotent graph/capture retries; conflicting duplicates
+    // invalidate the round instead of letting the last writer choose the learned routes.
+    {
+        auto t = build();
+        journal_all(*t);
+        record_all(*t);
+        require(t->spec_open() && t->stats().spec_rounds_incomplete == 0,
+                "identical duplicate journal records are not idempotent");
+        require(!t->spec_commit(committed).empty(), "identical duplicate round did not commit");
+        same_state(*t, *oracle, "identical duplicate journal records");
+
+        auto conflicting = build();
+        require(conflicting->spec_begin(rows, kK), "conflicting duplicate journal");
+        const auto& first = round_ids[0];
+        conflicting->spec_route(0, 0, std::span<const std::int32_t>(first.data(), first.size()));
+        std::vector<std::int32_t> different = first;
+        different[0] = std::int32_t((different[0] + 1) % kE);
+        conflicting->spec_route(0, 0,
+                                std::span<const std::int32_t>(different.data(), different.size()));
+        require(!conflicting->spec_open() && conflicting->stats().spec_rounds_incomplete == 1,
+                "conflicting duplicate journal record was accepted");
+        require(conflicting->spec_commit(committed).empty() &&
+                    conflicting->stats().spec_committed_pairs == 0,
+                "conflicting duplicate journal learned routes");
+        same_state(*conflicting, *build(), "conflicting duplicate journal record");
     }
 
     // Full rejection leaves the tier exactly as it was.

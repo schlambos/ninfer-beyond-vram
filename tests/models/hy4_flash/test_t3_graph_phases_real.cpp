@@ -26,6 +26,15 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) { setenv(name, value, 1); }
+    else { unsetenv(name); }
+#endif
+}
+
 void run_order(const hy4::Model& model, DeviceContext& device, bool verify_first) {
     hy4::ExecutorOptions options;
     options.max_context = options.prefill_chunk = 32;
@@ -38,6 +47,24 @@ void run_order(const hy4::Model& model, DeviceContext& device, bool verify_first
     executor.warm_up();
     constexpr std::array<std::int32_t, 9> prompt{1, 7, 3, 5, 2, 8, 6, 4, 9};
     executor.forward(0, prompt, 1);
+
+    // Invalid row geometry is rejected before a journal is opened or any device work is launched.
+    {
+        const std::uint32_t sequence[1]{0};
+        const std::int32_t token[1]{prompt[0]};
+        const std::uint32_t bad_width[1]{2};
+        bool refused = false;
+        try {
+            executor.verify(std::span<const std::uint32_t>(sequence, 1),
+                            std::span<const std::int32_t>(token, 1),
+                            std::span<const std::uint32_t>(bad_width, 1));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "mismatched verify widths were not rejected");
+        require(executor.policy_snapshot().tier.spec_rounds_journaled == 0,
+                "invalid verify geometry opened a journal");
+    }
 
     const auto verify = [&]() {
         const auto before = executor.policy_snapshot();
@@ -144,6 +171,11 @@ void run_wide_verify(const hy4::Model& model, DeviceContext& device) {
 } // namespace
 
 int main() {
+    set_env("NINFER_TIER_PROMPT_POLICY", "isolate");
+    set_env("NINFER_COST_TIER", nullptr);
+    set_env("NINFER_HY4_MINI_BANK", "64");
+    set_env("NINFER_NO_GRAPH", nullptr);
+    set_env("NINFER_NO_VERIFY_GRAPH", nullptr);
     const char* path = std::getenv("NINFER_HY4_FLASH_ARTIFACT");
     if (path == nullptr) {
         std::cout << "SKIP Hy4-Flash T3 graph phases: NINFER_HY4_FLASH_ARTIFACT unset\n";

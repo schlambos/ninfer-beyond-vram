@@ -196,6 +196,8 @@ public:
     // journal; the caller then learns nothing from it rather than learning from unverified rows.
     [[nodiscard]] bool spec_begin(std::span<const SpecRow> rows, std::uint32_t pairs_per_column);
     // One column's expert ids for `layer`, in pair order: exactly pairs_per_column entries.
+    // Identical duplicate records are idempotent capture retries; conflicting duplicates close
+    // the journal as incomplete rather than letting the last writer choose the learned routes.
     void spec_route(std::size_t layer, std::uint32_t column, std::span<const std::int32_t> ids);
     // A whole layer's ids of the open round, in pair order: columns * pairs_per_column entries.
     void spec_route_layer(std::size_t layer, std::span<const std::int32_t> ids);
