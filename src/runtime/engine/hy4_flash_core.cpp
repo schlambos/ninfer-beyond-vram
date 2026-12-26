@@ -588,8 +588,9 @@ struct Hy4FlashCore::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
-    const std::uint32_t drafts;       // drafts a round; 0 without speculation
-    const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t drafts;           // drafts a round; 0 without speculation
+    const std::uint32_t lookup_ngram;     // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t lookup_max_draft; // --lookup-draft-tokens: independent cap on n-gram proposals
     const bool has_dfly21;
     const std::uint32_t dfly_max_draft;
     const bool no_batch_gate;
@@ -678,6 +679,8 @@ struct Hy4FlashCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_max_draft(runtime::lookup_round_width(
+              options.speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash")),
           has_dfly21(i.executor->has_dfly21()),
           dfly_max_draft(i.executor->dfly21_max_draft()),
           no_batch_gate(std::getenv("NINFER_HY4_NO_BATCH_GATE") != nullptr),
@@ -2510,8 +2513,9 @@ struct Hy4FlashCore::Impl {
             }
             if (steps > 0 && speculates(*request)) {
                 std::vector<TokenId> proposal(steps);
+                const std::uint32_t lsteps = std::min(steps, lookup_max_draft);
                 const std::uint32_t found =
-                    lookup_ngram != 0 ? lookup(*request, steps, proposal.data()) : 0;
+                    (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));

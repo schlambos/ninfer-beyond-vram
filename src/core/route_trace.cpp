@@ -174,17 +174,40 @@ void RouteTrace::route(std::uint32_t layer, std::uint32_t slots, std::span<const
                        std::uint32_t hits, std::uint32_t file, std::uint64_t ns, float ratio) {
     auto& p = *impl_;
     if (!p.enabled || !p.step.step) return;
-    Record r{};
-    r.kind = 3;
-    r.step = p.step.step;
-    r.a = ns;
-    r.fields[0] = layer;
-    r.fields[1] = slots;
-    r.fields[2] = hits;
-    r.fields[3] = file;
-    for (unsigned i = 0; i < 10; ++i) r.ids[i] = std::uint16_t(ids[i]);
-    r.ratio = ratio;
-    p.write(&r, sizeof r);
+    if (ids.size() <= 10) {
+        Record r{};
+        r.kind = 3;
+        r.step = p.step.step;
+        r.a = ns;
+        r.fields[0] = layer;
+        r.fields[1] = slots;
+        r.fields[2] = hits;
+        r.fields[3] = file;
+        for (unsigned i = 0; i < ids.size(); ++i) r.ids[i] = std::uint16_t(ids[i]);
+        r.ratio = ratio;
+        p.write(&r, sizeof r);
+    } else {
+        // Version 2 multi-record encoding (kind=13 head + kind=14 tail) for top_k > 10 (e.g., Hy4 top_k=16):
+        // preserves fixed 64-byte Record framing while recording all 16 expert IDs without truncation.
+        Record r1{};
+        r1.kind = 13;
+        r1.step = p.step.step;
+        r1.a = ns;
+        r1.fields[0] = layer;
+        r1.fields[1] = slots;
+        r1.fields[2] = hits;
+        r1.fields[3] = file;
+        for (unsigned i = 0; i < 10; ++i) r1.ids[i] = std::uint16_t(ids[i]);
+        r1.ratio = ratio;
+        p.write(&r1, sizeof r1);
+        Record r2{};
+        r2.kind = 14;
+        r2.step = p.step.step;
+        r2.fields[0] = layer;
+        r2.fields[1] = std::uint32_t(ids.size());
+        for (unsigned i = 10; i < ids.size() && i < 20; ++i) r2.ids[i - 10] = std::uint16_t(ids[i]);
+        p.write(&r2, sizeof r2);
+    }
 }
 } // namespace ninfer
 #else

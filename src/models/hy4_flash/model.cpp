@@ -243,13 +243,45 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (!use_mmap_embed) {
         weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
     }
-    weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
+    bool use_bf16e4_head = false;
+    std::optional<artifact::ParameterReference> head_ref;
+    Bf16E4HeadSource head_src;
+    {
+        const char* env = std::getenv("NINFER_NO_BF16E4_HEAD");
+        const bool opt_in = !(env && env[0] == '1');
+        if (offload && opt_in && (h % 256 == 0)) {
+            head_ref = binder.parameter("text/output_head", {config.vocab_size, h},
+                                        artifact::Residency::Values);
+            if (head_ref->binding.parts.size() == 1) {
+                const auto& part = head_ref->binding.parts.front();
+                const auto& geo  = reader.geometry(part.object);
+                if (geo.format == QType::BF16) {
+                    const std::uint64_t total_b  = config.vocab_size * h * 2ULL;
+                    const std::uint64_t obj_off  = artifact::object_offset(reader.directory().object(part.object));
+                    const std::uint64_t byte_off = (part.begin / h) * (h * 2ULL);
+                    const auto segs              = reader.segments(obj_off + byte_off, total_b);
+                    if (segs.size() == 1 && segs[0].bytes == total_b) {
+                        const auto& fe = reader.directory().files.at(segs[0].file_index);
+                        head_src.file_path   = fe.path ? options.artifact.parent_path() / *fe.path : options.artifact;
+                        head_src.file_offset = segs[0].file_offset;
+                        head_src.total_bytes = total_b;
+                        head_src.rows        = static_cast<int>(config.vocab_size);
+                        head_src.cols        = static_cast<int>(h);
+                        use_bf16e4_head      = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!use_bf16e4_head) {
+        weights.output_head = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
+    }
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     weights.hc_head_fn      = b.direct("text/hc_head_fn", {hc, hc * h}, QType::FP32);
     weights.hc_head_base    = b.direct("text/hc_head_base", {hc}, QType::FP32);
     weights.hc_head_scale   = b.direct("text/hc_head_scale", {1}, QType::FP32);
-    tail(b, weights.output_head);
+    if (!use_bf16e4_head) { tail(b, weights.output_head); }
 
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p  = "text/layers/" + std::to_string(i) + "/";
@@ -419,6 +451,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     model->engram_token_map_ = std::move(tok_map);
     model->engram_table_     = std::move(engram_src);
+    if (use_bf16e4_head) { model->bf16e4_head_source_ = std::move(head_src); }
 #if defined(__linux__)
     if (use_mmap_embed && mmap_emb_ref) {
         const auto& part = mmap_emb_ref->binding.parts.front();

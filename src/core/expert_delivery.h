@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/expert_disk.h"
+#include "core/expert_lookahead.h"
 #include "core/expert_route_bias.h"
 #include "core/expert_tier.h"
 
@@ -250,6 +251,8 @@ struct ExpertDeliveryStats {
     double split_cpu_a_us = 0, split_cpu_b_us_per_mb = 0;
     double split_copy_1exp_us = 0, split_cpu_1exp_us = 0;
     double eot_gap_us = 0;
+    std::uint64_t la_nvme_issued = 0, la_nvme_hits = 0, la_nvme_inflight_hits = 0;
+    std::uint64_t la_gpu_issued = 0, la_gpu_hits = 0;
     double service_seconds = 0, serve_seconds = 0, post_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -306,6 +309,11 @@ struct ExpertDeliveryStats {
     now.ahead_landed -= start.ahead_landed;
     now.bank_wait_ns -= start.bank_wait_ns;
     now.service_seconds -= start.service_seconds;
+    now.la_nvme_issued -= start.la_nvme_issued;
+    now.la_nvme_hits -= start.la_nvme_hits;
+    now.la_nvme_inflight_hits -= start.la_nvme_inflight_hits;
+    now.la_gpu_issued -= start.la_gpu_issued;
+    now.la_gpu_hits -= start.la_gpu_hits;
     now.serve_seconds -= start.serve_seconds;
     now.post_seconds -= start.post_seconds;
     return now;
@@ -376,6 +384,11 @@ struct ExpertDeliveryStats {
     a.ahead_landed += b.ahead_landed;
     a.bank_wait_ns += b.bank_wait_ns;
     a.service_seconds += b.service_seconds;
+    a.la_nvme_issued += b.la_nvme_issued;
+    a.la_nvme_hits += b.la_nvme_hits;
+    a.la_nvme_inflight_hits += b.la_nvme_inflight_hits;
+    a.la_gpu_issued += b.la_gpu_issued;
+    a.la_gpu_hits += b.la_gpu_hits;
     a.serve_seconds += b.serve_seconds;
     a.post_seconds += b.post_seconds;
     return a;
@@ -518,6 +531,10 @@ public:
 
     // Double-buffered mini-bank streaming API for wide/layer-major prefill sweeps.
     [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
+    [[nodiscard]] bool lookahead_enabled() const noexcept;
+    [[nodiscard]] bool lookahead_wants_pre2() const noexcept;
+    [[nodiscard]] ExpertLookaheadRing* lookahead_ring_device() const noexcept;
+    [[nodiscard]] std::uint32_t* lookahead_seq_device() const noexcept;
     void sweep_prepare(cudaStream_t compute_stream, bool need_full_banks = true);
     void sweep_plan_layer(std::size_t layer, const std::int32_t* ids_host, std::size_t num_ids,
                           std::vector<std::int32_t>& out_resident_mask,

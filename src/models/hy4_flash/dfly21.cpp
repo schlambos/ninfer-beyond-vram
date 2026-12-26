@@ -275,7 +275,7 @@ struct Dfly21Drafter::Impl {
     DeviceBuffer d_e_prev, d_lc_gate, d_lc_up, d_lc_mid, d_lc_low;
     DeviceBuffer d_guard_bf16, d_guard_scale, d_vec_act;
     DeviceBuffer d_argmax_val, d_argmax_idx;
-    DeviceBuffer d_out_toks, d_out_conf;
+    DeviceBuffer d_out_toks, d_out_conf, d_out_p1;
     std::unique_ptr<PinnedHostBuffer> h_in_meta;
     std::unique_ptr<PinnedHostBuffer> h_out_res;
     std::unique_ptr<PinnedHostBuffer> h_emb_raw;
@@ -366,6 +366,10 @@ struct Dfly21Drafter::Impl {
 
     void project_target_f32(const Dfly21TargetMatrix& m, const __nv_bfloat16* x, int cols,
                             float* out, cudaStream_t stream) {
+        if (m.bf16e4 != nullptr && m.bf16e4->valid()) {
+            m.bf16e4->gemv_f32(x, cols, out, stream);
+            return;
+        }
         if (m.is_bf16) {
             kernels::gemm_bf16_f32(m.rows, cols, m.k, static_cast<const __nv_bfloat16*>(m.data), x,
                                    out, stream);
@@ -536,12 +540,13 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
     p.d_guard_bf16  = p.alloc(std::size_t(Q) * max_k * 2);
     p.d_guard_scale = p.alloc(std::size_t(Q) * 4);
     p.d_vec_act     = p.alloc(gguf::vector_activation_bytes(max_k, Q));
-    p.d_argmax_val  = p.alloc(64 * 4);
+    p.d_argmax_val  = p.alloc(192 * 4);
     p.d_argmax_idx  = p.alloc(64 * 4);
     p.d_out_toks    = p.alloc(std::size_t(Q) * 4);
     p.d_out_conf    = p.alloc(std::size_t(Q) * 4);
+    p.d_out_p1      = p.alloc(std::size_t(Q) * 4);
     p.h_in_meta     = std::make_unique<PinnedHostBuffer>(std::size_t(2 * Q) * 4);
-    p.h_out_res     = std::make_unique<PinnedHostBuffer>(std::size_t(2 * Q) * 4);
+    p.h_out_res     = std::make_unique<PinnedHostBuffer>(std::size_t(3 * Q) * 4);
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
@@ -820,8 +825,10 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
 
     auto* d_out_toks     = static_cast<std::int32_t*>(p.d_out_toks.p);
     auto* d_out_conf     = static_cast<float*>(p.d_out_conf.p);
+    auto* d_out_p1       = static_cast<float*>(p.d_out_p1.p);
     auto* h_toks_out     = static_cast<std::int32_t*>(p.h_out_res->data());
     auto* h_conf_out     = reinterpret_cast<float*>(h_toks_out + p.max_q);
+    auto* h_p1_out       = h_conf_out + p.max_q;
     const bool streaming = static_cast<bool>(req.need) || static_cast<bool>(req.on_row);
     const bool want_conf =
         ((req.out_conf != nullptr || streaming) && p.hp.enable_confidence_head);
@@ -899,7 +906,7 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
 
         kernels::dfly21_argmax_f32(logits_s, vocab, static_cast<float*>(p.d_argmax_val.p),
                                    static_cast<std::int32_t*>(p.d_argmax_idx.p), d_out_toks + s,
-                                   st);
+                                   st, want_conf ? (d_out_p1 + s) : nullptr, nullptr);
 
         if (want_conf) {
             kernels::dfly21_confidence_head(
@@ -916,13 +923,18 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                 check_cuda(cudaMemcpyAsync(h_conf_out + s, d_out_conf + s, 4,
                                            cudaMemcpyDeviceToHost, st),
                            "dfly stream conf D2H");
+                check_cuda(cudaMemcpyAsync(h_p1_out + s, d_out_p1 + s, 4,
+                                           cudaMemcpyDeviceToHost, st),
+                           "dfly stream p1 D2H");
             }
             check_cuda(ninfer::wait_for_stream(st), "dfly stream wait");
-            const float c_s = want_conf ? h_conf_out[s] : 1.0F;
-            if (s < 16) { stream_conf[s] = c_s; }
+            const float c_raw = want_conf ? h_conf_out[s] : 1.0F;
+            const float p1_s  = want_conf ? h_p1_out[s] : -1.0F;
+            const float c_cal = want_conf ? dfly21_calibrate_joint(c_raw, p1_s) : 1.0F;
+            if (s < 16) { stream_conf[s] = c_cal; }
             if (req.need && !req.need(stream_conf, s)) { break; }
             req.out_tokens[s] = h_toks_out[s];
-            if (req.out_conf != nullptr) { req.out_conf[s] = c_s; }
+            if (req.out_conf != nullptr) { req.out_conf[s] = c_cal; }
             ++made;
             if (req.on_row) { req.on_row(s + 1, h_toks_out[s]); }
         }

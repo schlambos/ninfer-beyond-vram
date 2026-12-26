@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +66,7 @@ struct Slot {
     bool valid         = false;
     bool staging       = false;
     bool round_pin     = false;
+    std::uint16_t pref_pins = 0;
     std::array<std::uint32_t, HostExpertCache::kMaxBlobs> prefix{};
 };
 
@@ -127,6 +129,7 @@ struct HostExpertCache::Pool {
     std::vector<Chunk> chunks;
     std::vector<Slot> slots;
     std::vector<std::int32_t> index;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> present_bits;
     std::vector<float> scores;
     std::vector<std::uint64_t> last_seen;
     std::uint64_t pass_clock = 1;
@@ -228,6 +231,8 @@ struct HostExpertCache::Pool {
         }
         const std::size_t n_keys = num_layers * max_experts;
         index.assign(n_keys, -1);
+        present_bits = std::make_unique<std::atomic<std::uint8_t>[]>(n_keys);
+        for (std::size_t i = 0; i < n_keys; ++i) { present_bits[i].store(0, std::memory_order_relaxed); }
         scores.assign(n_keys, 0.0F);
         last_seen.assign(n_keys, 0);
         const float small_pct = parse_env_float("NINFER_HOST_SMALL_PCT", 20.0F, 5.0F, 50.0F);
@@ -346,7 +351,7 @@ struct HostExpertCache::Pool {
         cold_buf.reserve(slots.size());
         for (std::size_t i = 0; i < slots.size(); ++i) {
             const auto& sl = slots[i];
-            if (!sl.valid || sl.staging || sl.round_pin || sl.epoch == cur_epoch) { continue; }
+            if (!sl.valid || sl.staging || sl.round_pin || sl.pref_pins != 0 || sl.epoch == cur_epoch) { continue; }
             cold_buf.emplace_back(eff_score(sl.key), static_cast<std::int32_t>(i));
         }
         const std::size_t keep = std::min<std::size_t>(cold_buf.size(), 64);
@@ -372,7 +377,7 @@ struct HostExpertCache::Pool {
             while (cold_cursor < cold_buf.size()) {
                 const std::int32_t s = cold_buf[cold_cursor].second;
                 const auto& sl = slots[static_cast<std::size_t>(s)];
-                if (!sl.valid || sl.staging || sl.round_pin || sl.epoch == cur_epoch) {
+                if (!sl.valid || sl.staging || sl.round_pin || sl.pref_pins != 0 || sl.epoch == cur_epoch) {
                     ++cold_cursor;
                     continue;
                 }
@@ -389,7 +394,7 @@ struct HostExpertCache::Pool {
                 ++cold_cursor;
                 auto& mut = slots[static_cast<std::size_t>(s)];
                 q_unlink(s);
-                if (mut.valid && mut.key >= 0) { index[static_cast<std::size_t>(mut.key)] = -1; }
+                if (mut.valid && mut.key >= 0) { index[static_cast<std::size_t>(mut.key)] = -1; present_bits[static_cast<std::size_t>(mut.key)].store(0, std::memory_order_relaxed); }
                 mut.valid = false;
                 mut.key = -1;
                 ++evictions;
@@ -408,7 +413,7 @@ struct HostExpertCache::Pool {
             return s;
         }
         auto can_evict = [&](const Slot& sl) noexcept {
-            return !sl.staging && !sl.round_pin && sl.epoch != cur_epoch;
+            return !sl.staging && !sl.round_pin && sl.pref_pins == 0 && sl.epoch != cur_epoch;
         };
         if (qcount[kQueueSmall] >= small_target && head[kQueueSmall] >= 0) {
             const std::size_t limit = qcount[kQueueSmall];
@@ -423,6 +428,7 @@ struct HostExpertCache::Pool {
                 } else {
                     if (sl.valid && sl.key >= 0) {
                         index[static_cast<std::size_t>(sl.key)] = -1;
+                        present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                         ghost_insert(sl.key);
                     }
                     sl.valid = false;
@@ -445,6 +451,7 @@ struct HostExpertCache::Pool {
                 } else {
                     if (sl.valid && sl.key >= 0) {
                         index[static_cast<std::size_t>(sl.key)] = -1;
+                        present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                     }
                     sl.valid = false;
                     sl.key = -1;
@@ -462,6 +469,7 @@ struct HostExpertCache::Pool {
                 if (!can_evict(sl)) { q_push_tail(kQueueSmall, s); continue; }
                 if (sl.valid && sl.key >= 0) {
                     index[static_cast<std::size_t>(sl.key)] = -1;
+                    present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                     ghost_insert(sl.key);
                 }
                 sl.valid = false;
@@ -475,6 +483,7 @@ struct HostExpertCache::Pool {
 
     void clear() noexcept {
         std::fill(index.begin(), index.end(), -1);
+        if (present_bits) { for (std::size_t i = 0; i < index.size(); ++i) { present_bits[i].store(0, std::memory_order_relaxed); } }
         std::fill(ghost.begin(), ghost.end(), GhostEntry{});
         ghost_clock = 0;
         cold_buf.clear();
@@ -491,6 +500,7 @@ struct HostExpertCache::Pool {
             sl.valid = false;
             sl.staging = false;
             sl.round_pin = false;
+            sl.pref_pins = 0;
             q_push_tail(kQueueFree, static_cast<std::int32_t>(i));
         }
     }
@@ -585,6 +595,16 @@ bool HostExpertCache::contains(std::size_t layer, std::int32_t expert) const noe
     return ls >= 0 && p.slots[static_cast<std::size_t>(ls)].valid;
 }
 
+bool HostExpertCache::contains_concurrent(std::size_t layer, std::int32_t expert) const noexcept {
+    if (layer >= layer_pool_.size() || expert < 0) { return false; }
+    const auto& p = *pools_[layer_pool_[layer]];
+    if (!p.present_bits || p.slots.empty() || static_cast<std::size_t>(expert) >= p.max_experts) {
+        return false;
+    }
+    return p.present_bits[static_cast<std::size_t>(p.make_key(layer, expert))].load(
+               std::memory_order_relaxed) != 0;
+}
+
 void HostExpertCache::seed_scores(const std::vector<std::vector<std::uint64_t>>& counts) noexcept {
     // Scale profile counts to a steady-state sum per layer matching decay (e.g. ~16 / (1 - decay)).
     for (std::size_t li = 0; li < counts.size() && li < layer_pool_.size(); ++li) {
@@ -652,6 +672,27 @@ void HostExpertCache::release_round_pins() noexcept {
         }
         p->round_pinned.clear();
     }
+}
+
+void HostExpertCache::pin_pref(std::int32_t slot) noexcept {
+    if (slot < 0) { return; }
+    const std::size_t pi = decode_pool(slot);
+    const std::int32_t ls = decode_local(slot);
+    if (pi >= pools_.size()) { return; }
+    auto& p = *pools_[pi];
+    if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
+    ++p.slots[static_cast<std::size_t>(ls)].pref_pins;
+}
+
+void HostExpertCache::unpin_pref(std::int32_t slot) noexcept {
+    if (slot < 0) { return; }
+    const std::size_t pi = decode_pool(slot);
+    const std::int32_t ls = decode_local(slot);
+    if (pi >= pools_.size()) { return; }
+    auto& p = *pools_[pi];
+    if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
+    auto& sl = p.slots[static_cast<std::size_t>(ls)];
+    if (sl.pref_pins > 0) { --sl.pref_pins; }
 }
 
 std::int32_t HostExpertCache::lookup(std::size_t layer, std::int32_t expert,
@@ -750,7 +791,7 @@ void HostExpertCache::stage_commit(std::int32_t slot, bool force_main) noexcept 
     sl.valid = true;
     sl.epoch = p.cur_epoch;
     sl.last_hit = p.pass_clock;
-    if (sl.key >= 0) { p.index[static_cast<std::size_t>(sl.key)] = ls; }
+    if (sl.key >= 0) { p.index[static_cast<std::size_t>(sl.key)] = ls; p.present_bits[static_cast<std::size_t>(sl.key)].store(1, std::memory_order_relaxed); }
     if (p.score_policy) {
         sl.freq = 1;
         p.q_push_tail(kQueueMain, ls);
@@ -787,9 +828,10 @@ void HostExpertCache::release_to_vram(std::size_t layer, std::int32_t expert) no
     if (ls < 0) { return; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (!sl.valid || sl.staging) { return; }
-    if (!sl.round_pin) {
+    if (!sl.round_pin && sl.pref_pins == 0) {
         p.q_unlink(ls);
         p.index[static_cast<std::size_t>(key)] = -1;
+        p.present_bits[static_cast<std::size_t>(key)].store(0, std::memory_order_relaxed);
         sl.valid = false;
         sl.key   = -1;
         sl.freq  = 0;

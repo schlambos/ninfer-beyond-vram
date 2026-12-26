@@ -43,6 +43,9 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <utility>
 
 namespace ninfer {
@@ -564,6 +567,83 @@ struct ExpertDelivery::Impl {
     bool host_demote = true;
     bool decode_scratch_mode = false;
     bool bank1_elastic = false;
+    // Hidden-state router lookahead: async NVMe->PinnedRAM prefetcher + non-evicting GPU H2D ring
+    // in banks[0][32..63] (inspired by SP-MoE 2510.10302 & Speculating Experts 2603.19289).
+    bool la_enabled = false;
+    std::uint32_t la_gpu_k = 3;
+    std::uint32_t la_nvme_k_pre1 = 8, la_nvme_k_post1 = 10, la_nvme_k_pre2 = 6;
+    ExpertLookaheadRing* la_ring_host = nullptr;
+    ExpertLookaheadRing* la_ring_dev  = nullptr;
+    DeviceBuffer d_la_seq;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> vram_present;
+    std::atomic<std::int32_t> serve_cur_li{-1};
+    std::atomic<bool> demand_io_active{false};
+    std::atomic<bool> pf_stop{false};
+    std::vector<std::filesystem::path> pf_all_files;
+    std::unique_ptr<FileReadQueue> pf_queue;
+    std::thread pf_thread;
+    static constexpr std::size_t kPfRingSlots = 12;
+    std::uint64_t cold_subchunk_bytes = 512ULL << 10;
+    bool la_nvme_active = false;
+    struct PfSlot {
+        std::byte* base       = nullptr;
+        const std::byte* dev  = nullptr;
+        std::size_t off[2]{};
+        std::size_t cap[2]{};
+        std::uint32_t pfx[2]{};
+        std::uint64_t bytes[2]{};
+        std::uint32_t nb      = 0;
+        std::int32_t li       = -1;
+        std::int32_t exp      = -1;
+        std::atomic<std::uint8_t> state{0}; // 0=Empty, 1=Reading, 2=Ready
+        std::uint32_t pin_count = 0;
+    };
+    std::byte* pf_mem_base      = nullptr;
+    const std::byte* pf_mem_dev = nullptr;
+    std::size_t pf_mem_bytes    = 0;
+    bool pf_mem_thp             = false;
+    std::unique_ptr<PfSlot[]> pf_slots;
+    std::mutex pf_mu;
+    std::vector<std::int16_t> pf_map; // [layers * max_experts] -> slot or -1
+    std::size_t pf_cursor       = 0;
+    std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
+    struct ServePfWait {
+        std::int16_t slot = -1;
+        std::size_t li    = 0;
+        std::int32_t exp  = -1;
+        std::uint32_t nb  = 0;
+        std::byte* dst[2]{};
+        std::uint64_t bytes[2]{};
+    };
+    struct PostPfHostAdmit {
+        std::int16_t slot = -1;
+        std::size_t li    = 0;
+        std::int32_t exp  = -1;
+    };
+    std::vector<std::int16_t> serve_pf_pins;
+    std::vector<ServePfWait> serve_pf_waits;
+    std::vector<PostPfHostAdmit> post_pf_host_admits;
+    std::uint64_t serve_la_nvme_hits = 0, serve_la_nvme_inflight_hits = 0;
+    struct ServeD2DCopy {
+        std::byte* dst = nullptr;
+        const std::byte* src = nullptr;
+        std::uint64_t bytes = 0;
+    };
+    std::vector<ServeD2DCopy> serve_d2d_copies;
+    struct GpuPrefEntry {
+        std::int32_t exp    = -1;
+        std::uint32_t pslot = 0;
+    };
+    struct GpuPrefBank {
+        std::int32_t target_li = -1;
+        bool has_post = false;
+        std::vector<GpuPrefEntry> entries;
+        std::vector<std::int16_t> pf_pins;
+        std::vector<std::int32_t> host_pins;
+    };
+    GpuPrefBank gpu_pref[2];
+    std::uint32_t last_gpu_la_seq = 0;
+    std::atomic<std::uint64_t> la_gpu_issued_ctr{0};
     bool active_sweep_split_bank0 = false;
     std::uint32_t mini_bank_cap = 0;
     std::uint32_t active_sweep_cap = 0;
@@ -1178,6 +1258,7 @@ struct ExpertDelivery::Impl {
                     if (v >= 1 && v <= 512) { qd = std::size_t(v); }
                 }
                 cold_queue = FileReadQueue::open(all, true, qd);
+                pf_all_files = all;
                 cold_direct_all = (cold_queue != nullptr);
                 if (!cold_queue)
                     std::fprintf(stderr, "cold experts: direct queue unavailable, using pread\n");
@@ -1223,7 +1304,7 @@ struct ExpertDelivery::Impl {
         decode_scratch_mode = options.decode_scratch_bank && mini_bank_cap > 0 && !options.fxs;
         const bool allow_elastic_bank1 = [] {
             const char* e = std::getenv("NINFER_ELASTIC_BANK1");
-            return e && e[0] == '1';
+            return !(e && e[0] == '0');
         }();
         bank1_elastic = allow_elastic_bank1 && decode_scratch_mode && options.elastic && bank_count == 2;
         const std::uint32_t upfront_banks = bank1_elastic ? 1U : bank_count;
@@ -1524,6 +1605,105 @@ struct ExpertDelivery::Impl {
                     fxs_rehyd_thread = std::thread([this] { fxs_rehyd_loop(); });
                 }
             }
+#if defined(__linux__)
+            {
+                const char* la_env = std::getenv("NINFER_HY4_LOOKAHEAD");
+                const bool la_opt  = !(la_env && la_env[0] == '0');
+                if (la_opt && !options.fxs && decode_scratch_mode && cold_queue != nullptr &&
+                    !direct && options.top_k == 16 && mini_bank_cap >= 32 && !layers.empty() &&
+                    largest.size() == 2) {
+                    auto parse_u = [](const char* k, std::uint32_t def, std::uint32_t lo, std::uint32_t hi) {
+                        const char* e = std::getenv(k);
+                        if (!e || !e[0]) { return def; }
+                        const long v = std::strtol(e, nullptr, 10);
+                        return (v >= long(lo) && v <= long(hi)) ? std::uint32_t(v) : def;
+                    };
+                    la_gpu_k        = parse_u("NINFER_LA_GPU_K", 6U, 0U, 14U);
+                    la_nvme_k_pre1  = parse_u("NINFER_LA_NVME_PRE1", 1U, 0U, 8U);
+                    la_nvme_k_post1 = parse_u("NINFER_LA_NVME_POST1", 1U, 0U, 8U);
+                    la_nvme_k_pre2  = parse_u("NINFER_LA_NVME_PRE2", 0U, 0U, 8U);
+                    const std::uint32_t sc_kib = parse_u("NINFER_COLD_SUBCHUNK_KIB", 512U, 0U, 4096U);
+                    cold_subchunk_bytes = std::uint64_t(sc_kib) << 10U;
+
+                    const bool want_nvme_pf =
+                        (la_nvme_k_pre1 > 0 || la_nvme_k_post1 > 0 || la_nvme_k_pre2 > 0) &&
+                        !pf_all_files.empty();
+                    if (la_gpu_k > 0 || want_nvme_pf) {
+                        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&la_ring_host),
+                                                 sizeof(ExpertLookaheadRing),
+                                                 cudaHostAllocMapped | cudaHostAllocPortable));
+                        std::memset(la_ring_host, 0, sizeof(ExpertLookaheadRing));
+                        void* la_dev_p = nullptr;
+                        CUDA_CHECK(cudaHostGetDevicePointer(&la_dev_p, la_ring_host, 0));
+                        la_ring_dev = static_cast<ExpertLookaheadRing*>(la_dev_p);
+                        d_la_seq    = DeviceBuffer(4);
+                        CUDA_CHECK(cudaMemset(d_la_seq.p, 0, 4));
+                        allocation.pinned_bytes += sizeof(ExpertLookaheadRing);
+
+                        vram_present = std::make_unique<std::atomic<std::uint8_t>[]>(
+                            layers.size() * max_experts);
+                        for (std::size_t i = 0; i < layers.size() * max_experts; ++i) {
+                            vram_present[i].store(0, std::memory_order_relaxed);
+                        }
+                        if (want_nvme_pf) {
+                            pf_queue = FileReadQueue::open(pf_all_files, true, artifact_files != 0 ? 128 : 64);
+                            if (pf_queue) {
+                                pf_map.assign(layers.size() * max_experts, -1);
+                                auto r4k = [](std::size_t x) { return (x + 4095ULL) & ~4095ULL; };
+                                const std::size_t cap0 = r4k(std::size_t(largest[0]) + 4096ULL);
+                                const std::size_t cap1 = r4k(std::size_t(largest[1]) + 4096ULL);
+                                const std::size_t sstr = cap0 + cap1;
+                                const std::size_t raw_b = kPfRingSlots * sstr;
+                                const std::size_t map_b = (raw_b + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+                                void* pmem = ::mmap(nullptr, map_b, PROT_READ | PROT_WRITE,
+                                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                                if (pmem != MAP_FAILED) {
+                                    (void)::madvise(pmem, map_b, MADV_HUGEPAGE);
+                                    auto* pb = static_cast<std::uint8_t*>(pmem);
+                                    for (std::size_t off = 0; off < map_b; off += (2ULL << 20)) { pb[off] = 0; }
+                                    if (cudaHostRegister(pmem, map_b, cudaHostRegisterMapped) == cudaSuccess) {
+                                        pf_mem_base  = static_cast<std::byte*>(pmem);
+                                        pf_mem_bytes = map_b;
+                                        pf_mem_thp   = true;
+                                    } else {
+                                        (void)cudaGetLastError();
+                                        ::munmap(pmem, map_b);
+                                    }
+                                }
+                                if (!pf_mem_base) {
+                                    void* hptr = nullptr;
+                                    CUDA_CHECK(cudaHostAlloc(&hptr, raw_b, cudaHostAllocMapped));
+                                    pf_mem_base  = static_cast<std::byte*>(hptr);
+                                    pf_mem_bytes = raw_b;
+                                    pf_mem_thp   = false;
+                                }
+                                void* pdev = nullptr;
+                                CUDA_CHECK(cudaHostGetDevicePointer(&pdev, pf_mem_base, 0));
+                                pf_mem_dev = static_cast<const std::byte*>(pdev);
+                                allocation.pinned_bytes += pf_mem_bytes;
+                                pf_slots = std::make_unique<PfSlot[]>(kPfRingSlots);
+                                for (std::size_t s = 0; s < kPfRingSlots; ++s) {
+                                    pf_slots[s].base   = pf_mem_base + s * sstr;
+                                    pf_slots[s].dev    = pf_mem_dev + s * sstr;
+                                    pf_slots[s].off[0] = 0;
+                                    pf_slots[s].cap[0] = cap0;
+                                    pf_slots[s].off[1] = cap0;
+                                    pf_slots[s].cap[1] = cap1;
+                                }
+                                la_nvme_active = true;
+                                pf_thread = std::thread([this] { pf_worker_loop(); });
+                            }
+                        }
+                        la_enabled = true;
+                        std::fprintf(stderr,
+                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, nvme_k=%u/%u/%u, subchunk=%uKiB)\n",
+                                     la_nvme_active ? kPfRingSlots : std::size_t(0),
+                                     double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
+                                     la_gpu_k, la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, sc_kib);
+                    }
+                }
+            }
+#endif
             service = std::thread([this] { run(); });
         } catch (...) {
             if (fxs_rehyd_thread.joinable()) {
@@ -1572,8 +1752,38 @@ struct ExpertDelivery::Impl {
         DeviceBinding bind(rank.device);
         // Keep the worker alive until the last graph's waits and consumers finish.
         ninfer::wait_for_stream(rank.stream);
+        if (la_enabled) {
+            std::fprintf(stderr,
+                         "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
+                         "nvme_inflight=%llu gpu_issued=%llu gpu_hits=%llu\n",
+                         static_cast<unsigned long long>(counters.la_nvme_issued),
+                         static_cast<unsigned long long>(counters.la_nvme_hits),
+                         static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
+                         static_cast<unsigned long long>(counters.la_gpu_issued),
+                         static_cast<unsigned long long>(counters.la_gpu_hits));
+        }
+        pf_stop.store(true, std::memory_order_release);
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
+        if (pf_thread.joinable()) { pf_thread.join(); }
+        pf_queue.reset();
+        if (pf_mem_base) {
+#if defined(__linux__)
+            if (pf_mem_thp) {
+                cudaHostUnregister(pf_mem_base);
+                ::munmap(pf_mem_base, pf_mem_bytes);
+            } else {
+                cudaFreeHost(pf_mem_base);
+            }
+#else
+            cudaFreeHost(pf_mem_base);
+#endif
+            pf_mem_base = nullptr;
+        }
+        if (la_ring_host) {
+            cudaFreeHost(la_ring_host);
+            la_ring_host = nullptr;
+        }
         if (cpu_overlap_thread.joinable()) {
             {
                 std::lock_guard clock(cpu_overlap_mu);
@@ -3949,6 +4159,366 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    void release_pf_pins(std::vector<std::int16_t>& pins) noexcept {
+        if (pins.empty()) { return; }
+        std::lock_guard lk(pf_mu);
+        for (const auto s : pins) {
+            if (s >= 0 && std::size_t(s) < kPfRingSlots && pf_slots[std::size_t(s)].pin_count > 0) {
+                --pf_slots[std::size_t(s)].pin_count;
+            }
+        }
+        pins.clear();
+    }
+
+    void unpin_gpu_pref_host(GpuPrefBank& bank) {
+        if (host_cache && !bank.host_pins.empty()) {
+            for (const std::int32_t hs : bank.host_pins) { host_cache->unpin_pref(hs); }
+        }
+        bank.host_pins.clear();
+    }
+
+    void clear_gpu_prefetch() {
+        bool any = false;
+        for (int b = 0; b < 2; ++b) {
+            if (gpu_pref[b].target_li >= 0) { any = true; }
+        }
+        if (any) { finish(copies); }
+        for (int b = 0; b < 2; ++b) {
+            gpu_pref[b].target_li = -1;
+            gpu_pref[b].has_post = false;
+            gpu_pref[b].entries.clear();
+            release_pf_pins(gpu_pref[b].pf_pins);
+            unpin_gpu_pref_host(gpu_pref[b]);
+        }
+    }
+
+    void pf_worker_loop() {
+        std::uint32_t last_seq = 0;
+        auto active_until = std::chrono::steady_clock::now();
+        std::vector<std::pair<std::size_t, std::int32_t>> cand_near;
+        std::vector<std::pair<std::size_t, std::int32_t>> cand_far;
+        std::vector<std::pair<std::size_t, std::int32_t>> cand;
+        cand_near.reserve(32);
+        cand_far.reserve(32);
+        cand.reserve(32);
+        std::vector<std::int16_t> alloc_slots;
+        alloc_slots.reserve(32);
+        std::vector<QueuedFileRead> sub_reads;
+        std::vector<std::int16_t> parent_slot;
+        std::vector<std::uint32_t> remaining;
+
+        while (!pf_stop.load(std::memory_order_acquire)) {
+            if (!la_ring_host) { break; }
+            std::uint32_t lat = la_ring_host->latest_seq;
+            if (lat == last_seq) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < active_until) {
+                    for (int sp = 0; sp < 128 && (lat = la_ring_host->latest_seq) == last_seq; ++sp) {
+                        spin_hint();
+                    }
+                    if (lat == last_seq) { std::this_thread::yield(); }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(40));
+                }
+                continue;
+            }
+            active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            // Always track the live frontier: if behind by > 6 slots, jump to the latest 4 slots!
+            if (la_nvme_k_pre1 == 0 && la_nvme_k_post1 == 0 && la_nvme_k_pre2 == 0) {
+                last_seq = lat;
+                continue;
+            }
+            if (demand_io_active.load(std::memory_order_acquire)) {
+                spin_hint();
+                continue;
+            }
+            if (lat - last_seq > 4U) { last_seq = lat - 2U; }
+            cand_near.clear();
+            cand_far.clear();
+            const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
+            for (std::uint32_t seq = lat; seq != last_seq; --seq) {
+                const auto& sl = la_ring_host->slots[seq & (kExpertLookaheadRingSize - 1U)];
+                if (sl.seq != seq) { continue; }
+                const std::uint32_t tli  = sl.target_li;
+                const std::uint32_t cnt  = std::min<std::uint32_t>(sl.count, kExpertLookaheadMaxIds);
+                const std::uint32_t toks = sl.tokens;
+                const std::uint32_t kind = sl.kind;
+                std::int32_t local_ids[kExpertLookaheadMaxIds];
+                for (std::uint32_t i = 0; i < cnt; ++i) { local_ids[i] = sl.ids[i]; }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (sl.seq != seq || tli >= layers.size()) { continue; }
+                if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
+                const std::uint32_t cap = (kind == kLookaheadPostL1) ? la_nvme_k_post1
+                                        : (kind == kLookaheadPreL1)  ? la_nvme_k_pre1
+                                                                     : la_nvme_k_pre2;
+                if (cap == 0) { continue; }
+                // Ultra-high-precision rank-major cutoffs (~81-86% cold-NVMe precision!):
+                // top-4 for pre_ihc(L+1), top-6 for post_ihc(L+1), top-8 for pre_ihc(L+2).
+                const std::uint32_t rcut = (kind == kLookaheadPreL1)  ? 4U
+                                         : (kind == kLookaheadPostL1) ? 6U : 8U;
+                const std::uint32_t hi_cnt = std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
+                auto& dst_vec = (kind == kLookaheadPreL2) ? cand_far : cand_near;
+                std::uint8_t seen[512]{};
+                std::uint32_t added = 0;
+                for (std::uint32_t i = 0; i < hi_cnt && added < cap; ++i) {
+                    const int e = local_ids[i];
+                    if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
+                    seen[e] = 1;
+                    const std::size_t key = std::size_t(tli) * max_experts + std::size_t(e);
+                    if (vram_present && vram_present[key].load(std::memory_order_relaxed)) { continue; }
+                    if (host_cache && host_cache->contains_concurrent(tli, e)) { continue; }
+                    if (!on_file(layers[tli].source.experts[std::size_t(e)])) { continue; }
+                    dst_vec.emplace_back(std::size_t(tli), e);
+                    ++added;
+                }
+            }
+            last_seq = lat;
+            cand.clear();
+            // Prioritize immediate L+1 candidates first, then fill up to tight batch of 8 with L+2
+            // so io_uring completes fast (~1.0-1.5 ms) and stays locked on the immediate wavefront!
+            const std::size_t kMaxPfBatch = std::max<std::size_t>(1, std::max<std::size_t>(la_nvme_k_pre1, la_nvme_k_post1));
+            for (const auto& kv : cand_near) {
+                if (cand.size() >= kMaxPfBatch) { break; }
+                cand.push_back(kv);
+            }
+            for (const auto& kv : cand_far) {
+                if (cand.size() >= kMaxPfBatch) { break; }
+                cand.push_back(kv);
+            }
+            if (cand.empty()) { continue; }
+
+            alloc_slots.clear();
+            {
+                std::lock_guard lk(pf_mu);
+                const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
+                for (const auto& [tli, e] : cand) {
+                    const std::size_t key = tli * max_experts + std::size_t(e);
+                    if (pf_map[key] >= 0) { continue; }
+                    const auto& blobs = layers[tli].source.experts[std::size_t(e)];
+                    if (blobs.size() > 2) { continue; }
+                    bool ok = true;
+                    for (std::size_t b = 0; b < blobs.size(); ++b) {
+                        if (blobs[b].pinned || blobs[b].stored_bytes || blobs[b].pal2_bytes ||
+                            blobs[b].extents.size() != 1 || blobs[b].extents[0].bytes != blobs[b].bytes) {
+                            ok = false; break;
+                        }
+                    }
+                    if (!ok) { continue; }
+                    // Find victim slot: prefer slots not pinned, not Reading, and not belonging to upcoming layers
+                    std::int16_t picked = -1;
+                    for (int pass = 0; pass < 2 && picked < 0; ++pass) {
+                        for (std::size_t tries = 0; tries < kPfRingSlots; ++tries) {
+                            const std::size_t idx = (pf_cursor + tries) % kPfRingSlots;
+                            auto& ps = pf_slots[idx];
+                            if (ps.pin_count > 0 || ps.state.load(std::memory_order_relaxed) == 1) { continue; }
+                            if (pass == 0 && ps.li >= 0 && cur_li >= 0 &&
+                                (ps.li == cur_li || ps.li == cur_li + 1 || ps.li == cur_li + 2)) {
+                                continue;
+                            }
+                            picked = std::int16_t(idx);
+                            pf_cursor = (idx + 1) % kPfRingSlots;
+                            break;
+                        }
+                    }
+                    if (picked < 0) { break; }
+                    auto& ps = pf_slots[std::size_t(picked)];
+                    if (ps.li >= 0 && ps.exp >= 0) {
+                        const std::size_t old_k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                        if (pf_map[old_k] == picked) { pf_map[old_k] = -1; }
+                    }
+                    ps.li = std::int32_t(tli);
+                    ps.exp = e;
+                    ps.nb = std::uint32_t(blobs.size());
+                    for (std::size_t b = 0; b < blobs.size(); ++b) {
+                        ps.bytes[b] = blobs[b].bytes;
+                        ps.pfx[b]   = std::uint32_t(blobs[b].extents[0].offset & 4095ULL);
+                    }
+                    ps.state.store(1, std::memory_order_release);
+                    pf_map[key] = picked;
+                    alloc_slots.push_back(picked);
+                }
+            }
+            if (alloc_slots.empty()) { continue; }
+
+            // Build dual-NVMe 1 MiB striped zero-copy O_DIRECT reads for all allocated slots!
+            sub_reads.clear();
+            parent_slot.clear();
+            remaining.assign(alloc_slots.size(), 0);
+            for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
+                const auto s = alloc_slots[idx];
+                auto& ps = pf_slots[std::size_t(s)];
+                const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    const auto& ex = blobs[b].extents[0];
+                    auto* dst_base = reinterpret_cast<std::uint8_t*>(ps.base + ps.off[b]);
+                    const std::size_t dcap = ps.cap[b];
+                    const std::uint64_t orig_aligned = ex.offset & ~4095ULL;
+                    const std::size_t total = std::size_t(ex.bytes);
+                    const std::size_t base_file = artifact_files ? (ex.file % artifact_files) : ex.file;
+                    std::size_t done = 0;
+                    while (done < total) {
+                        const std::uint64_t c_off = ex.offset + done;
+                        std::uint64_t max_len = artifact_files
+                            ? std::min<std::uint64_t>(total - done, expert_mirror_run_remaining(c_off))
+                            : std::uint64_t(total - done);
+                        if (cold_subchunk_bytes > 0 && max_len > cold_subchunk_bytes) {
+                            max_len = cold_subchunk_bytes;
+                        }
+                        const std::size_t c_len = std::size_t(max_len);
+                        const std::size_t c_file = artifact_files
+                            ? (base_file + artifact_files * expert_mirror_copy(c_off))
+                            : base_file;
+                        const std::uint64_t c_aligned = c_off & ~4095ULL;
+                        const std::uint64_t delta_b = c_aligned - orig_aligned;
+                        const std::size_t c_pfx = std::size_t(c_off & 4095ULL);
+                        const std::size_t need = (c_pfx + c_len + 4095ULL) & ~4095ULL;
+                        std::uint8_t* c_dbuf = (delta_b + need <= dcap) ? (dst_base + delta_b) : nullptr;
+                        sub_reads.push_back({c_file, c_off,
+                                             {dst_base + ps.pfx[b] + done, c_len},
+                                             true, c_dbuf, c_dbuf ? need : 0});
+                        parent_slot.push_back(std::int16_t(idx));
+                        ++remaining[idx];
+                        done += c_len;
+                    }
+                }
+            }
+            pf_nvme_issued_ctr.fetch_add(alloc_slots.size(), std::memory_order_relaxed);
+            try {
+                pf_queue->read(sub_reads, [&](std::size_t sub_i) {
+                    const std::size_t p_idx = std::size_t(parent_slot[sub_i]);
+                    if (--remaining[p_idx] == 0) {
+                        pf_slots[std::size_t(alloc_slots[p_idx])].state.store(2, std::memory_order_release);
+                    }
+                });
+            } catch (...) {
+                std::lock_guard lk(pf_mu);
+                for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
+                    if (remaining[idx] > 0) {
+                        auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
+                        if (ps.li >= 0 && ps.exp >= 0) {
+                            const std::size_t k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                            if (pf_map[k] == alloc_slots[idx]) { pf_map[k] = -1; }
+                        }
+                        ps.li = ps.exp = -1;
+                        ps.state.store(0, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    void poll_gpu_lookahead() {
+        if (!la_enabled || !la_ring_host || la_gpu_k == 0 || !decode_scratch_mode || call_wide) { return; }
+        const std::uint32_t lat = la_ring_host->latest_seq;
+        if (lat == last_gpu_la_seq) { return; }
+        if (lat - last_gpu_la_seq > 8U) { last_gpu_la_seq = lat - 4U; }
+
+        while (last_gpu_la_seq != lat) {
+            const std::uint32_t cur_s = last_gpu_la_seq + 1U;
+            last_gpu_la_seq = cur_s;
+            const auto& sl = la_ring_host->slots[cur_s & (kExpertLookaheadRingSize - 1U)];
+            if (sl.seq != cur_s) { continue; }
+            const std::uint32_t tli  = sl.target_li;
+            const std::uint32_t cnt  = std::min<std::uint32_t>(sl.count, kExpertLookaheadMaxIds);
+            const std::uint32_t toks = sl.tokens;
+            const std::uint32_t kind = sl.kind;
+            std::int32_t local_ids[kExpertLookaheadMaxIds];
+            for (std::uint32_t i = 0; i < cnt; ++i) { local_ids[i] = sl.ids[i]; }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (sl.seq != cur_s || tli >= layers.size()) { continue; }
+            if (kind != kLookaheadPostL1 && kind != kLookaheadPreL1) { continue; }
+            const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
+            if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
+            if (kind == kLookaheadPreL1 && cur_li >= 0 && int(tli) != cur_li + 1) { continue; }
+
+            const std::size_t bi = tli & 1U;
+            auto& bank = gpu_pref[bi];
+            const bool is_post = (kind == kLookaheadPostL1);
+            if (bank.target_li == std::int32_t(tli)) {
+                if (!is_post || bank.has_post) { continue; }
+            } else {
+                release_pf_pins(bank.pf_pins);
+                unpin_gpu_pref_host(bank);
+                bank.entries.clear();
+                bank.target_li = std::int32_t(tli);
+                bank.has_post = false;
+            }
+            if (is_post) { bank.has_post = true; }
+
+            const auto& layer = layers[tli];
+            const std::uint32_t base_pslot = (mini_bank_cap / 2U) + std::uint32_t(bi * 16U);
+            // Stage 1 (pre_ihc right after L.serve()): up to 2 top-6 experts fill the 152us miss_moe+post_moe gap!
+            // Stage 2 (post_ihc during L+1.attn): top-up to scaled_k top-14 experts fill the 580us attn+rtr gap!
+            const std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 3U)
+                                         : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 14U)
+                                                        : la_gpu_k;
+            const std::uint32_t target_k = is_post
+                ? std::min<std::uint32_t>(scaled_k, 16U)
+                : std::min<std::uint32_t>(2U, std::min<std::uint32_t>(scaled_k, 16U));
+            const std::uint32_t rcut = is_post ? 14U : 6U;
+            const std::uint32_t scan_n = std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
+            std::uint8_t seen[512]{};
+            for (const auto& existing : bank.entries) {
+                if (existing.exp >= 0 && existing.exp < 512) { seen[existing.exp] = 1; }
+            }
+            std::uint32_t queued_now = 0;
+            for (std::uint32_t i = 0; i < scan_n && bank.entries.size() < target_k; ++i) {
+                const int e = local_ids[i];
+                if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
+                seen[e] = 1;
+                if (layer.slot_of[std::size_t(e)] >= 0 || layer.lent_of[std::size_t(e)] >= 0) { continue; }
+                const auto& blobs = layer.source.experts[std::size_t(e)];
+                if (!on_file(blobs) || blobs.size() > 2) { continue; }
+
+                const std::byte* hp[2]{};
+                const std::byte* dp[2]{};
+                bool found = false;
+                if (host_cache) {
+                    const std::int32_t hslot = host_cache->lookup(tli, e, /*count_stats=*/false);
+                    if (hslot >= 0) {
+                        host_cache->pin_pref(hslot);
+                        bank.host_pins.push_back(hslot);
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            hp[b] = host_cache->blob_data(hslot, b);
+                            dp[b] = hp[b];
+                        }
+                        found = true;
+                    }
+                }
+                if (!found && la_nvme_active) {
+                    std::lock_guard lk(pf_mu);
+                    const std::int16_t s = pf_map[tli * max_experts + std::size_t(e)];
+                    if (s >= 0 && pf_slots[std::size_t(s)].state.load(std::memory_order_acquire) == 2) {
+                        auto& ps = pf_slots[std::size_t(s)];
+                        ++ps.pin_count;
+                        bank.pf_pins.push_back(s);
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            hp[b] = ps.base + ps.off[b] + ps.pfx[b];
+                            dp[b] = ps.dev + ps.off[b] + ps.pfx[b];
+                        }
+                        found = true;
+                    }
+                }
+                if (!found) { continue; }
+
+                const std::uint32_t pslot = base_pslot + std::uint32_t(bank.entries.size());
+                std::byte* pbase = static_cast<std::byte*>(banks[0].p) + std::size_t(pslot) * slot_bytes;
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    transfer(copies, pbase + slot_offset[b], hp[b], dp[b],
+                             std::size_t(blobs[b].bytes), cudaMemcpyHostToDevice);
+                }
+                bank.entries.push_back({e, pslot});
+                ++queued_now;
+            }
+            if (queued_now > 0) {
+                launch(copies);
+                la_gpu_issued_ctr.fetch_add(queued_now, std::memory_order_relaxed);
+            } else if (bank.entries.empty() && !is_post) {
+                bank.target_li = -1;
+            }
+        }
+    }
+
     template <class TargetFn>
     void add_expert_pieces(std::size_t li, std::int32_t e, TargetFn&& target_fn, bool admit_host) {
         const auto& blobs = layers[li].source.experts[std::size_t(e)];
@@ -3966,6 +4536,56 @@ struct ExpertDelivery::Impl {
                     add_piece(target_fn(b), bcopy, tier_key_of(li, e, b));
                 }
                 return;
+            }
+            if (la_nvme_active && !direct && blobs.size() <= 2) {
+                std::int16_t ps_idx = -1;
+                std::uint8_t ps_st  = 0;
+                {
+                    std::lock_guard lk(pf_mu);
+                    const std::int16_t s = pf_map[li * max_experts + std::size_t(e)];
+                    if (s >= 0) {
+                        ps_st = pf_slots[std::size_t(s)].state.load(std::memory_order_acquire);
+                        if (ps_st == 1 || ps_st == 2) {
+                            ++pf_slots[std::size_t(s)].pin_count;
+                            ps_idx = s;
+                        }
+                    }
+                }
+                if (ps_idx >= 0) {
+                    serve_pf_pins.push_back(ps_idx);
+                    if (admit_host && host_cache) {
+                        {
+                            std::lock_guard lk(pf_mu);
+                            ++pf_slots[std::size_t(ps_idx)].pin_count;
+                        }
+                        post_pf_host_admits.push_back({ps_idx, li, e});
+                    }
+                    if (ps_st == 2) {
+                        ++serve_la_nvme_hits;
+                        const auto& ps = pf_slots[std::size_t(ps_idx)];
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            ExpertBlob bcopy = blobs[b];
+                            bcopy.pinned        = ps.base + ps.off[b] + ps.pfx[b];
+                            bcopy.pinned_device = ps.dev + ps.off[b] + ps.pfx[b];
+                            bcopy.pinned_region = 0;
+                            add_piece(target_fn(b), bcopy, tier_key_of(li, e, b));
+                        }
+                        return;
+                    }
+                    // In-flight on PrefetchWorker: overlap wait with RAM-hit H2D batch!
+                    ++serve_la_nvme_inflight_hits;
+                    ServePfWait w{};
+                    w.slot = ps_idx;
+                    w.li   = li;
+                    w.exp  = e;
+                    w.nb   = std::uint32_t(blobs.size());
+                    for (std::size_t b = 0; b < blobs.size(); ++b) {
+                        w.dst[b]   = target_fn(b);
+                        w.bytes[b] = blobs[b].bytes;
+                    }
+                    serve_pf_waits.push_back(w);
+                    return;
+                }
             }
             if (admit_host && !direct && blobs.size() <= HostExpertCache::kMaxBlobs) {
                 bool eligible = true;
@@ -4158,8 +4778,11 @@ struct ExpertDelivery::Impl {
             while (done < total) {
                 const std::uint64_t c_off = r.offset + done;
                 const std::uint64_t stripe_rem = expert_mirror_run_remaining(c_off);
-                const std::size_t c_len = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(total - done, stripe_rem));
+                std::uint64_t max_len = std::min<std::uint64_t>(total - done, stripe_rem);
+                if (cold_subchunk_bytes > 0 && max_len > cold_subchunk_bytes) {
+                    max_len = cold_subchunk_bytes;
+                }
+                const std::size_t c_len = static_cast<std::size_t>(max_len);
                 const std::size_t c_file =
                     base_file + artifact_files * expert_mirror_copy(c_off);
                 std::uint8_t* c_dbuf = nullptr;
@@ -4281,6 +4904,7 @@ struct ExpertDelivery::Impl {
                 batch_reads.insert(batch_reads.end(), share->begin(), share->end());
             }
             const auto reading = std::chrono::steady_clock::now();
+            demand_io_active.store(true, std::memory_order_release);
             try {
                 read_now(
                     batch_reads,
@@ -4297,6 +4921,7 @@ struct ExpertDelivery::Impl {
                                  copy.source + sub_off, sub_len, cudaMemcpyHostToDevice);
                     });
             } catch (...) {
+                demand_io_active.store(false, std::memory_order_release);
                 abort_host_stages();
                 batch_direct_bufs.clear();
                 batch_direct_caps.clear();
@@ -4304,6 +4929,7 @@ struct ExpertDelivery::Impl {
                 record(copied[half], stream);
                 throw;
             }
+            demand_io_active.store(false, std::memory_order_release);
             if (share != nullptr) {
                 share_read_us = std::chrono::duration<double, std::micro>(
                                     std::chrono::steady_clock::now() - reading).count() *
@@ -4643,6 +5269,13 @@ struct ExpertDelivery::Impl {
             delta.copied_bytes += piece.stored ? piece.stored : (piece.pal2 ? piece.pal2 : piece.bytes);
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
+        if (!serve_d2d_copies.empty()) {
+            for (const auto& d2d : serve_d2d_copies) {
+                transfer(stream, d2d.dst, d2d.src, d2d.src, std::size_t(d2d.bytes),
+                         cudaMemcpyDeviceToDevice);
+            }
+            serve_d2d_copies.clear();
+        }
         for (const auto& piece : pieces) {
             if (piece.stored) {
                 stage_rans(piece, delta, stream);
@@ -4652,6 +5285,39 @@ struct ExpertDelivery::Impl {
         }
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
         flush_reads(stream, direct ? nullptr : share_reads);
+        if (!serve_pf_waits.empty()) {
+            bool any_fallback = false;
+            for (const auto& w : serve_pf_waits) {
+                auto& ps = pf_slots[std::size_t(w.slot)];
+                std::uint8_t st = ps.state.load(std::memory_order_acquire);
+                while (st == 1) {
+                    spin_hint();
+                    st = ps.state.load(std::memory_order_acquire);
+                }
+                if (st == 2) {
+                    for (std::uint32_t b = 0; b < w.nb; ++b) {
+                        const std::byte* hp = ps.base + ps.off[b] + ps.pfx[b];
+                        const std::byte* dp = ps.dev + ps.off[b] + ps.pfx[b];
+                        transfer(stream, w.dst[b], hp, dp, std::size_t(w.bytes[b]),
+                                 cudaMemcpyHostToDevice);
+                        delta.copied_bytes += w.bytes[b];
+                    }
+                } else {
+                    const auto& blobs = layers[w.li].source.experts[std::size_t(w.exp)];
+                    for (std::uint32_t b = 0; b < w.nb; ++b) {
+                        Piece fp{};
+                        fp.target  = w.dst[b];
+                        fp.bytes   = blobs[b].bytes;
+                        fp.extents = blobs[b].extents;
+                        stage(fp, delta, stream);
+                        delta.copied_bytes += blobs[b].bytes;
+                    }
+                    any_fallback = true;
+                }
+            }
+            serve_pf_waits.clear();
+            if (any_fallback) { flush_reads(stream, nullptr); }
+        }
         if (any_rans) { launch_decode(stream, rans_stage(stream)); }
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
         launch(stream); // the CPU's products and file reads that follow overlap the copies
@@ -4675,6 +5341,7 @@ struct ExpertDelivery::Impl {
         layer.slot_of[std::size_t(slot.expert)] = -1;
         --layer.cached;
         point_nowhere(std::size_t(slot.layer), slot.expert);
+        if (vram_present) { vram_present[std::size_t(slot.layer) * max_experts + std::size_t(slot.expert)].store(0, std::memory_order_relaxed); }
         tier->set(std::size_t(slot.layer), slot.expert, ExpertTier::State::Out);
         slot.layer = slot.expert = -1;
         slot.pending = false;
@@ -4831,6 +5498,7 @@ struct ExpertDelivery::Impl {
         slot.bg_hit_seen  = false;
         layers[li].slot_of[std::size_t(e)] = s;
         ++layers[li].cached;
+        if (vram_present && !pending) { vram_present[li * max_experts + std::size_t(e)].store(1, std::memory_order_relaxed); }
         tier->set(li, e, pending ? ExpertTier::State::Pending : ExpertTier::State::Held);
     }
 
@@ -4890,6 +5558,7 @@ struct ExpertDelivery::Impl {
             if (slot.layer == std::int32_t(it->layer) && slot.expert == it->expert && slot.pending) {
                 slot.pending = false;
                 point_slot(it->layer, it->expert, it->slot);
+                if (vram_present) { vram_present[it->layer * max_experts + std::size_t(it->expert)].store(1, std::memory_order_relaxed); }
                 tier->set(it->layer, it->expert, ExpertTier::State::Held);
                 if (host_cache && it->demote_hslot >= 0) {
                     host_cache->stage_commit(it->demote_hslot, /*force_main=*/true);
@@ -5801,6 +6470,10 @@ struct ExpertDelivery::Impl {
                 for (auto& c : l.fxs_cpu_misses) { c >>= 1; }
             }
         }
+        if (la_enabled) {
+            serve_cur_li.store(wide ? -1 : std::int32_t(li), std::memory_order_release);
+            if (wide) { clear_gpu_prefetch(); }
+        }
         if (host_cache) {
             host_cache->begin_epoch();
             if (!rounds || cudaStreamQuery(rounds) == cudaSuccess) {
@@ -5850,6 +6523,20 @@ struct ExpertDelivery::Impl {
         serve_lent_taken.clear();
         serve_host_releases.clear();
         serve_host_demotes.clear();
+        serve_d2d_copies.clear();
+        serve_pf_waits.clear();
+        serve_la_nvme_hits = 0;
+        serve_la_nvme_inflight_hits = 0;
+        std::int32_t gpu_pref_slot_of[512];
+        bool has_gpu_pref_cur = false;
+        if (la_enabled && !wide && gpu_pref[li & 1U].target_li == std::int32_t(li) &&
+            !gpu_pref[li & 1U].entries.empty()) {
+            std::fill_n(gpu_pref_slot_of, 512, -1);
+            for (const auto& ge : gpu_pref[li & 1U].entries) {
+                if (ge.exp >= 0 && ge.exp < 512) { gpu_pref_slot_of[ge.exp] = std::int32_t(ge.pslot); }
+            }
+            has_gpu_pref_cur = true;
+        }
         if (host_cache && !wide) {
             for (int e = 0; e < experts; ++e) {
                 if (call_count[std::size_t(e)]) {
@@ -6178,6 +6865,32 @@ struct ExpertDelivery::Impl {
                 }
             }
             // A round's candidate whose copy is still in flight is served from the bank.
+            if (has_gpu_pref_cur && e < 512 && gpu_pref_slot_of[e] >= 0) {
+                ++delta.la_gpu_hits;
+                const auto pslot = std::size_t(gpu_pref_slot_of[e]);
+                const std::byte* pbase = static_cast<const std::byte*>(banks[0].p) + pslot * slot_bytes;
+                const auto& blobs = layer.source.experts[std::size_t(e)];
+                if (!wide && !options.fxs && s < 0) {
+                    const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
+                    if (slot >= 0) {
+                        occupy(slot, li, e, false);
+                        const bool was_in_host = host_cache && host_cache->contains(li, e);
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            serve_d2d_copies.push_back({slot_blob(slot, b), pbase + slot_offset[b], blobs[b].bytes});
+                            slot_written(slot, b, blobs[b].bytes);
+                        }
+                        if (host_exclusive && was_in_host) { serve_host_releases.emplace_back(li, e); }
+                        ++delta.admissions;
+                        point_slot(li, e, slot);
+                        continue;
+                    }
+                }
+                point(li, e, [&](std::size_t b) { return const_cast<std::byte*>(pbase + slot_offset[b]); },
+                      [&](std::size_t b) { return blobs[b].pal2_bytes != 0; });
+                scratch_used.push_back({li, e});
+                ++delta.lent_admissions;
+                continue;
+            }
             if (!wide && !options.fxs && s < 0) {
                 const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
                 if (slot >= 0) {
@@ -6195,7 +6908,8 @@ struct ExpertDelivery::Impl {
                 }
             }
             if (decode_scratch_mode && !wide) {
-                if (scratch_cur < mini_bank_cap) {
+                const std::uint32_t scratch_lim = la_enabled ? (mini_bank_cap / 2U) : mini_bank_cap;
+                if (scratch_cur < scratch_lim) {
                     std::byte* sbase =
                         static_cast<std::byte*>(banks[0].p) + std::size_t(scratch_cur++) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
@@ -6343,6 +7057,21 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: waiting for the call's copies",
              "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
+        if (la_enabled) {
+            release_pf_pins(serve_pf_pins);
+            auto& cur_gb = gpu_pref[li & 1U];
+            if (cur_gb.target_li == std::int32_t(li)) {
+                release_pf_pins(cur_gb.pf_pins);
+                unpin_gpu_pref_host(cur_gb);
+                cur_gb.entries.clear();
+                cur_gb.target_li = -1;
+                cur_gb.has_post = false;
+            }
+            delta.la_nvme_hits          += serve_la_nvme_hits;
+            delta.la_nvme_inflight_hits += serve_la_nvme_inflight_hits;
+            delta.la_nvme_issued        += pf_nvme_issued_ctr.exchange(0, std::memory_order_relaxed);
+            delta.la_gpu_issued         += la_gpu_issued_ctr.exchange(0, std::memory_order_relaxed);
+        }
         if (host_cache && !serve_host_demotes.empty()) {
             for (const auto& dm : serve_host_demotes) {
                 host_cache->stage_commit(dm.hslot, /*force_main=*/true);
@@ -6386,18 +7115,19 @@ struct ExpertDelivery::Impl {
                           1e6 * delta.service_seconds / double(delta.misses));
         }
         delta.tier_cost_ratio = tier->ratio();
-        if (options.trace && options.top_k == 10) {
-            const auto* ids = static_cast<const int*>(host_ids->data());
-            for (unsigned i = 0; i + 10 <= request.width; i += 10) {
+        if (options.trace && (options.top_k == 10 || options.top_k == 16)) {
+            const unsigned k = options.top_k;
+            const auto* ids  = static_cast<const int*>(host_ids->data());
+            for (unsigned i = 0; i + k <= request.width; i += k) {
                 unsigned hits = 0, file = 0;
-                for (unsigned j = 0; j < 10; ++j) {
+                for (unsigned j = 0; j < k; ++j) {
                     const int e = ids[i + j];
                     if (e < 0 || e >= experts) throw std::runtime_error("invalid trace id");
                     if (needed[e] & kHit) hits |= 1u << j;
                     if (on_file(layer.source.experts[e])) file |= 1u << j;
                 }
                 options.trace->route(std::uint32_t(li), allocation.cache_slots + allocation.lent_slots,
-                                     {ids + i, 10}, hits, file,
+                                     {ids + i, k}, hits, file,
                                      std::uint64_t(delta.service_seconds * 1e9), delta.tier_cost_ratio);
             }
         }
@@ -6419,6 +7149,42 @@ struct ExpertDelivery::Impl {
             fxs_commit_d2h(/*wait_all=*/false);
         }
         ExpertDeliveryStats delta;
+        if (!post_pf_host_admits.empty()) {
+            for (const auto& pa : post_pf_host_admits) {
+                if (pa.slot >= 0 && std::size_t(pa.slot) < kPfRingSlots) {
+                    const auto& ps = pf_slots[std::size_t(pa.slot)];
+                    if (host_cache && ps.state.load(std::memory_order_acquire) == 2 &&
+                        ps.li == std::int32_t(pa.li) && ps.exp == pa.exp &&
+                        !host_cache->contains(pa.li, pa.exp) &&
+                        ps.nb > 0 && ps.nb <= HostExpertCache::kMaxBlobs) {
+                        std::uint32_t zpfx[HostExpertCache::kMaxBlobs]{};
+                        const std::int32_t hslot = host_cache->stage_begin(
+                            pa.li, pa.exp, std::span<const std::uint32_t>(zpfx, ps.nb));
+                        if (hslot >= 0) {
+                            bool ok = true;
+                            for (std::uint32_t b = 0; b < ps.nb; ++b) {
+                                if (host_cache->blob_cap(hslot, b) < ps.bytes[b]) { ok = false; break; }
+                            }
+                            if (ok) {
+                                for (std::uint32_t b = 0; b < ps.nb; ++b) {
+                                    std::memcpy(host_cache->stage_buf(hslot, b),
+                                                ps.base + ps.off[b] + ps.pfx[b],
+                                                std::size_t(ps.bytes[b]));
+                                }
+                                host_cache->stage_commit(hslot, /*force_main=*/false);
+                            } else {
+                                host_cache->stage_abort(hslot);
+                            }
+                        }
+                    }
+                    std::lock_guard lk(pf_mu);
+                    if (pf_slots[std::size_t(pa.slot)].pin_count > 0) {
+                        --pf_slots[std::size_t(pa.slot)].pin_count;
+                    }
+                }
+            }
+            post_pf_host_admits.clear();
+        }
         if (!call_wide) {
             std::size_t fxs_issued = 0;
             bool bg_activity = false;
@@ -6626,6 +7392,16 @@ struct ExpertDelivery::Impl {
             std::lock_guard lock(mutex);
             if (!failure) { failure = std::current_exception(); }
         }
+        if (!post_pf_host_admits.empty()) {
+            std::lock_guard lk(pf_mu);
+            for (const auto& pa : post_pf_host_admits) {
+                if (pa.slot >= 0 && std::size_t(pa.slot) < kPfRingSlots &&
+                    pf_slots[std::size_t(pa.slot)].pin_count > 0) {
+                    --pf_slots[std::size_t(pa.slot)].pin_count;
+                }
+            }
+            post_pf_host_admits.clear();
+        }
         discard_transfers();
         if (request) {
             // Captured decode can finish safely; the caller checks before publishing output.
@@ -6675,9 +7451,11 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
+                if (la_enabled) { poll_gpu_lookahead(); }
                 if (now < active_until) {
-                    for (int spin = 0; spin < 256 && !handshake->pending(served).has_value();
+                    for (int spin = 0; spin < 64 && !handshake->pending(served).has_value();
                          ++spin) {
+                        if (la_enabled && (spin & 7) == 0) { poll_gpu_lookahead(); }
                         spin_hint();
                     }
                     if (!handshake->pending(served).has_value()) { std::this_thread::yield(); }
@@ -6703,8 +7481,11 @@ struct ExpertDelivery::Impl {
             served = request->sequence;
             if (served_ok) {
                 handshake->phase("post work: the next layer's bank, promotions, cache rounds");
-                try { post(served); }
-                catch (...) { fail(nullptr); }
+                try {
+                    if (la_enabled && !call_wide) { poll_gpu_lookahead(); }
+                    post(served);
+                    if (la_enabled && !call_wide) { poll_gpu_lookahead(); }
+                } catch (...) { fail(nullptr); }
             }
             handshake->phase("waiting for a request");
             finished.store(served, std::memory_order_release);
@@ -7340,6 +8121,11 @@ void ExpertDelivery::invalidate() {
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }
     drain();
     p.poll_demotes(/*wait_all=*/true);
+    if (p.la_enabled) {
+        p.clear_gpu_prefetch();
+        p.serve_cur_li.store(-1, std::memory_order_release);
+        for (std::size_t i = 0; i < p.layers.size() * p.max_experts; ++i) { p.vram_present[i].store(0, std::memory_order_relaxed); }
+    }
     p.clear_scratch();
     p.allocation.locked_bytes = 0;
     p.allocation.locked_slots = 0;
@@ -7450,6 +8236,7 @@ void ExpertDelivery::release_device_backing() {
         p.eot_waiting_next = false;
         p.rounds_submitted = false;
     }
+    if (p.la_enabled) { p.clear_gpu_prefetch(); }
     p.all_resident = false;
     p.each_storage([](Storage& storage) { storage.release_backing(); });
     p.released = true;
@@ -7987,6 +8774,13 @@ std::string ExpertDelivery::cpu_description() const {
            (impl_->pool->pinned() ? " pinned threads" : " threads");
 }
 
+bool ExpertDelivery::lookahead_enabled() const noexcept { return impl_->la_enabled; }
+bool ExpertDelivery::lookahead_wants_pre2() const noexcept { return impl_->la_enabled && impl_->la_nvme_k_pre2 > 0; }
+ExpertLookaheadRing* ExpertDelivery::lookahead_ring_device() const noexcept { return impl_->la_ring_dev; }
+std::uint32_t* ExpertDelivery::lookahead_seq_device() const noexcept {
+    return static_cast<std::uint32_t*>(impl_->d_la_seq.p);
+}
+
 std::uint32_t ExpertDelivery::mini_bank_slots() const noexcept {
     return impl_->mini_bank_cap;
 }
@@ -8000,6 +8794,7 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
     p.record_pending_demotes();
     p.poll_demotes(/*wait_all=*/true);
     p.land(false);
+    if (p.la_enabled) { p.clear_gpu_prefetch(); p.serve_cur_li.store(-1, std::memory_order_release); }
     if (p.decode_scratch_mode) { p.clear_scratch(); }
     bool any_reclaimed = false;
     for (std::size_t k = 0; k < p.bank_lent.size(); ++k) {

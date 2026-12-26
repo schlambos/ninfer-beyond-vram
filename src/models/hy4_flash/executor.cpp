@@ -209,6 +209,7 @@ struct Executor::Impl {
     cudaStream_t stream = nullptr;
 
     LinearMatrix token_embedding, output_head;
+    Bf16E4Head bf16e4_head;
     const float* final_norm    = nullptr;
     const float* hc_head_fn    = nullptr;
     const float* hc_head_base  = nullptr;
@@ -305,7 +306,13 @@ struct Executor::Impl {
         std::size_t bytes = 0;
     };
     DeviceBuffer d_phase_scratch;
+    GrowableRegion g_phase_scratch;
+    std::size_t dec_phase_bytes = 0, wide_phase_bytes = 0;
+    bool phase_elastic = false, phase_wide_mapped = false;
+    int phase_max_k = 0;
     DeviceBuffer d_dec_sh_gate;
+    // Tiny decode-only scratch for hidden-state lookahead routing (< 1.5 MiB)
+    DeviceBuffer d_la_h, d_la_scr, d_la_pre, d_la_post, d_la_nf, d_la_nb, d_la_rlg, d_la_ids, d_la_wt, d_moe_x_q8;
     DeviceBuffer d_dec_sh_up;
     DeviceBuffer d_dec_sh_mid;
 
@@ -442,7 +449,14 @@ struct Executor::Impl {
         } else {
             token_embedding = bind_linear(model, model.weights().token_embedding, false);
         }
-        output_head     = bind_linear(model, model.weights().output_head, true);
+        if (model.bf16e4_head_source().valid()) {
+            bf16e4_head = Bf16E4Head::pack_from_source(model.bf16e4_head_source(), stream);
+            output_head.is_bf16 = true;
+            output_head.rows    = bf16e4_head.rows();
+            output_head.k       = bf16e4_head.cols();
+        } else {
+            output_head = bind_linear(model, model.weights().output_head, true);
+        }
         final_norm      = fp32_ptr(model, model.weights().final_norm, cfg.hidden_size);
         hc_head_fn      = fp32_ptr(model, model.weights().hc_head_fn,
                                    std::int64_t(cfg.hc_mult) * cfg.hc_mult * cfg.hidden_size);
@@ -758,93 +772,48 @@ struct Executor::Impl {
         d_dec_sh_gate = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
         d_dec_sh_up   = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
         d_dec_sh_mid  = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 2);
+        if (offload) {
+            d_la_h    = alloc(std::size_t(kMaxDecodeGraphT) * cfg.hc_mult * H * 4);
+            d_la_scr  = alloc(kernels::ihc_mix_scratch_floats(kMaxDecodeGraphT, int(cfg.hc_mult)) * 4);
+            d_la_pre  = alloc(std::size_t(kMaxDecodeGraphT) * cfg.hc_mult * 4);
+            d_la_post = alloc(std::size_t(kMaxDecodeGraphT) * cfg.hc_mult * 4);
+            d_la_nf   = alloc(std::size_t(kMaxDecodeGraphT) * H * 4);
+            d_la_nb   = alloc(std::size_t(kMaxDecodeGraphT) * H * 2);
+            d_la_rlg  = alloc(std::size_t(kMaxDecodeGraphT) * cfg.num_experts * 4);
+            d_la_ids  = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
+            d_la_wt    = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
+            d_moe_x_q8 = alloc(std::size_t(kMaxDecodeGraphT) * std::size_t(cfg.expert_latent_size) * 2);
+        }
 
-        std::size_t phase_peak = 0;
-        std::byte* scratch_base = nullptr;
-        auto layout_phases = [&](bool bind) {
-            auto bump = [&](std::size_t& cur, ScratchView& view, std::size_t bytes) {
-                const std::size_t sz = round_up(std::max<std::size_t>(bytes, 256), kAlign);
-                if (bind) { view = {scratch_base + cur, sz}; }
-                cur += sz;
-            };
-            const std::size_t guard_sz = round_up(std::size_t(max_t) * max_k * 2, kAlign);
-            if (bind) { d_guard_bf16 = {scratch_base, guard_sz}; }
-
-            // Phase 1: Engram
-            {
-                std::size_t c = guard_sz;
-                if (cfg.engram.enabled()) {
-                    bump(c, d_eng_rows, std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2);
-                    bump(c, d_eng_kv, std::size_t(max_t) * (cfg.hc_mult + 1) * H * 4);
-                }
-                phase_peak = std::max(phase_peak, c);
+        phase_max_k = max_k;
+        const std::size_t dec_peak  = layout_phase_scratch(kMaxDecodeGraphT, nullptr);
+        const std::size_t wide_peak = layout_phase_scratch(max_t, nullptr);
+        const bool want_elastic_phase = [] {
+            const char* e = std::getenv("NINFER_HY4_ELASTIC_WORKSPACE");
+            return !(e && e[0] == '0');
+        }();
+        const std::uint64_t gran = vmm::granularity(device.rank(0).device);
+        if (want_elastic_phase && growing_kv && offload && gran > 0 && wide_peak > dec_peak + (8ULL << 20)) {
+            dec_phase_bytes  = round_up(dec_peak, gran);
+            wide_phase_bytes = round_up(wide_peak, gran);
+            g_phase_scratch  = GrowableRegion(wide_phase_bytes, {.device = device.rank(0).device});
+            if (g_phase_scratch.map(0, dec_phase_bytes)) {
+                phase_elastic     = true;
+                phase_wide_mapped = false;
+                workspace_bytes_total += dec_phase_bytes;
+                (void)layout_phase_scratch(kMaxDecodeGraphT, static_cast<std::byte*>(g_phase_scratch.data()));
+                std::fprintf(stderr,
+                             "hy4_flash: elastic wide workspace enabled (decode=%.1f MiB, wide=%.1f MiB, lent=%.1f MiB)\n",
+                             double(dec_phase_bytes) / 1048576.0, double(wide_phase_bytes) / 1048576.0,
+                             double(wide_phase_bytes - dec_phase_bytes) / 1048576.0);
+            } else {
+                g_phase_scratch = {};
             }
-            // Phase 2: Attention + Indexer
-            {
-                std::size_t c = guard_sz;
-                bump(c, d_attn_lat, std::size_t(max_t) * max_nh * kv_l * 2);
-                const std::size_t after_lat = c;
-                bump(c, d_q_a, std::size_t(max_t) * cfg.q_lora_rank * 4);
-                bump(c, d_q_a_bf16, std::size_t(max_t) * cfg.q_lora_rank * 2);
-                bump(c, d_q_b, std::size_t(max_t) * max_nh * qk_dim * 4);
-                bump(c, d_q_nope_bf16, std::size_t(max_t) * max_nh * qk_n * 2);
-                bump(c, d_q_pe, std::size_t(max_t) * max_nh * qk_r * 4);
-                bump(c, d_q_abs, std::size_t(max_t) * max_nh * kv_l * 4);
-                bump(c, d_q_packed, std::size_t(max_t) * max_nh * lat_dim * 2);
-                bump(c, d_kv_pe, std::size_t(max_t) * lat_dim * 4);
-                bump(c, d_idx_q, std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4);
-                bump(c, d_idx_k, std::size_t(max_t) * cfg.index_dim * 4);
-                bump(c, d_idx_iv, std::size_t(max_t) * cfg.index_dim * 4);
-                bump(c, d_idx_ig, std::size_t(max_t) * cfg.index_dim * 4);
-                bump(c, d_idx_w, std::size_t(max_t) * cfg.index_heads * 4);
-                bump(c, d_idx_scores, std::size_t(max_t) * std::max(max_pools, 1) * 4);
-                bump(c, d_vis_pos, std::size_t(max_t) * cfg.index_topk * 4);
-                bump(c, d_vis_count, std::size_t(max_t) * 4);
-                phase_peak = std::max(phase_peak, c);
-                std::size_t c2 = after_lat;
-                bump(c2, d_attn_v, std::size_t(max_t) * max_nh * v_dim * 4);
-                bump(c2, d_attn_gate, std::size_t(max_t) * max_nh * v_dim * 4);
-                bump(c2, d_attn_gated, std::size_t(max_t) * max_nh * v_dim * 2);
-                phase_peak = std::max(phase_peak, c2);
-            }
-            // Phase 3: Dense MLP (layer 0)
-            {
-                std::size_t c = guard_sz;
-                bump(c, d_mlp_gate, std::size_t(max_t) * max_ff * 4);
-                bump(c, d_mlp_up, std::size_t(max_t) * max_ff * 4);
-                bump(c, d_mlp_mid, std::size_t(max_t) * max_ff * 2);
-                phase_peak = std::max(phase_peak, c);
-            }
-            // Phase 4: MoE (layers 1..N-1)
-            {
-                std::size_t c = guard_sz;
-                bump(c, d_moe_up_f32, std::size_t(max_t) * H * 4);
-                bump(c, d_shared_f32, std::size_t(max_t) * H * 4);
-                const std::size_t after_out = c;
-                bump(c, d_router_lg, std::size_t(max_t) * cfg.num_experts * 4);
-                bump(c, d_exp_ids, std::size_t(max_pairs) * 4);
-                bump(c, d_exp_wt, std::size_t(max_pairs) * 4);
-                bump(c, d_routed_in, std::size_t(max_t) * cfg.expert_latent_size * 4);
-                bump(c, d_routed_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2);
-                bump(c, d_moe_route, gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
-                bump(c, d_moe_gu_out, std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
-                bump(c, d_moe_mid_bf16, std::size_t(max_pairs) * cfg.moe_intermediate * 2);
-                bump(c, d_moe_dn_out, std::size_t(max_pairs) * cfg.expert_latent_size * 4);
-                bump(c, d_moe_fixed, std::size_t(max_t) * cfg.expert_latent_size * 8);
-                bump(c, d_moe_lat_f32, std::size_t(max_t) * cfg.expert_latent_size * 4);
-                bump(c, d_moe_lat_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2);
-                phase_peak = std::max(phase_peak, c);
-                std::size_t c2 = after_out;
-                bump(c2, d_sh_wide_gate, std::size_t(max_t) * sh_inter * 4);
-                bump(c2, d_sh_wide_up, std::size_t(max_t) * sh_inter * 4);
-                bump(c2, d_sh_wide_mid, std::size_t(max_t) * sh_inter * 2);
-                phase_peak = std::max(phase_peak, c2);
-            }
-        };
-        layout_phases(false);
-        d_phase_scratch = alloc(phase_peak);
-        scratch_base = static_cast<std::byte*>(d_phase_scratch.p);
-        layout_phases(true);
+        }
+        if (!phase_elastic) {
+            d_phase_scratch = alloc(wide_peak);
+            (void)layout_phase_scratch(max_t, static_cast<std::byte*>(d_phase_scratch.p));
+        }
 
         logit_rows_cap = std::max<int>(kMaxDecodeGraphT, int(options.sequences));
         d_head_in      = alloc(std::size_t(logit_rows_cap) * H * 2);
@@ -1021,8 +990,8 @@ struct Executor::Impl {
                 const unsigned long long mib = std::strtoull(env, nullptr, 10);
                 if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
             } else {
-                dopts.keep_free_bytes = (mini_bank > 0) ? (dfly21 ? (280ULL << 20) : (232ULL << 20))
-                                                        : (dfly21 ? (224ULL << 20) : (160ULL << 20));
+                dopts.keep_free_bytes = (mini_bank > 0) ? (dfly21 ? (160ULL << 20) : (160ULL << 20))
+                                                        : (dfly21 ? (160ULL << 20) : (160ULL << 20));
             }
             delivery_keep_free = dopts.keep_free_bytes;
             if (options.expert_fxs) {
@@ -1329,7 +1298,154 @@ struct Executor::Impl {
                                   d_dequant.p, d_dequant.bytes, stream);
     }
 
+    std::size_t layout_phase_scratch(int lt, std::byte* base) {
+        const int H       = int(cfg.hidden_size);
+        const int max_nh  = int(cfg.max_attention_heads());
+        const int qk_dim  = int(cfg.qk_head_dim());
+        const int v_dim   = int(cfg.v_head_dim);
+        const int kv_l    = int(cfg.kv_lora_rank);
+        const int qk_r    = int(cfg.qk_rope_head_dim);
+        const int qk_n    = int(cfg.qk_nope_head_dim);
+        const int max_ff  = int(std::max(cfg.intermediate_size, cfg.shared_intermediate()));
+        const int sh_int  = int(cfg.shared_intermediate());
+        const int mpairs  = lt * int(cfg.top_k_experts);
+        const bool bind   = (base != nullptr);
+        std::size_t peak  = 0;
+        auto bump = [&](std::size_t& cur, ScratchView& view, std::size_t bytes) {
+            const std::size_t sz = round_up(std::max<std::size_t>(bytes, 256), kAlign);
+            if (bind) { view = {base + cur, sz}; }
+            cur += sz;
+        };
+        const std::size_t guard_sz = round_up(std::size_t(lt) * std::size_t(phase_max_k) * 2, kAlign);
+        if (bind) { d_guard_bf16 = {base, guard_sz}; }
+        {
+            std::size_t c = guard_sz;
+            if (cfg.engram.enabled()) {
+                bump(c, d_eng_rows, std::size_t(lt) * cfg.engram.columns() * cfg.engram.head_dim * 2);
+                bump(c, d_eng_kv, std::size_t(lt) * (cfg.hc_mult + 1) * H * 4);
+            }
+            peak = std::max(peak, c);
+        }
+        {
+            std::size_t c = guard_sz;
+            bump(c, d_attn_lat, std::size_t(lt) * max_nh * kv_l * 2);
+            const std::size_t after_lat = c;
+            bump(c, d_q_a, std::size_t(lt) * cfg.q_lora_rank * 4);
+            bump(c, d_q_a_bf16, std::size_t(lt) * cfg.q_lora_rank * 2);
+            bump(c, d_q_b, std::size_t(lt) * max_nh * qk_dim * 4);
+            bump(c, d_q_nope_bf16, std::size_t(lt) * max_nh * qk_n * 2);
+            bump(c, d_q_pe, std::size_t(lt) * max_nh * qk_r * 4);
+            bump(c, d_q_abs, std::size_t(lt) * max_nh * kv_l * 4);
+            bump(c, d_q_packed, std::size_t(lt) * max_nh * lat_dim * 2);
+            bump(c, d_kv_pe, std::size_t(lt) * lat_dim * 4);
+            bump(c, d_idx_q, std::size_t(lt) * cfg.index_heads * cfg.index_dim * 4);
+            bump(c, d_idx_k, std::size_t(lt) * cfg.index_dim * 4);
+            bump(c, d_idx_iv, std::size_t(lt) * cfg.index_dim * 4);
+            bump(c, d_idx_ig, std::size_t(lt) * cfg.index_dim * 4);
+            bump(c, d_idx_w, std::size_t(lt) * cfg.index_heads * 4);
+            bump(c, d_idx_scores, std::size_t(lt) * std::max(max_pools, 1) * 4);
+            bump(c, d_vis_pos, std::size_t(lt) * cfg.index_topk * 4);
+            bump(c, d_vis_count, std::size_t(lt) * 4);
+            peak = std::max(peak, c);
+            std::size_t c2 = after_lat;
+            bump(c2, d_attn_v, std::size_t(lt) * max_nh * v_dim * 4);
+            bump(c2, d_attn_gate, std::size_t(lt) * max_nh * v_dim * 4);
+            bump(c2, d_attn_gated, std::size_t(lt) * max_nh * v_dim * 2);
+            peak = std::max(peak, c2);
+        }
+        {
+            std::size_t c = guard_sz;
+            bump(c, d_mlp_gate, std::size_t(lt) * max_ff * 4);
+            bump(c, d_mlp_up, std::size_t(lt) * max_ff * 4);
+            bump(c, d_mlp_mid, std::size_t(lt) * max_ff * 2);
+            peak = std::max(peak, c);
+        }
+        {
+            std::size_t c = guard_sz;
+            bump(c, d_moe_up_f32, std::size_t(lt) * H * 4);
+            bump(c, d_shared_f32, std::size_t(lt) * H * 4);
+            const std::size_t after_out = c;
+            bump(c, d_router_lg, std::size_t(lt) * cfg.num_experts * 4);
+            bump(c, d_exp_ids, std::size_t(mpairs) * 4);
+            bump(c, d_exp_wt, std::size_t(mpairs) * 4);
+            bump(c, d_routed_in, std::size_t(lt) * cfg.expert_latent_size * 4);
+            bump(c, d_routed_bf16, std::size_t(lt) * cfg.expert_latent_size * 2);
+            bump(c, d_moe_route, gguf::moe_routing_bytes(int(cfg.num_experts), mpairs));
+            bump(c, d_moe_gu_out, std::size_t(mpairs) * 2 * cfg.moe_intermediate * 4);
+            bump(c, d_moe_mid_bf16, std::size_t(mpairs) * cfg.moe_intermediate * 2);
+            bump(c, d_moe_dn_out, std::size_t(mpairs) * cfg.expert_latent_size * 4);
+            bump(c, d_moe_fixed, std::size_t(lt) * cfg.expert_latent_size * 8);
+            bump(c, d_moe_lat_f32, std::size_t(lt) * cfg.expert_latent_size * 4);
+            bump(c, d_moe_lat_bf16, std::size_t(lt) * cfg.expert_latent_size * 2);
+            peak = std::max(peak, c);
+            std::size_t c2 = after_out;
+            bump(c2, d_sh_wide_gate, std::size_t(lt) * sh_int * 4);
+            bump(c2, d_sh_wide_up, std::size_t(lt) * sh_int * 4);
+            bump(c2, d_sh_wide_mid, std::size_t(lt) * sh_int * 2);
+            peak = std::max(peak, c2);
+        }
+        return peak;
+    }
+
+    void ensure_wide_phase_scratch(bool want_wide) {
+        if (!phase_elastic || want_wide == phase_wide_mapped) { return; }
+        check_cuda(ninfer::wait_for_stream(stream), "wide phase scratch sync");
+        if (want_wide) {
+            const std::uint64_t need = wide_phase_bytes - dec_phase_bytes;
+            if (delivery) {
+                std::size_t free_b = 0, total_b = 0;
+                check_cuda(cudaMemGetInfo(&free_b, &total_b), "wide phase meminfo");
+                if (free_b < need + delivery_keep_free) {
+                    (void)delivery->shrink_cache(need + delivery_keep_free - free_b);
+                }
+            }
+            bool ok = g_phase_scratch.map(dec_phase_bytes, need);
+            while (!ok && delivery && delivery->shrink_cache(std::max<std::uint64_t>(need, 64ULL << 20)) > 0) {
+                ok = g_phase_scratch.map(dec_phase_bytes, need);
+            }
+            if (!ok) {
+                throw std::runtime_error("hy4_flash: failed to map elastic wide workspace");
+            }
+            phase_wide_mapped = true;
+            (void)layout_phase_scratch(max_t, static_cast<std::byte*>(g_phase_scratch.data()));
+        } else {
+            g_phase_scratch.unmap(dec_phase_bytes, wide_phase_bytes - dec_phase_bytes);
+            phase_wide_mapped = false;
+            (void)layout_phase_scratch(kMaxDecodeGraphT, static_cast<std::byte*>(g_phase_scratch.data()));
+            if (delivery) { (void)delivery->grow_cache(); }
+        }
+    }
+
+    struct WideScratchGuard {
+        Impl& impl;
+        bool active = false;
+        WideScratchGuard(Impl& i, bool need) : impl(i), active(need && i.phase_elastic) {
+            if (active) { impl.ensure_wide_phase_scratch(true); }
+        }
+        ~WideScratchGuard() {
+            if (active) {
+                try { impl.ensure_wide_phase_scratch(false); } catch (...) {}
+            }
+        }
+    };
+
     void project_bf16(const LinearMatrix& m, const __nv_bfloat16* x, int T, __nv_bfloat16* out) {
+        if (m.is_bf16 && m.bf16 == nullptr && bf16e4_head.valid()) {
+            if (T <= kMaxDecodeGraphT) {
+                bf16e4_head.gemv_bf16(x, T, out, stream);
+                return;
+            }
+            // Wide T > 8 (e.g., ninfer-perplexity): bit-exact unpack tile-by-tile into d_dequant
+            // and invoke cuBLAS with ldc = full vocab rows -> 0.000e+00 match with raw BF16!
+            const int tile_rows = std::max(1, int(d_dequant.bytes / (std::size_t(m.k) * 2)));
+            auto* tmp_w = static_cast<__nv_bfloat16*>(d_dequant.p);
+            for (int r0 = 0; r0 < m.rows; r0 += tile_rows) {
+                const int rc = std::min(tile_rows, m.rows - r0);
+                bf16e4_head.unpack_rows(r0, rc, tmp_w, stream);
+                kernels::gemm_bf16_bf16(rc, T, m.k, tmp_w, x, out + r0, stream, m.rows);
+            }
+            return;
+        }
         if (m.is_bf16) {
             kernels::gemm_bf16_bf16(m.rows, T, m.k, m.bf16, x, out, stream);
             return;
@@ -1387,6 +1503,12 @@ struct Executor::Impl {
             is_wide &&
             gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
 
+        const bool cache_x_q8 =
+            split != nullptr && !use_mat_gu && d_moe_x_q8.p != nullptr && T <= kMaxDecodeGraphT;
+        if (cache_x_q8) {
+            gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
+                                             gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+        }
         const auto project = [&](const std::int32_t* active_ids) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
             if (use_mat_gu) {
@@ -1395,12 +1517,15 @@ struct Executor::Impl {
                 gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf_p,
                                          static_cast<float*>(gu_buf_p), st);
             } else {
-                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf_p, st,
-                                                 gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
+                if (!cache_x_q8) {
+                    gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf_p, st,
+                                                     gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                }
                 gguf::MoeOutput mo;
                 mo.f32 = static_cast<float*>(gu_buf_p);
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf_p, T, mo,
+                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T, mo,
                                          chunk, st);
             }
 
@@ -1991,6 +2116,34 @@ struct Executor::Impl {
         // 2. Layers
         const bool offload = delivery != nullptr;
         const bool mini_bank_wide = offload && (T > 8) && (delivery->mini_bank_slots() > 0);
+        const bool la_active = offload && !is_prefill && T <= kMaxDecodeGraphT &&
+                               delivery->lookahead_enabled();
+        auto emit_lookahead = [&](const PreparedLayer& tgt, std::uint32_t kind) {
+            check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "la h copy");
+            kernels::ihc_mix_split({static_cast<float*>(d_la_h.p), tgt.hc_ffn.fn,
+                                    static_cast<float*>(d_la_scr.p), T, S, H, tgt.hc_ffn.scale,
+                                    tgt.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
+                                    static_cast<float*>(d_la_pre.p),
+                                    static_cast<float*>(d_la_post.p)},
+                                   stream);
+            kernels::ihc_pre_norm(static_cast<const float*>(d_la_h.p),
+                                  static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
+                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
+                                  static_cast<float*>(d_la_nf.p), stream);
+            kernels::gemm_f32(int(cfg.num_experts), T, H, tgt.router,
+                              static_cast<const float*>(d_la_nf.p),
+                              static_cast<float*>(d_la_rlg.p), stream);
+            kernels::route_sigmoid_bias(static_cast<const float*>(d_la_rlg.p), tgt.router_bias, T,
+                                        int(cfg.num_experts), 24, cfg.routed_scaling_factor,
+                                        static_cast<std::int32_t*>(d_la_ids.p),
+                                        static_cast<float*>(d_la_wt.p), stream, {});
+            kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(d_la_ids.p), T, 24,
+                                              std::uint32_t(tgt.moe_idx), kind,
+                                              delivery->lookahead_seq_device(),
+                                              delivery->lookahead_ring_device(), stream);
+        };
         if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             const auto& pl = layers[il];
@@ -2284,6 +2437,15 @@ struct Executor::Impl {
                                             static_cast<__nv_bfloat16*>(d_dec_sh_mid.p), stream);
                             project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
                                         static_cast<float*>(d_shared_f32.p));
+                            if (la_active) {
+                                if (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
+                                    emit_lookahead(layers[il + 1], kLookaheadPreL1);
+                                }
+                                if (delivery->lookahead_wants_pre2() &&
+                                    il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense) {
+                                    emit_lookahead(layers[il + 2], kLookaheadPreL2);
+                                }
+                            }
                         };
                     }
                     run_experts_gpu(pl, tables, static_cast<const std::int32_t*>(d_exp_ids.p),
@@ -2392,11 +2554,23 @@ struct Executor::Impl {
                                             static_cast<const float*>(d_shared_f32.p),
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
                                             T, S, H, cfg.rms_norm_eps, stream);
+                if (la_active && il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
+                    emit_lookahead(layers[il + 1], kLookaheadPostL1);
+                }
             }
             if (pl.is_dense) {
                 kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
                                             T, S, H, cfg.rms_norm_eps, stream);
+                if (la_active) {
+                    if (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
+                        emit_lookahead(layers[il + 1], kLookaheadPostL1);
+                    }
+                    if (delivery->lookahead_wants_pre2() &&
+                        il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense) {
+                        emit_lookahead(layers[il + 2], kLookaheadPreL2);
+                    }
+                }
             }
         }
         if (mini_bank_wide) { delivery->sweep_finish(stream); }
@@ -3030,10 +3204,14 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
         }
         if (delivery && delivery->mini_bank_slots() > 0 && tokens.size() >= sweep_min_tokens) {
-            prefill_sweep(sequence, tokens, logit_rows, logit_dst_row);
+            {
+                WideScratchGuard wsg(*this, true);
+                prefill_sweep(sequence, tokens, logit_rows, logit_dst_row);
+            }
             if (logit_rows > 0 && growing_kv) { (void)delivery->grow_cache(); }
             return;
         }
+        WideScratchGuard wsg(*this, int(tokens.size()) > kMaxDecodeGraphT);
         device.activate_rank(0);
         const std::uint32_t pos0 = positions.at(sequence);
         if (pos0 + tokens.size() > options.max_context) {
@@ -3431,7 +3609,11 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         impl_->use_mmap_embed ? impl_->model.mmap_embedding().data : nullptr;
     Dfly21DraftRequest req{
         .token_embedding = make_ref(impl_->token_embedding, mmap_emb_ptr),
-        .output_head     = make_ref(impl_->output_head),
+        .output_head     = [&] {
+            auto r = make_ref(impl_->output_head);
+            if (impl_->bf16e4_head.valid()) { r.bf16e4 = &impl_->bf16e4_head; }
+            return r;
+        }(),
         .freq_sparse     = static_cast<const float*>(impl_->freq_sparse.p),
         .hist_caches     = hist,
         .vis_pos         = vpos,

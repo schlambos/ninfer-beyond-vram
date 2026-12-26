@@ -53,6 +53,7 @@ public:
     [[nodiscard]] bool has_free(std::size_t layer) const noexcept;
     [[nodiscard]] std::size_t blob_cap(std::int32_t slot, std::size_t blob_idx) const noexcept;
     [[nodiscard]] bool contains(std::size_t layer, std::int32_t expert) const noexcept;
+    [[nodiscard]] bool contains_concurrent(std::size_t layer, std::int32_t expert) const noexcept;
 
     // Seed long-horizon scores from routing profile counts [layer][expert].
     void seed_scores(const std::vector<std::vector<std::uint64_t>>& counts) noexcept;
@@ -63,6 +64,8 @@ public:
     void begin_epoch() noexcept;
     void pin_for_rounds(std::int32_t slot) noexcept;
     void release_round_pins() noexcept;
+    void pin_pref(std::int32_t slot) noexcept;
+    void unpin_pref(std::int32_t slot) noexcept;
 
     [[nodiscard]] std::int32_t lookup(std::size_t layer, std::int32_t expert,
                                       bool count_stats = true) noexcept;

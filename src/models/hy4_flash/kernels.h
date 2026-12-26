@@ -5,6 +5,7 @@
 // (Q4_0/IQ4_NL/Q8_0 rows, lookup norm, kv bias, signed-sqrt gate + hc_scale), sigmoid+bias
 // top-k routing, and clamped SwiGLU.
 
+#include "core/expert_lookahead.h"
 #include "core/expert_route_bias.h"
 #include "core/qtype.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -29,9 +30,9 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
 
 // BF16 matrix products (row-major w[m][k], x[n][k] -> out[n][m]).
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, int ldc = 0);
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
-                    __nv_bfloat16* out, cudaStream_t stream);
+                    __nv_bfloat16* out, cudaStream_t stream, int ldc = 0);
 
 // BF16 strided batched GEMM with FP32 output (row-major):
 // out[h][t][n] = sum_k a[t][h][k] * b[h][n][k]
@@ -330,7 +331,14 @@ void dfly21_scale_f32(float* x, int n, const float* scale_ptr, cudaStream_t stre
 // Two-stage FP32 argmax over `vocab` with lowest-index tie-breaking.
 // tmp_val and tmp_idx must hold at least 64 elements.
 void dfly21_argmax_f32(const float* logits, int vocab, float* tmp_val, std::int32_t* tmp_idx,
-                       std::int32_t* out_tok, cudaStream_t stream);
+                       std::int32_t* out_tok, cudaStream_t stream,
+                       float* out_p_top1 = nullptr, float* out_margin = nullptr);
+
+// Publishes predicted expert IDs in rank-major order [k * tokens + t] to mapped pinned ring.
+void publish_expert_lookahead(const std::int32_t* d_ids, int tokens, int top_k,
+                              std::uint32_t target_li, std::uint32_t kind,
+                              std::uint32_t* d_seq, ExpertLookaheadRing* mapped_ring,
+                              cudaStream_t stream);
 
 // Confidence head: *out_prob = sigmoid(dot([h_s; lc_low], conf_w) + *conf_b).
 void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* conf_w,
