@@ -24,8 +24,8 @@ void make_block(std::uint8_t* b, std::uint16_t d, std::uint16_t dmin, const int 
     std::memcpy(b, &d, 2);
     std::memcpy(b + 2, &dmin, 2);
     for (int i = 0; i < 4; ++i) {
-        b[4 + i] = std::uint8_t((sc[i] & 0x3F) | ((sc[i + 4] & 3) << 6));
-        b[8 + i] = std::uint8_t((m[i] & 0x3F) | ((m[i + 4] & 3) << 6));
+        b[4 + i] = std::uint8_t((sc[i] & 0x3F) | (((sc[i + 4] >> 4) & 3) << 6));
+        b[8 + i] = std::uint8_t((m[i] & 0x3F) | (((m[i + 4] >> 4) & 3) << 6));
         b[12 + i] = std::uint8_t((sc[i + 4] & 0x0F) | ((m[i + 4] & 0x0F) << 4));
     }
     for (int i = 0; i < 128; ++i) { b[16 + i] = std::uint8_t(i * 37 + seed * 11); }
