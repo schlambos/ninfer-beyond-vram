@@ -14,8 +14,10 @@
 //    tests/test_file_read_pool.cpp at 8627b1d) for Matt's io_uring direct path.
 //  - Projection-aware readiness and independent completion tracking follow the split
 //    staging / ready-vs-in-flight distinctions in 13thblade/ninfer-all-QSA qsa-lookahead
-//    (91af426b5, 6197215e4, f63c1b660, 5fa4371a3) and Basalt #4219/#4856/#4882/#4823 and
-//    Basalt-Ada #112 (700f52d1c), adapted to raw Q4_K_M gate_up/down blobs (never STQ).
+//    (91af426b5, 6197215e4, f63c1b660, 5fa4371a3), Basalt #4219/#4856/#4882/#4823,
+//    Basalt-Ada #112 (700f52d1c) and Basalt-Ampere's per-blob ReadState Pending/Ready/
+//    Failed + wait_one() progress (include/basalt/core/file_reads.hpp, MIT, b85f4f14a),
+//    adapted to raw Q4_K_M gate_up/down blobs (never STQ) and explicit range tokens.
 //  - Accounting keeps requested file bytes separate from aligned O_DIRECT cover and
 //    completed bytes, and never double-counts a prefetched byte later used by demand.
 
