@@ -17,4 +17,6 @@ args=(--prompt "$PROMPT" --max-context "${CTX:-131072}" --max-new "${NEW:-192}" 
 if [ "$SPEC" = "dflash2" ]; then args+=(--spec dflash2 --draft-tokens "$DT"); [ -z "${ADAPT:-}" ] && args+=(--no-draft-probes); else args+=(--spec none); fi
 { echo "bin=$BIN sha=$(sha256sum "$BIN" | cut -c1-16) env: $(env | grep ^NINFER_ | tr '\n' ' ')"; echo "args: $*"; } > "$OUT/$NAME.log"
 timeout "${TIMEOUT:-1200}" "$BIN" "$M" "${args[@]}" "$@" >> "$OUT/$NAME.log" 2>&1
-echo "exit=$?" >> "$OUT/$NAME.log"
+rc=$?
+echo "exit=$rc" >> "$OUT/$NAME.log"
+exit "$rc"

@@ -35,6 +35,6 @@ run m3-c5 dflash2 5 "${AA[@]}"
 run m3-t5 dflash2 5 "${AA[@]}" --draft-tree 5
 run m3-t5-auto dflash2 5 "${AA[@]}" --draft-tree auto
 # Track B: the KV page pool sized for the whole 131,072-token context, and the FFN device loan.
-NINFER_FFN_LOAN_MIB=1400 run m3-t5-loan dflash2 5 "${AA[@]}" --draft-tree 5 --kv-page-budget 1800
+NINFER_FFN_LOAN_MIB=1400 run m3-t5-loan dflash2 5 "${AA[@]}" --draft-tree 5 --kv-page-budget 1716
 [ $fail = 0 ] && [ $diffs = 0 ] && echo M3_SUSTAINED_OK || echo "M3_SUSTAINED_FAILED fail=$fail diffs=$diffs"
 exit $(( fail + diffs ))
