@@ -50,7 +50,7 @@ def link_from_template(target, obj, output):
 
 host_obj = compile_source("host_rows_exact")
 link_from_template("ninfer_aw1_host_rows_exact", host_obj, O / "ninfer_aw1_host_rows_exact")
-for name in ["q4k_tiled_test", "q4k_layout_test"]:
+for name in ["q4k_tiled_test", "q4k_layout_test", "q4k_restore_test"]:
     obj = compile_source(name, ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-ffp-contract=off"])
     link_from_template("ninfer_aw1_q4k_tiled_test", obj, O / ("ninfer_aw1_" + name))
 run(["g++-13", "-O2", "-std=c++20", f"-I{R}/include", f"-I{R}/src",

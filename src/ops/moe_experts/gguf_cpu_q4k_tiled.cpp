@@ -295,6 +295,78 @@ int q4k_tiled_block_bytes(Q4KTiledLayout layout) noexcept {
                                                     : info.code_stride + info.meta_stride;
 }
 
+Q4KTiledRepack q4k_tiled_repack_checked(const std::uint8_t* src, std::size_t src_bytes,
+                                        std::uint8_t* codes, std::size_t codes_bytes,
+                                        std::uint8_t* meta, std::size_t meta_bytes,
+                                        std::uint32_t* table, std::size_t table_capacity,
+                                        std::size_t blocks, Q4KTiledLayout layout) noexcept {
+    Q4KTiledRepack out;
+    const Q4KTiledLayoutInfo info = q4k_tiled_layout_info(layout);
+    if (src == nullptr || codes == nullptr || (layout != Q4KTiledLayout::Interleaved144 && meta == nullptr)) {
+        out.fits = false;
+        out.error = Q4KTiledError::InvalidArgument;
+        return out;
+    }
+    if (blocks > src_bytes / kBlockBytes) {
+        out.fits = false;
+        out.error = Q4KTiledError::TruncatedSource;
+        return out;
+    }
+    const std::size_t code_need = blocks * std::size_t(info.code_stride);
+    const std::size_t meta_need = layout == Q4KTiledLayout::Interleaved144
+                                      ? 0
+                                      : blocks * std::size_t(info.meta_stride);
+    if (codes_bytes < code_need || meta_bytes < meta_need) {
+        out.fits = false;
+        out.error = Q4KTiledError::DestinationTooSmall;
+        out.code_bytes = code_need;
+        out.meta_bytes = meta_need;
+        return out;
+    }
+    if (info.needs_uniform) {
+        std::uint64_t nonuniform = 0;
+        const std::size_t tuples = q4k_tiled_tuple_table(src, blocks, nullptr, 0, &nonuniform);
+        out.nonuniform = nonuniform;
+        out.table_entries = tuples;
+        if (nonuniform != 0) {
+            out.fits = false;
+            out.error = Q4KTiledError::NonUniform;
+            return out;
+        }
+        if (layout == Q4KTiledLayout::Split132 && table == nullptr) {
+            out.fits = false;
+            out.error = Q4KTiledError::InvalidArgument;
+            return out;
+        }
+        if (layout == Q4KTiledLayout::Split132 &&
+            (tuples > table_capacity || tuples > 0x10000U)) {
+            out.fits = false;
+            out.error = Q4KTiledError::TooManyTuples;
+            return out;
+        }
+    }
+    out = q4k_tiled_repack_layout(src, codes, meta, table, table_capacity, blocks, layout);
+    if (!out.fits && out.error == Q4KTiledError::None) {
+        out.error = out.nonuniform != 0 ? Q4KTiledError::NonUniform
+                                        : Q4KTiledError::TooManyTuples;
+    }
+    return out;
+}
+
+bool q4k_tiled_restore_block(const Q4KTiledMatrix& w, int row, int block,
+                             std::uint8_t* out, std::size_t out_bytes) noexcept {
+    if (out == nullptr || out_bytes < kBlockBytes || row < 0 || block < 0 || row >= w.rows ||
+        block >= w.blocks || w.codes == nullptr || w.meta == nullptr ||
+        w.layout == Q4KTiledLayout::Split136 ||
+        (w.layout == Q4KTiledLayout::Split132 && w.table == nullptr)) {
+        return false;
+    }
+    q4k_tiled_header(w, row, block, out);
+    const std::size_t at = std::size_t(row) * std::size_t(w.blocks) + std::size_t(block);
+    stored_codes(w.codes + at * std::size_t(w.code_stride), out + kHeader);
+    return true;
+}
+
 Q4KTiledMatrix q4k_tiled_view(const std::uint8_t* repacked, int rows, int k) noexcept {
     Q4KTiledMatrix w;
     w.codes       = repacked + kHeader;

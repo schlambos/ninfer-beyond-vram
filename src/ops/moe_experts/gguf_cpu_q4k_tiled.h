@@ -43,6 +43,15 @@
 
 namespace ninfer::ops {
 
+enum class Q4KTiledError {
+    None,
+    TruncatedSource,
+    DestinationTooSmall,
+    TooManyTuples,
+    NonUniform,
+    InvalidArgument,
+};
+
 enum class Q4KTiledLayout {
     Interleaved144,
     Split144,
@@ -74,6 +83,19 @@ struct Q4KTiledMatrix {
     Q4KTiledLayout layout = Q4KTiledLayout::Interleaved144;
 };
 
+// Checked repack for storage/validation callers. No source or destination byte is read or written
+// until the source length and destination capacities have been validated.
+Q4KTiledRepack q4k_tiled_repack_checked(const std::uint8_t* src, std::size_t src_bytes,
+                                        std::uint8_t* codes, std::size_t codes_bytes,
+                                        std::uint8_t* meta, std::size_t meta_bytes,
+                                        std::uint32_t* table, std::size_t table_capacity,
+                                        std::size_t blocks, Q4KTiledLayout layout) noexcept;
+
+// Restores one complete stored 144-byte block, including its header and original code order.
+// Returns false for an invalid view/range/buffer or for Split136, which is not reversible.
+bool q4k_tiled_restore_block(const Q4KTiledMatrix& w, int row, int block,
+                             std::uint8_t* out, std::size_t out_bytes) noexcept;
+
 // The M2 view of a buffer q4k_tiled_repack filled (144-byte blocks, header then codes).
 [[nodiscard]] Q4KTiledMatrix q4k_tiled_view(const std::uint8_t* repacked, int rows, int k) noexcept;
 
@@ -84,6 +106,7 @@ struct Q4KTiledRepack {
     std::size_t table_entries = 0; // Split132
     std::uint64_t nonuniform = 0;  // blocks whose eight scales or eight minimums differ
     bool fits = true;              // false: the table or the stream was too small
+    Q4KTiledError error = Q4KTiledError::None;
 };
 
 // Repacks `blocks` consecutive stored Q4_K blocks (144 bytes each) of one matrix.
