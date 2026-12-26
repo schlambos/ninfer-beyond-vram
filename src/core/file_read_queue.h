@@ -25,9 +25,9 @@ struct QueuedFileRead {
     // logical bytes start at `direct_buf + (offset & 4095)`.
     std::uint8_t* direct_buf = nullptr;
     std::size_t direct_cap = 0;
-    // Submission priority groups: lower values are submitted first; within a group reads are
-    // ordered by (file, offset) so each drive sees near-sequential offsets while a projection
-    // wave stays ahead of later waves. Default 0 preserves the historical single-group path.
+    // Submission priority groups: lower values are submitted first; within a group reads keep
+    // the historical (offset, file) order so a single-group caller preserves M4 behaviour and
+    // projection waves stay ahead of later waves. Default 0 preserves the historical path.
     std::uint32_t priority = 0;
 };
 
@@ -65,7 +65,7 @@ public:
     FileReadQueue& operator=(const FileReadQueue&) = delete;
 
     void read(std::span<const QueuedFileRead> reads);
-    // Streaming overload: sorts submissions by (priority, file, offset), keeps up to `depth`
+    // Streaming overload: sorts submissions by (priority, offset, file), keeps up to `depth`
     // reads concurrently in flight, and invokes `landed(orig_index)` immediately as each read
     // completes. `completed` (if set) receives one physical completion record per read,
     // including short/failed reads and the aligned cover/payload actually returned.

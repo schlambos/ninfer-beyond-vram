@@ -480,15 +480,15 @@ struct FileReadQueue::Impl {
         order.resize(reads.size());
         std::iota(order.begin(), order.end(), 0);
         if (reads.size() > 1) {
-            // Projection priority waves first; within a wave each file/drive sees sequential
-            // offsets (qsa-lookahead f63c1b660 ordering adapted to Matt's io_uring queue).
+            // Projection priority waves first (qsa-lookahead f63c1b660 batch ordering adapted
+            // to projection waves); within one wave keep Matt's historical (offset, file)
+            // order, so priority 0 reproduces the M4 fallback path byte-for-byte.
             std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
                 if (reads[a].priority != reads[b].priority) {
                     return reads[a].priority < reads[b].priority;
                 }
-                if (reads[a].file != reads[b].file) { return reads[a].file < reads[b].file; }
                 if (reads[a].offset != reads[b].offset) { return reads[a].offset < reads[b].offset; }
-                return a < b;
+                return reads[a].file < reads[b].file;
             });
         }
 
