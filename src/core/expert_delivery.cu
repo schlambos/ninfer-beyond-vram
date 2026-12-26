@@ -22,6 +22,7 @@
 #include "core/mxfp4_rans.h"
 #include "core/mxfp4_rans_gpu.h"
 #include "core/pinned_memory.h"
+#include "core/prompt_span_budget.h"
 #include "core/stream_copy.h"
 #include "core/vmm.h"
 
@@ -567,6 +568,13 @@ struct ExpertDelivery::Impl {
     bool host_demote = true;
     bool decode_scratch_mode = false;
     bool bank1_elastic = false;
+    // The second mini-bank's memory decisions (core/prompt_span_budget.h's plan_bank, ported from
+    // iamwavecut/ninfer-all PR #1426's restore_bank): the most slot memory the cache held beside
+    // both banks, and the free plus slot memory when the device last refused the bank. A refusal
+    // lives as long as the sweep that hit it: banks[1] is mapped per sweep, so sweep_finish ends
+    // it and the next sweep decides afresh.
+    std::uint64_t beside_banks = 0;
+    std::uint64_t bank_refused = 0;
     // Hidden-state router lookahead: async NVMe->PinnedRAM prefetcher + non-evicting GPU H2D ring
     // in banks[0][32..63] (inspired by SP-MoE 2510.10302 & Speculating Experts 2603.19289).
     bool la_enabled = false;
@@ -1462,6 +1470,7 @@ struct ExpertDelivery::Impl {
         cache_span = options.elastic ? cache.growable.bytes() : cache.bytes;
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
+        beside_banks = cache.backing_bytes();
         if (rans_tier.growable) {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -7794,6 +7803,9 @@ struct ExpertDelivery::Impl {
         set_free();
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
+        // The most slot memory the cache held beside both banks: banks[1] is unmapped whenever
+        // grow() runs, so this is the size a sweep would find the cache at rest.
+        beside_banks = std::max(beside_banks, cache.growable.mapped_bytes());
         return cache.growable.mapped_bytes() - before;
     }
 };
@@ -8812,19 +8824,43 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
                 const std::uint64_t need = p.banks[1].bytes;
                 std::size_t free_b = 0, total_b = 0;
                 CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                if (free_b < need + p.options.keep_free_bytes) {
-                    (void)p.shrink(need + p.options.keep_free_bytes - free_b);
-                }
-                bool mapped = p.banks[1].growable.map(0, need);
-                while (!mapped && p.shrink(std::max<std::uint64_t>(need, 64ULL << 20)) > 0) {
+                const std::uint64_t held = p.cache.growable.mapped_bytes();
+                const std::uint64_t spare =
+                    free_b > p.options.keep_free_bytes ? free_b - p.options.keep_free_bytes : 0;
+                const auto plan = hy4_span::plan_bank({.room      = free_b,
+                                                       .held      = held,
+                                                       .bank      = need,
+                                                       .keep_free = p.options.keep_free_bytes,
+                                                       .refused   = p.bank_refused,
+                                                       .beside    = p.beside_banks});
+                bool mapped = false;
+                if (plan.choice == hy4_span::BankChoice::Map) {
+                    mapped = p.banks[1].growable.map(0, need);
+                } else if (plan.choice == hy4_span::BankChoice::Lend) {
+                    // One lend, sized for the bank and the reserve. The old loop shrank the cache
+                    // again and again until the bank mapped, which could empty the cache for a
+                    // sweep that then ran on half a bank anyway.
+                    (void)p.shrink(plan.lend);
                     mapped = p.banks[1].growable.map(0, need);
                 }
                 if (mapped) {
+                    p.bank_refused = 0;
                     p.allocation.bank_bytes =
                         p.banks[0].backing_bytes() + p.banks[1].backing_bytes();
                     p.active_sweep_split_bank0 = false;
                     p.active_sweep_cap = p.mini_bank_cap;
                 } else {
+                    // Map from free memory, and after a lend, never after a Wait: the device
+                    // refused it, so remember what it had and run the sweep on half of bank 0.
+                    if (plan.choice != hy4_span::BankChoice::Wait) {
+                        p.bank_refused = spare + held;
+                        std::fprintf(stderr,
+                                     "expert delivery: the second mini-bank (%.0f MiB) was refused "
+                                     "with %.0f MiB free and %.0f MiB of cache; the sweep runs on "
+                                     "half of bank 0\n",
+                                     double(need) / 1048576, double(free_b) / 1048576,
+                                     double(held) / 1048576);
+                    }
                     p.active_sweep_split_bank0 = true;
                     p.active_sweep_cap = std::max<std::uint32_t>(1U, p.mini_bank_cap / 2U);
                 }
@@ -9018,6 +9054,8 @@ void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
     }
     p.active_sweep_split_bank0 = false;
     p.active_sweep_cap = p.mini_bank_cap;
+    // The sweep that could not have the second bank is over: the next one decides afresh.
+    p.bank_refused = 0;
     p.quiet_passes = 2;
     p.last_narrow = -1;
 }
