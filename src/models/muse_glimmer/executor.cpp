@@ -41,6 +41,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <numeric>
@@ -352,6 +353,22 @@ struct Executor::Impl {
     // AW1: the host-resident layers' projections on CPU threads (host_rows.h), by the first
     // weight's data pointer of each projection; null where every layer is on the device.
     std::unique_ptr<HostRows> host_rows;
+    bool gguf_text_blocks = false; // the text blocks are GGUF matrices
+    // Wide prefill streaming: per host layer, its matrices' (host bytes, bytes) in order and the
+    // offset of each in a slot; two device slots, a copy stream and events.
+    struct StreamLayer {
+        std::vector<std::pair<const void*, std::size_t>> parts;
+        std::vector<std::size_t> offsets;
+        std::size_t bytes = 0;
+    };
+    std::vector<StreamLayer> stream_layers;   // by layer index (empty below host_layers_from)
+    std::array<DeviceBuffer, 2> stream_slots;
+    cudaStream_t copy_stream = nullptr;
+    std::array<cudaEvent_t, 2> slot_landed{}, slot_free{};
+    int stream_rows = 256;
+    // During a streamed pass: host data pointer -> device copy, for the layer being computed.
+    std::map<const void*, const void*> streamed;
+    int streamed_layer = -1;
     std::map<const void*, int> host_tags;
     std::size_t workspace_bytes = 0;
     // Whether the workspace holds BF16 rows for cuBLAS (nvfp4_cublas_exact), the one part of it that
@@ -819,6 +836,8 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         plan_host_rows();
+        gguf_text_blocks = !layers.empty() && is_gguf(layers.front().down.weight.qtype);
+        plan_streaming();
         if (drafter() != nullptr) { make_spine(); }
         if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
@@ -826,7 +845,17 @@ struct Executor::Impl {
         }
     }
 
-    ~Impl() { ninfer::wait_for_stream(stream); }
+    ~Impl() {
+        ninfer::wait_for_stream(stream);
+        if (copy_stream != nullptr) {
+            ninfer::wait_for_stream(copy_stream);
+            for (int i = 0; i < 2; ++i) {
+                cudaEventDestroy(slot_landed[i]);
+                cudaEventDestroy(slot_free[i]);
+            }
+            cudaStreamDestroy(copy_stream);
+        }
+    }
 
     // ---- Media ------------------------------------------------------------------------------------
 
@@ -1458,6 +1487,9 @@ struct Executor::Impl {
     void plan_host_rows() {
         const std::uint32_t first = model.host_layers_from();
         if (first >= layers.size() || team != nullptr) { return; }
+        // NINFER_HOST_ROWS=0 leaves the host layers to the GPU, which reads them over the bus:
+        // the reference the CPU's rows are compared with.
+        if (const char* v = std::getenv("NINFER_HOST_ROWS"); v != nullptr && v[0] == '0') { return; }
         int max_k = 0, max_rows = 0;
         std::vector<std::vector<const Weight*>> projections;
         for (std::size_t li = first; li < layers.size(); ++li) {
@@ -1496,6 +1528,101 @@ struct Executor::Impl {
         }
     }
 
+    // Two device slots the size of the largest host layer, for wide prompt passes. Planned only
+    // where the device has room for them beside everything else; otherwise wide passes stay on
+    // the CPU's rows.
+    void plan_streaming() {
+        if (!host_rows) { return; }
+        if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { stream_rows = std::atoi(v); }
+        if (stream_rows <= 0) { return; }
+        stream_layers.resize(layers.size());
+        std::size_t widest = 0;
+        for (std::size_t li = model.host_layers_from(); li < layers.size(); ++li) {
+            StreamLayer& sl     = stream_layers[li];
+            const LayerPlan& lp = layers[li];
+            const auto add = [&](const Weight& w) {
+                const std::size_t bytes =
+                    std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
+                    gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
+                sl.parts.push_back({w.qdata, bytes});
+                sl.offsets.push_back(sl.bytes);
+                sl.bytes += (bytes + 255) / 256 * 256;
+            };
+            for (const auto& part : lp.qkvg.parts) { add(part.weight); }
+            add(lp.output.weight);
+            for (const auto& part : lp.gate_up.parts) { add(part.weight); }
+            add(lp.down.weight);
+            widest = std::max(widest, sl.bytes);
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t keep = launch_reserve() + (std::size_t(256) << 20);
+        if (2 * widest + keep > free_bytes) {
+            std::fprintf(stderr, "muse host layers: no room for two %zu MiB prefill slots (%zu MiB "
+                                 "free); wide prompt passes stay on the CPU\n",
+                         widest >> 20, free_bytes >> 20);
+            stream_layers.clear();
+            return;
+        }
+        for (auto& slot : stream_slots) { slot = DeviceBuffer(widest); }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        for (int i = 0; i < 2; ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&slot_landed[i], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&slot_free[i], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventRecord(slot_free[i], stream));
+        }
+    }
+
+    [[nodiscard]] bool streams(std::size_t li, int rows) const {
+        return !stream_layers.empty() && li < stream_layers.size() &&
+               !stream_layers[li].parts.empty() && rows >= stream_rows;
+    }
+
+    // Layer li's bytes into slot li % 2 on the copy stream, once the slot's previous layer is done.
+    void stream_copy(std::size_t li) {
+        const int s = int(li % 2);
+        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, slot_free[s], 0));
+        const StreamLayer& sl = stream_layers[li];
+        for (std::size_t i = 0; i < sl.parts.size(); ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stream_slots[s].p) + sl.offsets[i],
+                                       sl.parts[i].first, sl.parts[i].second,
+                                       cudaMemcpyHostToDevice, copy_stream));
+        }
+        CUDA_CHECK(cudaEventRecord(slot_landed[s], copy_stream));
+    }
+
+    // Before layer li of a streamed pass: wait for its copy, start the next layer's, and point its
+    // matrices at the slot.
+    void stream_begin(std::size_t li, int rows) {
+        if (!streams(li, rows)) { return; }
+        if (li == 0 || !streams(li - 1, rows)) { stream_copy(li); }
+        const int s = int(li % 2);
+        CUDA_CHECK(cudaStreamWaitEvent(stream, slot_landed[s], 0));
+        if (li + 1 < layers.size() && streams(li + 1, rows)) { stream_copy(li + 1); }
+        streamed.clear();
+        const StreamLayer& sl = stream_layers[li];
+        for (std::size_t i = 0; i < sl.parts.size(); ++i) {
+            streamed[sl.parts[i].first] =
+                static_cast<const std::byte*>(stream_slots[s].p) + sl.offsets[i];
+        }
+        streamed_layer = int(li);
+    }
+
+    // After layer li of a streamed pass: its slot is free once the layer's kernels have run.
+    void stream_end(std::size_t li, int rows) {
+        if (!streams(li, rows)) { return; }
+        CUDA_CHECK(cudaEventRecord(slot_free[li % 2], stream));
+        streamed.clear();
+        streamed_layer = -1;
+    }
+
+    // The device copy of a host matrix during its streamed layer, or null.
+    [[nodiscard]] const void* streamed_copy(const Weight& w) const {
+        if (streamed.empty()) { return nullptr; }
+        const auto found = streamed.find(w.qdata);
+        return found == streamed.end() ? nullptr : found->second;
+    }
+
     // The CPU's tag of a projection whose first matrix is `w`, or -1.
     [[nodiscard]] int host_tag(const Weight& w) const {
         if (!host_rows) { return -1; }
@@ -1509,12 +1636,21 @@ struct Executor::Impl {
         for (int at = 0; at < t; at += host_rows->max_tokens()) {
             const int n = std::min(host_rows->max_tokens(), t - at);
             host_rows->project(tag, x + std::int64_t(at) * k, n, out + std::int64_t(at) * rows,
-                               stream);
+                               stream, workspace.get());
         }
     }
 
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
+        if (const void* copy = streamed_copy(w.weight)) {
+            ops::SingleProjectionWeight d = w;
+            d.weight.qdata                = copy;
+            d.weight.payload              = copy;
+            const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {d.weight.k, t});
+            Tensor o(out, DType::FP32, {d.weight.n, t});
+            ops::linear(in, d.weight, o, d.policy, *workspace, stream);
+            return;
+        }
         if (const int tag = host_tag(w.weight); tag >= 0) { return host_project(tag, x, out, t); }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
@@ -1531,14 +1667,22 @@ struct Executor::Impl {
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
-        if (const int tag = host_tag(w.parts.front().weight); tag >= 0) {
+        std::vector<Weight> copies;
+        if (streamed_copy(w.parts.front().weight) != nullptr) {
+            for (const auto& part : w.parts) {
+                Weight d   = part.weight;
+                d.qdata    = streamed_copy(part.weight);
+                d.payload  = d.qdata;
+                copies.push_back(d);
+            }
+        } else if (const int tag = host_tag(w.parts.front().weight); tag >= 0) {
             return host_project(tag, x, out, t);
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
         std::vector<ops::detail::GgufProduct> products(w.parts.size());
         std::int32_t row = 0;
         for (std::size_t i = 0; i < products.size(); ++i) {
-            products[i].weight   = &w.parts[i].weight;
+            products[i].weight   = copies.empty() ? &w.parts[i].weight : &copies[i];
             products[i].row      = row;
             products[i].f32      = out;
             products[i].f32_rows = w.rows;
@@ -2377,9 +2521,12 @@ struct Executor::Impl {
         }
         bool finished = true;
         for (std::size_t li = 0; li < layers.size(); ++li) {
-            if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full, windows,
-                           widest, d_pos, kv_only, last_tap, branches, shared, tap_first,
-                           tap_rows)) {
+            stream_begin(li, t);
+            const bool ran = run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full,
+                                       windows, widest, d_pos, kv_only, last_tap, branches, shared,
+                                       tap_first, tap_rows);
+            stream_end(li, t);
+            if (!ran) {
                 finished = false;
                 break;
             }
@@ -2491,6 +2638,11 @@ struct Executor::Impl {
     // which a sealed block reads in one call over its pages.
     void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
         const bool gemv_order = !keep && options.draft_gemv_order;
+        // AW1: every column of a decode or verification call takes the bits of a one-column call
+        // on the GGUF vector kernels' wide form (up to gguf::kWideVectorColumns), as the CPU's
+        // host rows give them: drafted text is plain text at every draft width.
+        const ops::detail::GgufColumnsAlone alone(gguf_text_blocks &&
+                                                  std::getenv("NINFER_NO_ALONE") == nullptr);
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);

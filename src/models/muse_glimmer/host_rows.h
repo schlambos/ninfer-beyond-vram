@@ -22,7 +22,9 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/pinned_memory.h"
+#include "core/arena.h"
 #include "core/weight.h"
+#include "ops/moe_experts/gguf_cpu_q4k_tiled.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cuda_bf16.h>
@@ -43,7 +45,7 @@ namespace ninfer::models::muse_glimmer {
 struct HostRowsOptions {
     // Pool threads, the serving thread included (16 measured best on the i9-14900HX: 8 P-cores
     // and 8 of the E-cores, no SMT siblings).
-    std::uint32_t threads = 16;
+    std::uint32_t threads = 20;
     // row_tasks granularity: more, smaller tasks shorten the E-cores' tail.
     std::uint32_t per_thread = 6;
     // The widest call (columns).
@@ -74,8 +76,9 @@ public:
     [[nodiscard]] int max_tokens() const noexcept { return options_.max_tokens; }
 
     // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
-    // [t][k(tag)]), for t columns. Capturable.
-    void project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream);
+    // [t][k(tag)]), for t columns. Capturable. With a GPU share, `workspace` holds its scratch.
+    void project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream,
+                 WorkspaceArena* workspace = nullptr);
 
     [[nodiscard]] HostRowsStats stats() const;
     // Rethrows a worker failure.
@@ -84,8 +87,15 @@ public:
 private:
     struct Job {
         std::vector<ops::GgufCpuMatrix> parts;
+        // The same matrices repacked for q4k_tiled_rows (empty: gguf_cpu_rows).
+        std::vector<ops::GgufCpuMatrix> tiled;
+        // The GPU's rows of each part (its first ones), and each part's mapped Weight.
+        std::vector<int> gpu_rows;
+        std::vector<Weight> mapped;
+        bool split = false;
         std::vector<int> offsets;
         std::vector<RowTask> tasks;
+        std::vector<RowTask> whole_tasks; // every row on the CPU (calls the GPU takes no share of)
         int rows = 0, k = 0;
         QType format = QType::GGUF_Q4_K;
         std::uint64_t bytes = 0;
@@ -100,9 +110,16 @@ private:
     ops::GgufCpuBackend backend_ = ops::GgufCpuBackend::Automatic;
     std::vector<Job> jobs_;
     std::map<int, ops::GgufCpuActivation> activations_; // by k
+    // Tiled Q4_K rows: whether they run, the repacked weights, the interleaved codes (by k).
+    bool tiled_ = false;
+    double gpu_share_ = 0.08;
+    int spin_us_ = 2000;
+    std::vector<std::unique_ptr<PinnedHostBuffer>> repacked_;
+    std::map<int, std::vector<std::int8_t>> interleaved_;
     DeviceBuffer sequence_;   // the handshake's device word
     DeviceBuffer activation_; // the GPU's quantized input
     std::unique_ptr<PinnedHostBuffer> input_, output_;
+    DeviceBuffer staged_; // the CPU's rows, copied in before the merge
     std::size_t input_bytes_ = 0;
     std::unique_ptr<CudaHostHandshake> handshake_;
     std::unique_ptr<CpuSpinPool> pool_;

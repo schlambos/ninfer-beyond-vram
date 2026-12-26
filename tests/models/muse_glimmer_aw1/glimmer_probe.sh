@@ -13,9 +13,9 @@ export NINFER_DEVICE_PROFILES=/home/matt/ninfer-lab/glimmer-run/device-profiles.
 export NINFER_HOST_ROWS_STATS=1
 PROMPT=${PROMPT:-"Write a C++ function that returns the n-th Fibonacci number using an iterative loop, then explain its time complexity in two sentences."}
 args=(--prompt "$PROMPT" --max-context "${CTX:-8192}" --max-new "${NEW:-128}" --reasoning-effort low
-      --temperature 0 --embedding-residency host --print-token-ids)
+      --temperature 0 --embedding-residency host --print-token-ids --chat-template /home/matt/ninfer-lab/glimmer-run/template-pinned.jinja)
 [ "$HL" != "none" ] && args+=(--host-layers-from "$HL")
-if [ "$SPEC" = "dflash2" ]; then args+=(--spec dflash2 --draft-tokens "$DT" --no-draft-probes); else args+=(--spec none); fi
+if [ "$SPEC" = "dflash2" ]; then args+=(--spec dflash2 --draft-tokens "$DT"); [ -z "${ADAPT:-}" ] && args+=(--no-draft-probes); else args+=(--spec none); fi
 timeout "${TIMEOUT:-900}" "$BIN" "$M" "${args[@]}" "$@" > "$OUT/$NAME.log" 2>&1
 echo "exit=$?" >> "$OUT/$NAME.log"
 grep -E "^summary +(decode speed|prefill speed|gpu weights used|free after startup|planned device total)|host rows:|draft|accept|exit=" "$OUT/$NAME.log" | head -20

@@ -470,3 +470,7 @@ ninfer_internal_includes(ninfer_aw1_dense_cpu_bench)
 add_executable(ninfer_aw1_host_rows_exact "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/host_rows_exact.cpp")
 target_link_libraries(ninfer_aw1_host_rows_exact PRIVATE ninfer_model_runtime ninfer_ops ninfer_core)
 ninfer_internal_includes(ninfer_aw1_host_rows_exact)
+# AW1 Glimmer: tiled Q4_K CPU rows memcmp against gguf_cpu_rows on real tensors, and their speed.
+add_executable(ninfer_aw1_q4k_tiled_test "${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer_aw1/q4k_tiled_test.cpp")
+target_link_libraries(ninfer_aw1_q4k_tiled_test PRIVATE ninfer_ops ninfer_core)
+ninfer_internal_includes(ninfer_aw1_q4k_tiled_test)

@@ -2,10 +2,14 @@
 
 #include "core/device_wait.h"
 #include "core/qtype.h"
+#include "core/tensor.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/gguf_linear.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <numeric>
 #include <stdexcept>
@@ -13,6 +17,10 @@
 
 namespace ninfer::models::muse_glimmer {
 namespace {
+
+// Calls of at least this many columns take the tiled Q4_K rows: measured on the i9-14900HX at
+// 0.88-0.90 of gguf_cpu_rows' speed at 2-4 columns, 1.28 at 8 and 1.45-1.64 at 12-32.
+constexpr int kTiledColumns = 6;
 
 std::int64_t row_bytes(const Weight& w) {
     const auto block = gguf_block_shape(w.qtype);
@@ -43,6 +51,11 @@ HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, 
     handshake_   = std::make_unique<CudaHostHandshake>(
         rank, static_cast<std::uint32_t*>(sequence_.p), "muse host rows");
     pool_   = std::make_unique<CpuSpinPool>(options_.threads, true);
+    const char* tiled = std::getenv("NINFER_HOST_ROWS_TILED");
+    tiled_ = ops::q4k_tiled_available() && !(tiled != nullptr && tiled[0] == '0');
+    if (const char* share = std::getenv("NINFER_HOST_GPU_SHARE")) { gpu_share_ = std::atof(share); }
+    if (const char* spin = std::getenv("NINFER_HOST_ROWS_SPIN_US")) { spin_us_ = std::atoi(spin); }
+    staged_ = DeviceBuffer(std::size_t(max_rows) * std::size_t(options_.max_tokens) * 4);
     worker_ = std::thread([this] { run(); });
 }
 
@@ -73,15 +86,50 @@ int HostRows::add(std::span<const Weight* const> parts) {
         }
         const std::int64_t rb = row_bytes(*w);
         job.parts.push_back({w->qtype, static_cast<const std::uint8_t*>(w->qdata), rb, w->n, w->k});
+        job.mapped.push_back(*w);
+        const int g = gpu_share_ > 0 ? int(double(w->n) * gpu_share_) / 32 * 32 : 0;
+        job.gpu_rows.push_back(std::min(g, w->n));
+        job.split = job.split || g > 0;
         job.offsets.push_back(job.rows);
         job.rows += w->n;
         job.bytes += std::uint64_t(rb) * std::uint64_t(w->n);
-        row_parts.push_back({w->n, double(w->k)});
+        row_parts.push_back({w->n - job.gpu_rows.back(), double(w->k)});
     }
     if (job.k > max_k_ || job.rows > max_rows_) {
         throw std::invalid_argument("host rows: a projection exceeds the planned buffers");
     }
     job.tasks = row_tasks(row_parts, pool_->threads(), 32, options_.per_thread);
+    {
+        std::vector<RowPart> whole;
+        for (const auto& part : job.parts) { whole.push_back({part.rows, double(part.k)}); }
+        job.whole_tasks = row_tasks(whole, pool_->threads(), 32, options_.per_thread);
+    }
+    // The CPU's rows start past the GPU's in each part.
+    for (RowTask& task : job.tasks) {
+        task.begin += job.gpu_rows[task.part];
+        task.end += job.gpu_rows[task.part];
+    }
+    if (tiled_ && job.format == QType::GGUF_Q4_K) {
+        for (const auto& part : job.parts) {
+            const std::size_t bytes = std::size_t(part.row_bytes) * std::size_t(part.rows);
+            repacked_.push_back(std::make_unique<PinnedHostBuffer>(bytes));
+            auto* to = static_cast<std::uint8_t*>(repacked_.back()->data());
+            const std::size_t blocks = bytes / 144;
+            // Repack on the pool: a layer's matrices are hundreds of MiB.
+            const std::size_t pieces = std::size_t(pool_->threads()) * 4;
+            pool_->run(
+                pieces,
+                [&](std::size_t i) {
+                    const std::size_t a = blocks * i / pieces, b = blocks * (i + 1) / pieces;
+                    ops::q4k_tiled_repack(part.data + a * 144, to + a * 144, b - a);
+                },
+                [] {}, false);
+            ops::GgufCpuMatrix t = part;
+            t.data               = to;
+            job.tiled.push_back(t);
+        }
+        interleaved_[job.k].resize(std::size_t(job.k) * std::size_t(options_.max_tokens));
+    }
     if (!activations_.contains(job.k)) {
         activations_.emplace(job.k, ops::GgufCpuActivation(options_.max_tokens, job.k));
     }
@@ -89,7 +137,8 @@ int HostRows::add(std::span<const Weight* const> parts) {
     return int(jobs_.size() - 1);
 }
 
-void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream) {
+void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream,
+                       WorkspaceArena* workspace) {
     const Job& job = jobs_.at(std::size_t(tag));
     if (t <= 0 || t > options_.max_tokens) {
         throw std::invalid_argument("host rows: " + std::to_string(t) + " columns exceed " +
@@ -101,7 +150,43 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
     CUDA_CHECK(cudaMemcpyAsync(input_->data(), activation_.p,
                                ops::gguf::vector_activation_bytes(job.k, t), cudaMemcpyDeviceToHost,
                                stream));
-    handshake_->publish(std::uint32_t(tag), std::uint32_t(t), 0, stream);
+    const bool share = job.split && workspace != nullptr && t >= 2 &&
+                       t <= ops::gguf::kWideVectorColumns;
+    handshake_->publish(std::uint32_t(tag), std::uint32_t(t), share ? 1U : 0U, stream);
+    if (share) {
+        // The GPU's rows of each part, from the mapped block, into `out` while the CPU works.
+        const ops::detail::GgufColumnsAlone alone(true);
+        const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {job.k, t});
+        std::vector<Weight> heads(job.parts.size());
+        std::vector<ops::detail::GgufProduct> products;
+        for (std::size_t i = 0; i < job.parts.size(); ++i) {
+            if (job.gpu_rows[i] == 0) { continue; }
+            heads[i]   = job.mapped[i];
+            heads[i].n = job.gpu_rows[i];
+            ops::detail::GgufProduct p;
+            p.weight   = &heads[i];
+            p.row      = job.offsets[i];
+            p.f32      = out;
+            p.f32_rows = job.rows;
+            products.push_back(p);
+        }
+        ops::detail::gguf_project(in, products, *workspace, stream);
+        handshake_->wait_prepared(stream);
+        // The CPU's rows: the whole plane lands in staging, then each part's CPU rows into `out`.
+        CUDA_CHECK(cudaMemcpyAsync(staged_.p, output_->data(),
+                                   std::size_t(job.rows) * std::size_t(t) * 4,
+                                   cudaMemcpyHostToDevice, stream));
+        for (std::size_t i = 0; i < job.parts.size(); ++i) {
+            const int first = job.offsets[i] + job.gpu_rows[i];
+            const int count = job.parts[i].rows - job.gpu_rows[i];
+            if (count == 0) { continue; }
+            CUDA_CHECK(cudaMemcpy2DAsync(out + first, std::size_t(job.rows) * 4,
+                                         static_cast<const float*>(staged_.p) + first,
+                                         std::size_t(job.rows) * 4, std::size_t(count) * 4,
+                                         std::size_t(t), cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
     handshake_->wait_prepared(stream);
     CUDA_CHECK(cudaMemcpyAsync(out, output_->data(), std::size_t(job.rows) * std::size_t(t) * 4,
                                cudaMemcpyHostToDevice, stream));
@@ -120,11 +205,27 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
                     base + ops::gguf::vector_activation_scales_offset(job.k, t)),
                 columns);
     auto* y = static_cast<float*>(output_->data());
-    pool_->run(job.tasks.size(), [&](std::size_t i) {
-        const RowTask& task = job.tasks[i];
-        ops::gguf_cpu_rows(job.parts[task.part], x, task.begin, task.end,
-                           y + job.offsets[task.part], std::size_t(job.rows), backend_);
-    });
+    const bool shared = job.split && request.flags != 0;
+    const std::vector<RowTask>& tasks = shared ? job.tasks : job.whole_tasks;
+    if (!job.tiled.empty() && t >= kTiledColumns) {
+        std::int8_t* codes = interleaved_.at(job.k).data();
+        ops::q4k_tiled_interleave(x, codes);
+        pool_->run(tasks.size(), [&](std::size_t i) {
+            thread_local std::vector<float> scratch;
+            if (scratch.size() < ops::q4k_tiled_scratch_floats(t)) {
+                scratch.resize(ops::q4k_tiled_scratch_floats(options_.max_tokens));
+            }
+            const RowTask& task = tasks[i];
+            ops::q4k_tiled_rows(job.tiled[task.part], codes, x, task.begin, task.end,
+                                y + job.offsets[task.part], std::size_t(job.rows), scratch.data());
+        });
+    } else {
+        pool_->run(tasks.size(), [&](std::size_t i) {
+            const RowTask& task = tasks[i];
+            ops::gguf_cpu_rows(job.parts[task.part], x, task.begin, task.end,
+                               y + job.offsets[task.part], std::size_t(job.rows), backend_);
+        });
+    }
     calls_.fetch_add(1, std::memory_order_relaxed);
     columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
     weight_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
@@ -168,7 +269,7 @@ void HostRows::run() {
         handshake_->prepared(request->sequence);
         served = request->sequence;
         handshake_->phase("waiting for a request");
-        active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        active_until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us_);
     }
     if (spinning) { pool_->spin(false); }
 }

@@ -151,6 +151,10 @@ int main() {
   unset(CMAKE_REQUIRED_FLAGS)
   set(gguf_cpu_definitions NINFER_CPU_EXPERT_X86=1)
   if(NINFER_HAVE_AVX_VNNI_INTRINSICS)
+    # AW1 Glimmer: tiled Q4_K rows for decode and verification widths (the same bits).
+    target_sources(ninfer_ops PRIVATE "${cpu_expert_dir}/gguf_cpu_q4k_tiled.cpp")
+    set_source_files_properties("${cpu_expert_dir}/gguf_cpu_q4k_tiled.cpp"
+      PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx_vnni_flags};-O3" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
     target_sources(ninfer_ops PRIVATE "${cpu_expert_dir}/gguf_expert_cpu_avx_vnni.cpp")
     set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx_vnni.cpp"
       PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx_vnni_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
