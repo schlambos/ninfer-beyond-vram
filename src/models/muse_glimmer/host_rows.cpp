@@ -108,8 +108,10 @@ HostRows::~HostRows() {
             std::vector<unsigned long long> values(std::size_t(kDeviceStatJobs) * 5);
             CUDA_CHECK(cudaMemcpy(values.data(), device_counters_.p,
                                   values.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+            unsigned long long totals[5] = {};
             for (int tag = 0; tag < kDeviceStatJobs; ++tag) {
                 const unsigned long long* at = values.data() + std::size_t(tag) * 5;
+                for (int k = 0; k < 5; ++k) { totals[k] += at[k]; }
                 if (at[0] == 0) { continue; }
                 std::fprintf(stderr,
                              "host rows device tag %d: %llu calls, %llu columns, mapped %.2f GiB, "
@@ -117,6 +119,11 @@ HostRows::~HostRows() {
                              tag, at[0], at[1], double(at[2]) / double(1ULL << 30),
                              double(at[3]) / double(1ULL << 30), double(at[4]) / double(1ULL << 30));
             }
+            std::fprintf(stderr,
+                         "host rows device totals: %llu calls, %llu columns, mapped %.2f GiB, "
+                         "resident %.2f GiB, logical %.2f GiB (includes graph replays)\n",
+                         totals[0], totals[1], double(totals[2]) / double(1ULL << 30),
+                         double(totals[3]) / double(1ULL << 30), double(totals[4]) / double(1ULL << 30));
         }
         if (std::getenv("NINFER_HOST_ROWS_WIDTH_STATS") != nullptr) {
             for (int t = 1; t <= kWidthStats; ++t) {
