@@ -9,6 +9,7 @@
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/pinned_memory.h"
+#include "core/prompt_span_budget.h"
 #include "core/qtype.h"
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -390,6 +392,11 @@ struct Executor::Impl {
     // Double-buffered mini-bank & layer-major single-sweep prefill state
     std::uint32_t sweep_max_tokens = 0;
     std::uint32_t sweep_min_tokens = 0;
+    // The device's physical allocation unit: every sweep buffer costs whole units (0: unknown).
+    std::size_t alloc_granule = 0;
+    // Whether the elastic expert cache lent memory to this prompt call (a wide scratch, logit
+    // rows, a sweep's buffers) that it has not been given back yet. Cleared by give_back_cache().
+    bool span_lent = false;
     DeviceBuffer d_sweep_mask[2]; // [E] int32 active-subset mask per ping-pong bank
     std::unique_ptr<PinnedHostBuffer> h_sweep_mask[2]; // pinned mask staging (zero sync stall)
     DeviceBuffer d_sweep_fids;    // [max_t * top_k] int32 filtered ids per tile
@@ -793,6 +800,7 @@ struct Executor::Impl {
             return !(e && e[0] == '0');
         }();
         const std::uint64_t gran = vmm::granularity(device.rank(0).device);
+        alloc_granule            = std::size_t(gran);
         if (want_elastic_phase && growing_kv && offload && gran > 0 && wide_peak > dec_peak + (8ULL << 20)) {
             dec_phase_bytes  = round_up(dec_peak, gran);
             wide_phase_bytes = round_up(wide_peak, gran);
@@ -1387,23 +1395,52 @@ struct Executor::Impl {
         return peak;
     }
 
+    // The one place a prompt-only allocation asks the elastic expert cache for memory. It returns
+    // the bytes the cache actually freed, which may be less than asked: every caller reads
+    // cudaMemGetInfo again before it relies on them. span_lent says the cache is short until
+    // give_back_cache() runs, which every exit of forward_into guarantees (SpanScope).
+    std::uint64_t lend_from_cache(std::uint64_t bytes) {
+        if (!delivery || !growing_kv || bytes == 0) { return 0; }
+        span_lent = true;
+        return delivery->shrink_cache(bytes);
+    }
+
+    std::uint64_t free_device_bytes(const char* what) {
+        std::size_t free_b = 0, total_b = 0;
+        check_cuda(cudaMemGetInfo(&free_b, &total_b), what);
+        return free_b;
+    }
+
+    // Gives the cache the memory it lent. Idempotent and safe with nothing lent: grow_cache takes
+    // only free memory beyond keep_free_bytes, so memory that is still allocated cannot be taken.
+    void give_back_cache() {
+        if (delivery && growing_kv) { (void)delivery->grow_cache(); }
+        span_lent = false;
+    }
+
+    // The wide phase's extra scratch (decode keeps its own 6 MiB). Maps it, borrowing the shortfall
+    // from the cache; unmaps it and gives the cache the memory back. A failed map gives back what
+    // was lent before it throws, so a refusal strands nothing.
     void ensure_wide_phase_scratch(bool want_wide) {
         if (!phase_elastic || want_wide == phase_wide_mapped) { return; }
         check_cuda(ninfer::wait_for_stream(stream), "wide phase scratch sync");
         if (want_wide) {
             const std::uint64_t need = wide_phase_bytes - dec_phase_bytes;
-            if (delivery) {
-                std::size_t free_b = 0, total_b = 0;
-                check_cuda(cudaMemGetInfo(&free_b, &total_b), "wide phase meminfo");
-                if (free_b < need + delivery_keep_free) {
-                    (void)delivery->shrink_cache(need + delivery_keep_free - free_b);
+            // Lend first, so the map finds the scratch AND the reserve free; then map. A cache that
+            // gave less than asked is asked once more for what is still missing, never in a loop.
+            bool ok = false;
+            for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+                if (delivery) {
+                    const std::uint64_t free_b = free_device_bytes("wide phase meminfo");
+                    if (free_b < need + delivery_keep_free) {
+                        (void)lend_from_cache(need + delivery_keep_free - free_b);
+                    }
                 }
-            }
-            bool ok = g_phase_scratch.map(dec_phase_bytes, need);
-            while (!ok && delivery && delivery->shrink_cache(std::max<std::uint64_t>(need, 64ULL << 20)) > 0) {
                 ok = g_phase_scratch.map(dec_phase_bytes, need);
+                if (!delivery) { break; }
             }
             if (!ok) {
+                try { give_back_cache(); } catch (...) {}
                 throw std::runtime_error("hy4_flash: failed to map elastic wide workspace");
             }
             phase_wide_mapped = true;
@@ -1412,19 +1449,76 @@ struct Executor::Impl {
             g_phase_scratch.unmap(dec_phase_bytes, wide_phase_bytes - dec_phase_bytes);
             phase_wide_mapped = false;
             (void)layout_phase_scratch(kMaxDecodeGraphT, static_cast<std::byte*>(g_phase_scratch.data()));
-            if (delivery) { (void)delivery->grow_cache(); }
+            if (delivery) {
+                (void)delivery->grow_cache(); // takes every free byte beyond the reserve
+                span_lent = false;
+            }
         }
     }
 
+    // Owns the wide scratch only if this guard mapped it. A guard nested in another's span (a
+    // prompt call whose pieces run inside it) finds it mapped and leaves it alone, so an inner
+    // exit can never unmap the workspace an outer sweep is still using.
     struct WideScratchGuard {
         Impl& impl;
-        bool active = false;
-        WideScratchGuard(Impl& i, bool need) : impl(i), active(need && i.phase_elastic) {
-            if (active) { impl.ensure_wide_phase_scratch(true); }
+        bool owns = false;
+        WideScratchGuard(Impl& i, bool need) : impl(i) {
+            if (need && i.phase_elastic && !i.phase_wide_mapped) {
+                impl.ensure_wide_phase_scratch(true);
+                owns = true;
+            }
+        }
+        WideScratchGuard(const WideScratchGuard&)            = delete;
+        WideScratchGuard& operator=(const WideScratchGuard&) = delete;
+        // The ordinary exit, whose failure the caller sees.
+        void release() {
+            if (owns) {
+                owns = false;
+                impl.ensure_wide_phase_scratch(false);
+            }
         }
         ~WideScratchGuard() {
-            if (active) {
+            if (owns) {
                 try { impl.ensure_wide_phase_scratch(false); } catch (...) {}
+            }
+        }
+    };
+
+    // A sweep's hold on the delivery's sweep state: sweep_prepare to sweep_finish. finish() ends it
+    // on the normal path; an exception ends it from the destructor, so the second mini-bank never
+    // stays mapped (and charged twice by the next sweep's accounting) after a failed sweep.
+    struct SweepScope {
+        Impl& impl;
+        bool open = true;
+        explicit SweepScope(Impl& i) : impl(i) {}
+        SweepScope(const SweepScope&)            = delete;
+        SweepScope& operator=(const SweepScope&) = delete;
+        void finish() {
+            if (open) {
+                open = false;
+                impl.delivery->sweep_finish(impl.stream);
+            }
+        }
+        ~SweepScope() {
+            if (open) {
+                try { impl.delivery->sweep_finish(impl.stream); } catch (...) {}
+            }
+        }
+    };
+
+    // One prompt call's hold on cache memory it lent. The normal exits of forward_into give the
+    // memory back themselves, where the call's logits are known to have landed; if the call ends
+    // in an exception after a lend, this returns it while the stack unwinds, once every buffer of
+    // the failed call is freed (the guard is declared before them).
+    struct SpanScope {
+        Impl& impl;
+        int exceptions;
+        explicit SpanScope(Impl& i) : impl(i), exceptions(std::uncaught_exceptions()) {}
+        SpanScope(const SpanScope&)            = delete;
+        SpanScope& operator=(const SpanScope&) = delete;
+        ~SpanScope() {
+            if (std::uncaught_exceptions() > exceptions && impl.span_lent) {
+                try { impl.give_back_cache(); } catch (...) {} // under the error that ends the call
             }
         }
     };
@@ -2047,13 +2141,41 @@ struct Executor::Impl {
                                     T, S, H, cfg.rms_norm_eps, stream);
     }
 
+    // The logit rows a call needs, in whole steps of the growth below. Prompt-only memory: beside
+    // an elastic expert cache it borrows what the device lacks, so a wide score() on a full device
+    // does not fail on a plain allocation. Both new buffers exist before either old one is
+    // dropped, so a refusal leaves the old ones in place; the borrowed memory is given back before
+    // this returns unless a prompt call that borrowed already owns the give-back. Captured decode
+    // graphs hold the old buffers' addresses, so they are dropped and recaptured on next use.
     void ensure_logits_cap(int need_rows) {
         if (need_rows <= logit_rows_cap) { return; }
         const int target = std::min<int>(int(Executor::kMaxLogitRows), std::max(need_rows, logit_rows_cap * 2));
         check_cuda(ninfer::wait_for_stream(stream), "grow logits sync");
-        d_head_in     = DeviceBuffer(round_up(std::size_t(target) * cfg.hidden_size * 2, kAlign));
-        d_logits_bf16 = DeviceBuffer(round_up(std::size_t(target) * cfg.vocab_size * 2, kAlign));
+        const std::size_t head_bytes  = round_up(std::size_t(target) * cfg.hidden_size * 2, kAlign);
+        const std::size_t logit_bytes = round_up(std::size_t(target) * cfg.vocab_size * 2, kAlign);
+        const bool owns_lend          = !span_lent;
+        try {
+            if (delivery && growing_kv) {
+                const std::uint64_t need = hy4_span::round_to(head_bytes, alloc_granule) +
+                                           hy4_span::round_to(logit_bytes, alloc_granule);
+                const std::uint64_t free_b = free_device_bytes("logits meminfo");
+                if (free_b < need + delivery_keep_free) {
+                    (void)lend_from_cache(need + delivery_keep_free - free_b);
+                }
+            }
+            DeviceBuffer head(head_bytes);
+            DeviceBuffer logits(logit_bytes);
+            d_head_in     = std::move(head);
+            d_logits_bf16 = std::move(logits);
+        } catch (...) {
+            if (owns_lend && span_lent) {
+                try { give_back_cache(); } catch (...) {}
+            }
+            throw;
+        }
         logit_rows_cap = target;
+        decode_graphs.clear();
+        if (owns_lend && span_lent) { give_back_cache(); }
     }
 
     void stage_embed_rows(std::span<const std::int32_t> tokens) {
@@ -2727,6 +2849,10 @@ struct Executor::Impl {
                    "engram valid H2D");
     }
 
+    // One layer-major sweep of `tokens` (at most sweep_max_tokens), whose last `logit_rows` tokens
+    // keep their logits in rows [logit_dst_row, logit_dst_row + logit_rows). Only the sweep: how a
+    // prompt call is cut into sweeps, what each may borrow and who gives it back are forward_wide's
+    // (core/prompt_span_budget.h), so this never plans, splits or recurses.
     void prefill_sweep(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, int logit_dst_row) {
         device.activate_rank(0);
@@ -2742,47 +2868,20 @@ struct Executor::Impl {
         const int top_k = int(cfg.top_k_experts);
         const int batch_cap = max_t * top_k;
         const std::uint32_t pos0 = positions.at(sequence);
-        if (pos0 + std::uint32_t(N) > options.max_context) {
+        if (N <= 0 || pos0 + std::uint32_t(N) > options.max_context) {
             throw std::invalid_argument("Hy4-Flash prefill_sweep: context exceeded");
         }
-        if (logit_rows > 0) { ensure_logits_cap(logit_dst_row + int(logit_rows)); }
-        ensure_kv_backed(sequence, pos0 + std::uint32_t(N));
-        // OOM-proof auto-split: verify temporary sweep GPU buffers fit in currently free VRAM,
-        // borrowing elastic cache headroom if needed so single-sweep prefill stays intact.
-        {
-            std::size_t free_b = 0, total_b = 0;
-            check_cuda(cudaMemGetInfo(&free_b, &total_b), "sweep meminfo");
-            const std::size_t comp_overhead =
-                std::size_t(batch_cap) * (std::size_t(lat) * 2 + 16) + (12ULL << 20);
-            const std::size_t per_tok =
-                std::size_t(lat) * 10 + std::size_t(top_k) * 12 + 16;
-            const std::size_t need = std::size_t(N) * per_tok + comp_overhead;
-            if (growing_kv && delivery && need + (16ULL << 20) > free_b) {
-                (void)delivery->shrink_cache(need + (32ULL << 20) - free_b);
-                check_cuda(cudaMemGetInfo(&free_b, &total_b), "sweep meminfo after shrink");
-            }
-            if (need > free_b && N > tile) {
-                const int max_fit = free_b > comp_overhead
-                                        ? std::max(tile, int((free_b - comp_overhead) / per_tok / tile) * tile)
-                                        : tile;
-                if (max_fit < N) {
-                    int off = 0;
-                    while (off < N) {
-                        const int take = std::min(max_fit, N - off);
-                        const bool last = (off + take == N);
-                        const std::uint32_t lr = last ? logit_rows : 0U;
-                        const auto sub = tokens.subspan(std::size_t(off), std::size_t(take));
-                        if (take >= int(sweep_min_tokens)) {
-                            prefill_sweep(sequence, sub, lr, last ? logit_dst_row : 0);
-                        } else {
-                            forward_into(sequence, sub, lr, last ? logit_dst_row : 0);
-                        }
-                        off += take;
-                    }
-                    return;
-                }
-            }
+        // The tail rows go through the tile-sized pinned staging buffer below.
+        if (logit_rows > std::uint32_t(tile)) {
+            throw std::logic_error("Hy4-Flash prefill_sweep: more logit rows than a tile holds");
         }
+        // The logit rows must already exist: growing them here would drop the rows an earlier
+        // piece of the same call wrote.
+        if (logit_rows > std::uint32_t(N) || logit_dst_row < 0 ||
+            int(logit_dst_row) + int(logit_rows) > logit_rows_cap) {
+            throw std::logic_error("Hy4-Flash prefill_sweep: logit rows outside the head buffers");
+        }
+        ensure_kv_backed(sequence, pos0 + std::uint32_t(N));
         staged->synchronize();
 
         const std::size_t n_e    = cfg.engram.layers.size();
@@ -2851,6 +2950,9 @@ struct Executor::Impl {
             std::memcpy(h_H_all.data() + std::size_t(t0) * S * H, h_tile_pinned.data(), bytes);
         };
 
+        // From here a failure must still unmap the second bank and regrow the cache: sweep_finish
+        // is safe after a sweep_prepare that failed part way, and with nothing mapped.
+        SweepScope sweep_scope(*this);
         delivery->sweep_prepare(stream, /*need_full_banks=*/N > 256);
 
         // Step 1: Fused Embeddings + Dense Layer 0 in ONE tile pass (zero extra h_H_all roundtrip!).
@@ -3161,7 +3263,7 @@ struct Executor::Impl {
                              static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
                                  std::int64_t(logit_dst_row) * cfg.vocab_size);
             }
-            delivery->sweep_finish(stream);
+            sweep_scope.finish();
             check_cuda(ninfer::wait_for_stream(stream), "sweep end sync");
             t_head = std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
         }
@@ -3194,6 +3296,77 @@ struct Executor::Impl {
         }
     }
 
+    // A prompt call of `tokens` (at most sweep_max_tokens) whose last `logit_rows` tokens keep their
+    // logits in rows [logit_dst_row, logit_dst_row + logit_rows). A call the layer-major sweep
+    // takes is cut into pieces by core/prompt_span_budget.h's SpanRunner, which reads the memory
+    // the device really has before every piece, asks the elastic expert cache for the shortfall at
+    // most once a piece, and falls back to the chunk path when it cannot be had. Tokens run once, in
+    // order, as pieces of whole chunks (the last piece is what is left); each piece writes the logit
+    // rows that fall inside it.
+    void forward_wide(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      std::uint32_t logit_rows, int logit_dst_row) {
+        device.activate_rank(0);
+        const std::uint32_t pos0 = positions.at(sequence);
+        if (pos0 + tokens.size() > options.max_context) {
+            throw std::invalid_argument("Hy4-Flash prefill_sweep: context exceeded");
+        }
+        // Declared before everything it protects, so it runs last: an exception that leaves any
+        // part of the call gives the cache back what it lent.
+        SpanScope scope(*this);
+        WideScratchGuard wsg(*this, true);
+        // The head buffers grow once, here, for the whole call: a piece that grew them would drop
+        // the rows an earlier piece wrote. KV is backed for the whole call before the first plan
+        // reads free memory, so the plan never counts memory the KV is about to take.
+        if (logit_rows > 0) { ensure_logits_cap(logit_dst_row + int(logit_rows)); }
+        try {
+            ensure_kv_backed(sequence, pos0 + std::uint32_t(tokens.size()));
+        } catch (...) {
+            // KV growth shrinks the cache on this call's behalf before it can refuse; a refusal
+            // leaves that memory free, so mark the call as a lender and let SpanScope regrow it.
+            span_lent = true;
+            throw;
+        }
+
+        struct Env {
+            Impl& impl;
+            std::uint32_t sequence;
+            std::span<const std::int32_t> tokens;
+            std::uint64_t free_bytes() { return impl.free_device_bytes("sweep meminfo"); }
+            // What shrink_cache() may give: the compressed tier (dropped whole first) and the
+            // cache's unlocked slots (trimmed in whole granules, the least routed first). Primed
+            // slots locked against eviction (--lock-cache) are not lent. shrink_cache drains the
+            // delivery's streams before it unmaps, so no kernel reads what it takes.
+            std::uint64_t lendable_bytes() {
+                if (!impl.delivery || !impl.growing_kv) { return 0; }
+                const auto memory = impl.delivery->memory();
+                const std::uint64_t held = memory.cache_bytes + memory.compressed_bytes;
+                return held > memory.locked_bytes ? held - memory.locked_bytes : 0;
+            }
+            std::uint64_t reclaim(std::uint64_t bytes) { return impl.lend_from_cache(bytes); }
+            void sweep(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
+                impl.prefill_sweep(sequence, tokens.subspan(off, n), rows, dst);
+            }
+            void chunk(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
+                impl.forward_chunk(sequence, tokens.subspan(off, n), rows, dst);
+            }
+        } env{*this, sequence, tokens};
+        const hy4_span::SweepShape shape{.latent    = std::size_t(cfg.expert_latent_size),
+                                         .top_k     = std::size_t(cfg.top_k_experts),
+                                         .batch_cap = std::size_t(max_t) * cfg.top_k_experts,
+                                         .granule   = alloc_granule};
+        hy4_span::SpanRunner<Env> runner(shape, options.prefill_chunk, sweep_min_tokens,
+                                         delivery_keep_free, tokens.size(),
+                                         {.rows = logit_rows, .dst = logit_dst_row}, env);
+        runner.run();
+        // A call of more rows than a decode step takes leaves no drafter state, however it was cut.
+        if (dfly21 && logit_rows > std::uint32_t(kMaxDecodeGraphT)) {
+            dfly_state_pos[sequence] = UINT32_MAX;
+        }
+        // Success paths report their own give-back failures; the destructors only cover throws.
+        wsg.release();
+        if (span_lent) { give_back_cache(); }
+    }
+
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row) {
         if (tokens.empty()) { return; }
@@ -3204,13 +3377,16 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
         }
         if (delivery && delivery->mini_bank_slots() > 0 && tokens.size() >= sweep_min_tokens) {
-            {
-                WideScratchGuard wsg(*this, true);
-                prefill_sweep(sequence, tokens, logit_rows, logit_dst_row);
-            }
-            if (logit_rows > 0 && growing_kv) { (void)delivery->grow_cache(); }
+            forward_wide(sequence, tokens, logit_rows, logit_dst_row);
             return;
         }
+        forward_chunk(sequence, tokens, logit_rows, logit_dst_row);
+    }
+
+    // The ordinary path: one call of at most prefill_chunk tokens through execute_body.
+    void forward_chunk(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows, int logit_dst_row) {
+        if (tokens.empty()) { return; }
         WideScratchGuard wsg(*this, int(tokens.size()) > kMaxDecodeGraphT);
         device.activate_rank(0);
         const std::uint32_t pos0 = positions.at(sequence);
