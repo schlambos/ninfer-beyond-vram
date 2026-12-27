@@ -118,7 +118,6 @@ struct alignas(64) ReadyFirstEpoch {
     return mask_value != 0 ? expert : -1;
 }
 
-#ifndef __CUDA_ARCH__
 namespace hostproto {
 inline std::atomic_ref<std::uint32_t> atom(std::uint32_t& word) noexcept {
     return std::atomic_ref<std::uint32_t>(word);
@@ -180,7 +179,6 @@ template <class PauseFn>
         pause();
     }
 }
-#endif // __CUDA_ARCH__
 
 // Per-slot host lifetime bookkeeping. Distinct meanings, never conflated:
 //   published: a wave mask/state was published into this slot for `sequence`.
