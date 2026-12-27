@@ -384,6 +384,7 @@ struct Executor::Impl {
     // Output logits (compact initial allocation for decode/verify; grows lazily for score())
     static constexpr int kLogitTmpChunk = 32;
     int logit_rows_cap = 0;
+    DeviceBuffer rest_head, rest_logits; // keep the original decode buffers across a scoring loan
     DeviceBuffer d_head_in;     // [logit_rows_cap][H] BF16
     DeviceBuffer d_logits_bf16; // [logit_rows_cap][vocab] BF16
     DeviceBuffer d_logits_tmp;  // [kLogitTmpChunk][vocab] F32 (only for wide non-BF16 output_head)
@@ -2275,6 +2276,10 @@ struct Executor::Impl {
             }
             DeviceBuffer head(head_bytes);
             DeviceBuffer logits(logit_bytes);
+            if (options.sequences == 1 && logit_rows_cap == kMaxDecodeGraphT) {
+                rest_head   = std::move(d_head_in);
+                rest_logits = std::move(d_logits_bf16);
+            }
             d_head_in     = std::move(head);
             d_logits_bf16 = std::move(logits);
         } catch (...) {
@@ -3069,10 +3074,14 @@ struct Executor::Impl {
 
         const auto load_h_tile = [&](int t0, int tn) {
             const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
+            // KV-only tiles on the last layer skip store_h_tile's D2H barrier. Never
+            // overwrite their pinned source while its H2D is still in flight.
+            staged->synchronize();
             std::memcpy(h_tile_pinned.data(), h_H_all.data() + std::size_t(t0) * S * H, bytes);
             check_cuda(cudaMemcpyAsync(h_ptr, h_tile_pinned.data(), bytes,
                                        cudaMemcpyHostToDevice, stream),
                        "sweep tile H2D");
+            staged->record(stream);
         };
         const auto store_h_tile = [&](int t0, int tn) {
             const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
@@ -3355,9 +3364,10 @@ struct Executor::Impl {
                 break;
             }
 
-            // Phase B: Compacted dense MoE! On the final layer, ONLY compute the last `logit_rows` tokens!
-            const int b_tok_off = is_last_layer ? (N - int(logit_rows)) : 0;
-            const int b_tok_cnt = is_last_layer ? int(logit_rows) : N;
+            // Keep full output tiles. Phase C must project at the same width as forward_chunk
+            // even if only one row of the tile will be consumed by the head.
+            const int b_tok_off = is_last_layer ? (N - int(logit_rows)) / tile * tile : 0;
+            const int b_tok_cnt = N - b_tok_off;
             check_cuda(cudaMemsetAsync(
                            static_cast<unsigned long long*>(d_sweep_fixed.p) +
                                std::size_t(b_tok_off) * lat,
@@ -3378,23 +3388,23 @@ struct Executor::Impl {
         // Step 3: Final layer Phase C (ONLY the last `logit_rows` tokens!) + output head!
         {
             const auto th0 = std::chrono::steady_clock::now();
-            if (logit_rows > 0) {
-                const int lr = int(logit_rows);
-                const int tail_off = N - lr;
-                load_h_tile(tail_off, lr);
-                if (prev_was_moe) {
-                    run_phase_c_tile(layers[prev_moe_il], tail_off, lr);
-                }
+            for (int t0 = (N - int(logit_rows)) / tile * tile; logit_rows && t0 < N; t0 += tile) {
+                const int tn = std::min(tile, N - t0);
+                const auto piece = hy4_span::piece_of(t0, tn, N, {logit_rows, logit_dst_row});
+                const int lr = int(piece.rows);
+                load_h_tile(t0, tn);
+                if (prev_was_moe) { run_phase_c_tile(layers[prev_moe_il], t0, tn); }
+                const float* h_tail = h_ptr + std::int64_t(tn - lr) * S * H;
                 float* head_f32 = (dfly21 && lr <= kMaxDecodeGraphT)
                                       ? static_cast<float*>(d_dfly_h_cand.p)
                                       : nullptr;
-                kernels::ihc_head_norm(h_ptr, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
+                kernels::ihc_head_norm(h_tail, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
                                        static_cast<float*>(d_hc_scratch.p), lr, S, H,
                                        cfg.rms_norm_eps, cfg.hc_eps,
                                        static_cast<__nv_bfloat16*>(d_head_in.p), head_f32, stream);
                 project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), lr,
                              static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
-                                 std::int64_t(logit_dst_row) * cfg.vocab_size);
+                                 std::int64_t(piece.dst) * cfg.vocab_size);
             }
             sweep_scope.finish();
             check_cuda(ninfer::wait_for_stream(stream), "sweep end sync");
@@ -3478,6 +3488,19 @@ struct Executor::Impl {
             }
             std::uint64_t reclaim(std::uint64_t bytes) { return impl.lend_from_cache(bytes); }
             void sweep(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
+                // A narrow trailing tile uses vector activations in execute_body. Keep its
+                // exact dispatch instead of folding it into the matrix compaction pass.
+                const auto tail = n % impl.options.prefill_chunk;
+                if (tail && tail <= kMaxDecodeGraphT) {
+                    const auto first = hy4_span::piece_of(0, n - tail, n, {rows, dst});
+                    const auto last = hy4_span::piece_of(n - tail, tail, n, {rows, dst});
+                    if (first.size) {
+                        impl.prefill_sweep(sequence, tokens.subspan(off, first.size),
+                                           first.rows, first.dst, phase);
+                    }
+                    chunk(off + last.off, last.size, last.rows, last.dst);
+                    return;
+                }
                 impl.prefill_sweep(sequence, tokens.subspan(off, n), rows, dst, phase);
             }
             void chunk(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
@@ -3709,6 +3732,14 @@ void Executor::reset(std::uint32_t sequence) {
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
     if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
+    if (impl_->rest_logits.p) {
+        check_cuda(ninfer::wait_for_stream(impl_->stream), "return prompt logits");
+        impl_->decode_graphs.clear();
+        impl_->d_head_in = std::move(impl_->rest_head);
+        impl_->d_logits_bf16 = std::move(impl_->rest_logits);
+        impl_->logit_rows_cap = kMaxDecodeGraphT;
+        if (impl_->growing_kv && impl_->delivery) { impl_->give_back_cache(); }
+    }
     impl_->release_kv(sequence);
 }
 
