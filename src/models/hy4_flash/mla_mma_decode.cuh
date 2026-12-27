@@ -87,12 +87,13 @@ __device__ __forceinline__ void mma16816h(float (&c)[4], const std::uint32_t (&a
 
 #endif // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
-// Dynamic shared memory bytes for G groups of 16 heads (G=1: 61,632 B; G=2: 85,888 B).
+// Dynamic shared memory bytes for G groups of 16 heads (G=1: 62,912 B; G=2: 88,448 B).
+// Includes ph_lo for 2-FP16 (Ozaki-style ~22-bit mantissa) P@V accumulation.
 // Both fit inside sm_86's 100 KiB (102,400 B) max dynamic shared memory per block.
 template <int G>
 constexpr std::size_t mma_decode_smem() {
     constexpr int M = 16 * G;
-    return (std::size_t(M) * kLd + std::size_t(kMmaCells) * kLd + std::size_t(M) * kPLd) *
+    return (std::size_t(M) * kLd + std::size_t(kMmaCells) * kLd + std::size_t(2 * M) * kPLd) *
                sizeof(std::uint16_t) +
            (std::size_t(2) * M * 32 + std::size_t(3) * M) * sizeof(float);
 }
@@ -170,13 +171,14 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
     }
 
     extern __shared__ __align__(16) unsigned char smraw[];
-    std::uint16_t* qh = reinterpret_cast<std::uint16_t*>(smraw);
-    std::uint16_t* ks = qh + M * kLd;
-    std::uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp         = reinterpret_cast<float*>(ph + M * kPLd); // [2][M][32]
-    float* alpha_s    = sp + 2 * M * 32;
-    float* l_s        = alpha_s + M;
-    float* m_s        = l_s + M;
+    std::uint16_t* qh    = reinterpret_cast<std::uint16_t*>(smraw);
+    std::uint16_t* ks    = qh + M * kLd;
+    std::uint16_t* ph    = ks + kMmaCells * kLd;
+    std::uint16_t* ph_lo = ph + M * kPLd;
+    float* sp            = reinterpret_cast<float*>(ph_lo + M * kPLd); // [2][M][32]
+    float* alpha_s       = sp + 2 * M * 32;
+    float* l_s           = alpha_s + M;
+    float* m_s           = l_s + M;
 
     const std::int32_t* vpos =
         indexed ? (a.vis_pos + std::int64_t(t) * a.top_k) : nullptr;
@@ -313,9 +315,12 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
             for (int o = 16; o > 0; o >>= 1) {
                 sum += __shfl_xor_sync(0xffffffffU, sum, o);
             }
-            l[hh]            = l[hh] * alpha + sum;
-            m[hh]            = nm;
-            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
+            l[hh]                  = l[hh] * alpha + sum;
+            m[hh]                  = nm;
+            const __half p_hi_h    = __float2half_rn(p);
+            const __half p_lo_h    = __float2half_rn((p - __half2float(p_hi_h)) * 2048.0F);
+            ph[h * kPLd + lane]    = __half_as_ushort(p_hi_h);
+            ph_lo[h * kPLd + lane] = __half_as_ushort(p_lo_h);
             if (lane == 0) {
                 alpha_s[h] = alpha;
                 l_s[h]     = l[hh];
@@ -324,8 +329,10 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
         }
         __syncthreads();
 
-        // O = O * alpha + P @ V (FP16 Tensor Core, FP32 accumulate; V is first 512 dims of ks).
+        // O = O * alpha + (P_hi + P_lo * 2^-11) @ V (FP16 Tensor Core, FP32 accumulate;
+        // dual-FP16 probability split eliminates FP16 P rounding error across long contexts).
         {
+            constexpr float kInvLoScale = 1.0F / 2048.0F;
             const float a0 = alpha_s[rg * 16 + (lane >> 2)];
             const float a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
 #pragma unroll
@@ -337,8 +344,10 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
             }
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
-                std::uint32_t ah[4];
+                std::uint32_t ah[4], ah_lo[4];
                 ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
+                ldsm4(ah_lo,
+                      ph_lo + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
 #pragma unroll
                 for (int jj = 0; jj < 4 * G; ++jj) {
                     std::uint32_t b[4];
@@ -346,6 +355,15 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
                                   (id >> 1) * 8);
                     mma16816h(acc[2 * jj], ah, b[0], b[1]);
                     mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                    float lo0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                    float lo1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                    mma16816h(lo0, ah_lo, b[0], b[1]);
+                    mma16816h(lo1, ah_lo, b[2], b[3]);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        acc[2 * jj][e]     = fmaf(lo0[e], kInvLoScale, acc[2 * jj][e]);
+                        acc[2 * jj + 1][e] = fmaf(lo1[e], kInvLoScale, acc[2 * jj + 1][e]);
+                    }
                 }
             }
         }
@@ -378,7 +396,18 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
 
 // Returns chosen split count (<= 32) satisfying tokens * splits <= 64, fitting existing
 // d_attn_partial allocated as mla_attention_workspace_floats(8, max_nh, 512, 8).
+// Override with NINFER_HY4_DECODE_MLA_MMA_SPLITS (1..32, capped so tokens * splits <= 64).
 inline int decode_mma_splits(int tokens) noexcept {
+    static const int override_splits = []() {
+        const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA_SPLITS");
+        if (!e || !e[0]) { return 0; }
+        const long v = std::strtol(e, nullptr, 10);
+        return (v >= 1 && v <= 32) ? int(v) : 0;
+    }();
+    const int max_safe = (tokens > 0) ? (64 / tokens) : 8;
+    if (override_splits > 0) {
+        return override_splits < max_safe ? override_splits : max_safe;
+    }
     if (tokens <= 2) { return 32; }
     if (tokens <= 4) { return 16; }
     return 8;
