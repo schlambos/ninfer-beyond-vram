@@ -123,7 +123,7 @@ struct HostExpertCache::Pool {
     bool using_thp             = false;
     bool score_policy          = true;
     bool demote_to_main        = true;
-    std::size_t ghost_div      = 1;
+    std::size_t ghost_div      = 4;
     float score_decay          = 0.996F;
     float hysteresis           = 1.10F;
     float min_admit_score      = 0.0F;
@@ -250,8 +250,8 @@ struct HostExpertCache::Pool {
         small_target = std::max<std::size_t>(
             1, static_cast<std::size_t>(double(allocated_slots) * double(small_pct) / 100.0));
         // Configurable ghost table sizing adapted from chonk.cpp (donor-v242 5385768b,
-        // new/src/chonk/host-tier.cpp:270-308, MIT). Default ghost_div=1 (offline replay on
-        // Hy4.1 routes.bin showed -14.9 GB SSD vs ghost_div=4 with small_pct=30).
+        // new/src/chonk/host-tier.cpp:270-308, MIT). Default ghost_div=4 matches M5's
+        // force_main=true optimum on Hy4.1 routes.bin (sys-profiler #58: g4=633.9G vs g1=648.1G).
         std::size_t gsize = 64;
         const std::size_t gtarget = std::max<std::size_t>(64, allocated_slots / ghost_div);
         while (gsize < gtarget) { gsize <<= 1; }
