@@ -710,6 +710,8 @@ struct Hy4FlashCore::Impl {
     std::uint32_t lookup_short_cap = 2;
     std::uint32_t lookup_long_min  = 6;
     std::uint32_t lookup_long_cap  = 6;
+    std::uint32_t lookup_min_match = 0;
+    float lookup_min_surv          = 0.0F;
     float t5_last_probs[8]{};
     int t5_last_probs_n           = 0;
     models::hy4_flash::T5DemandCounters t5_demand_before;
@@ -870,6 +872,19 @@ struct Hy4FlashCore::Impl {
               if (!e || !e[0]) { return 6U; }
               return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 1, 7));
           }()),
+          lookup_min_match([] {
+              const char* e = std::getenv("NINFER_LOOKUP_MIN_MATCH");
+              if (!e || !e[0]) { return 0U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 0, 16));
+          }()),
+          lookup_min_surv([] {
+              const char* e = std::getenv("NINFER_LOOKUP_MIN_SURV");
+              if (!e || !e[0]) { return 0.0F; }
+              char* end = nullptr;
+              const float v = std::strtof(e, &end);
+              if (end == e || !std::isfinite(v)) { return 0.0F; }
+              return std::clamp(v, 0.0F, 1.0F);
+          }()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -1016,10 +1031,10 @@ struct Hy4FlashCore::Impl {
         }
         std::fprintf(stderr,
                      "Hy4 runtime gates (t2_rf=%d t3_spec_commit=%d t5_width=%d t5_lookup_trim=%d "
-                     "lookup_scale=%d short_cap=%u long_min=%u long_cap=%u)\n",
+                     "lookup_scale=%d short_cap=%u long_min=%u long_cap=%u min_match=%u min_surv=%.2f)\n",
                      int(ready_first != nullptr), int(use_t3_spec_commit), int(use_t5_width),
                      int(use_t5_lookup_trim), int(use_lookup_scale), lookup_short_cap,
-                     lookup_long_min, lookup_long_cap);
+                     lookup_long_min, lookup_long_cap, lookup_min_match, lookup_min_surv);
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "Hy4-Flash worker");
             device.bind_to_current_thread();
@@ -3023,6 +3038,23 @@ struct Hy4FlashCore::Impl {
                                      : std::min(steps, lookup_max_draft);
                 std::uint32_t found =
                     (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
+                if (found != 0 && use_t5_width && has_dfly21 &&
+                    (lookup_min_match > 0 || lookup_min_surv > 0.0F)) {
+                    // Gate weak lookup matches so they fall through to CUDA-graphed DFly2.1 (#95).
+                    if (lookup_min_surv > 0.0F && request->speculative.ngram_drafted_tokens >= 4) {
+                        float lhist[models::hy4_flash::kT5HistSlots]{};
+                        request->t5_lookup.hist(lhist);
+                        if (lhist[0] < lookup_min_surv) { found = 0; }
+                    }
+                    if (found != 0 && lookup_min_match > 0) {
+                        std::vector<TokenId>& ledger = slots[request->slot].fed;
+                        ledger.push_back(request->feed.front());
+                        const bool ok = runtime::lookup_copies(
+                            ledger, slots[request->slot].lookup_cursor, lookup_min_match);
+                        ledger.pop_back();
+                        if (!ok) { found = 0; }
+                    }
+                }
                 if (found != 0 && use_lookup_scale) {
                     // Match-length-scaled lookup depth (NINFER_LOOKUP_SCALE=1), reusing
                     // runtime::lookup_copies (lookup_draft.h:258): exact long copy matches
