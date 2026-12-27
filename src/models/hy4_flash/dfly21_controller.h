@@ -267,9 +267,14 @@ struct T5ControllerConfig {
     bool enable_periodic_probe = true;
     // Empirical super-linear expert-miss cliff gate (routes.bin decode-only unique experts/layer:
     // T=1->2 +8.96, T=2->3 +8.66, T=3->4 +9.37, T=4->5 +13.34 cliff requiring p_cum >= 0.73).
-    // For draft index j >= cliff_draft_idx (j=3 -> T=4->5), require cumulative survival >= cliff_cum_p.
-    int cliff_draft_idx = 3;
-    float cliff_cum_p   = 0.73F;
+    // For draft index j >= cliff_draft_idx (j=3 -> T=4->5), require cumulative survival >= eff_cliff_p.
+    // On hot streaks (per-sequence hist[0] > cliff_hot_hist), smoothly relax from cliff_cum_p
+    // toward cliff_hot_p so code_t0/edit_t0/think_math keep high-acceptance T=5..8 bursts while
+    // cold prose/JSON rounds stay tight at T<=4.
+    int cliff_draft_idx  = 3;
+    float cliff_cum_p    = 0.73F;
+    float cliff_hot_p    = 0.55F;
+    float cliff_hot_hist = 0.68F;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -304,6 +309,8 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.enable_periodic_probe = parse_bool("NINFER_DFLY_T5_PROBE", false);
     cfg.cliff_draft_idx       = parse_int("NINFER_DFLY_T5_CLIFF_J", 3, 0, kT5MaxDrafts - 1);
     cfg.cliff_cum_p           = parse_float("NINFER_DFLY_T5_CLIFF_P", 0.73F, 0.0F, 1.0F);
+    cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.55F, 0.0F, 1.0F);
+    cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
     return cfg;
 }
 
@@ -380,17 +387,31 @@ public:
         return true;
     }
 
+    // Effective cumulative-survival threshold at draft depth j >= cliff_draft_idx.
+    [[nodiscard]] float effective_cliff_p(const float (&hist)[kT5HistSlots]) const noexcept {
+        if (!(cfg_.cliff_cum_p > 0.0F)) { return 0.0F; }
+        if (cfg_.cliff_hot_p >= cfg_.cliff_cum_p || cfg_.cliff_hot_hist >= 1.0F) {
+            return cfg_.cliff_cum_p;
+        }
+        const float h0 = hist[0];
+        if (h0 <= cfg_.cliff_hot_hist) { return cfg_.cliff_cum_p; }
+        const float span = std::max(0.05F, 0.85F - cfg_.cliff_hot_hist);
+        const float t    = std::clamp((h0 - cfg_.cliff_hot_hist) / span, 0.0F, 1.0F);
+        return cfg_.cliff_cum_p + t * (cfg_.cliff_hot_p - cfg_.cliff_cum_p);
+    }
+
     // Streaming decision while drafting: keep draft j (probs[0..j] are calibrated probabilities).
     // Removes draft_base_ms_ sunk bias from keep() comparison (only marginal per-draft step_ms
-    // applies when costs are in ms) and enforces empirical T=4->5+ cumulative survival cliff.
+    // applies when costs are in ms) and enforces adaptive T=4->5+ cumulative survival cliff.
     [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots]) const noexcept {
         if (j < 0 || j >= kT5MaxDrafts) { return false; }
         if (!(probs[j] >= cfg_.floor[std::min(j, 2)])) { return false; }
+        const float cliff_p  = effective_cliff_p(hist);
         const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
             c *= double(t5_chance(hist[i], probs[i]));
-            if (i >= cfg_.cliff_draft_idx && cfg_.cliff_cum_p > 0.0F && c < double(cfg_.cliff_cum_p)) {
+            if (i >= cfg_.cliff_draft_idx && cliff_p > 0.0F && c < double(cliff_p)) {
                 return false;
             }
             e += c;
@@ -406,11 +427,12 @@ public:
 
     // After drafting `made` drafts: the drafts to verify (0..made), the argmax of expected
     // committed tokens (the target's own token included) over measured-and-predicted round time.
-    // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor and empirical cliff gate.
+    // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor and adaptive cliff gate.
     [[nodiscard]] int choose(const float* probs, int made, const float (&hist)[kT5HistSlots],
                              double drafted_ms, double* expected = nullptr) const noexcept {
         made = std::clamp(made, 0, kT5MaxDrafts);
-        const double sunk = std::max(0.0, drafted_ms);
+        const float cliff_p = effective_cliff_p(hist);
+        const double sunk   = std::max(0.0, drafted_ms);
         double c = 1.0, e = 1.0;
         double best = e / (sunk + round_cost(1));
         int best_k = 0;
@@ -422,8 +444,8 @@ public:
                 break;
             }
             c *= double(probs ? t5_chance(hist[j], probs[j]) : hist[j]);
-            if (probs != nullptr && j >= cfg_.cliff_draft_idx && cfg_.cliff_cum_p > 0.0F &&
-                c < double(cfg_.cliff_cum_p)) {
+            if (probs != nullptr && j >= cfg_.cliff_draft_idx && cliff_p > 0.0F &&
+                c < double(cliff_p)) {
                 break;
             }
             e += c;
