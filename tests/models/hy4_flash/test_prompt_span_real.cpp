@@ -116,8 +116,8 @@ public:
 
     // The past, then the tested prompt. `span` feeds it the way the engine does
     // (hy4_flash_core's feed_prompt: calls of up to prompt_step, the last carrying the logit rows,
-    // which forward() leaves in rows 0..rows-1); otherwise score() runs it in calls of one chunk
-    // and hands every row from n - rows on, which is the chunk-path reference.
+    // which forward() leaves in rows 0..rows-1); otherwise it runs in calls of one chunk, the
+    // chunk-path reference.
     Outcome run(std::span<const std::int32_t> before, std::span<const std::int32_t> prompt,
                 std::uint32_t rows, bool span, std::int32_t next) {
         executor_.reset(0);
@@ -138,14 +138,21 @@ public:
             }
             out.rows = bf16_rows(executor_.logits(rows), rows, executor_.head_stream());
         } else {
+            // The chunk path: calls of one chunk, each keeping the logit rows of the call's last
+            // `rows` tokens that fall inside it (forward(chunk, r), as the upstream check runs it:
+            // a head call of r rows takes the same route in both modes), read after each call
+            // because the next call writes the same rows.
             const std::size_t first = prompt.size() - rows;
-            std::vector<float> got;
-            const models::LogitRows take = [&](std::size_t, const Tensor& logits) {
-                const auto part = bf16_rows(logits, std::size_t(logits.ne[1]), executor_.head_stream());
-                got.insert(got.end(), part.begin(), part.end());
-            };
-            executor_.score(0, prompt, first, take);
-            out.rows = std::move(got);
+            for (std::size_t at = 0; at < prompt.size(); at += chunk_) {
+                const std::size_t n   = std::min<std::size_t>(chunk_, prompt.size() - at);
+                const std::size_t lo  = std::max(at, first);
+                const std::uint32_t r = at + n > lo ? std::uint32_t(at + n - lo) : 0U;
+                executor_.forward(0, prompt.subspan(at, n), r);
+                if (r > 0) {
+                    const auto part = bf16_rows(executor_.logits(r), r, executor_.head_stream());
+                    out.rows.insert(out.rows.end(), part.begin(), part.end());
+                }
+            }
         }
         out.copied   = executor_.expert_stats().copied_bytes - copied;
         out.position = executor_.position(0);

@@ -3318,7 +3318,14 @@ struct Executor::Impl {
         // the rows an earlier piece wrote. KV is backed for the whole call before the first plan
         // reads free memory, so the plan never counts memory the KV is about to take.
         if (logit_rows > 0) { ensure_logits_cap(logit_dst_row + int(logit_rows)); }
-        ensure_kv_backed(sequence, pos0 + std::uint32_t(tokens.size()));
+        try {
+            ensure_kv_backed(sequence, pos0 + std::uint32_t(tokens.size()));
+        } catch (...) {
+            // KV growth shrinks the cache on this call's behalf before it can refuse; a refusal
+            // leaves that memory free, so mark the call as a lender and let SpanScope regrow it.
+            span_lent = true;
+            throw;
+        }
 
         struct Env {
             Impl& impl;
