@@ -510,7 +510,7 @@ struct ExpertDelivery::Impl {
     bool spinning = false;
     std::chrono::steady_clock::time_point cpu_until{};
     std::optional<CudaHostHandshake> handshake;
-    cudaStream_t copies = nullptr, ahead_copies = nullptr;
+    cudaStream_t copies = nullptr, ahead_copies = nullptr, la_copies = nullptr;
     Ahead ahead;
     // With the copy kernel (ExpertDeliveryOptions::copy_kernel): the queues of `copies`, `rounds`
     // and `ahead_copies`, and -1 ids for a failed call's missing pairs.
@@ -676,7 +676,9 @@ struct ExpertDelivery::Impl {
     // Hidden-state router lookahead: async NVMe->PinnedRAM prefetcher + non-evicting GPU H2D ring
     // in banks[0][32..63] (inspired by SP-MoE 2510.10302 & Speculating Experts 2603.19289).
     bool la_enabled = false;
+    bool la_gpu_stream_en = true;
     std::uint32_t la_gpu_k = 3;
+    std::uint32_t la_gpu_cap = 0;
     std::uint32_t la_nvme_k_pre1 = 8, la_nvme_k_post1 = 10, la_nvme_k_pre2 = 6;
     ExpertLookaheadRing* la_ring_host = nullptr;
     ExpertLookaheadRing* la_ring_dev  = nullptr;
@@ -749,11 +751,14 @@ struct ExpertDelivery::Impl {
     struct GpuPrefBank {
         std::int32_t target_li = -1;
         bool has_post = false;
+        bool event_recorded = false;
+        cudaEvent_t ready_ev = nullptr;
         std::vector<GpuPrefEntry> entries;
         std::vector<std::int16_t> pf_pins;
         std::vector<std::int32_t> host_pins;
     };
     GpuPrefBank gpu_pref[2];
+    int serve_wait_la_bank = -1;
     std::uint32_t last_gpu_la_seq = 0;
     std::atomic<std::uint64_t> la_gpu_issued_ctr{0};
     std::atomic<std::uint64_t> la_gpu_copied_bytes_ctr{0}; // T6: H2D bytes of staged lookahead
@@ -1864,6 +1869,10 @@ struct ExpertDelivery::Impl {
                         return (v >= long(lo) && v <= long(hi)) ? std::uint32_t(v) : def;
                     };
                     la_gpu_k        = parse_u("NINFER_LA_GPU_K", 6U, 0U, 14U);
+                    la_gpu_cap      = parse_u("NINFER_LA_GPU_CAP", 0U, 0U, 14U);
+                    if (const char* ls = std::getenv("NINFER_LA_GPU_STREAM"); ls && ls[0] == '0') {
+                        la_gpu_stream_en = false;
+                    }
                     la_nvme_k_pre1  = parse_u("NINFER_LA_NVME_PRE1", 1U, 0U, 8U);
                     la_nvme_k_post1 = parse_u("NINFER_LA_NVME_POST1", 1U, 0U, 8U);
                     la_nvme_k_pre2  = parse_u("NINFER_LA_NVME_PRE2", 0U, 0U, 8U);
@@ -1939,12 +1948,38 @@ struct ExpertDelivery::Impl {
                                 pf_thread = std::thread([this] { pf_worker_loop(); });
                             }
                         }
+                        // Dedicated lower-priority CUDA stream for speculative GPU lookahead H2D
+                        // (adapted from ninfer-nemochonk-3090 fleet-combined 0b8bf0967 ahead_copies
+                        // and aw2-qwen4-max-throughput 8a4361b40 commit_stream, Apache-2.0) so
+                        // poll_gpu_lookahead() never queues behind or stalls demand H2D on `copies`.
+                        if (la_gpu_k > 0 && la_gpu_stream_en && !copy_kernel) {
+                            int least_prio = 0, greatest_prio = 0;
+                            if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) ==
+                                    cudaSuccess &&
+                                least_prio != greatest_prio) {
+                                CUDA_CHECK(cudaStreamCreateWithPriority(
+                                    &la_copies, cudaStreamNonBlocking, least_prio));
+                            } else {
+                                (void)cudaGetLastError();
+                                CUDA_CHECK(cudaStreamCreateWithFlags(
+                                    &la_copies, cudaStreamNonBlocking));
+                            }
+                            for (int bi = 0; bi < 2; ++bi) {
+                                CUDA_CHECK(cudaEventCreateWithFlags(
+                                    &gpu_pref[bi].ready_ev, cudaEventDisableTiming));
+                            }
+                            if (options.trace && options.trace->v3()) {
+                                options.trace->stream("la_copies", la_copies);
+                            }
+                        }
                         la_enabled = true;
                         std::fprintf(stderr,
-                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, nvme_k=%u/%u/%u, subchunk=%uKiB)\n",
+                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_stream=%s, nvme_k=%u/%u/%u, subchunk=%uKiB)\n",
                                      la_nvme_active ? kPfRingSlots : std::size_t(0),
                                      double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
-                                     la_gpu_k, la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, sc_kib);
+                                     la_gpu_k, la_gpu_cap,
+                                     la_copies ? "dedicated-low" : "shared-copies",
+                                     la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, sc_kib);
                     }
                 }
             }
@@ -1966,9 +2001,11 @@ struct ExpertDelivery::Impl {
                                fxs_d2h_done}) {
                 if (event) { cudaEventDestroy(event); }
             }
+            for (auto& gb : gpu_pref) { if (gb.ready_ev) { cudaEventDestroy(gb.ready_ev); gb.ready_ev = nullptr; } }
             cudaStreamDestroy(copies);
             if (rounds) { cudaStreamDestroy(rounds); }
             if (ahead_copies) { cudaStreamDestroy(ahead_copies); }
+            if (la_copies) { cudaStreamDestroy(la_copies); }
             if (fxs_d2h) { cudaStreamDestroy(fxs_d2h); }
             if (demote_stream) { cudaStreamDestroy(demote_stream); }
             throw;
@@ -2100,7 +2137,7 @@ struct ExpertDelivery::Impl {
             fxs_rehyd_cv.notify_all();
             fxs_rehyd_thread.join();
         }
-        for (auto stream : {copies, rounds, ahead_copies, fxs_d2h, demote_stream}) {
+        for (auto stream : {copies, rounds, ahead_copies, la_copies, fxs_d2h, demote_stream}) {
             if (stream) { ninfer::wait_for_stream(stream); }
         }
         poll_demotes(/*wait_all=*/true);
@@ -2148,11 +2185,12 @@ struct ExpertDelivery::Impl {
         }
         for (auto event : spare_events) { cudaEventDestroy(event); }
         for (auto event : ahead.landed) { cudaEventDestroy(event); }
+        for (auto& gb : gpu_pref) { if (gb.ready_ev) { cudaEventDestroy(gb.ready_ev); gb.ready_ev = nullptr; } }
         for (auto event : {round_staged, rounds_idle_event, copies_begun, copies_done,
                            fxs_d2h_done}) {
             if (event) { cudaEventDestroy(event); }
         }
-        for (auto stream : {copies, rounds, ahead_copies, fxs_d2h, demote_stream}) {
+        for (auto stream : {copies, rounds, ahead_copies, la_copies, fxs_d2h, demote_stream}) {
             if (stream) { cudaStreamDestroy(stream); }
         }
     }
@@ -2167,7 +2205,17 @@ struct ExpertDelivery::Impl {
         if (!copy_kernel) { return nullptr; }
         return stream == copies ? call_queue.get()
                : stream == rounds ? round_queue.get()
-                                  : ahead_queue.get();
+               : stream == ahead_copies ? ahead_queue.get()
+                                        : nullptr;
+    }
+    [[nodiscard]] cudaStream_t la_stream() const noexcept {
+        return la_copies ? la_copies : copies;
+    }
+    void wait_gpu_pref_bank(GpuPrefBank& bank) {
+        if (bank.event_recorded && bank.ready_ev) {
+            CUDA_CHECK(ninfer::wait_for_event(bank.ready_ev));
+            bank.event_recorded = false;
+        }
     }
     // `bytes` from `source` to `target` on `stream`: a copy-engine copy, or a segment of the
     // stream's next copy kernel launch that reads `device_source`, where the device reads a host
@@ -4785,12 +4833,13 @@ struct ExpertDelivery::Impl {
     void clear_gpu_prefetch() {
         bool any = false;
         for (int b = 0; b < 2; ++b) {
-            if (gpu_pref[b].target_li >= 0) { any = true; }
+            if (gpu_pref[b].target_li >= 0 || gpu_pref[b].event_recorded) { any = true; }
         }
-        if (any) { finish(copies); }
+        if (any) { finish(la_stream()); }
         for (int b = 0; b < 2; ++b) {
             gpu_pref[b].target_li = -1;
             gpu_pref[b].has_post = false;
+            gpu_pref[b].event_recorded = false;
             gpu_pref[b].entries.clear();
             release_pf_pins(gpu_pref[b].pf_pins);
             unpin_gpu_pref_host(gpu_pref[b]);
@@ -5089,7 +5138,8 @@ struct ExpertDelivery::Impl {
                         [&](std::size_t local) {
                             const std::size_t gi = at + local;
                             const std::size_t p_idx = std::size_t(parent_slot[gi]);
-                            if (remaining[p_idx] > 0 && --remaining[p_idx] == 0) {
+                            if (remaining[p_idx] > 0 && --remaining[p_idx] == 0 &&
+                                !slot_failed[p_idx]) {
                                 pf_slots[std::size_t(alloc_slots[p_idx])].state.store(
                                     2, std::memory_order_release);
                             }
@@ -5140,6 +5190,7 @@ struct ExpertDelivery::Impl {
                 } catch (...) {
                     const auto now = transport::monotonic_ns();
                     for (std::size_t i = at; i < end; ++i) {
+                        slot_failed[std::size_t(parent_slot[i])] = true;
                         if (sub_reported[i]) { continue; }
                         sub_reported[i] = true;
                         if (xport_enabled) {
@@ -5236,6 +5287,7 @@ struct ExpertDelivery::Impl {
             if (bank.target_li == std::int32_t(tli)) {
                 if (!is_post || bank.has_post) { continue; }
             } else {
+                wait_gpu_pref_bank(bank);
                 release_pf_pins(bank.pf_pins);
                 unpin_gpu_pref_host(bank);
                 bank.entries.clear();
@@ -5248,9 +5300,10 @@ struct ExpertDelivery::Impl {
             const std::uint32_t base_pslot = (mini_bank_cap / 2U) + std::uint32_t(bi * 16U);
             // Stage 1 (pre_ihc right after L.serve()): up to 2 top-6 experts fill the 152us miss_moe+post_moe gap!
             // Stage 2 (post_ihc during L+1.attn): top-up to scaled_k top-14 experts fill the 580us attn+rtr gap!
-            const std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 3U)
-                                         : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 14U)
-                                                        : la_gpu_k;
+            std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 3U)
+                                   : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 14U)
+                                                  : la_gpu_k;
+            if (la_gpu_cap > 0U) { scaled_k = std::min<std::uint32_t>(scaled_k, la_gpu_cap); }
             const std::uint32_t target_k = is_post
                 ? std::min<std::uint32_t>(scaled_k, 16U)
                 : std::min<std::uint32_t>(2U, std::min<std::uint32_t>(scaled_k, 16U));
@@ -5303,13 +5356,14 @@ struct ExpertDelivery::Impl {
 
                 const std::uint32_t pslot = base_pslot + std::uint32_t(bank.entries.size());
                 std::byte* pbase = static_cast<std::byte*>(banks[0].p) + std::size_t(pslot) * slot_bytes;
+                cudaStream_t ls = la_stream();
                 for (std::size_t b = 0; b < blobs.size(); ++b) {
-                    transfer(copies, pbase + slot_offset[b], hp[b], dp[b],
+                    transfer(ls, pbase + slot_offset[b], hp[b], dp[b],
                              std::size_t(blobs[b].bytes), cudaMemcpyHostToDevice);
                 }
                 for (std::size_t b = 0; b < blobs.size(); ++b) {
                     if (blobs[b].zero_tail) {
-                        zero(copies, pbase + slot_offset[b] + blobs[b].bytes, blobs[b].zero_tail);
+                        zero(ls, pbase + slot_offset[b] + blobs[b].bytes, blobs[b].zero_tail);
                     }
                 }
                 bank.entries.push_back({e, pslot});
@@ -5317,7 +5371,13 @@ struct ExpertDelivery::Impl {
                 for (const auto& blob : blobs) { queued_bytes += blob.bytes; } // T6
             }
             if (queued_now > 0) {
-                launch(copies);
+                cudaStream_t ls = la_stream();
+                if (la_copies && bank.ready_ev) {
+                    record(bank.ready_ev, la_copies);
+                    bank.event_recorded = true;
+                } else {
+                    launch(ls);
+                }
                 la_gpu_issued_ctr.fetch_add(queued_now, std::memory_order_relaxed);
                 la_gpu_copied_bytes_ctr.fetch_add(queued_bytes, std::memory_order_relaxed); // T6
             } else if (bank.entries.empty() && !is_post) {
@@ -6496,6 +6556,15 @@ struct ExpertDelivery::Impl {
             }
         }
         if (!serve_d2d_copies.empty()) {
+            // Demand H2D above is already queued; only D2D promotions reading from the lookahead
+            // bank wait for la_copies to finish writing that bank.
+            if (la_copies && serve_wait_la_bank >= 0) {
+                auto& gb = gpu_pref[serve_wait_la_bank];
+                if (gb.event_recorded && gb.ready_ev) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, gb.ready_ev, 0));
+                }
+                serve_wait_la_bank = -1;
+            }
             for (const auto& d2d : serve_d2d_copies) {
                 transfer(stream, d2d.dst, d2d.src, d2d.src, std::size_t(d2d.bytes),
                          cudaMemcpyDeviceToDevice);
@@ -7885,6 +7954,7 @@ struct ExpertDelivery::Impl {
         serve_la_nvme_inflight_hits = 0;
         std::int32_t gpu_pref_slot_of[512];
         bool has_gpu_pref_cur = false;
+        serve_wait_la_bank = -1;
         if (la_enabled && !wide && gpu_pref[li & 1U].target_li == std::int32_t(li) &&
             !gpu_pref[li & 1U].entries.empty()) {
             std::fill_n(gpu_pref_slot_of, 512, -1);
@@ -7892,6 +7962,9 @@ struct ExpertDelivery::Impl {
                 if (ge.exp >= 0 && ge.exp < 512) { gpu_pref_slot_of[ge.exp] = std::int32_t(ge.pslot); }
             }
             has_gpu_pref_cur = true;
+            if (la_copies && gpu_pref[li & 1U].event_recorded) {
+                serve_wait_la_bank = int(li & 1U);
+            }
         }
         // The HostTier's S3-FIFO scores are persistent learning too: a speculative call's rows are
         // not scored until the verifier has committed them (ExpertDelivery::spec_commit replays
@@ -8497,6 +8570,13 @@ struct ExpertDelivery::Impl {
         upload_tables();
         step("serving, copies by kernel: launching the call's copy kernel",
              "serving, copies by the copy engine: launching the call's copies");
+        if (la_copies && serve_wait_la_bank >= 0) {
+            auto& gb = gpu_pref[serve_wait_la_bank];
+            if (gb.event_recorded && gb.ready_ev) {
+                CUDA_CHECK(cudaStreamWaitEvent(copies, gb.ready_ev, 0));
+            }
+            serve_wait_la_bank = -1;
+        }
         record_pending_demotes();
         launch(copies);
         step("serving, copies by kernel: waiting for the call's copies",
@@ -8506,6 +8586,7 @@ struct ExpertDelivery::Impl {
             release_pf_pins(serve_pf_pins);
             auto& cur_gb = gpu_pref[li & 1U];
             if (cur_gb.target_li == std::int32_t(li)) {
+                wait_gpu_pref_bank(cur_gb);
                 release_pf_pins(cur_gb.pf_pins);
                 unpin_gpu_pref_host(cur_gb);
                 cur_gb.entries.clear();
@@ -8947,6 +9028,8 @@ struct ExpertDelivery::Impl {
         for (const auto r : fxs_call_rings) { fxs_recycle_ring(r); }
         fxs_call_rings.clear();
         ninfer::wait_for_stream(ahead_copies);
+        if (la_copies) { ninfer::wait_for_stream(la_copies); }
+        serve_wait_la_bank = -1;
         if (rounds) { ninfer::wait_for_stream(rounds); }
         if (fxs_d2h) { ninfer::wait_for_stream(fxs_d2h); }
         // A demotion D2H on demote_stream can still be reading a host staging slot or a slot
@@ -9077,7 +9160,7 @@ struct ExpertDelivery::Impl {
         // T6: stream is idle and worker finished every published request -> harvest the tail
         // (last outstanding device wait included) so a run's final interval loses no samples.
         harvest_device_waits(finished.load(std::memory_order_acquire));
-        for (auto stream : {copies, rounds, ahead_copies, fxs_d2h}) {
+        for (auto stream : {copies, rounds, ahead_copies, la_copies, fxs_d2h}) {
             if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
         if (options.fxs) {
