@@ -8759,6 +8759,11 @@ struct ExpertDelivery::Impl {
             post_pf_host_admits.clear();
         }
         discard_transfers();
+#ifdef NINFER_HY41_T2_READY_FIRST
+        // Release phase waits as well as the original final wait.  The abort
+        // word is sequence-tagged and is distinct from prepared/completed.
+        handshake->abort(request ? request->sequence : handshake->requested_sequence());
+#endif
         if (request) {
             // Captured decode can finish safely; the caller checks before publishing output.
             if (copy_kernel) {
@@ -9242,6 +9247,61 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
     CUDA_CHECK(cudaGetLastError());
     return call;
 }
+#ifdef NINFER_HY41_T2_READY_FIRST
+static_assert(kCountMask == 0x3fffffffu && kHit == 0x40000000u && kMiss == 0x80000000u,
+              "ready-first protocol mirrors split_routes residency bit positions");
+// T4's producer binding calls this with the request sequence it actually
+// completed.  A late completion from an earlier request cannot publish into a
+// reused mailbox sequence.
+bool ExpertDelivery::publish_ready_phase(std::uint32_t sequence, std::uint32_t phase) noexcept {
+    auto& p = *impl_;
+    if (!p.handshake || sequence == 0 || sequence != p.handshake->requested_sequence()) {
+        return false;
+    }
+    p.handshake->prepared_phase(sequence, phase);
+    return true;
+}
+
+std::uint64_t ExpertDelivery::await_ready_phase(cudaStream_t stream, std::uint32_t phase) {
+    const auto ns = impl_->handshake->wait_prepared_phase(stream, phase);
+    if (ns) { impl_->bank_wait_ns.fetch_add(ns, std::memory_order_relaxed); }
+    impl_->check();
+    return ns;
+}
+
+bool ExpertDelivery::abort_ready_phase(std::uint32_t sequence) noexcept {
+    auto& p = *impl_;
+    if (!p.handshake || sequence == 0 || sequence != p.handshake->requested_sequence()) {
+        return false;
+    }
+    p.handshake->abort(sequence);
+    return true;
+}
+
+void ExpertDelivery::wait_ready_phase_status(cudaStream_t stream, std::uint32_t phase,
+                                             std::uint32_t* device_status) {
+    impl_->handshake->wait_phase_status(stream, phase, device_status);
+}
+
+// Host-only observation of the mapped handshake words (acquire loads) and split_routes' mapped
+// `needed` array. Used by T2's graph producer/replay worker without a D2H copy or stream sync:
+// split_routes writes `needed` and __threadfence_system() BEFORE handshake::publish release-stores
+// `requested`, so observing a new `requested` sequence with `tag` == layer guarantees `needed` is
+// current and complete for that request.
+void ExpertDelivery::ready_first_state(std::uint32_t* requested, std::uint32_t* prepared,
+                                       std::uint32_t* aborted, std::uint32_t* tag) const noexcept {
+    impl_->handshake->read_words(requested, prepared, aborted, tag);
+}
+
+const std::uint32_t* ExpertDelivery::ready_first_needed_host() const noexcept {
+    return static_cast<const std::uint32_t*>(impl_->needed_host->data());
+}
+
+std::uint32_t ExpertDelivery::ready_first_max_experts() const noexcept {
+    return static_cast<std::uint32_t>(impl_->max_experts);
+}
+#endif
+
 void ExpertDelivery::await(cudaStream_t stream) {
     const auto ns = impl_->handshake->wait_prepared(stream);
     if (ns) { impl_->bank_wait_ns.fetch_add(ns, std::memory_order_relaxed); }

@@ -9,6 +9,15 @@
 
 namespace ninfer::handshake {
 
+// T2 ready-first phases are separate from the original final prepared word.
+// Each phase has its own cache line: a producer publishing one wave must not
+// invalidate the word another wave is polling.  The array is appended to the
+// original mailbox so existing users retain their field offsets and semantics.
+inline constexpr std::uint32_t kMaxReadyPhases = 8;
+struct ReadyPhase {
+    alignas(64) std::uint32_t value = 0;
+};
+
 struct Mailbox {
     alignas(64) std::uint32_t requested = 0;
     std::uint32_t tag = 0, width = 0, flags = 0;
@@ -16,6 +25,8 @@ struct Mailbox {
     alignas(64) std::uint32_t completed = 0;
     alignas(64) std::uint32_t retired = 0;
     alignas(64) std::uint32_t released = 0;
+    ReadyPhase ready[kMaxReadyPhases];
+    alignas(64) std::uint32_t aborted = 0;
 };
 
 // Naturally aligned 32-bit loads/stores to mapped host memory are system-atomic even on PCIe

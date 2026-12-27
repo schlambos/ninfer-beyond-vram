@@ -1,5 +1,9 @@
 #include "models/hy4_flash/executor.h"
 
+#ifdef NINFER_HY41_T2_READY_FIRST
+#include "models/hy4_flash/ready_first_controller.h"
+#endif
+
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -1571,6 +1575,8 @@ struct Executor::Impl {
         return static_cast<const __nv_bfloat16*>(d_dequant.p);
     }
 
+    enum class ExpertSubsetStage { Full, GateUp, Down };
+
     // Run routed experts on one GPU (ids [T * top_k], weights [T * top_k], tables [4 * E])
     // accumulating weighted latent outputs into `fixed_sums` [T][exp_lat] (2^-32 fixed-point).
     void run_experts_gpu(const PreparedLayer& pl, const void* const* tables,
@@ -1603,25 +1609,34 @@ struct Executor::Impl {
             gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
                                              gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
         }
-        const auto project = [&](const std::int32_t* active_ids) {
+        const auto project = [&](const std::int32_t* active_ids,
+                                 ExpertSubsetStage stage = ExpertSubsetStage::Full) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
-            if (use_mat_gu) {
-                const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p, st);
-                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf_p,
-                                         static_cast<float*>(gu_buf_p), st);
-            } else {
-                void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
-                if (!cache_x_q8) {
-                    gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf_p, st,
-                                                     gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+            if (stage != ExpertSubsetStage::Down) {
+                if (use_mat_gu) {
+                    const auto plan =
+                        gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+                    gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p,
+                                                         st);
+                    gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true,
+                                             act_buf_p, static_cast<float*>(gu_buf_p), st);
+                } else {
+                    void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
+                    if (!cache_x_q8) {
+                        gguf::quantize_vector_activation(
+                            x_bf16, lat, T, nullptr, act_buf_p, st,
+                            gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                    }
+                    gguf::MoeOutput mo;
+                    mo.f32 = static_cast<float*>(gu_buf_p);
+                    const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                    gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T,
+                                             mo, chunk, st);
                 }
-                gguf::MoeOutput mo;
-                mo.f32 = static_cast<float*>(gu_buf_p);
-                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T, mo,
-                                         chunk, st);
             }
+            // GateUp-only leaves its complete product in gu_buf (d_moe_gu_out). T2's
+            // one-expert/one-outstanding scratch guard prevents overwrite before Down.
+            if (stage == ExpertSubsetStage::GateUp) { return; }
 
             if (use_mat_dn) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
@@ -1644,6 +1659,68 @@ struct Executor::Impl {
                                          mo, chunk, st);
             }
         };
+#ifdef NINFER_HY41_T2_READY_FIRST
+        // T2 controller-driven ready-first execution (eager early AND fixed-topology graph
+        // capture; replay executes the captured wave kernels). Narrow non-CPU-share calls only.
+        // Unsupported wide/matrix or CPU-share calls fall through WITHOUT cancelling or
+        // mutating controller state, so they cannot poison later eligible calls.
+        if (split != nullptr) {
+            auto* controller = ::ninfer::hy41_t2::current_controller();
+            if (controller != nullptr) { controller->bind_delivery(delivery.get()); }
+            if (controller != nullptr &&
+                (controller->active() || controller->deferred_binding()) &&
+                controller->supports_layer(std::size_t(pl.moe_idx)) && !is_wide &&
+                split->products == nullptr && split->cpu == nullptr && controller->can_execute(st)) {
+                ::ninfer::hy41_t2::ReadyFirstController::Callbacks callbacks;
+                callbacks.pairs = std::uint32_t(pairs);
+                callbacks.full = [&](const ::ninfer::hy41_t2::Work&,
+                                     const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::Full);
+                    return {};
+                };
+                callbacks.gate_up = [&](const ::ninfer::hy41_t2::Work&,
+                                        const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::GateUp);
+                    return {gu_buf_p,
+                            std::size_t(pairs) * 2 * std::size_t(width) * sizeof(float), 0};
+                };
+                callbacks.down = [&](const ::ninfer::hy41_t2::Work&,
+                                     const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::Down);
+                    return {};
+                };
+                const bool deferred = controller->deferred_binding();
+                try {
+                    if (deferred) {
+                        // Correctness adapter only: real delivery barrier before bind.
+                        delivery->await(st);
+                        controller->bind_after_barrier(std::size_t(pl.moe_idx), ids,
+                                                       std::uint32_t(pairs),
+                                                       std::uint32_t(cfg.top_k_experts), *split, st);
+                        controller->execute_layer(std::size_t(pl.moe_idx), callbacks, ids, st,
+                                                  before_await);
+                    } else {
+                        // Early eager waves and captured fixed wave topology. Final delivery
+                        // barrier still runs on compute stream after waves to join worker,
+                        // check latched delivery errors and order next layer's split_routes.
+                        controller->execute_layer(std::size_t(pl.moe_idx), callbacks, ids, st,
+                                                  before_await);
+                        delivery->await(st);
+                    }
+                } catch (...) {
+                    const auto error = std::current_exception();
+                    try { controller->cancel(); } catch (...) {}
+                    // Join delivery before unwinding so in-flight reads/copies drain.
+                    try { delivery->await(st); } catch (...) {}
+                    std::rethrow_exception(error);
+                }
+                return;
+            }
+        }
+#endif
         if (split) {
             project(split->cached_ids);
             if (before_await) { before_await(); }
@@ -1661,7 +1738,8 @@ struct Executor::Impl {
     void run_experts_subset_gpu(const PreparedLayer& pl, const void* const* tables,
                                 const std::int32_t* active_ids, const float* weights,
                                 const __nv_bfloat16* x_bf16, const float* x_guard, int T,
-                                bool is_wide, unsigned long long* fixed_sums, cudaStream_t st) {
+                                bool is_wide, unsigned long long* fixed_sums, cudaStream_t st,
+                                ExpertSubsetStage stage = ExpertSubsetStage::Full) {
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -1680,20 +1758,27 @@ struct Executor::Impl {
             gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
 
         const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, d_moe_route.p, st);
-        if (use_mat_gu) {
-            const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-            gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, d_mat_act.p, st);
-            gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, d_mat_act.p,
-                                     static_cast<float*>(d_moe_gu_out.p), st);
-        } else {
-            gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_mat_act.p, st,
-                                             gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
-            gguf::MoeOutput mo;
-            mo.f32 = static_cast<float*>(d_moe_gu_out.p);
-            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-            gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, d_mat_act.p, T, mo,
-                                     chunk, st);
+        if (stage != ExpertSubsetStage::Down) {
+            if (use_mat_gu) {
+                const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, d_mat_act.p, st);
+                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true,
+                                         d_mat_act.p, static_cast<float*>(d_moe_gu_out.p), st);
+            } else {
+                gguf::quantize_vector_activation(
+                    x_bf16, lat, T, nullptr, d_mat_act.p, st,
+                    gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                gguf::MoeOutput mo;
+                mo.f32 = static_cast<float*>(d_moe_gu_out.p);
+                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, d_mat_act.p,
+                                         T, mo, chunk, st);
+            }
         }
+        // GateUp-only leaves its complete product in d_moe_gu_out.  T2's
+        // scheduler permits no other MoE stage until the matching Down callback
+        // has acknowledged it, so this guarded scratch cannot be overwritten.
+        if (stage == ExpertSubsetStage::GateUp) { return; }
 
         if (use_mat_dn) {
             const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
