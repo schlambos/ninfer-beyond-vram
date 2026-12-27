@@ -568,11 +568,11 @@ struct ExpertDelivery::Impl {
     bool host_demote = true;
     bool decode_scratch_mode = false;
     bool bank1_elastic = false;
-    // The second mini-bank's memory decisions (core/prompt_span_budget.h's plan_bank, ported from
-    // iamwavecut/ninfer-all PR #1426's restore_bank): the most slot memory the cache held beside
-    // both banks, and the free plus slot memory when the device last refused the bank. A refusal
-    // lives as long as the sweep that hit it: banks[1] is mapped per sweep, so sweep_finish ends
-    // it and the next sweep decides afresh.
+    // The second mini-bank's memory decisions (core/prompt_span_budget.h's map_bank, ported from
+    // iamwavecut/ninfer-all PR #1426's restore_bank): the most slot memory the cache has held, and
+    // the free plus slot memory when the device last could not give the bank (0: never, or since
+    // mapped). banks[1] is mapped per sweep, so a refusal outlives its sweep: the next sweep tries
+    // again only once the device has more memory than it had then.
     std::uint64_t beside_banks = 0;
     std::uint64_t bank_refused = 0;
     // Hidden-state router lookahead: async NVMe->PinnedRAM prefetcher + non-evicting GPU H2D ring
@@ -8827,45 +8827,50 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
         if (need_full_banks) {
             if (p.banks[1].growable.mapped_bytes() < p.banks[1].bytes) {
                 std::lock_guard lock(p.mutex);
-                const std::uint64_t need = p.banks[1].bytes;
-                std::size_t free_b = 0, total_b = 0;
-                CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                const std::uint64_t held = p.cache.growable.mapped_bytes();
-                const std::uint64_t spare =
-                    free_b > p.options.keep_free_bytes ? free_b - p.options.keep_free_bytes : 0;
-                const auto plan = hy4_span::plan_bank({.room      = free_b,
-                                                       .held      = held,
-                                                       .bank      = need,
-                                                       .keep_free = p.options.keep_free_bytes,
-                                                       .refused   = p.bank_refused,
-                                                       .beside    = p.beside_banks});
-                bool mapped = false;
-                if (plan.choice == hy4_span::BankChoice::Map) {
-                    mapped = p.banks[1].growable.map(0, need);
-                } else if (plan.choice == hy4_span::BankChoice::Lend) {
-                    // One lend, sized for the bank and the reserve. The old loop shrank the cache
-                    // again and again until the bank mapped, which could empty the cache for a
-                    // sweep that then ran on half a bank anyway.
-                    (void)p.shrink(plan.lend);
-                    mapped = p.banks[1].growable.map(0, need);
-                }
-                if (mapped) {
-                    p.bank_refused = 0;
+                // The bank is charged here and only here (core/prompt_span_budget.h, map_bank):
+                // against the free memory the device has now, after the sweep's own buffers exist,
+                // with the cache asked once for the shortfall and keep_free_bytes never spent. The
+                // physical need is the bank rounded up to the region's granule.
+                struct BankDevice {
+                    Impl& p;
+                    std::uint64_t need;
+                    std::uint64_t free_bytes() const {
+                        std::size_t free_b = 0, total_b = 0;
+                        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                        return free_b;
+                    }
+                    std::uint64_t cache_bytes() const { return p.cache.growable.mapped_bytes(); }
+                    std::uint64_t reclaim(std::uint64_t bytes) { return p.shrink(bytes); }
+                    bool map() { return p.banks[1].growable.map(0, need); }
+                };
+                const std::uint64_t granule = p.banks[1].growable.granule();
+                const std::uint64_t need    = hy4_span::round_to(p.banks[1].bytes, granule);
+                BankDevice dev{p, p.banks[1].bytes};
+                const auto outcome =
+                    hy4_span::map_bank(dev, need, p.options.keep_free_bytes, p.beside_banks,
+                                       p.bank_refused);
+                if (outcome == hy4_span::BankOutcome::Mapped) {
                     p.allocation.bank_bytes =
                         p.banks[0].backing_bytes() + p.banks[1].backing_bytes();
                     p.active_sweep_split_bank0 = false;
                     p.active_sweep_cap = p.mini_bank_cap;
                 } else {
-                    // Map from free memory, and after a lend, never after a Wait: the device
-                    // refused it, so remember what it had and run the sweep on half of bank 0.
-                    if (plan.choice != hy4_span::BankChoice::Wait) {
-                        p.bank_refused = spare + held;
+                    if (outcome != hy4_span::BankOutcome::Waited) {
                         std::fprintf(stderr,
-                                     "expert delivery: the second mini-bank (%.0f MiB) was refused "
-                                     "with %.0f MiB free and %.0f MiB of cache; the sweep runs on "
-                                     "half of bank 0\n",
-                                     double(need) / 1048576, double(free_b) / 1048576,
-                                     double(held) / 1048576);
+                                     "expert delivery: the second mini-bank (%.0f MiB) could not be "
+                                     "mapped (%s); the sweep runs on half of bank 0\n",
+                                     double(need) / 1048576,
+                                     outcome == hy4_span::BankOutcome::Short
+                                         ? "the cache gave back less than asked"
+                                         : "refused by the device");
+                    }
+                    // A reclaim that did not end in a bank leaves the cache smaller for nothing:
+                    // take the memory back at once (sweep_finish regrows only a sweep that mapped
+                    // the bank). grow() keeps keep_free_bytes free, so the sweep's own buffers,
+                    // already allocated, are untouched.
+                    if (outcome == hy4_span::BankOutcome::Short ||
+                        outcome == hy4_span::BankOutcome::Refused) {
+                        (void)p.grow();
                     }
                     p.active_sweep_split_bank0 = true;
                     p.active_sweep_cap = std::max<std::uint32_t>(1U, p.mini_bank_cap / 2U);
@@ -9060,8 +9065,6 @@ void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
     }
     p.active_sweep_split_bank0 = false;
     p.active_sweep_cap = p.mini_bank_cap;
-    // The sweep that could not have the second bank is over: the next one decides afresh.
-    p.bank_refused = 0;
     p.quiet_passes = 2;
     p.last_narrow = -1;
 }
