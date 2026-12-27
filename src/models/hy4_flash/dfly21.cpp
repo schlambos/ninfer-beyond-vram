@@ -7,6 +7,7 @@
 #include "models/hy4_flash/kernels.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -322,6 +323,7 @@ struct Dfly21Drafter::Impl {
     };
     bool graph_enabled          = true;
     bool lc_graph_enabled       = true;
+    bool fuse_q8_vec            = true;
     std::size_t graph_min_free  = 24ULL << 20;
     GraphEntry graphs[kMaxGraphQ]{};
 
@@ -498,6 +500,109 @@ struct Dfly21Drafter::Impl {
             kernels::unscale_columns(out, m.rows, m.rows, cols,
                                      static_cast<const float*>(d_guard_scale.p), stream);
         }
+    }
+
+    struct BatchJob {
+        const DevMatrix* m = nullptr;
+        float* out         = nullptr;
+    };
+
+    // Reuse gguf::vector_products (ggml_bridge.h:119-121, kMaxVectorJobs=4) to fuse sibling
+    // projections sharing the same input activation, block type, row_bytes, and k into 1 launch
+    // (100% bit-exact, zero extra VRAM, CUDA-graph safe). Handles guard/unscale cleanly if needed.
+    void project_bf16_batch(std::span<const BatchJob> items, const __nv_bfloat16* x, int cols,
+                            cudaStream_t stream, ActCache* cache = nullptr) {
+        if (items.empty()) { return; }
+        bool can_batch = fuse_q8_vec && items.size() >= 2 &&
+                         items.size() <= std::size_t(gguf::kMaxVectorJobs) &&
+                         items[0].m != nullptr && items[0].m->valid && items[0].out != nullptr;
+        if (can_batch) {
+            const DevMatrix& m0 = *items[0].m;
+            if (cols < 1 || cols > gguf::vector_columns(m0.ggml)) {
+                can_batch = false;
+            } else {
+                for (std::size_t i = 1; i < items.size(); ++i) {
+                    if (items[i].m == nullptr || !items[i].m->valid || items[i].out == nullptr) {
+                        can_batch = false;
+                        break;
+                    }
+                    const DevMatrix& mi = *items[i].m;
+                    if (mi.ggml != m0.ggml || mi.row_bytes != m0.row_bytes || mi.k != m0.k) {
+                        can_batch = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!can_batch) {
+            for (const auto& it : items) {
+                if (it.m != nullptr && it.m->valid && it.out != nullptr) {
+                    project_bf16_to_f32(*it.m, x, cols, it.out, stream, cache);
+                }
+            }
+            return;
+        }
+        const DevMatrix& m0 = *items[0].m;
+        const bool guard    = gguf::vector_activation_f16_sums(m0.ggml);
+        const bool trans    = gguf::vector_activation_transposed(m0.ggml, cols);
+        const bool hit      = (cache != nullptr && cache->src == x && cache->k == m0.k &&
+                               cache->cols == cols && cache->guard == guard &&
+                               cache->trans == trans);
+        if (!hit) {
+            const __nv_bfloat16* xin = x;
+            if (guard) {
+                check_cuda(cudaMemcpyAsync(d_guard_bf16.p, x, std::size_t(cols) * m0.k * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "dfly guard batch copy");
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(d_guard_bf16.p), m0.k, cols,
+                                       static_cast<float*>(d_guard_scale.p), stream);
+                xin = static_cast<const __nv_bfloat16*>(d_guard_bf16.p);
+            }
+            gguf::quantize_vector_activation(xin, m0.k, cols, nullptr, d_vec_act.p, stream, trans);
+            if (cache != nullptr) {
+                *cache = ActCache{.src = x, .k = m0.k, .cols = cols, .guard = guard, .trans = trans};
+            }
+        }
+        std::array<gguf::VectorJob, gguf::kMaxVectorJobs> jobs{};
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            gguf::VectorOutput vo;
+            vo.f32           = items[i].out;
+            vo.column_stride = items[i].m->rows;
+            jobs[i]          = {items[i].m->buf.p, items[i].m->rows, d_vec_act.p, vo};
+        }
+        gguf::vector_products(m0.ggml, m0.row_bytes, m0.k,
+                              std::span<const gguf::VectorJob>(jobs.data(), items.size()), cols,
+                              stream);
+        if (guard) {
+            for (const auto& it : items) {
+                kernels::unscale_columns(it.out, it.m->rows, it.m->rows, cols,
+                                         static_cast<const float*>(d_guard_scale.p), stream);
+            }
+        }
+    }
+
+    void project_f32_quantized_pair(const DevMatrix& a, float* out_a, const DevMatrix& b,
+                                    float* out_b, const void* quantized_act, int cols,
+                                    gguf::Epilogue epilogue, cudaStream_t stream) {
+        if (fuse_q8_vec && a.valid && b.valid && a.ggml == b.ggml && a.row_bytes == b.row_bytes &&
+            a.k == b.k && cols >= 1 && cols <= gguf::vector_columns(a.ggml)) {
+            gguf::VectorOutput va;
+            va.f32           = out_a;
+            va.column_stride = a.rows;
+            va.epilogue      = epilogue;
+            gguf::VectorOutput vb;
+            vb.f32           = out_b;
+            vb.column_stride = b.rows;
+            vb.epilogue      = epilogue;
+            const gguf::VectorJob jobs[2] = {
+                {a.buf.p, a.rows, quantized_act, va},
+                {b.buf.p, b.rows, quantized_act, vb},
+            };
+            gguf::vector_products(a.ggml, a.row_bytes, a.k, jobs, cols, stream);
+            return;
+        }
+        project_f32_quantized(a, quantized_act, cols, out_a, epilogue, stream);
+        project_f32_quantized(b, quantized_act, cols, out_b, epilogue, stream);
     }
 
     void project_f32_quantized(const DevMatrix& m, const void* quantized_act, int cols, float* out,
@@ -715,14 +820,20 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
         const long v = std::strtol(e, nullptr, 10);
         return std::size_t(std::clamp<long>(v, 0, 1024)) << 20;
     }();
+    p.fuse_q8_vec = [] {
+        const char* e = std::getenv("NINFER_DFLY_FUSE_Q8_VEC");
+        if (!e || !e[0]) { return true; }
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "off") == 0);
+    }();
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
-                 "graph=%d, lc_graph=%d, min_free=%zu MiB, VRAM=%.1f MiB)\n",
+                 "graph=%d, lc_graph=%d, fuse_vec=%d, min_free=%zu MiB, VRAM=%.1f MiB)\n",
                  gguf_path.c_str(), p.hp.n_layer, p.hp.block_size, p.max_draft,
                  int(p.hp.enable_logit_correction), int(p.hp.enable_confidence_head),
-                 int(p.graph_enabled), int(p.lc_graph_enabled), p.graph_min_free >> 20,
-                 double(p.vram_bytes) / 1048576.0);
+                 int(p.graph_enabled), int(p.lc_graph_enabled), int(p.fuse_q8_vec),
+                 p.graph_min_free >> 20, double(p.vram_bytes) / 1048576.0);
 }
 
 Dfly21Drafter::~Dfly21Drafter() = default;
@@ -940,15 +1051,22 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                               static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
             const auto* u_bf16 = static_cast<const __nv_bfloat16*>(p.d_norm_bf16.p);
 
-            // Group sibling projections on u_bf16 back-to-back (q_a, kv_a_mqa, attn_gate) so
-            // d_vec_act / d_guard_scale are quantized once per layer instead of 3x (bit-exact).
+            // Fuse sibling projections on u_bf16 via gguf::vector_products (q_a, kv_a_mqa,
+            // optional attn_gate) so they share 1 quantized activation and 1 launch (bit-exact).
             Impl::ActCache attn_cache{};
-            p.project_bf16_to_f32(L.q_a, u_bf16, Q, static_cast<float*>(p.d_q_a.p), st, &attn_cache);
-            p.project_bf16_to_f32(L.kv_a_mqa, u_bf16, Q, static_cast<float*>(p.d_kv_pe.p), st,
-                                  &attn_cache);
             if (L.attn_gate.valid) {
-                p.project_bf16_to_f32(L.attn_gate, u_bf16, Q, static_cast<float*>(p.d_attn_gate.p),
-                                      st, &attn_cache);
+                const Impl::BatchJob attn_jobs[3] = {
+                    {&L.q_a, static_cast<float*>(p.d_q_a.p)},
+                    {&L.kv_a_mqa, static_cast<float*>(p.d_kv_pe.p)},
+                    {&L.attn_gate, static_cast<float*>(p.d_attn_gate.p)},
+                };
+                p.project_bf16_batch(attn_jobs, u_bf16, Q, st, &attn_cache);
+            } else {
+                const Impl::BatchJob attn_jobs[2] = {
+                    {&L.q_a, static_cast<float*>(p.d_q_a.p)},
+                    {&L.kv_a_mqa, static_cast<float*>(p.d_kv_pe.p)},
+                };
+                p.project_bf16_batch(attn_jobs, u_bf16, Q, st, &attn_cache);
             }
 
             kernels::rms_rows(static_cast<const float*>(p.d_q_a.p), q_lora, q_lora, Q,
@@ -1005,10 +1123,11 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
             kernels::rms_rows(d_h, H, H, Q, L.ffn_norm.ptr(), eps,
                               static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
             Impl::ActCache ffn_cache{};
-            p.project_bf16_to_f32(L.ffn_gate, u_bf16, Q, static_cast<float*>(p.d_ffn_gate.p), st,
-                                  &ffn_cache);
-            p.project_bf16_to_f32(L.ffn_up, u_bf16, Q, static_cast<float*>(p.d_ffn_up.p), st,
-                                  &ffn_cache);
+            const Impl::BatchJob ffn_jobs[2] = {
+                {&L.ffn_gate, static_cast<float*>(p.d_ffn_gate.p)},
+                {&L.ffn_up, static_cast<float*>(p.d_ffn_up.p)},
+            };
+            p.project_bf16_batch(ffn_jobs, u_bf16, Q, st, &ffn_cache);
             kernels::swiglu(static_cast<const float*>(p.d_ffn_gate.p),
                             static_cast<const float*>(p.d_ffn_up.p), Q, n_ff,
                             static_cast<__nv_bfloat16*>(p.d_ffn_mid.p), st);
@@ -1294,11 +1413,9 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                                                    static_cast<float*>(p.d_cat_2d_f32.p), st);
                 gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_cat_2d_f32.p),
                                                      2 * H, 1, nullptr, nullptr, p.d_vec_act.p, st);
-                p.project_f32_quantized(p.lc_gate, p.d_vec_act.p, 1,
-                                        static_cast<float*>(p.d_lc_gate.p), gguf::Epilogue::Store,
-                                        st);
-                p.project_f32_quantized(p.lc_up, p.d_vec_act.p, 1, static_cast<float*>(p.d_lc_up.p),
-                                        gguf::Epilogue::Store, st);
+                p.project_f32_quantized_pair(p.lc_gate, static_cast<float*>(p.d_lc_gate.p),
+                                             p.lc_up, static_cast<float*>(p.d_lc_up.p),
+                                             p.d_vec_act.p, 1, gguf::Epilogue::Store, st);
                 kernels::swiglu(static_cast<const float*>(p.d_lc_gate.p),
                                 static_cast<const float*>(p.d_lc_up.p), 1,
                                 int(p.hp.lc_intermediate), static_cast<__nv_bfloat16*>(p.d_lc_mid.p),
