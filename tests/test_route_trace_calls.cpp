@@ -6,8 +6,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -104,13 +106,16 @@ void engine_records(RouteTrace* trace) {
 
 int main() {
     int failures = 0;
-    // The recorder itself: on a box with CUPTI it writes; here its stubs throw, and the call
-    // sites must still compile against them.
-    bool threw = false;
+    // The recorder itself. On a box with CUPTI it writes a capture and the call sites run against
+    // it; on a box without, its stubs throw. Either way the call sites must compile and behave.
+    const std::string path = "route-trace-calls-test.bin";
+    std::remove(path.c_str());
+    bool threw = false, ran = false;
     try {
-        RouteTrace trace("route-trace.bin", RouteTrace::Schema{.top_k = 16, .layers = 41,
-                                                               .experts = 512, .activity = true});
-        failures += check(trace.v3(), "a schema with top_k 16 is not a V3 trace");
+        RouteTrace trace(path, RouteTrace::Schema{.top_k = 16, .layers = 41, .experts = 512,
+                                                  .activity = true});
+        ran = trace.v3();
+        failures += check(ran, "a schema with top_k 16 is not a V3 trace");
         std::vector<int> ids(32, 5);
         serve_emission(&trace, ids.data(), 32, 16, 0, false, false, 3801);
         sweep_emission(&trace, ids.data(), 32, 16, 1);
@@ -119,8 +124,8 @@ int main() {
     } catch (const std::exception&) {
         threw = true;
     }
-    // Without CUPTI every constructor throws; with it the same code runs.
-    failures += check(threw, "the recorder did not refuse a box without CUPTI");
+    failures += check(threw || ran, "the recorder neither ran nor refused");
+    std::remove(path.c_str());
 
     // The offer an expert delivery adopts.
     RouteTrace::offer(nullptr);
