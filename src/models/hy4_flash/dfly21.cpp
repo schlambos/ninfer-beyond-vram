@@ -264,7 +264,16 @@ struct Dfly21Drafter::Impl {
     std::vector<DflyLayer> layers;
 
     int max_q = 8;
-    DeviceBuffer d_tokens, d_pos, d_slots;
+    DeviceBuffer d_slots;
+    // Batched contiguous pinned+device staging for tokens, positions, and mmapped emb_raw rows
+    // (replaces 3 separate cudaMemcpyAsync H2D calls per draft() with 1).
+    std::size_t tok_off   = 0;
+    std::size_t pos_off   = 0;
+    std::size_t emb_off   = 0;
+    std::size_t stage_cap = 0;
+    std::unique_ptr<PinnedHostBuffer> h_stage;
+    DeviceBuffer d_stage;
+    DeviceBuffer d_h_prev_in; // fixed device copy of req.d_h_prev so 1 graph per Q serves all seqs
     DeviceBuffer d_raw_emb, d_h, d_norm_bf16;
     DeviceBuffer d_cat_2d_f32, d_fused_f32;
     DeviceBuffer d_q_a, d_q_a_bf16, d_q_b, d_q_nope_bf16, d_q_pe, d_q_abs, d_q_packed;
@@ -276,11 +285,86 @@ struct Dfly21Drafter::Impl {
     DeviceBuffer d_guard_bf16, d_guard_scale, d_vec_act;
     DeviceBuffer d_argmax_val, d_argmax_idx;
     DeviceBuffer d_out_toks, d_out_conf, d_out_p1;
-    std::unique_ptr<PinnedHostBuffer> h_in_meta;
     std::unique_ptr<PinnedHostBuffer> h_out_res;
-    std::unique_ptr<PinnedHostBuffer> h_emb_raw;
-    DeviceBuffer d_emb_raw;
-    std::size_t emb_raw_cap = 0;
+
+    // CUDA Graph capture/replay per query count Q (ported/adapted from M5 src/core/decode_graph.cpp
+    // and src/models/hy4_flash/executor.cpp, Apache-2.0). Captures dequant+MTP+5-layer+head;
+    // updates the 5 dfly21_mla_attention_kernel nodes in-place via cudaGraphExecKernelNodeSetParams
+    // for dynamic (anchor_pos, hist_cache, vis_pos, vis_count) with zero stale device params.
+    static constexpr int kMaxGraphQ = 16;
+    struct GraphKey {
+        int Q                    = 0;
+        bool emb_from_host       = false;
+        bool emb_is_bf16         = false;
+        int emb_ggml             = 0;
+        const void* emb_data     = nullptr;
+        const void* head_bf16e4  = nullptr;
+        bool head_is_bf16        = false;
+        int head_ggml            = 0;
+        const void* head_data    = nullptr;
+        const float* freq_sparse = nullptr;
+        bool operator==(const GraphKey& o) const noexcept {
+            return Q == o.Q && emb_from_host == o.emb_from_host && emb_is_bf16 == o.emb_is_bf16 &&
+                   emb_ggml == o.emb_ggml && emb_data == o.emb_data &&
+                   head_bf16e4 == o.head_bf16e4 && head_is_bf16 == o.head_is_bf16 &&
+                   head_ggml == o.head_ggml && head_data == o.head_data &&
+                   freq_sparse == o.freq_sparse;
+        }
+    };
+    struct GraphEntry {
+        GraphKey key{};
+        cudaGraph_t graph     = nullptr;
+        cudaGraphExec_t exec  = nullptr;
+        bool disabled         = false;
+        std::vector<cudaGraphNode_t> mla_nodes;
+        std::vector<cudaKernelNodeParams> node_params;
+        std::vector<kernels::Dfly21MlaArgs> last_args;
+    };
+    bool graph_enabled = true;
+    GraphEntry graphs[kMaxGraphQ]{};
+
+    static std::size_t align256(std::size_t n) noexcept {
+        return ((std::max<std::size_t>(n, 256) + 255) / 256) * 256;
+    }
+
+    std::int32_t* d_tokens_ptr() const noexcept {
+        return reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(d_stage.p) + tok_off);
+    }
+    std::int32_t* d_pos_ptr() const noexcept {
+        return reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(d_stage.p) + pos_off);
+    }
+    std::uint8_t* d_emb_raw_ptr() const noexcept {
+        return static_cast<std::uint8_t*>(d_stage.p) + emb_off;
+    }
+
+    void destroy_graph_entry(GraphEntry& e) noexcept {
+        if (e.exec != nullptr) {
+            const cudaError_t err = cudaGraphExecDestroy(e.exec);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "hy4_flash dfly21: cudaGraphExecDestroy failed: %s\n",
+                             cudaGetErrorString(err));
+            }
+            e.exec = nullptr;
+        }
+        if (e.graph != nullptr) {
+            const cudaError_t err = cudaGraphDestroy(e.graph);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "hy4_flash dfly21: cudaGraphDestroy failed: %s\n",
+                             cudaGetErrorString(err));
+            }
+            e.graph = nullptr;
+        }
+        e.mla_nodes.clear();
+        e.node_params.clear();
+        e.last_args.clear();
+        e.key = {};
+    }
+
+    void clear_graphs() noexcept {
+        for (auto& g : graphs) { destroy_graph_entry(g); }
+    }
+
+    ~Impl() { clear_graphs(); }
 
     DeviceBuffer alloc(std::size_t bytes) {
         const std::size_t sz = ((std::max<std::size_t>(bytes, 256) + 255) / 256) * 256;
@@ -499,9 +583,14 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
     const int n_ff    = int(p.hp.n_ff);
     const int max_k   = std::max({2 * H, heads * v_dim, n_ff, int(p.hp.lc_intermediate)});
 
-    p.d_tokens = p.alloc(std::size_t(Q) * 4);
-    p.d_pos    = p.alloc(std::size_t(Q) * 4);
-    p.d_slots  = p.alloc(std::size_t(Q) * 4);
+    p.tok_off   = 0;
+    p.pos_off   = Impl::align256(std::size_t(Q) * 4);
+    p.emb_off   = Impl::align256(p.pos_off + std::size_t(Q) * 4);
+    p.stage_cap = p.emb_off;
+    p.h_stage   = std::make_unique<PinnedHostBuffer>(p.stage_cap);
+    p.d_stage   = p.alloc(p.stage_cap);
+    p.d_h_prev_in = p.alloc(std::size_t(H) * 4);
+    p.d_slots   = p.alloc(std::size_t(Q) * 4);
     {
         std::vector<std::int32_t> slots(static_cast<std::size_t>(Q));
         for (int i = 0; i < Q; ++i) { slots[std::size_t(i)] = i; }
@@ -545,15 +634,20 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
     p.d_out_toks    = p.alloc(std::size_t(Q) * 4);
     p.d_out_conf    = p.alloc(std::size_t(Q) * 4);
     p.d_out_p1      = p.alloc(std::size_t(Q) * 4);
-    p.h_in_meta     = std::make_unique<PinnedHostBuffer>(std::size_t(2 * Q) * 4);
     p.h_out_res     = std::make_unique<PinnedHostBuffer>(std::size_t(3 * Q) * 4);
+    p.graph_enabled = [] {
+        const char* e = std::getenv("NINFER_DFLY_GRAPH");
+        if (!e || !e[0]) { return true; }
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "off") == 0);
+    }();
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
-                 "VRAM=%.1f MiB)\n",
+                 "graph=%d, VRAM=%.1f MiB)\n",
                  gguf_path.c_str(), p.hp.n_layer, p.hp.block_size, p.max_draft,
                  int(p.hp.enable_logit_correction), int(p.hp.enable_confidence_head),
-                 double(p.vram_bytes) / 1048576.0);
+                 int(p.graph_enabled), double(p.vram_bytes) / 1048576.0);
 }
 
 Dfly21Drafter::~Dfly21Drafter() = default;
@@ -680,148 +774,355 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
     const float attn_scale = 1.0F / std::sqrt(float(p.hp.qk_head_dim));
     cudaStream_t st        = req.stream;
 
-    auto* h_tok = static_cast<std::int32_t*>(p.h_in_meta->data());
-    auto* h_pos = h_tok + p.max_q;
-    h_tok[0]    = req.anchor_token;
+    // Batched contiguous pinned H2D: tokens + positions (+ mmapped embedding rows) in 1 memcpy.
+    const bool emb_from_host = (req.token_embedding.host_data != nullptr);
+    std::size_t stage_bytes  = p.pos_off + std::size_t(Q) * 4;
+    if (emb_from_host) {
+        const std::size_t rb   = static_cast<std::size_t>(req.token_embedding.row_bytes);
+        const std::size_t need = p.emb_off + std::size_t(p.max_q) * rb;
+        if (p.stage_cap < need) {
+            check_cuda(ninfer::wait_for_stream(st), "dfly stage grow sync");
+            p.clear_graphs();
+            const std::size_t new_cap = Impl::align256(need);
+            p.vram_bytes += (new_cap > p.stage_cap) ? (new_cap - p.stage_cap) : 0;
+            p.h_stage   = std::make_unique<PinnedHostBuffer>(new_cap);
+            p.d_stage   = DeviceBuffer(new_cap);
+            p.stage_cap = new_cap;
+        }
+        stage_bytes = p.emb_off + std::size_t(Q) * rb;
+    }
+
+    auto* h_base = static_cast<std::uint8_t*>(p.h_stage->data());
+    auto* h_tok  = reinterpret_cast<std::int32_t*>(h_base + p.tok_off);
+    auto* h_pos  = reinterpret_cast<std::int32_t*>(h_base + p.pos_off);
+    h_tok[0]     = req.anchor_token;
     for (int i = 1; i < Q; ++i) { h_tok[i] = p.hp.mask_token_id; }
     for (int i = 0; i < Q; ++i) { h_pos[i] = req.anchor_pos + i; }
-
-    check_cuda(cudaMemcpyAsync(p.d_tokens.p, h_tok, std::size_t(Q) * 4, cudaMemcpyHostToDevice, st),
-               "dfly tokens H2D");
-    check_cuda(cudaMemcpyAsync(p.d_pos.p, h_pos, std::size_t(Q) * 4, cudaMemcpyHostToDevice, st),
-               "dfly pos H2D");
-
-    auto* d_raw_emb = static_cast<float*>(p.d_raw_emb.p);
-    if (req.token_embedding.host_data != nullptr) {
-        const std::size_t rb   = static_cast<std::size_t>(req.token_embedding.row_bytes);
-        const std::size_t need = std::size_t(p.max_q) * rb;
-        if (p.emb_raw_cap < need) {
-            p.h_emb_raw   = std::make_unique<PinnedHostBuffer>(need);
-            p.d_emb_raw   = DeviceBuffer(need);
-            p.emb_raw_cap = need;
-        }
-        auto* dst = static_cast<std::uint8_t*>(p.h_emb_raw->data());
+    if (emb_from_host) {
+        const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
+        auto* dst            = h_base + p.emb_off;
         for (int i = 0; i < Q; ++i) {
             const int tid = std::max(0, std::min(req.token_embedding.rows - 1, h_tok[i]));
-            std::memcpy(dst + std::size_t(i) * rb, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
+            std::memcpy(dst + std::size_t(i) * rb,
+                        req.token_embedding.host_data + std::size_t(tid) * rb, rb);
         }
-        check_cuda(cudaMemcpyAsync(p.d_emb_raw.p, dst, std::size_t(Q) * rb, cudaMemcpyHostToDevice, st),
-                   "dfly mmap emb H2D");
-        if (req.token_embedding.is_bf16) {
-            kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(p.d_emb_raw.p), nullptr,
-                                        Q, H, H, d_raw_emb, st);
-        } else {
-            gguf::dequantize_rows(req.token_embedding.ggml, p.d_emb_raw.p,
-                                  req.token_embedding.row_bytes, H, nullptr, Q, d_raw_emb, H, st);
-        }
-    } else if (req.token_embedding.is_bf16) {
-        kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(req.token_embedding.data),
-                                    static_cast<const std::int32_t*>(p.d_tokens.p), Q, H, H,
-                                    d_raw_emb, st);
-    } else {
-        gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
-                              req.token_embedding.row_bytes, H,
-                              static_cast<const std::int32_t*>(p.d_tokens.p), Q, d_raw_emb, H, st);
     }
-    auto* d_h = static_cast<float*>(p.d_h.p);
-    check_cuda(cudaMemcpyAsync(d_h, d_raw_emb, std::size_t(Q) * H * 4, cudaMemcpyDeviceToDevice, st),
-               "dfly raw_emb->h");
+    check_cuda(cudaMemcpyAsync(p.d_stage.p, h_base, stage_bytes, cudaMemcpyHostToDevice, st),
+               "dfly batched stage H2D");
+    check_cuda(cudaMemcpyAsync(p.d_h_prev_in.p, req.d_h_prev, std::size_t(H) * 4,
+                               cudaMemcpyDeviceToDevice, st),
+               "dfly h_prev D2D");
 
-    kernels::dfly21_rmsnorm_concat_f32(d_raw_emb, p.mtp_enorm.ptr(), req.d_h_prev,
-                                       p.mtp_hnorm.ptr(), H, eps,
-                                       static_cast<float*>(p.d_cat_2d_f32.p), st);
-    gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_cat_2d_f32.p), 2 * H, 1,
-                                         nullptr, nullptr, p.d_vec_act.p, st);
-    p.project_f32_quantized(p.mtp_eh_proj, p.d_vec_act.p, 1, static_cast<float*>(p.d_fused_f32.p),
-                            gguf::Epilogue::Store, st);
-    const bool f012 = (p.hp.mtp_fusion == "fuse012");
-    kernels::dfly21_mtp_add_gates(d_h, static_cast<const float*>(p.d_fused_f32.p),
-                                  p.mtp_gate.ptr(),
-                                  f012 && p.mtp_gate1.count > 0 ? p.mtp_gate1.ptr() : nullptr,
-                                  f012 && p.mtp_gate2.count > 0 ? p.mtp_gate2.ptr() : nullptr, Q, H,
-                                  st);
-
-    const auto* d_pos_ptr   = static_cast<const std::int32_t*>(p.d_pos.p);
+    auto* d_raw_emb         = static_cast<float*>(p.d_raw_emb.p);
+    auto* d_h               = static_cast<float*>(p.d_h.p);
+    auto* d_out_h_f32       = static_cast<float*>(p.d_out_h_f32.p);
+    auto* d_out_h_bf16      = static_cast<__nv_bfloat16*>(p.d_out_h_bf16.p);
+    auto* d_base_logits     = static_cast<float*>(p.d_base_logits.p);
+    const auto* d_tok_ptr   = p.d_tokens_ptr();
+    const auto* d_pos_ptr   = p.d_pos_ptr();
+    const auto* d_emb_ptr   = p.d_emb_raw_ptr();
     const auto* d_slots_ptr = static_cast<const std::int32_t*>(p.d_slots.p);
+    const auto* d_h_prev_p  = static_cast<const float*>(p.d_h_prev_in.p);
+    const bool f012         = (p.hp.mtp_fusion == "fuse012");
 
-    for (std::uint32_t il = 0; il < p.hp.n_layer; ++il) {
-        const auto& L = p.layers[il];
-
-        kernels::rms_rows(d_h, H, H, Q, L.attn_norm.ptr(), eps,
-                          static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
-        const auto* u_bf16 = static_cast<const __nv_bfloat16*>(p.d_norm_bf16.p);
-
-        p.project_bf16_to_f32(L.q_a, u_bf16, Q, static_cast<float*>(p.d_q_a.p), st);
-        kernels::rms_rows(static_cast<const float*>(p.d_q_a.p), q_lora, q_lora, Q, L.q_a_norm.ptr(),
-                          eps, static_cast<__nv_bfloat16*>(p.d_q_a_bf16.p), nullptr, st);
-        p.project_bf16_to_f32(L.q_b, static_cast<const __nv_bfloat16*>(p.d_q_a_bf16.p), Q,
-                              static_cast<float*>(p.d_q_b.p), st);
-        kernels::split_rotate_q(static_cast<const float*>(p.d_q_b.p), Q, heads, qk_nope, qk_rope,
-                                d_pos_ptr, req.freq_sparse,
-                                static_cast<__nv_bfloat16*>(p.d_q_nope_bf16.p),
-                                static_cast<float*>(p.d_q_pe.p), st);
-        kernels::batched_head_gemm_bf16_f32(
-            Q, heads, kv_lora, qk_nope, static_cast<const __nv_bfloat16*>(p.d_q_nope_bf16.p),
-            qk_nope, heads * qk_nope, static_cast<const __nv_bfloat16*>(L.k_b_bf16.p),
-            static_cast<float*>(p.d_q_abs.p), kv_lora, heads * kv_lora, st);
-        kernels::pack_absorbed_q(static_cast<const float*>(p.d_q_abs.p),
-                                 static_cast<const float*>(p.d_q_pe.p), Q, heads, kv_lora, qk_rope,
-                                 static_cast<__half*>(p.d_q_packed.p), st);
-
-        p.project_bf16_to_f32(L.kv_a_mqa, u_bf16, Q, static_cast<float*>(p.d_kv_pe.p), st);
-        kernels::mla_kv_post({static_cast<const float*>(p.d_kv_pe.p), Q, kv_lora, qk_rope,
-                              L.kv_a_norm.ptr(), eps, d_pos_ptr, d_slots_ptr, req.freq_sparse,
-                              static_cast<__half*>(p.d_draft_k.p), 0, nullptr, 0, 0},
-                             st);
-
-        kernels::dfly21_mla_attention(
-            {static_cast<const __half*>(p.d_q_packed.p), Q, heads, kv_lora, qk_rope,
-             req.hist_caches[il], req.anchor_pos, req.vis_pos[il], req.vis_count[il],
-             static_cast<const __half*>(p.d_draft_k.p), p.hp.attn_causal,
-             L.sinks.count > 0 ? L.sinks.ptr() : nullptr, attn_scale,
-             static_cast<__nv_bfloat16*>(p.d_attn_lat.p)},
-            st);
-
-        kernels::batched_head_gemm_bf16_f32(
-            Q, heads, v_dim, kv_lora, static_cast<const __nv_bfloat16*>(p.d_attn_lat.p), kv_lora,
-            heads * kv_lora, static_cast<const __nv_bfloat16*>(L.v_b_bf16.p),
-            static_cast<float*>(p.d_attn_v.p), v_dim, heads * v_dim, st);
-
-        if (L.attn_gate.valid) {
-            p.project_bf16_to_f32(L.attn_gate, u_bf16, Q, static_cast<float*>(p.d_attn_gate.p), st);
-            kernels::mla_gate_mul(static_cast<const float*>(p.d_attn_v.p),
-                                  static_cast<const float*>(p.d_attn_gate.p), Q, heads * v_dim,
-                                  static_cast<__nv_bfloat16*>(p.d_attn_gated.p), st);
+    auto run_body = [&]() {
+        if (emb_from_host) {
+            if (req.token_embedding.is_bf16) {
+                kernels::gather_bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_emb_ptr),
+                                            nullptr, Q, H, H, d_raw_emb, st);
+            } else {
+                gguf::dequantize_rows(req.token_embedding.ggml, d_emb_ptr,
+                                      req.token_embedding.row_bytes, H, nullptr, Q, d_raw_emb, H,
+                                      st);
+            }
+        } else if (req.token_embedding.is_bf16) {
+            kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(req.token_embedding.data),
+                                        d_tok_ptr, Q, H, H, d_raw_emb, st);
         } else {
-            kernels::f32_to_bf16(static_cast<const float*>(p.d_attn_v.p),
-                                 static_cast<__nv_bfloat16*>(p.d_attn_gated.p),
-                                 std::int64_t(Q) * heads * v_dim, st);
+            gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
+                                  req.token_embedding.row_bytes, H, d_tok_ptr, Q, d_raw_emb, H, st);
         }
-        p.project_bf16_to_f32(L.attn_output, static_cast<const __nv_bfloat16*>(p.d_attn_gated.p), Q,
-                              static_cast<float*>(p.d_sub_out.p), st);
-        kernels::dfly21_residual_norm_add(
-            d_h, static_cast<const float*>(p.d_sub_out.p),
-            L.post_attn_norm.count > 0 ? L.post_attn_norm.ptr() : nullptr, Q, H, eps, st);
+        check_cuda(
+            cudaMemcpyAsync(d_h, d_raw_emb, std::size_t(Q) * H * 4, cudaMemcpyDeviceToDevice, st),
+            "dfly raw_emb->h");
 
-        kernels::rms_rows(d_h, H, H, Q, L.ffn_norm.ptr(), eps,
-                          static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
-        p.project_bf16_to_f32(L.ffn_gate, u_bf16, Q, static_cast<float*>(p.d_ffn_gate.p), st);
-        p.project_bf16_to_f32(L.ffn_up, u_bf16, Q, static_cast<float*>(p.d_ffn_up.p), st);
-        kernels::swiglu(static_cast<const float*>(p.d_ffn_gate.p),
-                        static_cast<const float*>(p.d_ffn_up.p), Q, n_ff,
-                        static_cast<__nv_bfloat16*>(p.d_ffn_mid.p), st);
-        p.project_bf16_to_f32(L.ffn_down, static_cast<const __nv_bfloat16*>(p.d_ffn_mid.p), Q,
-                              static_cast<float*>(p.d_sub_out.p), st);
-        kernels::dfly21_residual_norm_add(d_h, static_cast<const float*>(p.d_sub_out.p), nullptr, Q,
-                                          H, eps, st);
+        kernels::dfly21_rmsnorm_concat_f32(d_raw_emb, p.mtp_enorm.ptr(), d_h_prev_p,
+                                           p.mtp_hnorm.ptr(), H, eps,
+                                           static_cast<float*>(p.d_cat_2d_f32.p), st);
+        gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_cat_2d_f32.p), 2 * H, 1,
+                                             nullptr, nullptr, p.d_vec_act.p, st);
+        p.project_f32_quantized(p.mtp_eh_proj, p.d_vec_act.p, 1,
+                                static_cast<float*>(p.d_fused_f32.p), gguf::Epilogue::Store, st);
+        kernels::dfly21_mtp_add_gates(
+            d_h, static_cast<const float*>(p.d_fused_f32.p), p.mtp_gate.ptr(),
+            f012 && p.mtp_gate1.count > 0 ? p.mtp_gate1.ptr() : nullptr,
+            f012 && p.mtp_gate2.count > 0 ? p.mtp_gate2.ptr() : nullptr, Q, H, st);
+
+        for (std::uint32_t il = 0; il < p.hp.n_layer; ++il) {
+            const auto& L = p.layers[il];
+
+            kernels::rms_rows(d_h, H, H, Q, L.attn_norm.ptr(), eps,
+                              static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
+            const auto* u_bf16 = static_cast<const __nv_bfloat16*>(p.d_norm_bf16.p);
+
+            p.project_bf16_to_f32(L.q_a, u_bf16, Q, static_cast<float*>(p.d_q_a.p), st);
+            kernels::rms_rows(static_cast<const float*>(p.d_q_a.p), q_lora, q_lora, Q,
+                              L.q_a_norm.ptr(), eps, static_cast<__nv_bfloat16*>(p.d_q_a_bf16.p),
+                              nullptr, st);
+            p.project_bf16_to_f32(L.q_b, static_cast<const __nv_bfloat16*>(p.d_q_a_bf16.p), Q,
+                                  static_cast<float*>(p.d_q_b.p), st);
+            kernels::split_rotate_q(static_cast<const float*>(p.d_q_b.p), Q, heads, qk_nope,
+                                    qk_rope, d_pos_ptr, req.freq_sparse,
+                                    static_cast<__nv_bfloat16*>(p.d_q_nope_bf16.p),
+                                    static_cast<float*>(p.d_q_pe.p), st);
+            kernels::batched_head_gemm_bf16_f32(
+                Q, heads, kv_lora, qk_nope, static_cast<const __nv_bfloat16*>(p.d_q_nope_bf16.p),
+                qk_nope, heads * qk_nope, static_cast<const __nv_bfloat16*>(L.k_b_bf16.p),
+                static_cast<float*>(p.d_q_abs.p), kv_lora, heads * kv_lora, st);
+            kernels::pack_absorbed_q(static_cast<const float*>(p.d_q_abs.p),
+                                     static_cast<const float*>(p.d_q_pe.p), Q, heads, kv_lora,
+                                     qk_rope, static_cast<__half*>(p.d_q_packed.p), st);
+
+            p.project_bf16_to_f32(L.kv_a_mqa, u_bf16, Q, static_cast<float*>(p.d_kv_pe.p), st);
+            kernels::mla_kv_post({static_cast<const float*>(p.d_kv_pe.p), Q, kv_lora, qk_rope,
+                                  L.kv_a_norm.ptr(), eps, d_pos_ptr, d_slots_ptr, req.freq_sparse,
+                                  static_cast<__half*>(p.d_draft_k.p), 0, nullptr, 0, 0},
+                                 st);
+
+            kernels::dfly21_mla_attention(
+                {static_cast<const __half*>(p.d_q_packed.p), Q, heads, kv_lora, qk_rope,
+                 req.hist_caches[il], req.anchor_pos, req.vis_pos[il], req.vis_count[il],
+                 static_cast<const __half*>(p.d_draft_k.p), p.hp.attn_causal,
+                 L.sinks.count > 0 ? L.sinks.ptr() : nullptr, attn_scale,
+                 static_cast<__nv_bfloat16*>(p.d_attn_lat.p)},
+                st);
+
+            kernels::batched_head_gemm_bf16_f32(
+                Q, heads, v_dim, kv_lora, static_cast<const __nv_bfloat16*>(p.d_attn_lat.p),
+                kv_lora, heads * kv_lora, static_cast<const __nv_bfloat16*>(L.v_b_bf16.p),
+                static_cast<float*>(p.d_attn_v.p), v_dim, heads * v_dim, st);
+
+            if (L.attn_gate.valid) {
+                p.project_bf16_to_f32(L.attn_gate, u_bf16, Q, static_cast<float*>(p.d_attn_gate.p),
+                                      st);
+                kernels::mla_gate_mul(static_cast<const float*>(p.d_attn_v.p),
+                                      static_cast<const float*>(p.d_attn_gate.p), Q, heads * v_dim,
+                                      static_cast<__nv_bfloat16*>(p.d_attn_gated.p), st);
+            } else {
+                kernels::f32_to_bf16(static_cast<const float*>(p.d_attn_v.p),
+                                     static_cast<__nv_bfloat16*>(p.d_attn_gated.p),
+                                     std::int64_t(Q) * heads * v_dim, st);
+            }
+            p.project_bf16_to_f32(L.attn_output,
+                                  static_cast<const __nv_bfloat16*>(p.d_attn_gated.p), Q,
+                                  static_cast<float*>(p.d_sub_out.p), st);
+            kernels::dfly21_residual_norm_add(
+                d_h, static_cast<const float*>(p.d_sub_out.p),
+                L.post_attn_norm.count > 0 ? L.post_attn_norm.ptr() : nullptr, Q, H, eps, st);
+
+            kernels::rms_rows(d_h, H, H, Q, L.ffn_norm.ptr(), eps,
+                              static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
+            p.project_bf16_to_f32(L.ffn_gate, u_bf16, Q, static_cast<float*>(p.d_ffn_gate.p), st);
+            p.project_bf16_to_f32(L.ffn_up, u_bf16, Q, static_cast<float*>(p.d_ffn_up.p), st);
+            kernels::swiglu(static_cast<const float*>(p.d_ffn_gate.p),
+                            static_cast<const float*>(p.d_ffn_up.p), Q, n_ff,
+                            static_cast<__nv_bfloat16*>(p.d_ffn_mid.p), st);
+            p.project_bf16_to_f32(L.ffn_down, static_cast<const __nv_bfloat16*>(p.d_ffn_mid.p), Q,
+                                  static_cast<float*>(p.d_sub_out.p), st);
+            kernels::dfly21_residual_norm_add(d_h, static_cast<const float*>(p.d_sub_out.p), nullptr,
+                                              Q, H, eps, st);
+        }
+
+        kernels::rms_rows(d_h, H, H, Q, p.output_norm.ptr(), eps, d_out_h_bf16, d_out_h_f32, st);
+        p.project_target_f32(req.output_head, d_out_h_bf16, Q, d_base_logits, st);
+    };
+
+    bool ran_graph = false;
+    if (p.graph_enabled && Q >= 1 && Q < Impl::kMaxGraphQ) {
+        auto& entry = p.graphs[Q];
+        const Impl::GraphKey key{
+            .Q             = Q,
+            .emb_from_host = emb_from_host,
+            .emb_is_bf16   = req.token_embedding.is_bf16,
+            .emb_ggml      = static_cast<int>(req.token_embedding.ggml),
+            .emb_data      = emb_from_host ? nullptr : req.token_embedding.data,
+            .head_bf16e4   = (req.output_head.bf16e4 != nullptr && req.output_head.bf16e4->valid())
+                                 ? static_cast<const void*>(req.output_head.bf16e4)
+                                 : nullptr,
+            .head_is_bf16  = req.output_head.is_bf16,
+            .head_ggml     = static_cast<int>(req.output_head.ggml),
+            .head_data     = req.output_head.data,
+            .freq_sparse   = req.freq_sparse,
+        };
+        if (entry.exec != nullptr && !(entry.key == key)) {
+            check_cuda(ninfer::wait_for_stream(st), "dfly graph key swap sync");
+            p.destroy_graph_entry(entry);
+            entry.disabled = false;
+        }
+        if (!entry.disabled && entry.exec == nullptr) {
+            cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                entry.disabled = true;
+                std::fprintf(stderr, "hy4_flash dfly21: graph capture begin failed Q=%d (%s); using eager\n",
+                             Q, cudaGetErrorString(err));
+            } else {
+                bool body_ok = true;
+                try {
+                    run_body();
+                } catch (const std::exception& ex) {
+                    body_ok = false;
+                    std::fprintf(stderr, "hy4_flash dfly21: graph capture body failed Q=%d (%s); using eager\n",
+                                 Q, ex.what());
+                }
+                cudaGraph_t g = nullptr;
+                const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+                if (!body_ok || end_err != cudaSuccess || g == nullptr) {
+                    if (g != nullptr) { (void)cudaGraphDestroy(g); }
+                    (void)cudaGetLastError();
+                    entry.disabled = true;
+                    if (body_ok) {
+                        std::fprintf(stderr, "hy4_flash dfly21: graph capture end failed Q=%d (%s); using eager\n",
+                                     Q, cudaGetErrorString(end_err));
+                    }
+                } else {
+                    std::size_t num_nodes = 0;
+                    const cudaError_t cnt_err = cudaGraphGetNodes(g, nullptr, &num_nodes);
+                    std::vector<cudaGraphNode_t> nodes(cnt_err == cudaSuccess ? num_nodes : 0);
+                    const bool got_nodes =
+                        (cnt_err == cudaSuccess) && (num_nodes > 0) &&
+                        (cudaGraphGetNodes(g, nodes.data(), &num_nodes) == cudaSuccess);
+
+                    std::vector<bool> matched(p.hp.n_layer, false);
+                    entry.mla_nodes.assign(p.hp.n_layer, nullptr);
+                    entry.node_params.assign(p.hp.n_layer, {});
+                    entry.last_args.assign(p.hp.n_layer, {});
+                    std::size_t found_mla = 0;
+
+                    if (got_nodes) {
+                        const auto* exp_q   = static_cast<const __half*>(p.d_q_packed.p);
+                        const auto* exp_dk  = static_cast<const __half*>(p.d_draft_k.p);
+                        const auto* exp_out = static_cast<const __nv_bfloat16*>(p.d_attn_lat.p);
+                        for (std::size_t ni = 0; ni < num_nodes; ++ni) {
+                            cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
+                            if (cudaGraphNodeGetType(nodes[ni], &ntype) != cudaSuccess ||
+                                ntype != cudaGraphNodeTypeKernel) {
+                                continue;
+                            }
+                            cudaKernelNodeParams kp{};
+                            if (cudaGraphKernelNodeGetParams(nodes[ni], &kp) != cudaSuccess) {
+                                continue;
+                            }
+                            if (kp.gridDim.x != static_cast<unsigned>(Q * heads) ||
+                                kp.gridDim.y != 1U || kp.gridDim.z != 1U ||
+                                kp.blockDim.x != 128U || kp.blockDim.y != 1U ||
+                                kp.blockDim.z != 1U || kp.sharedMemBytes != 0U ||
+                                kp.extra != nullptr || kp.kernelParams == nullptr ||
+                                kp.kernelParams[0] == nullptr) {
+                                continue;
+                            }
+                            const void* first_ptr = nullptr;
+                            std::memcpy(&first_ptr, kp.kernelParams[0], sizeof(void*));
+                            if (first_ptr != exp_q) { continue; }
+                            kernels::Dfly21MlaArgs a{};
+                            std::memcpy(&a, kp.kernelParams[0], sizeof(a));
+                            if (a.K != Q || a.heads != heads || a.kv_lora != kv_lora ||
+                                a.qk_rope != qk_rope || a.draft_k != exp_dk || a.out != exp_out ||
+                                a.causal != p.hp.attn_causal || a.anchor_pos != req.anchor_pos ||
+                                a.scale != attn_scale) {
+                                continue;
+                            }
+                            for (std::size_t il = 0; il < p.hp.n_layer; ++il) {
+                                if (matched[il]) { continue; }
+                                const auto* exp_sinks =
+                                    p.layers[il].sinks.count > 0 ? p.layers[il].sinks.ptr()
+                                                                 : nullptr;
+                                if (a.hist_cache == req.hist_caches[il] &&
+                                    a.vis_pos == req.vis_pos[il] &&
+                                    a.vis_count == req.vis_count[il] &&
+                                    a.sinks == exp_sinks) {
+                                    matched[il]           = true;
+                                    entry.mla_nodes[il]   = nodes[ni];
+                                    kp.kernelParams       = nullptr;
+                                    entry.node_params[il] = kp;
+                                    entry.last_args[il]   = a;
+                                    ++found_mla;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    cudaGraphExec_t ex = nullptr;
+                    if (found_mla != p.hp.n_layer) {
+                        (void)cudaGraphDestroy(g);
+                        (void)cudaGetLastError();
+                        entry.mla_nodes.clear();
+                        entry.node_params.clear();
+                        entry.last_args.clear();
+                        entry.disabled = true;
+                        std::fprintf(stderr,
+                                     "hy4_flash dfly21: graph MLA node match %zu/%u Q=%d; using eager\n",
+                                     found_mla, p.hp.n_layer, Q);
+                    } else if (const cudaError_t inst_err = cudaGraphInstantiate(&ex, g, 0);
+                               inst_err != cudaSuccess) {
+                        if (ex != nullptr) { (void)cudaGraphExecDestroy(ex); }
+                        (void)cudaGraphDestroy(g);
+                        (void)cudaGetLastError();
+                        entry.mla_nodes.clear();
+                        entry.node_params.clear();
+                        entry.last_args.clear();
+                        entry.disabled = true;
+                        std::fprintf(stderr,
+                                     "hy4_flash dfly21: graph instantiate failed Q=%d (%s); using eager\n",
+                                     Q, cudaGetErrorString(inst_err));
+                    } else {
+                        entry.key   = key;
+                        entry.graph = g;
+                        entry.exec  = ex;
+                        std::fprintf(stderr,
+                                     "hy4_flash dfly21: captured graph Q=%d (%zu nodes, %zu mla)\n",
+                                     Q, num_nodes, found_mla);
+                    }
+                }
+            }
+        }
+        if (!entry.disabled && entry.exec != nullptr) {
+            bool patch_ok = true;
+            for (std::size_t il = 0; il < p.hp.n_layer; ++il) {
+                auto& la = entry.last_args[il];
+                if (la.anchor_pos != req.anchor_pos || la.hist_cache != req.hist_caches[il] ||
+                    la.vis_pos != req.vis_pos[il] || la.vis_count != req.vis_count[il]) {
+                    la.anchor_pos = req.anchor_pos;
+                    la.hist_cache = req.hist_caches[il];
+                    la.vis_pos    = req.vis_pos[il];
+                    la.vis_count  = req.vis_count[il];
+                    void* param_ptrs[1] = {&la};
+                    cudaKernelNodeParams kp = entry.node_params[il];
+                    kp.kernelParams = param_ptrs;
+                    kp.extra        = nullptr;
+                    const cudaError_t uerr =
+                        cudaGraphExecKernelNodeSetParams(entry.exec, entry.mla_nodes[il], &kp);
+                    if (uerr != cudaSuccess) {
+                        std::fprintf(stderr,
+                                     "hy4_flash dfly21: graph MLA node update failed Q=%d il=%zu (%s); using eager\n",
+                                     Q, il, cudaGetErrorString(uerr));
+                        (void)cudaGetLastError();
+                        patch_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (patch_ok) {
+                check_cuda(ninfer::launch_graph(entry.exec, st), "dfly graph launch");
+                ran_graph = true;
+            } else {
+                p.destroy_graph_entry(entry);
+                entry.disabled = true;
+            }
+        }
     }
-
-    auto* d_out_h_f32  = static_cast<float*>(p.d_out_h_f32.p);
-    auto* d_out_h_bf16 = static_cast<__nv_bfloat16*>(p.d_out_h_bf16.p);
-    kernels::rms_rows(d_h, H, H, Q, p.output_norm.ptr(), eps, d_out_h_bf16, d_out_h_f32, st);
-
-    auto* d_base_logits = static_cast<float*>(p.d_base_logits.p);
-    p.project_target_f32(req.output_head, d_out_h_bf16, Q, d_base_logits, st);
+    if (!ran_graph) { run_body(); }
 
     auto* d_out_toks     = static_cast<std::int32_t*>(p.d_out_toks.p);
     auto* d_out_conf     = static_cast<float*>(p.d_out_conf.p);
@@ -858,15 +1159,15 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                     }
                     const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
                     const int tid = std::max(0, std::min(req.token_embedding.rows - 1, prev_tok));
-                    auto* dst = static_cast<std::uint8_t*>(p.h_emb_raw->data());
+                    auto* dst = h_base + p.emb_off;
                     std::memcpy(dst, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
-                    check_cuda(cudaMemcpyAsync(p.d_emb_raw.p, dst, rb, cudaMemcpyHostToDevice, st),
+                    check_cuda(cudaMemcpyAsync(p.d_emb_raw_ptr(), dst, rb, cudaMemcpyHostToDevice, st),
                                "dfly e_prev emb H2D");
                     if (req.token_embedding.is_bf16) {
-                        kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(p.d_emb_raw.p),
+                        kernels::gather_bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_emb_ptr),
                                                     nullptr, 1, H, H, ep, st);
                     } else {
-                        gguf::dequantize_rows(req.token_embedding.ggml, p.d_emb_raw.p,
+                        gguf::dequantize_rows(req.token_embedding.ggml, d_emb_ptr,
                                               req.token_embedding.row_bytes, H, nullptr, 1, ep, H, st);
                     }
                 } else if (req.token_embedding.is_bf16) {

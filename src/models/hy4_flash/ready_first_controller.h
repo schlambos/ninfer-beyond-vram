@@ -349,13 +349,29 @@ private:
 
     struct LayerContext {
         explicit LayerContext(std::uint32_t pairs, std::uint32_t experts, std::uint32_t waves)
-            : gpu(std::make_unique<ReadyFirstGpu>(pairs, experts, waves)) {}
+            : gpu(std::make_unique<ReadyFirstGpu>(pairs, experts, waves)),
+              eager_routed(experts, 0),
+              eager_resident(experts, 0),
+              eager_mask(experts, 0),
+              eager_slot_pub(waves, false),
+              eager_steps(waves) {
+            eager_produced.reserve(waves);
+            eager_batch.reserve(64);
+        }
         std::unique_ptr<ReadyFirstGpu> gpu;
         std::atomic<bool> eager_busy{false};
         std::atomic<bool> graph_awaiting_release{false};
         std::atomic<std::uint32_t> last_replay_epoch_seq{0};
         std::mutex events_mu;
         std::deque<CompletionEvent> events; // bounded per-layer completion queue
+        // Reusable per-layer eager scratch (avoids per-layer heap allocations).
+        std::vector<std::uint8_t> eager_routed;
+        std::vector<std::uint8_t> eager_resident;
+        std::vector<std::int32_t> eager_mask;
+        std::vector<bool> eager_slot_pub;
+        std::vector<PlannedWave> eager_steps;
+        std::vector<PlannedWave> eager_produced;
+        std::vector<CompletionEvent> eager_batch;
     };
 
     void worker_loop();

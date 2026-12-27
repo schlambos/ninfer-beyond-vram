@@ -29,6 +29,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace ninfer::models::hy4_flash {
 
@@ -249,12 +251,61 @@ struct T5ControllerConfig {
     // 0.55/0.60/0.65 (upstream f936fdd / EVICT floor). The offline sweep over 0.30-0.70 on the
     // selection request picked these same values (evidence-m5-t5/replay/floor_sweep.txt).
     float floor[3] = {0.55F, 0.60F, 0.65F};
-    // Draft j continues while its window's tokens/ms stays within this fraction of the best so
-    // far: a dip at one depth may be recovered by confident drafts after it.
-    float continue_slack = 0.04F;
+    // Draft j continues while its window's tokens/ms does not drop below the best so far.
+    // Changed from 0.04F -> 0.0F: slack widened marginal prose/JSON/sampled rounds in M5.
+    float continue_slack = 0.0F;
     // Rounds of model evidence at which the T5 cost fully replaces M4's line.
     double full_weight_rounds = 24.0;
+    // When true, choose() enforces floor[min(k-1, 2)] strictly before accepting draft k-1.
+    // Default false preserves synthetic unit tests (test_t5_controller.cpp); enabled in serving
+    // via t5_controller_config_from_env() (NINFER_DFLY_T5_CHOOSE_FLOOR, default 1).
+    bool enforce_choose_floor = false;
+    // When false, skip_drafts() disables periodic forced cold probing (stale >= kProbeInterval)
+    // while still measuring brand-new requests (observed_first < kProbeObservations).
+    // Default true preserves unit test test_probe_prevents_lockout(); disabled in serving via
+    // t5_controller_config_from_env() (NINFER_DFLY_T5_PROBE, default 0).
+    bool enable_periodic_probe = true;
+    // Empirical super-linear expert-miss cliff gate (routes.bin decode-only unique experts/layer:
+    // T=1->2 +8.96, T=2->3 +8.66, T=3->4 +9.37, T=4->5 +13.34 cliff requiring p_cum >= 0.73).
+    // For draft index j >= cliff_draft_idx (j=3 -> T=4->5), require cumulative survival >= cliff_cum_p.
+    int cliff_draft_idx = 3;
+    float cliff_cum_p   = 0.73F;
 };
+
+inline T5ControllerConfig t5_controller_config_from_env() {
+    auto parse_bool = [](const char* name, bool def) {
+        const char* e = std::getenv(name);
+        if (!e || !e[0]) { return def; }
+        return std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "on") == 0;
+    };
+    auto parse_float = [](const char* name, float def, float lo, float hi) {
+        const char* e = std::getenv(name);
+        if (!e || !e[0]) { return def; }
+        char* end = nullptr;
+        const float v = std::strtof(e, &end);
+        if (end == e || !std::isfinite(v)) { return def; }
+        return std::clamp(v, lo, hi);
+    };
+    auto parse_int = [](const char* name, int def, int lo, int hi) {
+        const char* e = std::getenv(name);
+        if (!e || !e[0]) { return def; }
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end == e) { return def; }
+        return int(std::clamp<long>(v, lo, hi));
+    };
+    T5ControllerConfig cfg;
+    cfg.floor[0]              = parse_float("NINFER_DFLY_T5_FLOOR0", 0.55F, 0.0F, 1.0F);
+    cfg.floor[1]              = parse_float("NINFER_DFLY_T5_FLOOR1", 0.60F, 0.0F, 1.0F);
+    cfg.floor[2]              = parse_float("NINFER_DFLY_T5_FLOOR2", 0.65F, 0.0F, 1.0F);
+    cfg.continue_slack        = parse_float("NINFER_DFLY_T5_SLACK", 0.0F, 0.0F, 0.25F);
+    cfg.full_weight_rounds    = double(parse_float("NINFER_DFLY_T5_FULL_ROUNDS", 24.0F, 1.0F, 1000.0F));
+    cfg.enforce_choose_floor  = parse_bool("NINFER_DFLY_T5_CHOOSE_FLOOR", true);
+    cfg.enable_periodic_probe = parse_bool("NINFER_DFLY_T5_PROBE", false);
+    cfg.cliff_draft_idx       = parse_int("NINFER_DFLY_T5_CLIFF_J", 3, 0, kT5MaxDrafts - 1);
+    cfg.cliff_cum_p           = parse_float("NINFER_DFLY_T5_CLIFF_P", 0.73F, 0.0F, 1.0F);
+    return cfg;
+}
 
 // The controller. One per engine (round costs and demand are the engine's); survival is the
 // request's (T5SourceSurvival for lookup, M4's Dfly21SeqSurvival history for DFly via `hist`).
@@ -266,9 +317,13 @@ public:
     // drafter's own time is taken off it here; the T5 model measures verification alone.
     void begin_round(const T5FallbackRule& m4) noexcept {
         m4_ = m4;
+        // Only strip drafter ms when M4's cost array carries real millisecond timings (avoid
+        // subtracting 2.8 ms from M4's dimensionless cold-start prior cost[1] == 1.0).
+        const bool m4_is_ms = m4.cost[1] > draft_base_ms_;
         const auto m4_verify = [&](int rows) {
             const double c = double(m4.cost[rows]);
-            const double d = rows >= 2 ? draft_base_ms_ + draft_step_ms_ * (rows - 1) : 0.0;
+            if (!m4_is_ms || rows < 2) { return c; }
+            const double d = draft_base_ms_ + draft_step_ms_ * (rows - 1);
             return std::max(0.5 * c, c - d);
         };
         const double prior[T5RoundCost::kFeatures] = {
@@ -309,27 +364,37 @@ public:
     // kProbeInterval rounds, always drafts (no persistent lockout).
     [[nodiscard]] bool skip_drafts(const T5SourceSurvival& seq, const float (&hist)[kT5HistSlots],
                                    int cap) const noexcept {
-        if (seq.needs_probe() || cap <= 0) { return false; }
+        const bool probe = cfg_.enable_periodic_probe
+                               ? seq.needs_probe()
+                               : (seq.observed_first < T5SourceSurvival::kProbeObservations);
+        if (probe || cap <= 0) { return false; }
         const double one = 1.0 / cost_plain_;
         double c = 1.0, e = 1.0;
         for (int k = 1; k <= cap && k <= kT5MaxDrafts; ++k) {
             c *= double(hist[k - 1]);
             e += c;
-            const double ms = round_cost(k + 1) + draft_base_ms_ + draft_step_ms_ * k;
+            const double step_extra = cost_rows_[1] > 2.0 ? (draft_base_ms_ + draft_step_ms_ * k) : 0.0;
+            const double ms = round_cost(k + 1) + step_extra;
             if (e / ms > one) { return false; }
         }
         return true;
     }
 
     // Streaming decision while drafting: keep draft j (probs[0..j] are calibrated probabilities).
+    // Removes draft_base_ms_ sunk bias from keep() comparison (only marginal per-draft step_ms
+    // applies when costs are in ms) and enforces empirical T=4->5+ cumulative survival cliff.
     [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots]) const noexcept {
         if (j < 0 || j >= kT5MaxDrafts) { return false; }
         if (!(probs[j] >= cfg_.floor[std::min(j, 2)])) { return false; }
-        double c = 1.0, e = 1.0, best = 1.0 / (round_cost(1) + draft_base_ms_);
+        const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
+        double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
             c *= double(t5_chance(hist[i], probs[i]));
+            if (i >= cfg_.cliff_draft_idx && cfg_.cliff_cum_p > 0.0F && c < double(cfg_.cliff_cum_p)) {
+                return false;
+            }
             e += c;
-            const double r = e / (round_cost(i + 2) + draft_base_ms_ + draft_step_ms_ * (i + 1));
+            const double r = e / (round_cost(i + 2) + step_ms * double(i + 1));
             if (i < j) {
                 best = std::max(best, r);
             } else {
@@ -341,7 +406,7 @@ public:
 
     // After drafting `made` drafts: the drafts to verify (0..made), the argmax of expected
     // committed tokens (the target's own token included) over measured-and-predicted round time.
-    // Basalt-Ada DraftRuleAdapt::window, with the drafts' elapsed time as a sunk constant.
+    // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor and empirical cliff gate.
     [[nodiscard]] int choose(const float* probs, int made, const float (&hist)[kT5HistSlots],
                              double drafted_ms, double* expected = nullptr) const noexcept {
         made = std::clamp(made, 0, kT5MaxDrafts);
@@ -351,7 +416,16 @@ public:
         int best_k = 0;
         double best_e = 1.0;
         for (int k = 1; k <= made; ++k) {
-            c *= double(probs ? t5_chance(hist[k - 1], probs[k - 1]) : hist[k - 1]);
+            const int j = k - 1;
+            if (probs != nullptr && cfg_.enforce_choose_floor &&
+                !(probs[j] >= cfg_.floor[std::min(j, 2)])) {
+                break;
+            }
+            c *= double(probs ? t5_chance(hist[j], probs[j]) : hist[j]);
+            if (probs != nullptr && j >= cfg_.cliff_draft_idx && cfg_.cliff_cum_p > 0.0F &&
+                c < double(cfg_.cliff_cum_p)) {
+                break;
+            }
             e += c;
             const double r = e / (sunk + round_cost(k + 1));
             if (r > best) {

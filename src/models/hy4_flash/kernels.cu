@@ -1,4 +1,5 @@
 #include "models/hy4_flash/kernels.h"
+#include "models/hy4_flash/mla_mma_decode.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/cublas_call.h"
@@ -788,7 +789,36 @@ __global__ void mla_attention_reduce_kernel(MlaAttentionArgs a) {
     const int h              = th % a.heads;
     const std::size_t stride = std::size_t(a.kv_lora) + 2;
     const float* base        = a.partial + std::size_t(th) * a.splits * stride;
-    float m_max              = a.sinks[h];
+    __shared__ float s_w[32];
+    __shared__ float s_denom;
+    if (a.splits <= 32) {
+        if (threadIdx.x == 0) {
+            float m_max = a.sinks[h];
+            for (int s = 0; s < a.splits; ++s) { m_max = fmaxf(m_max, base[s * stride]); }
+            float denom = expf(a.sinks[h] - m_max);
+            for (int s = 0; s < a.splits; ++s) {
+                const float ms = base[s * stride];
+                const float ls = base[s * stride + 1];
+                const float w  = (ls > 0.0F) ? expf(ms - m_max) : 0.0F;
+                s_w[s]         = w;
+                denom += ls * w;
+            }
+            s_denom = 1.0F / denom;
+        }
+        __syncthreads();
+        const float inv  = s_denom;
+        __nv_bfloat16* o = a.out + std::int64_t(th) * a.kv_lora;
+        for (int c = threadIdx.x; c < a.kv_lora; c += blockDim.x) {
+            float sum = 0.0F;
+            for (int s = 0; s < a.splits; ++s) {
+                const float w = s_w[s];
+                if (w > 0.0F) { sum += base[s * stride + 2 + c] * w; }
+            }
+            o[c] = __float2bfloat16(sum * inv);
+        }
+        return;
+    }
+    float m_max = a.sinks[h];
     for (int s = 0; s < a.splits; ++s) { m_max = fmaxf(m_max, base[s * stride]); }
     float denom = expf(a.sinks[h] - m_max);
     for (int s = 0; s < a.splits; ++s) {
@@ -1758,6 +1788,20 @@ bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t st
 
 } // namespace
 
+void prepare_decode_mla_mma() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled) { return; }
+    (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_g1(),
+                                     mma_decode::attend_mma_split_kernel<1>,
+                                     mma_decode::mma_decode_smem<1>());
+    (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_g2(),
+                                     mma_decode::attend_mma_split_kernel<2>,
+                                     mma_decode::mma_decode_smem<2>());
+}
+
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
     if (mla_attention_tensorcore_prefill(args, stream)) {
         // Position 0 (BOS/sink) is attended by every subsequent position across 41 MoE layers;
@@ -1769,6 +1813,16 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
             mla_attention_split_kernel<<<dim3(bos.heads, 1), 128, 0, stream>>>(bos);
             NINFER_CUDA_CHECK(cudaGetLastError());
         }
+        return;
+    }
+    int mma_splits = 0;
+    if (mma_decode::mla_attention_decode_mma(args, &mma_splits, stream)) {
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        MlaAttentionArgs red = args;
+        red.splits           = mma_splits;
+        const int th         = red.tokens * red.heads;
+        mla_attention_reduce_kernel<<<th, 256, 0, stream>>>(red);
+        NINFER_CUDA_CHECK(cudaGetLastError());
         return;
     }
     const int th = args.tokens * args.heads;
