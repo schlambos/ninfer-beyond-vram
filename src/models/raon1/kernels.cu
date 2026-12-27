@@ -6,6 +6,7 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/softmax_attention/common/bf16_attention.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1740,20 +1741,46 @@ __global__ void bf16_to_f16_checked_kernel(const __nv_bfloat16* __restrict__ in,
     if (!ok && overflow_flag != nullptr) { atomicExch(overflow_flag, 1); }
 }
 
+#if defined(NINFER_SM75_FORMS)
+__global__ void bf16_to_f16_vec8_kernel(const uint4* __restrict__ in, uint4* __restrict__ out,
+                                        std::int64_t vectors, int* __restrict__ overflow_flag) {
+    const std::int64_t idx = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= vectors) { return; }
+    const bool fits = ops::store_bf16x8_as_half(out + idx, in[idx]);
+    if (!fits && overflow_flag != nullptr) { atomicExch(overflow_flag, 1); }
+}
+#endif
+
+__device__ __forceinline__ bool f16x2_has_nonfinite(unsigned pair) {
+    return (pair & 0x7c00u) == 0x7c00u || (pair & 0x7c000000u) == 0x7c000000u;
+}
+
 __global__ void check_f16_finite_kernel(const __half* __restrict__ in, std::int64_t n,
                                         int* __restrict__ overflow_flag) {
     const std::int64_t n2  = n >> 1;
     const std::int64_t idx = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     bool ok                = true;
     if (idx < n2) {
-        const unsigned u = reinterpret_cast<const unsigned*>(in)[idx];
-        if (((u & 0x7c00u) == 0x7c00u) || (((u >> 16) & 0x7c00u) == 0x7c00u)) { ok = false; }
+        ok = !f16x2_has_nonfinite(reinterpret_cast<const unsigned*>(in)[idx]);
     }
     if (idx == n2 && (n & 1) != 0) {
         const unsigned short h = __half_as_ushort(in[n - 1]);
-        if ((h & 0x7c00u) == 0x7c00u) { ok = false; }
+        ok = !f16x2_has_nonfinite(h);
     }
     if (!ok && overflow_flag != nullptr) { atomicExch(overflow_flag, 1); }
+}
+
+// Use the 16-byte load shape from the small-T Turing attention staging path
+// (NInfer c503c6622), scanning the same exponent fields as the unaligned/tail path.
+__global__ void check_f16_finite_vec8_kernel(const uint4* __restrict__ in, std::int64_t vectors,
+                                             int* __restrict__ overflow_flag) {
+    const std::int64_t idx = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= vectors) { return; }
+    const uint4 word = in[idx];
+    if (f16x2_has_nonfinite(word.x) || f16x2_has_nonfinite(word.y) ||
+        f16x2_has_nonfinite(word.z) || f16x2_has_nonfinite(word.w)) {
+        atomicExch(overflow_flag, 1);
+    }
 }
 
 // --- Unabsorbed causal MLA prefill kernels (DKQ=192=128+64, DV=128, exact bilinear equivalence) ---
@@ -1807,6 +1834,25 @@ __global__ void extract_mla_kv_f16_kernel(const __nv_bfloat16* __restrict__ kv_c
         reinterpret_cast<unsigned*>(k_ex_out + std::int64_t(p) * qk_extra)[c2 - kv2] = h2;
     }
 }
+
+#if defined(NINFER_SM75_FORMS)
+__global__ void extract_mla_kv_f16_vec8_kernel(const uint4* __restrict__ cache, int kv_base,
+                                              int s_kv, int latent_vectors, int extra_vectors,
+                                              uint4* __restrict__ latent, uint4* __restrict__ extra,
+                                              int* __restrict__ overflow_flag) {
+    const int row_vectors = latent_vectors + extra_vectors;
+    const std::int64_t idx = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= std::int64_t(s_kv) * row_vectors) { return; }
+    const auto row = idx / row_vectors;
+    const int column = int(idx % row_vectors);
+    auto* dst = column < latent_vectors
+                    ? latent + row * latent_vectors + column
+                    : extra + row * extra_vectors + column - latent_vectors;
+    const uint4 word = cache[std::int64_t(kv_base) * row_vectors + idx];
+    const bool fits = ops::store_bf16x8_as_half(dst, word);
+    if (!fits && overflow_flag != nullptr) { atomicExch(overflow_flag, 1); }
+}
+#endif
 
 // Turing sm_75 query-tiled causal unabsorbed Flash-MLA (DKQ=192=128+64, DV=128).
 // Interleaved mma.m16n8k8 + ldmatrix_x4/ldmatrix_x4_t + XOR swizzle + longest-first CTA scheduling
@@ -2292,7 +2338,7 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
     constexpr int PVKs     = Bc / 16;
     constexpr float kLog2E = 1.4426950408889634074F;
 
-    extern __shared__ unsigned char smem_raw[];
+    extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* s_kv  = reinterpret_cast<__half*>(smem_raw);
     float* s_part = reinterpret_cast<float*>(smem_raw + Bc * kLat * sizeof(__half));
 
@@ -2380,16 +2426,15 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
         bool kv_ok    = true;
         for (int vi = tid; vi < Bc * 72; vi += Threads) {
             const int b = vi / 72, vcol = vi - b * 72, d0 = vcol * 8;
-            unsigned* dst_u = reinterpret_cast<unsigned*>(&s_kv[b * kLat + swz8(b, d0)]);
+            auto* dst = &s_kv[b * kLat + swz8(b, d0)];
             if (b < cnt) {
                 const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
                     kv_sq + std::int64_t(p0 + b) * kLat) + vcol);
-                dst_u[0] = bf162_to_f162_checked(*reinterpret_cast<const __nv_bfloat162*>(&raw.x), kv_ok);
-                dst_u[1] = bf162_to_f162_checked(*reinterpret_cast<const __nv_bfloat162*>(&raw.y), kv_ok);
-                dst_u[2] = bf162_to_f162_checked(*reinterpret_cast<const __nv_bfloat162*>(&raw.z), kv_ok);
-                dst_u[3] = bf162_to_f162_checked(*reinterpret_cast<const __nv_bfloat162*>(&raw.w), kv_ok);
+                // Also used by Turing causal attention (bcf2c9c5b7). Preserve
+                // the per-CTA overflow vote even when a previous vector overflowed.
+                kv_ok = ops::store_bf16x8_as_half(dst, raw) && kv_ok;
             } else {
-                dst_u[0] = dst_u[1] = dst_u[2] = dst_u[3] = 0u;
+                ops::store_vec(dst, make_uint4(0, 0, 0, 0));
             }
         }
         if (__syncthreads_and(kv_ok ? 1 : 0) == 0) {
@@ -3103,6 +3148,16 @@ void gemm_f16_f32(int m, int n, int k, const __half* w, const __half* x, float* 
 void bf16_to_f16_checked(const __nv_bfloat16* in, __half* out, std::int64_t n, int* overflow_flag,
                          cudaStream_t stream) {
     if (n <= 0) { return; }
+#if defined(NINFER_SM75_FORMS)
+    const auto addresses = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out);
+    if ((n & 7) == 0 && (addresses & 15) == 0 && current_cc() >= 750) {
+        const std::int64_t vectors = n / 8;
+        bf16_to_f16_vec8_kernel<<<int((vectors + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), vectors, overflow_flag);
+        RAON_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     const std::int64_t work = (n + 1) >> 1;
     bf16_to_f16_checked_kernel<<<int((work + 255) / 256), 256, 0, stream>>>(in, out, n,
                                                                             overflow_flag);
@@ -3110,7 +3165,14 @@ void bf16_to_f16_checked(const __nv_bfloat16* in, __half* out, std::int64_t n, i
 }
 
 void check_f16_finite(const __half* in, std::int64_t n, int* overflow_flag, cudaStream_t stream) {
-    if (n <= 0) { return; }
+    if (n <= 0 || overflow_flag == nullptr) { return; }
+    if ((n & 7) == 0 && (reinterpret_cast<std::uintptr_t>(in) & 15) == 0) {
+        const std::int64_t vectors = n / 8;
+        check_f16_finite_vec8_kernel<<<int((vectors + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(in), vectors, overflow_flag);
+        RAON_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const std::int64_t work = (n + 1) >> 1;
     check_f16_finite_kernel<<<int((work + 255) / 256), 256, 0, stream>>>(in, n, overflow_flag);
     RAON_CUDA_CHECK(cudaGetLastError());
@@ -3375,6 +3437,19 @@ void extract_mla_kv_f16(const __nv_bfloat16* kv_cache, int kv_base, int s_kv, in
                         cudaStream_t stream) {
     const std::int64_t tot = std::int64_t(s_kv) * ((kv_lora + qk_extra) >> 1);
     if (tot <= 0) { return; }
+#if defined(NINFER_SM75_FORMS)
+    const auto addresses = reinterpret_cast<std::uintptr_t>(kv_cache) |
+                           reinterpret_cast<std::uintptr_t>(c_kv_out) |
+                           reinterpret_cast<std::uintptr_t>(k_ex_out);
+    if (((kv_lora | qk_extra) & 7) == 0 && (addresses & 15) == 0 && current_cc() >= 750) {
+        const std::int64_t vectors = tot / 4;
+        extract_mla_kv_f16_vec8_kernel<<<int((vectors + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(kv_cache), kv_base, s_kv, kv_lora / 8, qk_extra / 8,
+            reinterpret_cast<uint4*>(c_kv_out), reinterpret_cast<uint4*>(k_ex_out), overflow_flag);
+        RAON_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     extract_mla_kv_f16_kernel<<<int((tot + 255) / 256), 256, 0, stream>>>(
         kv_cache, kv_base, s_kv, kv_lora, qk_extra, c_kv_out, k_ex_out, overflow_flag);
     RAON_CUDA_CHECK(cudaGetLastError());

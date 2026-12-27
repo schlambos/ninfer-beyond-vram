@@ -31,6 +31,52 @@ namespace gguf = ninfer::ops::gguf;
 #define CUDA_OK(call) do { cudaError_t e = (call); if (e != cudaSuccess) { \
     std::fprintf(stderr, "CUDA FAIL at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); std::exit(1); } } while (0)
 
+void test_f16_staging_range_checks(cudaStream_t stream) {
+    const std::uint16_t finite_bf16[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x3380, 0xb380, 0x3f80, 0x477f,
+    };
+    DeviceBuffer input(8 * sizeof(std::uint16_t));
+    DeviceBuffer packed(8 * sizeof(std::uint16_t));
+    DeviceBuffer unaligned(10 * sizeof(std::uint16_t));
+    DeviceBuffer flag(sizeof(int));
+    auto* vec = static_cast<__half*>(packed.p);
+    auto* scalar = static_cast<__half*>(unaligned.p) + 2;
+    auto* overflow = static_cast<int*>(flag.p);
+    CUDA_OK(cudaMemcpyAsync(input.p, finite_bf16, sizeof(finite_bf16),
+                            cudaMemcpyHostToDevice, stream));
+    CUDA_OK(cudaMemsetAsync(overflow, 0, sizeof(int), stream));
+    const auto* source = static_cast<const __nv_bfloat16*>(input.p);
+    rn::kernels::bf16_to_f16_checked(source, vec, 8, overflow, stream);
+    rn::kernels::bf16_to_f16_checked(source, scalar, 8, overflow, stream);
+    std::uint16_t aligned_bits[8], scalar_bits[8];
+    int found = -1;
+    CUDA_OK(cudaMemcpyAsync(aligned_bits, vec, sizeof(aligned_bits), cudaMemcpyDeviceToHost, stream));
+    CUDA_OK(cudaMemcpyAsync(scalar_bits, scalar, sizeof(scalar_bits), cudaMemcpyDeviceToHost, stream));
+    CUDA_OK(cudaMemcpyAsync(&found, overflow, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_OK(cudaStreamSynchronize(stream));
+    CHECK(std::memcmp(aligned_bits, scalar_bits, sizeof(aligned_bits)) == 0 && found == 0);
+
+    const std::uint16_t invalid[] = {0x7c00, 0xfc00, 0x7e01, 0xfe01};
+    for (int i = 0; i < 8; ++i) {
+        std::uint16_t values[8];
+        std::memcpy(values, aligned_bits, sizeof(values));
+        values[i] = invalid[i % 4];
+        CUDA_OK(cudaMemcpyAsync(vec, values, sizeof(values), cudaMemcpyHostToDevice, stream));
+        CUDA_OK(cudaMemsetAsync(overflow, 0, sizeof(int), stream));
+        rn::kernels::check_f16_finite(vec, 8, overflow, stream);
+        CUDA_OK(cudaMemcpyAsync(&found, overflow, sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_OK(cudaStreamSynchronize(stream));
+        CHECK(found == 1);
+    }
+    CUDA_OK(cudaMemsetAsync(overflow, 0, sizeof(int), stream));
+    rn::kernels::check_f16_finite(scalar, 7, overflow, stream);
+    rn::kernels::check_f16_finite(scalar, 8, overflow, stream);
+    CUDA_OK(cudaMemcpyAsync(&found, overflow, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_OK(cudaStreamSynchronize(stream));
+    CHECK(found == 0);
+    std::printf("[PASS] test_f16_staging_range_checks\n");
+}
+
 void test_gguf_types() {
     const auto q1 = gguf::block_shape(gguf::GgmlType::Q1_0);
     CHECK(q1.elements == 128 && q1.bytes == 18);
@@ -863,6 +909,7 @@ int main() {
     CUDA_OK(cudaStreamCreate(&stream));
 
     rn::kernels::init_sm75_kernels();
+    test_f16_staging_range_checks(stream);
     test_gguf_types();
     test_draft_policy();
     test_situ_dense_and_q8(stream);
