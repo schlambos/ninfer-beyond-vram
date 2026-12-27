@@ -1662,7 +1662,8 @@ struct Executor::Impl {
         if (direct_head_q8_enabled && !m.is_bf16 && m.w.qtype == QType::GGUF_Q8_0 && T >= 1 &&
             T <= kMaxDecodeGraphT && (k & 31) == 0) {
             kernels::batched_head_gemv_q8_0_bf16(T, heads, n, k, a, a_head_stride, a_token_stride,
-                                                 m.w.qdata, m.row_bytes, out, out_head_stride,
+                                                 static_cast<const std::uint8_t*>(m.w.qdata),
+                                                 m.row_bytes, out, out_head_stride,
                                                  out_token_stride, stream);
             return;
         }
