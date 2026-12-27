@@ -1394,6 +1394,12 @@ struct ExpertDelivery::Impl {
             if (const char* env = std::getenv("NINFER_HOST_DEMOTE"); env && env[0]) {
                 host_demote = (env[0] != '0');
             }
+            if (const char* env = std::getenv("NINFER_HOST_PREFILL_BYPASS"); env && env[0]) {
+                host_prefill_bypass = (env[0] != '0');
+            }
+            if (host_prefill_bypass) {
+                std::fprintf(stderr, "expert delivery: HostTier prefill bypass enabled\n");
+            }
             wide_min_pairs = options.fxs ? kFxsWideMinPairs : (host_cache != nullptr ? 1024u : 0u);
             if (const char* env = std::getenv("NINFER_WIDE_MIN_PAIRS"); env && env[0]) {
                 const long v = std::strtol(env, nullptr, 10);
@@ -5682,7 +5688,7 @@ struct ExpertDelivery::Impl {
         auto& written = lent_slots[std::size_t(l)].written;
         std::byte* base = lent_base(l);
         add_expert_pieces(li, e, [&](std::size_t b) { return base + slot_offset[b]; },
-                          !call_prompt_transport);
+                          !call_prompt_transport && !(host_prefill_bypass && call_wide));
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = layers[li].source.experts[std::size_t(e)][b];
             if (!blob.pal2_bytes && written[b] > blob.bytes) {
@@ -8467,7 +8473,8 @@ struct ExpertDelivery::Impl {
                     std::byte* sbase =
                         static_cast<std::byte*>(banks[0].p) + std::size_t(sslot) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
-                                      !call_prompt_transport,
+                                      !call_prompt_transport &&
+                                          !(host_prefill_bypass && (wide || is_prefill_call)),
                                       /*scratch_bank=*/std::int16_t(0),
                                       /*scratch_slot=*/std::int32_t(sslot));
                     compact_tails(sbase, li, e);
@@ -11237,7 +11244,7 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
         p.compact_tails(slot_base, li, e);
         p.add_expert_pieces(li, e,
                             [&](std::size_t b) { return slot_base + p.slot_offset[b]; },
-                            admit_host);
+                            admit_host && !p.host_prefill_bypass);
     }
 
     p.flush_pieces(delta, p.copies);
