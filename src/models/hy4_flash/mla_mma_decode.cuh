@@ -497,7 +497,7 @@ inline bool mla_attention_decode_mma(const MlaAttentionArgs& args, int* out_spli
                                      cudaStream_t stream) {
     static const bool enabled = []() {
         const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     if (!enabled || args.prefill_pos0 >= 0 || args.tokens < 1 || args.tokens > 8 ||
         args.kv_lora != kKvLora || args.qk_rope != kQkRope || (args.heads % 16) != 0 ||

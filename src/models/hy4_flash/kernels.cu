@@ -1105,22 +1105,26 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
 __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, int width,
                                            const float* __restrict__ rows,
                                            const float* __restrict__ weights, int top_k,
-                                           const unsigned long long* __restrict__ fixed) {
+                                           const unsigned long long* __restrict__ fixed,
+                                           __nv_bfloat16* __restrict__ out_bf16) {
     const std::int64_t idx   = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t total = std::int64_t(tokens) * width;
     if (idx >= total) { return; }
+    float val;
     if (fixed != nullptr) {
-        y[idx] = static_cast<float>(static_cast<double>(static_cast<long long>(fixed[idx])) *
-                                    (1.0 / 4294967296.0));
-        return;
+        val = static_cast<float>(static_cast<double>(static_cast<long long>(fixed[idx])) *
+                                 (1.0 / 4294967296.0));
+    } else {
+        const int t = int(idx / width);
+        const int i = int(idx % width);
+        float acc   = 0.0F;
+        for (int k = 0; k < top_k; ++k) {
+            acc += weights[t * top_k + k] * rows[std::int64_t(t * top_k + k) * width + i];
+        }
+        val = acc;
     }
-    const int t = int(idx / width);
-    const int i = int(idx % width);
-    float acc   = 0.0F;
-    for (int k = 0; k < top_k; ++k) {
-        acc += weights[t * top_k + k] * rows[std::int64_t(t * top_k + k) * width + i];
-    }
-    y[idx] = acc;
+    if (y != nullptr) { y[idx] = val; }
+    if (out_bf16 != nullptr) { out_bf16[idx] = __float2bfloat16(val); }
 }
 
 __global__ void add_fixed_kernel(unsigned long long* __restrict__ sums,
@@ -1182,6 +1186,51 @@ __global__ void unscale_columns_kernel(float* __restrict__ out, std::int64_t str
     if (c >= columns || r >= rows) { return; }
     const float sc = scale[c];
     if (sc != 1.0F) { out[std::int64_t(c) * stride + r] *= sc; }
+}
+
+__global__ void f32_to_bf16_guard_kernel(const float* __restrict__ in,
+                                          __nv_bfloat16* __restrict__ out, int rows, int columns,
+                                          float* __restrict__ scale) {
+    const int c = blockIdx.x;
+    if (c >= columns) { return; }
+    const float* src   = in + std::int64_t(c) * rows;
+    __nv_bfloat16* col = out + std::int64_t(c) * rows;
+    float max_sum      = 0.0F;
+    for (int base = (threadIdx.x / 8) * 32; base < rows; base += (blockDim.x / 8) * 32) {
+        const int sub = (threadIdx.x & 7) * 4;
+        float s       = 0.0F;
+        for (int j = 0; j < 4; ++j) {
+            const int i          = base + sub + j;
+            const __nv_bfloat16 b = __float2bfloat16(src[i]);
+            col[i]               = b;
+            s += __bfloat162float(b);
+        }
+        s += __shfl_xor_sync(0xffffffffU, s, 1);
+        s += __shfl_xor_sync(0xffffffffU, s, 2);
+        s += __shfl_xor_sync(0xffffffffU, s, 4);
+        max_sum = fmaxf(max_sum, fabsf(s));
+    }
+    __shared__ float smem[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    max_sum        = warp_max(max_sum);
+    if (lane == 0) { smem[warp] = max_sum; }
+    __syncthreads();
+    const int warps = (blockDim.x + 31) >> 5;
+    if (warp == 0) {
+        float m = lane < warps ? smem[lane] : 0.0F;
+        m       = warp_max(m);
+        if (lane == 0) { smem[0] = m; }
+    }
+    __syncthreads();
+    const int k = f16_sum_exponent(smem[0]);
+    if (threadIdx.x == 0) { scale[c] = ldexpf(1.0F, k); }
+    if (k > 0) {
+        const float inv = ldexpf(1.0F, -k);
+        for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+            col[i] = __float2bfloat16(__bfloat162float(col[i]) * inv);
+        }
+    }
 }
 
 __global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* __restrict__ out,
@@ -1253,6 +1302,112 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     }
 }
 
+namespace {
+
+// Direct Q8_0 batched-head GEMV for decode/verify T=1..8 (4 warps/block, 1 warp per output row).
+// Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT), modified to
+// keep exact BF16 activations and match slice_dequantize_kernel<Q8_0, bf16> weight rounding.
+template <int T>
+__global__ void __launch_bounds__(128) batched_head_gemv_q8_0_bf16_kernel(
+    int heads, int n, int k, const __nv_bfloat16* __restrict__ a, int a_head_stride,
+    int a_token_stride, const std::uint8_t* __restrict__ b, std::int64_t b_row_bytes,
+    float* __restrict__ out, int out_head_stride, int out_token_stride) {
+    constexpr int kWarps = 4;
+    const int warp       = threadIdx.x >> 5;
+    const int lane       = threadIdx.x & 31;
+    const int hn         = int(blockIdx.x) * kWarps + warp;
+    if (hn >= heads * n) { return; }
+    const int h = hn / n;
+    const int r = hn - h * n;
+
+    const std::uint8_t* brow = b + std::int64_t(hn) * b_row_bytes;
+    const int nb             = k >> 5;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) { acc[t] = 0.0F; }
+
+    for (int blk = 0; blk < nb; ++blk) {
+        const std::uint8_t* bp = brow + blk * 34;
+        __half dh;
+        memcpy(&dh, bp, 2);
+        const float d  = __half2float(dh);
+        const float qv = float(static_cast<std::int8_t>(bp[2 + lane]));
+        const float wf = __bfloat162float(__float2bfloat16_rn(d * qv));
+        const int col  = (blk << 5) + lane;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float xv = __bfloat162float(
+                a[std::int64_t(t) * a_token_stride + std::int64_t(h) * a_head_stride + col]);
+            acc[t] = fmaf(wf, xv, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = warp_sum(acc[t]);
+        if (lane == 0) {
+            out[std::int64_t(t) * out_token_stride + std::int64_t(h) * out_head_stride + r] = sum;
+        }
+    }
+}
+
+} // namespace
+
+void batched_head_gemv_q8_0_bf16(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
+                                 int a_head_stride, int a_token_stride,
+                                 const std::uint8_t* b_q8, std::int64_t b_row_bytes, float* out,
+                                 int out_head_stride, int out_token_stride, cudaStream_t stream) {
+    if (tokens <= 0 || heads <= 0 || n <= 0 || k <= 0) { return; }
+    if ((k & 31) != 0) {
+        throw std::invalid_argument("batched_head_gemv_q8_0_bf16: k must be a multiple of 32");
+    }
+    const int blocks = (heads * n + 3) / 4;
+    switch (tokens) {
+    case 1:
+        batched_head_gemv_q8_0_bf16_kernel<1><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 2:
+        batched_head_gemv_q8_0_bf16_kernel<2><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 3:
+        batched_head_gemv_q8_0_bf16_kernel<3><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 4:
+        batched_head_gemv_q8_0_bf16_kernel<4><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 5:
+        batched_head_gemv_q8_0_bf16_kernel<5><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 6:
+        batched_head_gemv_q8_0_bf16_kernel<6><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 7:
+        batched_head_gemv_q8_0_bf16_kernel<7><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    case 8:
+        batched_head_gemv_q8_0_bf16_kernel<8><<<blocks, 128, 0, stream>>>(
+            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
+            out_token_stride);
+        break;
+    default:
+        throw std::invalid_argument("batched_head_gemv_q8_0_bf16: tokens must be in 1..8");
+    }
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
                         int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream) {
     if (count <= 0) { return; }
@@ -1303,6 +1458,138 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
                                                     rms_eps, hc_eps, pre);
     NINFER_CUDA_CHECK(cudaGetLastError());
     ihc_pre_norm(h, pre, output_norm, tokens, streams, hidden, rms_eps, out, out_f32, stream);
+}
+
+template <bool Guard>
+__global__ void ihc_splitk_reduce_pre_norm_kernel(
+    const float* __restrict__ h, const float* __restrict__ partials,
+    const float* __restrict__ scale, const float* __restrict__ base,
+    const float* __restrict__ w, int tokens, int streams, int hidden,
+    float mix_rms_eps, float hc_eps, float hc_mag, float norm_eps,
+    float* __restrict__ pre, float* __restrict__ post,
+    __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32,
+    float* __restrict__ guard_scale) {
+    const int t = blockIdx.x;
+    if (t >= tokens) { return; }
+    __shared__ float s_pre[8];
+    if (threadIdx.x < 2 * streams) {
+        const int m     = 2 * streams;
+        const int slots = m + 1;
+        float sq_sum    = 0.0F;
+        for (int sp = 0; sp < kIhcSplitK; ++sp) {
+            sq_sum += partials[(std::int64_t(t) * slots + m) * kIhcSplitK + sp];
+        }
+        const float inv_rms_m = rsqrtf(sq_sum / float(streams * hidden) + mix_rms_eps);
+        const int r           = threadIdx.x;
+        float dot             = 0.0F;
+        for (int sp = 0; sp < kIhcSplitK; ++sp) {
+            dot += partials[(std::int64_t(t) * slots + r) * kIhcSplitK + sp];
+        }
+        const float mv = dot * inv_rms_m;
+        if (r < streams) {
+            const float pv         = sigmoid_f(mv * scale[0] + base[r]) + hc_eps;
+            s_pre[r]               = pv;
+            pre[t * streams + r]   = pv;
+        } else {
+            const int s            = r - streams;
+            post[t * streams + s]  = hc_mag * sigmoid_f(mv * scale[1] + base[r]) + hc_eps;
+        }
+    }
+    __syncthreads();
+    float pr[4];
+    for (int s = 0; s < streams; ++s) { pr[s] = s_pre[s]; }
+    const float* ht = h + std::int64_t(t) * streams * hidden;
+    float sq        = 0.0F;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float y = 0.0F;
+        for (int s = 0; s < streams; ++s) { y += pr[s] * ht[std::int64_t(s) * hidden + i]; }
+        sq += y * y;
+    }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(hidden) + norm_eps);
+    float max_sum       = 0.0F;
+    for (int base_i = (threadIdx.x / 8) * 32; base_i < hidden; base_i += (blockDim.x / 8) * 32) {
+        const int sub = (threadIdx.x & 7) * 4;
+        float gsum    = 0.0F;
+        for (int j = 0; j < 4; ++j) {
+            const int i = base_i + sub + j;
+            float y     = 0.0F;
+            for (int s = 0; s < streams; ++s) { y += pr[s] * ht[std::int64_t(s) * hidden + i]; }
+            const float val = y * inv_rms * w[i];
+            if (out_f32 != nullptr) { out_f32[std::int64_t(t) * hidden + i] = val; }
+            const __nv_bfloat16 b = __float2bfloat16(val);
+            if (!Guard) {
+                if (out != nullptr) { out[std::int64_t(t) * hidden + i] = b; }
+            } else {
+                out[std::int64_t(t) * hidden + i] = b;
+                gsum += __bfloat162float(b);
+            }
+        }
+        if constexpr (Guard) {
+            gsum += __shfl_xor_sync(0xffffffffU, gsum, 1);
+            gsum += __shfl_xor_sync(0xffffffffU, gsum, 2);
+            gsum += __shfl_xor_sync(0xffffffffU, gsum, 4);
+            max_sum = fmaxf(max_sum, fabsf(gsum));
+        }
+    }
+    if constexpr (Guard) {
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        max_sum        = warp_max(max_sum);
+        if (lane == 0) { smem[warp] = max_sum; }
+        __syncthreads();
+        const int warps = (blockDim.x + 31) >> 5;
+        if (warp == 0) {
+            float m = lane < warps ? smem[lane] : 0.0F;
+            m       = warp_max(m);
+            if (lane == 0) { smem[0] = m; }
+        }
+        __syncthreads();
+        const int k = f16_sum_exponent(smem[0]);
+        if (threadIdx.x == 0) { guard_scale[t] = ldexpf(1.0F, k); }
+        if (k > 0) {
+            const float inv = ldexpf(1.0F, -k);
+            for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+                out[std::int64_t(t) * hidden + i] =
+                    __float2bfloat16(__bfloat162float(out[std::int64_t(t) * hidden + i]) * inv);
+            }
+        }
+    }
+}
+
+void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
+                      __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
+                      float* guard_scale) {
+    static const bool fuse = []() {
+        const char* e = std::getenv("NINFER_HY4_FUSE_IHC");
+        return !(e && e[0] == '0');
+    }();
+    if (fuse && mix_args.tokens <= kGemvRows && mix_args.streams <= 4) {
+        const int m = 2 * mix_args.streams;
+        const int k = mix_args.streams * mix_args.hidden;
+        dim3 grid(m, kIhcSplitK);
+        ihc_mix_splitk_kernel<<<grid, 256, 0, stream>>>(m, mix_args.tokens, k, mix_args.fn,
+                                                        mix_args.h, mix_args.scratch);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        if (guard_scale != nullptr) {
+            ihc_splitk_reduce_pre_norm_kernel<true><<<mix_args.tokens, 256, 0, stream>>>(
+                mix_args.h, mix_args.scratch, mix_args.scale, mix_args.base, norm_w,
+                mix_args.tokens, mix_args.streams, mix_args.hidden, mix_args.rms_eps,
+                mix_args.hc_eps, mix_args.hc_mag, norm_eps, mix_args.pre, mix_args.post, out,
+                out_f32, guard_scale);
+        } else {
+            ihc_splitk_reduce_pre_norm_kernel<false><<<mix_args.tokens, 256, 0, stream>>>(
+                mix_args.h, mix_args.scratch, mix_args.scale, mix_args.base, norm_w,
+                mix_args.tokens, mix_args.streams, mix_args.hidden, mix_args.rms_eps,
+                mix_args.hc_eps, mix_args.hc_mag, norm_eps, mix_args.pre, mix_args.post, out,
+                out_f32, nullptr);
+        }
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    ihc_mix_split(mix_args, stream);
+    ihc_pre_norm(mix_args.h, mix_args.pre, norm_w, mix_args.tokens, mix_args.streams,
+                 mix_args.hidden, norm_eps, out, out_f32, stream, guard_scale);
 }
 
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
@@ -1791,7 +2078,7 @@ bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t st
 void prepare_decode_mla_mma() noexcept {
     static const bool enabled = []() {
         const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     if (!enabled) { return; }
     (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_g1(),
@@ -1932,10 +2219,11 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
-                         int top_k, const unsigned long long* fixed, cudaStream_t stream) {
+                         int top_k, const unsigned long long* fixed, cudaStream_t stream,
+                         __nv_bfloat16* out_bf16) {
     const std::int64_t total = std::int64_t(tokens) * width;
     moe_combine_replace_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
-        y, tokens, width, rows, weights, top_k, fixed);
+        y, tokens, width, rows, weights, top_k, fixed, out_bf16);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2045,6 +2333,17 @@ void add_f32(float* dst, const float* src, std::int64_t n, cudaStream_t stream) 
 
 void guard_columns(__nv_bfloat16* x, int rows, int columns, float* scale, cudaStream_t stream) {
     guard_columns_kernel<<<columns, 256, 0, stream>>>(x, rows, columns, scale);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_to_bf16_guard(const float* in, __nv_bfloat16* out, int rows, int columns, float* scale,
+                       cudaStream_t stream) {
+    if ((rows & 31) != 0) {
+        f32_to_bf16(in, out, std::int64_t(columns) * rows, stream);
+        guard_columns(out, rows, columns, scale, stream);
+        return;
+    }
+    f32_to_bf16_guard_kernel<<<columns, 256, 0, stream>>>(in, out, rows, columns, scale);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

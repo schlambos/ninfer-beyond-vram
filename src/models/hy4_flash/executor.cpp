@@ -320,6 +320,12 @@ struct Executor::Impl {
     DeviceBuffer d_dec_sh_gate;
     // Tiny decode-only scratch for hidden-state lookahead routing (< 1.5 MiB)
     DeviceBuffer d_la_h, d_la_scr, d_la_pre, d_la_post, d_la_nf, d_la_nb, d_la_rlg, d_la_ids, d_la_wt, d_moe_x_q8;
+    // Tiny decode-only scratch for caching Q8_1 quantized activations across sibling Q8_0
+    // projections (cur_bf16 -> q_a/kv_a/idx_k/gate and routed_down/shared_gate/shared_up;
+    // q_a_bf16 -> q_b/idx_q_b). < 0.05 MiB total; 100% bit-exact.
+    DeviceBuffer d_act_cur_q8, d_act_qa_q8;
+    bool cache_q8_act_enabled   = true;
+    bool direct_head_q8_enabled = true;
     // Dedicated low-priority non-blocking stream overlapping lookahead projection/routing with
     // main-stream attention/norms and MoE compute. Adapted from schlambos/ninfer-nemochonk-3090
     // aw2-qwen4-max-throughput (8a4361b40) src/models/qwen4_exp/executor.cpp commit_stream
@@ -785,7 +791,17 @@ struct Executor::Impl {
             gguf::vector_activation_bytes(max_k, max_t),
         });
         d_mat_act      = alloc(act_b);
+        d_act_cur_q8   = alloc(gguf::vector_activation_bytes(H, kMaxDecodeGraphT));
+        d_act_qa_q8    = alloc(gguf::vector_activation_bytes(int(cfg.q_lora_rank), kMaxDecodeGraphT));
         d_mat_fixup    = alloc(gguf::matrix_fixup_capacity_bytes());
+        cache_q8_act_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_CACHE_Q8");
+            return !(e && e[0] == '0');
+        }();
+        direct_head_q8_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_DIRECT_HEAD_Q8");
+            return !(e && e[0] == '0');
+        }();
         const std::size_t max_head_w =
             std::size_t(max_nh) * std::max<std::size_t>(std::size_t(kv_l) * qk_n, std::size_t(v_dim) * kv_l) * 2;
         d_dequant      = alloc(std::max<std::size_t>(max_head_w, std::size_t(16) << 20));
@@ -1304,28 +1320,36 @@ struct Executor::Impl {
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
-    void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out) {
+    // When cached_q8 != nullptr, reuses the pre-quantized Q8_1 activation buffer for Q8_0
+    // sibling projections (bit-exact; eliminates redundant quantize_vector_kernel launches).
+    void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out,
+                     const void* cached_q8 = nullptr) {
         if (m.is_bf16) {
             kernels::gemm_bf16_f32(m.rows, T, m.k, m.bf16, x, out, stream);
             return;
         }
         if (T <= gguf::vector_columns(m.ggml)) {
             const bool guard = gguf::vector_activation_f16_sums(m.ggml);
-            const __nv_bfloat16* xin = x;
-            if (guard) {
-                check_cuda(cudaMemcpyAsync(d_guard_bf16.p, x, std::size_t(T) * m.k * 2,
-                                           cudaMemcpyDeviceToDevice, stream),
-                           "guard copy");
-                kernels::guard_columns(static_cast<__nv_bfloat16*>(d_guard_bf16.p), m.k, T,
-                                       static_cast<float*>(d_guard_scale.p), stream);
-                xin = static_cast<const __nv_bfloat16*>(d_guard_bf16.p);
+            const void* act_p = d_mat_act.p;
+            if (cached_q8 != nullptr && !guard && m.w.qtype == QType::GGUF_Q8_0) {
+                act_p = cached_q8;
+            } else {
+                const __nv_bfloat16* xin = x;
+                if (guard) {
+                    check_cuda(cudaMemcpyAsync(d_guard_bf16.p, x, std::size_t(T) * m.k * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "guard copy");
+                    kernels::guard_columns(static_cast<__nv_bfloat16*>(d_guard_bf16.p), m.k, T,
+                                           static_cast<float*>(d_guard_scale.p), stream);
+                    xin = static_cast<const __nv_bfloat16*>(d_guard_bf16.p);
+                }
+                const bool trans = gguf::vector_activation_transposed(m.ggml, T);
+                gguf::quantize_vector_activation(xin, m.k, T, nullptr, d_mat_act.p, stream, trans);
             }
-            const bool trans = gguf::vector_activation_transposed(m.ggml, T);
-            gguf::quantize_vector_activation(xin, m.k, T, nullptr, d_mat_act.p, stream, trans);
             gguf::VectorOutput vo;
             vo.f32           = out;
             vo.column_stride = m.rows;
-            gguf::vector_product(m.ggml, m.w.qdata, m.row_bytes, m.rows, m.k, d_mat_act.p, T, vo,
+            gguf::vector_product(m.ggml, m.w.qdata, m.row_bytes, m.rows, m.k, act_p, T, vo,
                                  stream);
             if (guard) {
                 kernels::unscale_columns(out, m.rows, m.rows, T,
@@ -1628,6 +1652,36 @@ struct Executor::Impl {
         gguf::dequantize_rows(m.ggml, m.w.qdata, m.row_bytes, m.k, nullptr, m.rows,
                               static_cast<__nv_bfloat16*>(d_dequant.p), m.k, stream);
         return static_cast<const __nv_bfloat16*>(d_dequant.p);
+    }
+
+    // Batched per-head linear projection [T][heads][k] (BF16) @ m[heads][n][k].T -> [T][heads][n]
+    // (FP32). For decode T=1..8 with Q8_0 weights, reads Q8_0 directly (no BF16 dequant roundtrip).
+    void project_head_f32(const LinearMatrix& m, int T, int heads, int n, int k,
+                          const __nv_bfloat16* a, int a_head_stride, int a_token_stride,
+                          float* out, int out_head_stride, int out_token_stride) {
+        if (direct_head_q8_enabled && !m.is_bf16 && m.w.qtype == QType::GGUF_Q8_0 && T >= 1 &&
+            T <= kMaxDecodeGraphT && (k & 31) == 0) {
+            kernels::batched_head_gemv_q8_0_bf16(T, heads, n, k, a, a_head_stride, a_token_stride,
+                                                 m.w.qdata, m.row_bytes, out, out_head_stride,
+                                                 out_token_stride, stream);
+            return;
+        }
+        const __nv_bfloat16* w_bf16 = head_weights_bf16(m);
+        kernels::batched_head_gemm_bf16_f32(T, heads, n, k, a, a_head_stride, a_token_stride,
+                                            w_bf16, out, out_head_stride, out_token_stride, stream);
+    }
+
+    // Helper: quantize a Q8_1 activation buffer once for sibling Q8_0 decode projections.
+    const void* maybe_cache_q8(const LinearMatrix& ref, const __nv_bfloat16* x, int T,
+                               DeviceBuffer& dst) {
+        if (!cache_q8_act_enabled || ref.is_bf16 || ref.w.qtype != QType::GGUF_Q8_0 ||
+            T < 1 || T > kMaxDecodeGraphT || T > gguf::vector_columns(ref.ggml) ||
+            gguf::vector_activation_f16_sums(ref.ggml) || dst.p == nullptr) {
+            return nullptr;
+        }
+        const bool trans = gguf::vector_activation_transposed(ref.ggml, T);
+        gguf::quantize_vector_activation(x, ref.k, T, nullptr, dst.p, stream, trans);
+        return dst.p;
     }
 
     enum class ExpertSubsetStage { Full, GateUp, Down };
@@ -2502,43 +2556,42 @@ struct Executor::Impl {
                     stream);
             }
 
-            // 2b. Attention iHC pre + input_norm
-            kernels::ihc_mix_split(
+            // 2b. Attention iHC pre + input_norm (fused split-k reduce + pre-norm for T<=8)
+            kernels::ihc_mix_pre_norm(
                 {h_ptr, pl.hc_attn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
                  pl.hc_attn.scale, pl.hc_attn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
                  static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
-                stream);
-            kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.input_norm, T, S, H,
-                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                  static_cast<float*>(d_norm_f32.p), stream);
+                pl.input_norm, cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                static_cast<float*>(d_norm_f32.p), stream);
 
             // 2c. Gated MLA + Sinks (SWA or Sparse)
             const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
             const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
             const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
 
-            project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
+            const void* cur_q8 = maybe_cache_q8(pl.q_a, cur_bf16, T, d_act_cur_q8);
+            project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p), cur_q8);
             kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
                               int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
                               static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
-            project_f32(pl.q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                        static_cast<float*>(d_q_b.p));
+            const auto* qa_bf16 = static_cast<const __nv_bfloat16*>(d_q_a_bf16.p);
+            const void* qa_q8   = maybe_cache_q8(pl.q_b, qa_bf16, T, d_act_qa_q8);
+            project_f32(pl.q_b, qa_bf16, T, static_cast<float*>(d_q_b.p), qa_q8);
             kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r,
                                     d_pos, freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
                                     static_cast<float*>(d_q_pe.p), stream);
 
             // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
-            const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
-            kernels::batched_head_gemm_bf16_f32(
-                T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
-                pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
-                stream);
+            project_head_f32(pl.k_b, T, pl.heads, kv_l, qk_n,
+                             static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
+                             pl.heads * qk_n, static_cast<float*>(d_q_abs.p), kv_l,
+                             pl.heads * kv_l);
             kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
                                      static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
                                      static_cast<__half*>(d_q_packed.p), stream);
 
             // KV latent -> cache
-            project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
+            project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p), cur_q8);
             __half* kv_cache = static_cast<__half*>(
                 pl.is_swa ? swa_caches[pl.swa_idx].p : sparse_caches[pl.sparse_idx].p);
             const std::int64_t kv_seq_stride =
@@ -2552,11 +2605,10 @@ struct Executor::Impl {
             // Sparse indexer
             if (!pl.is_swa) {
                 const int si = pl.sparse_idx;
-                project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                            static_cast<float*>(d_idx_q.p));
+                project_f32(pl.idx_q_b, qa_bf16, T, static_cast<float*>(d_idx_q.p), qa_q8);
                 kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r,
                                           d_pos, freq, stream);
-                project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
+                project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p), cur_q8);
                 kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T,
                                   pl.idx_k_norm, cfg.rms_norm_eps, nullptr,
                                   static_cast<float*>(d_idx_k.p), stream);
@@ -2643,14 +2695,13 @@ struct Executor::Impl {
                 stream);
 
             // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T -> [T][heads][v_dim]
-            const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
-            kernels::batched_head_gemm_bf16_f32(
-                T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
-                pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
-                stream);
+            project_head_f32(pl.v_b, T, pl.heads, v_dim, kv_l,
+                             static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
+                             pl.heads * kv_l, static_cast<float*>(d_attn_v.p), v_dim,
+                             pl.heads * v_dim);
 
             // Output gate + projection + sandwich post_attention_norm + iHC post
-            project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
+            project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p), cur_q8);
             kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
                                   static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
                                   static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
@@ -2660,20 +2711,19 @@ struct Executor::Impl {
                                         pl.post_attention_norm, static_cast<const float*>(d_post.p),
                                         T, S, H, cfg.rms_norm_eps, stream);
 
-            // 2d. FFN iHC pre + ffn_norm
-            kernels::ihc_mix_split(
+            // 2d. FFN iHC pre + ffn_norm (fused split-k reduce + pre-norm for T<=8)
+            kernels::ihc_mix_pre_norm(
                 {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H, pl.hc_ffn.scale,
                  pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
                  static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
-                stream);
-            kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm, T, S, H,
-                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                  static_cast<float*>(d_norm_f32.p), stream);
+                pl.ffn_norm, cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                static_cast<float*>(d_norm_f32.p), stream);
 
             // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
             if (pl.is_dense) {
-                project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-                project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
+                const void* ffn_q8 = maybe_cache_q8(pl.mlp_gate, cur_bf16, T, d_act_cur_q8);
+                project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p), ffn_q8);
+                project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p), ffn_q8);
                 kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
                                 static_cast<const float*>(d_mlp_up.p), T,
                                 int(cfg.intermediate_size),
@@ -2722,17 +2772,20 @@ struct Executor::Impl {
                 }
 
                 // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
-                project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p));
-                kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
-                                     static_cast<__nv_bfloat16*>(d_routed_bf16.p),
-                                     std::int64_t(T) * lat, stream);
+                const void* ffn_q8 = maybe_cache_q8(pl.routed_down, cur_bf16, T, d_act_cur_q8);
+                project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p), ffn_q8);
                 const bool need_guard = gguf::vector_activation_f16_sums(pl.exp_gu_ggml) ||
                                         gguf::matrix_activation_f16_sums(pl.exp_gu_ggml);
                 float* exp_guard = nullptr;
                 if (need_guard) {
-                    kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,
-                                           static_cast<float*>(d_guard_scale.p), stream);
+                    kernels::f32_to_bf16_guard(static_cast<const float*>(d_routed_in.p),
+                                               static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat,
+                                               T, static_cast<float*>(d_guard_scale.p), stream);
                     exp_guard = static_cast<float*>(d_guard_scale.p);
+                } else {
+                    kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
+                                         static_cast<__nv_bfloat16*>(d_routed_bf16.p),
+                                         std::int64_t(T) * lat, stream);
                 }
 
                 // Zero fixed-point sums
@@ -2773,8 +2826,10 @@ struct Executor::Impl {
                     std::function<void()> run_shared_overlapped;
                     if (overlap_shared) {
                         run_shared_overlapped = [&]() {
-                            project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_dec_sh_gate.p));
-                            project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_dec_sh_up.p));
+                            project_f32(pl.shared_gate, cur_bf16, T,
+                                        static_cast<float*>(d_dec_sh_gate.p), ffn_q8);
+                            project_f32(pl.shared_up, cur_bf16, T,
+                                        static_cast<float*>(d_dec_sh_up.p), ffn_q8);
                             kernels::swiglu(static_cast<const float*>(d_dec_sh_gate.p),
                                             static_cast<const float*>(d_dec_sh_up.p), T,
                                             int(cfg.shared_intermediate()),
@@ -2877,15 +2932,13 @@ struct Executor::Impl {
                                     d_moe_dn_out.p, fixed_sums, stream);
                 }
 
-                // Convert fixed sums -> FP32 -> BF16 -> routed_up
+                // Convert fixed sums -> FP32 (+ fused BF16 cast) -> routed_up
                 kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
-                                             nullptr, top_k, fixed_sums, stream);
+                                             nullptr, top_k, fixed_sums, stream,
+                                             static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p));
                 // T6: the MoE latent this layer's fixed sums produced.
                 t6::dump("moe_lat", std::uint32_t(pl.moe_idx), d_moe_lat_f32.p, std::uint32_t(T),
                          std::uint32_t(lat), 0, stream);
-                kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
-                                     static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
-                                     std::int64_t(T) * lat, stream);
                 project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
                             static_cast<float*>(d_moe_up_f32.p));
 

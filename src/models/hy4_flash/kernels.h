@@ -42,6 +42,15 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
                                 float* out, int out_head_stride, int out_token_stride,
                                 cudaStream_t stream);
 
+// Direct Q8_0 batched-head GEMV for T=1..8 decode: reads Q8_0 weights once without
+// materializing a BF16 copy into d_dequant (eliminating slice_dequantize_kernel + cuBLAS
+// GEMM). Rounds dequantized weights through BF16 to match head_weights_bf16 numerics.
+// Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT).
+void batched_head_gemv_q8_0_bf16(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
+                                 int a_head_stride, int a_token_stride,
+                                 const std::uint8_t* b_q8, std::int64_t b_row_bytes, float* out,
+                                 int out_head_stride, int out_token_stride, cudaStream_t stream);
+
 // Copy token embeddings [T][H] from BF16 table [vocab][H] into stream 0 of h [T][S][H] FP32.
 void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
                         int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream);
@@ -78,6 +87,11 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
                   int hidden, float rms_eps, __nv_bfloat16* out, float* out_f32,
                   cudaStream_t stream, float* guard_scale = nullptr);
+// Fused ihc_mix_split (when T <= 8) + ihc_pre_norm: runs ihc_mix_splitk_kernel then a single
+// fused ihc_splitk_reduce + ihc_pre_norm kernel (84 fewer launches/round, bit-exact FP32).
+void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
+                      __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
+                      float* guard_scale = nullptr);
 
 // Identity-comb iHC residual update: h[t][s][i] += post[t][s] * y[t][i].
 void ihc_post(float* h, const float* y, const float* post, int tokens, int streams, int hidden,
@@ -199,7 +213,7 @@ struct MlaAttentionArgs {
 [[nodiscard]] std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora,
                                                          int splits);
 // Opts the sm_80+ Split-KV Tensor-Core decode MLA kernels into dynamic shared memory before
-// any CUDA graph capture begins (safe no-op if NINFER_HY4_DECODE_MLA_MMA=0 or pre-sm_80).
+// any CUDA graph capture begins (safe no-op unless NINFER_HY4_DECODE_MLA_MMA=1).
 void prepare_decode_mla_mma() noexcept;
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 
@@ -257,9 +271,11 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
                            const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
-// y[t] = sum_k weights[t*top_k+k] * rows[t*top_k+k] (or from 2^-32 fixed-point sums).
+// y[t] = sum_k weights[t*top_k+k] * rows[t*top_k+k] (or from 2^-32 fixed-point sums),
+// optionally emitting BF16 in the same launch (bit-exact; eliminates trailing f32_to_bf16).
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
-                         int top_k, const unsigned long long* fixed, cudaStream_t stream);
+                         int top_k, const unsigned long long* fixed, cudaStream_t stream,
+                         __nv_bfloat16* out_bf16 = nullptr);
 
 void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
                            int tokens, int per_token, int row_values, unsigned long long* fixed,
@@ -295,6 +311,9 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
     return k;
 }
 void guard_columns(__nv_bfloat16* x, int rows, int columns, float* scale, cudaStream_t stream);
+// Fused f32_to_bf16 + guard_columns for rows multiple of 32 (bit-exact; 41 fewer launches/round).
+void f32_to_bf16_guard(const float* in, __nv_bfloat16* out, int rows, int columns, float* scale,
+                       cudaStream_t stream);
 void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int columns,
                      const float* scale, cudaStream_t stream);
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
