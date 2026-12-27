@@ -141,6 +141,30 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
             {"cpu_1exp_us", stats.experts.split_cpu_1exp_us},
             {"eot_gap_us", stats.experts.eot_gap_us},
         };
+        // T6: speculative prefetch and the delivery counters an interval subtracts.
+        e["lookahead"] = Json{
+            {"gpu_issued", stats.experts.la_gpu_issued},
+            {"gpu_hits", stats.experts.la_gpu_hits},
+            {"nvme_issued", stats.experts.la_nvme_issued},
+            {"nvme_hits", stats.experts.la_nvme_hits},
+            {"nvme_inflight_hits", stats.experts.la_nvme_inflight_hits},
+        };
+        e["graph_wait"] = stats.experts.graph_wait_measured
+                              ? Json{{"device_ns", stats.experts.bank_wait_graph_ns},
+                                     {"samples", stats.experts.bank_wait_graph_samples},
+                                     {"lost", stats.experts.bank_wait_graph_lost}}
+                              : Json(nullptr);
+        e["lookahead"]["gpu_copied_bytes"] =
+            stats.experts.lookahead_bytes_measured
+                ? Json(stats.experts.la_gpu_copied_bytes) : Json(nullptr);
+        e["lookahead"]["nvme_read_bytes"] =
+            stats.experts.lookahead_bytes_measured
+                ? Json(stats.experts.la_nvme_read_bytes) : Json(nullptr);
+        e["misses"] = stats.experts.misses;
+        e["evictions"] = stats.experts.evictions;
+        e["bank_reuses"] = stats.experts.bank_reuses;
+        e["submitted_read_bytes"] = stats.experts.submitted_read_bytes;
+        e["promoted_bytes"] = stats.experts.promoted_bytes;
         e["fxs_bg"] = Json{
             {"nominations", stats.experts.fxs_bg_nominations},
             {"candidates", stats.experts.fxs_bg_candidates},

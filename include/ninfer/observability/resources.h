@@ -238,6 +238,26 @@ struct ExpertResidencyStats {
     std::uint64_t fxs_bg_skip_budget      = 0;
     std::uint64_t fxs_bg_skip_no_host_slot = 0;
     std::uint32_t fxs_bg_pending          = 0;
+    // T6: speculative (lookahead) prefetch, counted apart from the demand counters above, so an
+    // interval's demand bytes are never read as its whole traffic. GPU: experts a lookahead
+    // prefetch staged on the device, and misses it served. NVMe: experts the lookahead read from
+    // the drives, and misses joined to one (ready when the call routed, or still in flight).
+    std::uint64_t la_gpu_issued = 0, la_gpu_hits = 0;
+    std::uint64_t la_nvme_issued = 0, la_nvme_hits = 0, la_nvme_inflight_hits = 0;
+    // Delivery counters the route trace and the interval arithmetic use: distinct experts that
+    // missed, evictions, misses a layer bank already held, every drive or host read the delivery
+    // submitted (demand and prefetch), and device-to-device promotions.
+    std::uint64_t misses = 0, evictions = 0, bank_reuses = 0;
+    std::uint64_t submitted_read_bytes = 0;
+    std::uint64_t promoted_bytes = 0;
+    // T6: the device-side waits of replayed graphs and the speculative prefetch's own bytes. The
+    // Hy4 core fills them once the expert delivery publishes them (the integration patches of the
+    // handshake and transport owners); until then the flags stay false and the report prints
+    // null, so a zero is never read as a measurement.
+    std::uint64_t bank_wait_graph_ns = 0, bank_wait_graph_samples = 0, bank_wait_graph_lost = 0;
+    std::uint64_t la_gpu_copied_bytes = 0, la_nvme_read_bytes = 0;
+    bool graph_wait_measured = false;
+    bool lookahead_bytes_measured = false;
 };
 
 } // namespace ninfer
