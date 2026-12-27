@@ -279,10 +279,11 @@ struct T5ControllerConfig {
     // clamped [0.60, 1.30]). Struct default false keeps unit tests deterministic; enabled in
     // serving via t5_controller_config_from_env() (NINFER_DFLY_T5_CAL, default 1).
     bool enable_online_cal = false;
-    // Separate greedy vs sampled online calibration prior/clamps (matches w2-e greedy 635.8G SSD /
-    // 97.1% edit_t0 [4.0, 0.60..1.30] and w3-e sampled prose_sampled 21.0 tok/s [12.0, 0.75..1.25]).
+    // Separate greedy vs sampled online calibration prior/clamps (matches w4-t1/t2 champion
+    // greedy [4.0, 0.80..1.30] -> 18.99 code_t0 / 20.11 edit_t0 and w3-e sampled [12.0, 0.75..1.25]
+    // -> 21.52 prose_sampled).
     float cal_prior         = 4.0F;
-    float cal_min           = 0.60F;
+    float cal_min           = 0.80F;
     float cal_max           = 1.30F;
     float cal_sampled_prior = 12.0F;
     float cal_sampled_min   = 0.75F;
@@ -328,7 +329,7 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
     cfg.enable_online_cal     = parse_bool("NINFER_DFLY_T5_CAL", true);
     cfg.cal_prior             = parse_float("NINFER_DFLY_T5_CAL_PRIOR", 4.0F, 0.5F, 64.0F);
-    cfg.cal_min               = parse_float("NINFER_DFLY_T5_CAL_MIN", 0.60F, 0.10F, 1.0F);
+    cfg.cal_min               = parse_float("NINFER_DFLY_T5_CAL_MIN", 0.80F, 0.10F, 1.0F);
     cfg.cal_max               = parse_float("NINFER_DFLY_T5_CAL_MAX", 1.30F, 1.0F, 2.0F);
     cfg.cal_sampled_prior     = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_PRIOR", 12.0F, 0.5F, 64.0F);
     cfg.cal_sampled_min       = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_MIN", 0.75F, 0.10F, 1.0F);

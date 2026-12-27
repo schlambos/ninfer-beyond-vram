@@ -253,6 +253,14 @@ inline constexpr int kMaxRoutedExperts = 1024, kMaxExpertsPerToken = 32;
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held = {});
+// Fused FP32 router GEMV + sigmoid + bias top-k selection for n <= 8 (1 launch instead of 2;
+// preserves exact gemv_f32_kernel float4 accumulation / block_sum order and exact
+// route_sigmoid_bias_kernel warp_route_rank / candidate_route_rank order — 100% bit-exact).
+// `done_counter` must be a zero-initialized single uint32 on device (reset by the last block).
+void gemv_f32_route(int m, int n, int k, const float* w, const float* x, float* logits,
+                    const float* bias, int top_k, float scale, std::int32_t* ids, float* weights,
+                    unsigned int* done_counter, cudaStream_t stream,
+                    const ExpertRouteBias& held = {});
 // M4's sequential-argmax form of route_sigmoid_bias, same results (the T5 parity reference).
 void route_sigmoid_bias_serial(const float* logits, const float* bias, int tokens, int experts,
                                int top_k, float scale, std::int32_t* ids, float* weights,

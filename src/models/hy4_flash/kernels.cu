@@ -2163,6 +2163,135 @@ void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int 
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+// Fused FP32 router GEMV + sigmoid + bias top-k selection in a single launch (zero sync,
+// CUDA-graph safe, 100% bit-exact to gemv_f32_kernel + route_sigmoid_bias_kernel).
+// All m blocks compute their exact row logits with identical float4 accumulation + block_sum
+// order; the winning last block resets *done_counter=0 and executes the exact warp_route_rank +
+// candidate_route_rank epilogue over all n tokens using L2-coherent loads (__ldcg).
+__global__ void gemv_f32_fused_route_kernel(int m, int n, int k, const float* __restrict__ w,
+                                            const float* __restrict__ x,
+                                            float* __restrict__ logits,
+                                            const float* __restrict__ bias, int top_k, float scale,
+                                            std::int32_t* __restrict__ ids,
+                                            float* __restrict__ weights,
+                                            unsigned int* __restrict__ done_counter,
+                                            ExpertRouteBias held) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= m) { return; }
+    const float* wr = w + std::int64_t(row) * k;
+    float acc[kGemvRows];
+    for (int t = 0; t < n; ++t) { acc[t] = 0.0F; }
+    const int k4      = k >> 2;
+    const float4* wr4 = reinterpret_cast<const float4*>(wr);
+    for (int i = tid; i < k4; i += blockDim.x) {
+        const float4 wv = wr4[i];
+        for (int t = 0; t < n; ++t) {
+            const float4 xv = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[i];
+            acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    }
+    for (int i = (k4 << 2) + tid; i < k; i += blockDim.x) {
+        const float wv = wr[i];
+        for (int t = 0; t < n; ++t) { acc[t] += wv * x[std::int64_t(t) * k + i]; }
+    }
+    __shared__ float smem_sum[8];
+    for (int t = 0; t < n; ++t) {
+        const float s = block_sum(acc[t], smem_sum);
+        if (tid == 0) { logits[std::int64_t(t) * m + row] = s; }
+    }
+
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = atomicAdd(done_counter, 1u);
+        const int last          = (prev + 1u == static_cast<unsigned int>(m));
+        if (last) {
+            *done_counter = 0u;
+            __threadfence();
+        }
+        s_is_last = last;
+    }
+    __syncthreads();
+    if (!s_is_last) { return; }
+
+    extern __shared__ float s_values[];
+    const int ngroup     = (m + 255) >> 8;
+    const int nwarps_tot = (m + 31) >> 5;
+    const int candidates = nwarps_tot * top_k;
+    int* s_ids           = reinterpret_cast<int*>(s_values + candidates);
+    float* s_scores      = s_values + 2 * candidates;
+    int* s_chosen        = reinterpret_cast<int*>(s_scores + top_k);
+    const int warp       = tid >> 5;
+
+    for (int t = 0; t < n; ++t) {
+        float my_score[4];
+        float my_value[4];
+        int my_place[4];
+        for (int g = 0; g < ngroup; ++g) {
+            const int e     = (g << 8) + tid;
+            const bool real = e < m;
+            const float sc  = real ? sigmoid_f(__ldcg(logits + std::int64_t(t) * m + e)) : 0.0F;
+            const float val = real ? ops::route_order(sc + (bias != nullptr ? bias[e] : 0.0F) +
+                                                      expert_route_bonus(held, e))
+                                   : -INFINITY;
+            const int place = ops::warp_route_rank(val);
+            my_score[g]     = sc;
+            my_value[g]     = val;
+            my_place[g]     = place;
+            const int gw    = (g << 3) + warp;
+            if (gw < nwarps_tot && place < top_k) {
+                s_values[gw * top_k + place] = val;
+                s_ids[gw * top_k + place]    = e;
+            }
+        }
+        __syncthreads();
+        for (int g = 0; g < ngroup; ++g) {
+            const int e     = (g << 8) + tid;
+            const bool real = e < m;
+            if (real && my_place[g] < top_k) {
+                const int rank =
+                    ops::candidate_route_rank(s_values, s_ids, candidates, my_value[g], e);
+                if (rank < top_k) {
+                    s_scores[rank] = my_score[g];
+                    s_chosen[rank] = e;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < top_k) {
+            float sum = 0.0F;
+            for (int j = 0; j < top_k; ++j) { sum += s_scores[j]; }
+            ids[t * top_k + tid]     = s_chosen[tid];
+            weights[t * top_k + tid] = s_scores[tid] * (scale / fmaxf(sum, 1e-20F));
+        }
+        __syncthreads();
+    }
+}
+
+void gemv_f32_route(int m, int n, int k, const float* w, const float* x, float* logits,
+                    const float* bias, int top_k, float scale, std::int32_t* ids, float* weights,
+                    unsigned int* done_counter, cudaStream_t stream,
+                    const ExpertRouteBias& held) {
+    if (m <= 0 || n <= 0 || k <= 0) { return; }
+    static const bool serial = [] {
+        const char* e = std::getenv("NINFER_HY4_T5_ROUTER");
+        return e && e[0] == '0';
+    }();
+    if (serial || done_counter == nullptr || n > kGemvRows || m > kMaxRoutedExperts ||
+        top_k > kMaxExpertsPerToken || top_k > m) {
+        gemm_f32(m, n, k, w, x, logits, stream);
+        route_sigmoid_bias(logits, bias, n, m, top_k, scale, ids, weights, stream, held);
+        return;
+    }
+    const int nwarps_tot    = (m + 31) >> 5;
+    const int candidates    = nwarps_tot * top_k;
+    const std::size_t shmem = std::size_t(candidates + top_k) * 2 * sizeof(float);
+    gemv_f32_fused_route_kernel<<<m, 256, shmem, stream>>>(
+        m, n, k, w, x, logits, bias, top_k, scale, ids, weights, done_counter, held);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 void route_sigmoid_bias_serial(const float* logits, const float* bias, int tokens, int experts,
                                int top_k, float scale, std::int32_t* ids, float* weights,
                                cudaStream_t stream, const ExpertRouteBias& held) {
