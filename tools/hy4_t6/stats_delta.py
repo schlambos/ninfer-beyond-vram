@@ -194,7 +194,9 @@ def main() -> int:
     ap.add_argument("--label", default="interval")
     ap.add_argument("--json")
     a = ap.parse_args()
-    load = lambda p: json.load(open(p))
+    def load(p):
+        with open(p) as stream:
+            return json.load(stream)
     before, after = load(a.before), load(a.after)
     result = {"interval": interval(before, after, a.label)}
     if a.init:

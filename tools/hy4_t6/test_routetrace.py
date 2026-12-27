@@ -383,6 +383,13 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(r["gpu_span_ns"], 6_000_000)
         self.assertEqual(r["ready_wait_ns"], 2_000_000)
         self.assertEqual(r["wave_wait_ns"], 1_000_000)
+        # CUPTI mangled names on sm_86 end before the actual kernel name in StreamPayload.
+        for a in t.activity:
+            if a["cls"] in ("wait_kernel", "wave_wait_kernel"):
+                t.kernel_names[a["name_hash"]] = "_ZN6ninfer".ljust(43, "x")
+        truncated = rt.timing(t)[0]
+        self.assertEqual(truncated["wave_wait_ns"], 1_000_000)
+        self.assertEqual(truncated["ready_wait_ns"], 2_000_000)
         self.assertEqual(r["wait_kernel_ns"], 3_000_000)
         self.assertEqual(r["wait_overlapped_ns"], 2_000_000)
         self.assertEqual(r["wait_exposed_ns"], 1_000_000)

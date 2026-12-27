@@ -345,8 +345,11 @@ def activity_wait_kind(a: dict, t: Trace) -> str | None:
         named = classify_wait_kernel_name(t.kernel_names[name_hash])
         if named is not None:
             return named
-        # A named non-wait kernel is non-wait even if a legacy flag bit was set.
-        if a.get("cls") in ("kernel", "wait_kernel", "wait_ready_kernel", "wave_wait_kernel"):
+        # StreamPayload.name is a 44-byte C string. For a possibly truncated name
+        # trust the producer class computed from the complete CUPTI symbol. A complete
+        # non-wait name still overrides a legacy flag.
+        if len(t.kernel_names[name_hash].encode()) < 43 and a.get("cls") in (
+                "kernel", "wait_kernel", "wait_ready_kernel", "wave_wait_kernel"):
             return None
     cls = a.get("cls")
     if cls in ("wait_kernel", "wait_ready_kernel"):
