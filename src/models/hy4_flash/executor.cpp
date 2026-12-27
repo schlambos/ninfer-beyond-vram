@@ -329,7 +329,7 @@ struct Executor::Impl {
     bool direct_head_q8_enabled  = false;
     bool fuse_q8_vec_enabled     = true;
     bool overlap_dequant_enabled = true;
-    bool fuse_router_enabled     = true;
+    bool fuse_router_enabled     = false;
     // Dedicated stream overlapping slice_dequantize_kernel<Q8_0, bf16> for k_b / v_b with main-
     // stream Q/attention work using the existing d_dequant buffer (0 extra VRAM, bit-exact).
     cudaStream_t deq_stream = nullptr;
@@ -833,7 +833,7 @@ struct Executor::Impl {
         }();
         fuse_router_enabled = []() {
             const char* e = std::getenv("NINFER_HY4_FUSE_ROUTER");
-            return !(e && e[0] == '0');
+            return e && e[0] == '1';
         }();
         if (overlap_dequant_enabled) {
             check_cuda(cudaStreamCreateWithFlags(&deq_stream, cudaStreamNonBlocking),
