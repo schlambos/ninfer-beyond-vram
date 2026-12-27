@@ -437,6 +437,8 @@ def read_v3(data: bytes) -> Trace:
         elif kind == KIND["call"]:
             (step, call_id, sequence, service_us, copied, read, layer, pairs, routes, hits,
              ram, file_, la_gpu, la_nvme, pass_idx, slots) = CALL.unpack(payload)
+            # Large sweep plans: pair count bits 16..18 occupy call flag bits 4..6.
+            pairs |= (flags & 0x70) << 12
             if flags & CALL_ORPHAN:
                 raise Rejected(f"record {i}: orphan call (flag 0x80, outside a matched step)")
             raw_calls.append(Call(step, call_id, sequence, layer, pairs, routes, hits, ram,

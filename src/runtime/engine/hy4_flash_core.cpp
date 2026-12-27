@@ -2946,6 +2946,10 @@ struct Hy4FlashCore::Impl {
                 continue;
             }
             if (steps > 0 && speculates(*request)) {
+                // T6 matched histories show T=1 and T>=2 use different arithmetic and can
+                // flip a non-tied greedy token. Keep the M4 decision at that boundary; T5
+                // chooses the multi-row window. Sampled proposals retain the full T5 rule.
+                const bool greedy = sample_row(*request).params->temperature == 0.0F;
                 std::vector<TokenId> proposal(steps);
                 const std::uint32_t lsteps = std::min(steps, lookup_max_draft);
                 std::uint32_t found =
@@ -2959,6 +2963,7 @@ struct Hy4FlashCore::Impl {
                         t5_width.begin_round(t5_fallback(rule));
                     }
                     found = std::uint32_t(t5_width.choose_lookup(int(found), request->t5_lookup));
+                    if (greedy) { found = std::max(1U, found); }
                     if (found == 0) { request->t5_lookup.observe(0, 0); }
                 }
                 if (found != 0) {
@@ -2978,7 +2983,10 @@ struct Hy4FlashCore::Impl {
                             models::hy4_flash::Dfly21DraftRule rule{};
                             dfly_cost_rule.fill(request->dfly_survival, rule);
                             t5_width.begin_round(t5_fallback(rule));
-                            if (t5_width.skip_drafts(request->t5_dfly, rule.hist, int(cap))) {
+                            const bool skip = greedy
+                                ? models::hy4_flash::Dfly21DraftRuleAdapt::skip_drafts(rule, int(cap) + 1)
+                                : t5_width.skip_drafts(request->t5_dfly, rule.hist, int(cap));
+                            if (skip) {
                                 request->dfly_survival.observe(0, 0);
                                 request->t5_dfly.observe(0, 0);
                                 dfly_step_kind = 0;
@@ -2988,12 +2996,16 @@ struct Hy4FlashCore::Impl {
                                 const std::int32_t made = instance.executor->dfly21_draft(
                                     request->slot, request->feed.front(), cap, proposal.data(),
                                     conf, [&](const float* c, int j) {
+                                        if (greedy && j == 0) {
+                                            return models::hy4_flash::dfly21_draft_rule_keep(c, j, rule);
+                                        }
                                         return t5_width.keep(c, j, rule.hist);
                                     });
                                 const double ms = seconds(dt0, Clock::now()) * 1e3;
                                 dfly_draft_ms += ms;
                                 t5_drafts_made = std::max(0, int(made));
-                                const int take = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
+                                const int chosen = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
+                                const int take = greedy && made > 0 ? std::max(1, chosen) : chosen;
                                 if (take > 0) {
                                     dfly_step_kind = 1 + take;
                                     proposal.resize(std::size_t(take));

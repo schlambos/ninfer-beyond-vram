@@ -81,6 +81,9 @@ enum class Phase : std::uint8_t {
 };
 
 // Call flags (record header `flags` byte).
+// Rev 4: a 10,240-row sweep has 163,840 pairs. Store bits 16..18 in formerly
+// unused Call flag bits 4..6. Small records keep exactly their prior wire representation.
+inline constexpr std::uint8_t kCallPairHigh = 0x70;
 inline constexpr std::uint8_t kCallWide  = 1; // the delivery treated the call as wide
 inline constexpr std::uint8_t kCallSweep = 2; // a sweep plan or chunk load (host thread, no serve())
 inline constexpr std::uint8_t kCallCpu   = 4; // the call carried CPU operands

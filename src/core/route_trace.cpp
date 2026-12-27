@@ -703,7 +703,8 @@ std::uint32_t RouteTrace::call(const Call& c) {
     if (!p.is_v3 || !p.enabled.load()) return 0;
     std::lock_guard lock(p.v3_mutex);
     CallPayload out{};
-    out.pairs        = std::uint16_t(std::min<std::uint32_t>(c.pairs, 0xFFFF));
+    if (c.pairs > 0x7ffffU) { p.writer->mark_dropped(); }
+    out.pairs        = std::uint16_t(c.pairs & 0xffffU);
     out.layer        = std::uint16_t(c.layer);
     out.routes       = std::uint16_t(std::min<std::uint32_t>(c.routes, 0xFFFF));
     out.hits         = std::uint16_t(std::min<std::uint32_t>(c.hits, 0xFFFF));
@@ -769,13 +770,14 @@ std::uint32_t RouteTrace::call(const Call& c) {
     out.step   = attributed ? step_id : 0;
     out.call_id = ++p.v3_next_call_id;
     out.pass   = attributed ? pass : 0;
-    const std::uint8_t flags = std::uint8_t((c.flags & 0x7F) | (attributed ? 0 : 0x80));
+    const auto pair_high = (c.pairs >> 12) & kCallPairHigh;
+    const std::uint8_t flags = std::uint8_t((c.flags & 0x0F) | pair_high | (attributed ? 0 : 0x80));
     p.writer->emit(Kind::Call, flags, out);
     if (step_id == p.v3_step && p.v3_open && attributed) { p.v3_step_calls += 1; }
     if (attributed && (c.flags & kCallChunk) == 0) {
         V3OpenCall tr{};
         tr.step = out.step;
-        tr.rows_expected = out.pairs / (p.schema.top_k ? p.schema.top_k : 1);
+        tr.rows_expected = c.pairs / (p.schema.top_k ? p.schema.top_k : 1);
         p.v3_open_calls.emplace(out.call_id, tr);
     }
     return out.call_id;

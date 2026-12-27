@@ -4608,12 +4608,12 @@ struct ExpertDelivery::Impl {
     // A prefetch join is only useful once demand actually consumed and validated its bytes.
     void xport_resolve_joins() {
         for (const auto& join : xport_pending_joins) {
-            bool declared = false, ready = false;
+            bool declared = false, ready = true;
             for (const auto& key : xport_pending_projections) {
                 if (key.layer != join.layer || key.expert != join.expert) { continue; }
                 declared = true;
                 const auto st = xport_tracker.state(key);
-                if (st.host_ready && !st.failed && !st.cancelled) { ready = true; }
+                if (!st.host_ready || st.failed || st.cancelled) { ready = false; }
             }
             if (!declared) {
                 // The prefetch completed physically but no demand projection ever used it: the
@@ -5363,6 +5363,8 @@ struct ExpertDelivery::Impl {
                                 xport_pending_joins.push_back(
                                     {std::uint32_t(li), std::uint32_t(e), pslot.valid_bytes,
                                      ps_st == 2});
+                                xport_acct.record_prefetch_join(pslot.valid_bytes, ps_st == 2,
+                                                                ps_st == 1);
                             } else {
                                 xport_acct.record_prefetch_duplicate_use(pslot.valid_bytes);
                             }
