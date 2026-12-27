@@ -137,6 +137,11 @@ class FullTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             lc.compare_full(str(a), str(b))
 
+    def test_missing_file_is_a_clean_systemexit(self):
+        with self.assertRaises(SystemExit) as ctx:
+            lc.compare_full(str(self.dir / "missing-a.nlg"), str(self.dir / "missing-b.nlg"))
+        self.assertIn("cannot open logit capture", str(ctx.exception))
+
     def test_a_cut_short_capture_is_refused(self):
         rows = self.rows()
         a = write_nlg(self.dir / "a.nlg", rows)

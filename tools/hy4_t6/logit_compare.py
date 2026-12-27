@@ -36,7 +36,11 @@ ROW = struct.Struct("<IIIIiiI")      # request, position, width, column, fed, ne
 
 def read_nlg(path):
     """Yields (meta, logits float32) per row; a short file is an error, never a shorter capture."""
-    with open(path, "rb") as f:
+    try:
+        f = open(path, "rb")
+    except OSError as err:
+        raise SystemExit(f"{path}: cannot open logit capture ({err})")
+    with f:
         head = f.read(HEADER.size)
         if len(head) != HEADER.size:
             raise SystemExit(f"{path}: no header")
@@ -161,8 +165,11 @@ def _sparse_margin(values):
 
 def compare_sparse(ref_path, cand_path, top):
     def load(path):
-        with open(path, encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+        try:
+            with open(path, encoding="utf-8") as f:
+                return [json.loads(line) for line in f if line.strip()]
+        except OSError as err:
+            raise SystemExit(f"{path}: cannot open sparse capture ({err})")
     ref, cand = load(ref_path), load(cand_path)
     if len(ref) != len(cand):
         raise SystemExit(f"{len(ref)} and {len(cand)} positions: different lengths")
