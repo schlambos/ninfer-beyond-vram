@@ -712,6 +712,7 @@ struct Hy4FlashCore::Impl {
     std::uint32_t lookup_long_cap  = 6;
     std::uint32_t lookup_min_match = 0;
     float lookup_min_surv          = 0.0F;
+    bool lookup_disable            = false;
     float t5_last_probs[8]{};
     int t5_last_probs_n           = 0;
     bool t5_last_greedy           = true;
@@ -876,7 +877,13 @@ struct Hy4FlashCore::Impl {
           lookup_min_match([] {
               const char* e = std::getenv("NINFER_LOOKUP_MIN_MATCH");
               if (!e || !e[0]) { return 0U; }
-              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 0, 16));
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 0, 1024));
+          }()),
+          lookup_disable([] {
+              const char* e = std::getenv("NINFER_LOOKUP_DISABLE");
+              return e && e[0] &&
+                     (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                      std::strcmp(e, "on") == 0);
           }()),
           lookup_min_surv([] {
               const char* e = std::getenv("NINFER_LOOKUP_MIN_SURV");
@@ -3038,7 +3045,10 @@ struct Hy4FlashCore::Impl {
                     use_lookup_scale ? std::min(steps, lookup_long_cap)
                                      : std::min(steps, lookup_max_draft);
                 std::uint32_t found =
-                    (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
+                    (lookup_ngram != 0 && lsteps != 0 &&
+                     !(lookup_disable && use_t5_width && has_dfly21))
+                        ? lookup(*request, lsteps, proposal.data())
+                        : 0;
                 if (found != 0 && use_t5_width && has_dfly21 &&
                     (lookup_min_match > 0 || lookup_min_surv > 0.0F)) {
                     // Gate weak lookup matches so they fall through to CUDA-graphed DFly2.1 (#95).
