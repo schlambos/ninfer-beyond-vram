@@ -37,7 +37,9 @@ def base_logits(seed, position):
 
 class FullTest(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="logit-"))
+        tmp = tempfile.TemporaryDirectory(prefix="logit-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
 
     def rows(self, mutate=None):
         out = []
@@ -115,6 +117,25 @@ class FullTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             lc.compare_full(str(a), str(b))
         self.assertIn("width", str(ctx.exception))
+
+    def test_cross_width_decode_vs_verify_allowed_explicitly(self):
+        rows = self.rows()
+        verify_rows = []
+        # Simulate width-4 verify: 4 rows per window with columns 0..3 at different positions.
+        w = 4
+        for pos in range(4):
+            meta = {"request": 1, "position": pos, "width": w, "column": pos % w,
+                    "fed": pos, "next": (pos + 1) % VOCAB, "history": 0xABC0 + pos}
+            verify_rows.append((meta, base_logits(7, pos)))
+        # Make widths/columns actually differ from decode rows (decode width=1 col=0).
+        verify_rows[1] = ({**verify_rows[1][0], "width": 4, "column": 1}, verify_rows[1][1])
+        a = write_nlg(self.dir / "dec.nlg", rows)
+        b = write_nlg(self.dir / "ver.nlg", verify_rows)
+        # row 1 of decode has width 1 column 0, row 1 of verify has width 4 column 1: allowed.
+        out = lc.compare_full(str(a), str(b), allow_width_diff=True)
+        self.assertTrue(out["exact"])
+        with self.assertRaises(SystemExit):
+            lc.compare_full(str(a), str(b))
 
     def test_a_cut_short_capture_is_refused(self):
         rows = self.rows()

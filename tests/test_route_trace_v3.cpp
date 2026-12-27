@@ -1,6 +1,6 @@
-// RouteTrace V3 encoding: numbering, CRC framing, the byte bound and the footer. Host-only: it
-// needs neither CUDA nor CUPTI. With an argument it writes a complete capture that
-// tools/hy4_t6/routetrace.py must accept (the cross-language check of the layout).
+// RouteTrace V3 (schema revision 4) encoding: numbering, CRC framing, the byte bound and the
+// footer. Host-only: it needs neither CUDA nor CUPTI. With an argument it writes a complete
+// capture that tools/hy4_t6/routetrace.py must accept (cross-language layout check).
 #include "core/route_trace_format.h"
 #include "core/route_trace_writer.h"
 
@@ -43,6 +43,7 @@ std::vector<std::uint16_t> ids_for(std::uint32_t layer, std::uint32_t row) {
 
 // A complete capture through the public payloads, the way RouteTrace writes one.
 void write_capture(Writer& w) {
+    static_assert(kVersion == 4, "V3 schema revision is 4");
     HeaderPayload h{};
     h.version      = kVersion;
     h.record_bytes = std::uint32_t(kRecordBytes);
@@ -60,10 +61,10 @@ void write_capture(Writer& w) {
     std::strncpy(s.name, "compute", sizeof s.name - 1);
     w.emit(Kind::Stream, 0, s);
     ClockPayload c{};
-    c.cupti_before = 1'000'000;
-    c.gpu          = 5'000'000;
-    c.cupti_after  = 1'000'100;
-    c.host_steady  = 900'000;
+    c.ref_before   = 1'000'000;
+    c.host_before  = 900'000;
+    c.ref_after    = 1'000'100;
+    c.host_after   = 900'100;
     w.emit(Kind::Clock, 0, c);
     RequestPayload r{};
     r.request       = 7;
@@ -72,7 +73,9 @@ void write_capture(Writer& w) {
     r.t_ns          = 1'500'000;
     w.emit(Kind::Request, 0, r);
 
-    const auto pass = [&](std::uint32_t step, std::uint32_t rows, std::uint8_t flags) {
+    std::uint32_t call_id = 0;
+    const auto pass = [&](std::uint32_t step, std::uint32_t rows, std::uint32_t base_seq,
+                          std::uint8_t flags) {
         for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
             std::uint32_t distinct = 0;
             std::vector<std::vector<std::uint16_t>> rows_ids;
@@ -83,20 +86,23 @@ void write_capture(Writer& w) {
                     if (!seen[e]) { seen[e] = true; ++distinct; }
                 }
             }
+            const std::uint32_t cid = ++call_id;
             CallPayload call{};
             call.step      = step;
-            call.call      = layer + 1;
+            call.call_id   = cid;
+            call.sequence  = base_seq + layer + 1;
             call.layer     = std::uint16_t(layer);
             call.pairs     = std::uint16_t(rows * kTopK);
             call.routes    = std::uint16_t(distinct);
             call.hits      = std::uint16_t(distinct);
             call.slots     = 3801;
-            call.service_ns = 1000;
+            call.service_us = 1;
+            call.pass      = 0;
             w.emit(Kind::Call, flags, call);
             for (std::uint32_t row = 0; row < rows; ++row) {
                 RoutePayload route{};
                 route.step      = step;
-                route.call      = layer + 1;
+                route.call_id   = cid;
                 route.row       = std::uint16_t(row);
                 route.count     = std::uint16_t(kTopK);
                 for (std::uint32_t j = 0; j < kTopK; ++j) { route.ids[j] = rows_ids[row][j]; }
@@ -115,8 +121,9 @@ void write_capture(Writer& w) {
     b.width = 1;
     b.request = 7;
     b.t_ns = 2'000'000;
+    b.base_sequence = 0;
     w.emit(Kind::StepBegin, 0, b);
-    pass(1, 1, 0);
+    pass(1, 1, 0, 0);
     ActivityPayload a{};
     a.cls        = std::uint8_t(ActivityClass::WaitKernel);
     a.stream     = 1;
@@ -126,9 +133,14 @@ void write_capture(Writer& w) {
     a.end        = 2'300'000;
     a.name_hash  = fnv1a32("wait_phase");
     w.emit(Kind::Activity, 0, a);
+    StreamPayload kn{};
+    kn.stream = 0xFFFFFFFFu;
+    kn.name_hash = fnv1a32("wait_phase");
+    std::strncpy(kn.name, "wait_phase", sizeof kn.name - 1);
+    w.emit(Kind::Stream, 0, kn);
     WaitPayload wt{};
     wt.step     = 1;
-    wt.sequence = 5;
+    wt.sequence = 1;
     wt.layer    = 0;
     wt.domain   = std::uint8_t(Domain::Cupti);
     wt.enter    = 2'100'000;
@@ -184,7 +196,9 @@ int main(int argc, char** argv) {
         if (f) {
             Writer w(f, 1ULL << 30);
             write_capture(w);
-            failures += check(w.records() == 1 + 1 + 1 + 1 + 1 + 2 * kLayers + 1 + 1 + 1 + 1,
+            // Header + stream + clock + req_begin (4), StepBegin + 2*layers calls/routes + activity
+            // + kernel-name stream + wait + StepEnd (5 + 2*layers), req_finish (1) = 10 + 2*layers.
+            failures += check(w.records() == 10 + 2 * kLayers,
                               "the writer's record count is not the one written");
             const Status status = w.finish(Status::Complete, 0);
             failures += check(status == Status::Complete, "a complete capture did not finish Complete");
@@ -231,7 +245,7 @@ int main(int argc, char** argv) {
         failures += check(bytes.size() % kRecordBytes == 0 && !bytes.empty(), "the overflow file is not whole records");
     }
 
-    // 3. A dropped record and an aborted step are reported by the footer.
+    // 3. A dropped record, concurrent mark_dropped() calls and an aborted step report their footer.
     {
         const std::string path = dir.empty() ? std::string("route_trace_v3_dropped.bin")
                                              : dir + "/route_trace_v3_dropped.bin";
@@ -239,6 +253,7 @@ int main(int argc, char** argv) {
             Writer w(f, 1ULL << 30);
             w.emit(Kind::Header, 0, valid_header());
             w.mark_dropped();
+            w.mark_dropped(); // concurrent mark_dropped is serialized, never data-races
             failures += check(w.finish(Status::Complete, 0) == Status::Dropped,
                               "a dropped record did not make the footer Dropped");
         }
@@ -253,12 +268,23 @@ int main(int argc, char** argv) {
     }
 
     // 4. The payloads are the sizes the reader's struct formats assume.
-    failures += check(sizeof(HeaderPayload) == 52 && sizeof(StepEndPayload) == 52 &&
-                          sizeof(CallPayload) == 52 && sizeof(RoutePayload) == 52 &&
-                          sizeof(ActivityPayload) == 52 && sizeof(WaitPayload) == 52 &&
-                          sizeof(RequestPayload) == 52 && sizeof(StreamPayload) == 52 &&
-                          sizeof(ClockPayload) == 52 && sizeof(FooterPayload) == 52,
+    failures += check(sizeof(HeaderPayload) == 52 && sizeof(StepBeginPayload) == 52 &&
+                          sizeof(StepEndPayload) == 52 && sizeof(CallPayload) == 52 &&
+                          sizeof(RoutePayload) == 52 && sizeof(ActivityPayload) == 52 &&
+                          sizeof(WaitPayload) == 52 && sizeof(RequestPayload) == 52 &&
+                          sizeof(StreamPayload) == 52 && sizeof(ClockPayload) == 52 &&
+                          sizeof(FooterPayload) == 52,
                       "a payload is not 52 bytes");
+
+    // 5. Kernel-name wait table keeps retire/release separate from readiness and wave waits.
+    failures += check(classify_wait_kernel_name("wait_phase") == WaitKind::Ready &&
+                          classify_wait_kernel_name("wait_ready_phase") == WaitKind::Ready &&
+                          classify_wait_kernel_name("wait_published_kernel") == WaitKind::Ready &&
+                          classify_wait_kernel_name("wait_wave_kernel") == WaitKind::Wave &&
+                          classify_wait_kernel_name("retire_request") == WaitKind::Retire &&
+                          classify_wait_kernel_name("retire_wave_kernel") == WaitKind::Retire &&
+                          classify_wait_kernel_name("moe_gemm_kernel") == WaitKind::None,
+                      "kernel-name wait classification table is wrong");
 
     if (failures == 0) { std::cout << "route trace V3 writer: all checks passed\n"; }
     return failures == 0 ? 0 : 1;

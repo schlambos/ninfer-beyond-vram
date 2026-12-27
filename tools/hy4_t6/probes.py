@@ -6,12 +6,27 @@ Every probe sends what the Milestone 4 evidence scripts sent (same prompts, same
 grader) and adds what they did not check: the tool call is returned under the id the server
 emitted (no fallback id), the request after a cancellation is sent at once (no sleep), the
 prefix-reuse cases that differ only in where the shared text sits, and the parity captures that
-keep each position's top log-probabilities.
+keep each position's top log-probabilities. /stats snapshots are saved around parity and after
+functional runs so stats_delta.py can compute exact intervals.
+
+Point --base ONLY at an integrator-owned private listener (e.g. http://127.0.0.1:18080), never
+at the live M4 service on 127.0.0.1:8080. On connection refusal or socket errors the tool fails
+cleanly (exit code 2, actionable message, no traceback, sockets closed).
+
+Server modes for parity are launch-time server settings, not OpenAI request fields:
+  plain:    server started with --spec none (and same artifact/engram/mirror flags as M4)
+  drafted:  M4 server defaults (--lookup-ngram 8, --lookup-draft-tokens 4, DFly env as serve script)
+  raw-head: --expert-route-bias untouched; raw head selection is a build/model option of the
+            server (this flag labels the output directory and metadata, never fakes server mode).
+logprobs/top_logprobs on /v1/chat/completions: M4 openai_chat_request.cpp accepts logprobs boolean
+and top_logprobs integer in [0, kMaximumTokenLogprobs=20] (top_logprobs > 0 requires logprobs=true).
+M4 response entries carry "token", "logprob" and "bytes" arrays; streaming logprobs sit on choice.logprobs.
 
 Usage:
   probes.py --base http://127.0.0.1:18080 functional --out DIR
-  probes.py --base URL parity --out DIR [--mode plain|drafted]
-  probes.py --base URL parser --out DIR
+  probes.py --base URL parity --out DIR [--mode plain|drafted|adaptive|raw-head] [--top-logprobs 20]
+  probes.py --base URL parser --out DIR [--tasks /path/tasks.py]
+  probes.py --base URL stats --out DIR
 """
 from __future__ import annotations
 
@@ -24,8 +39,10 @@ import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MODEL = os.environ.get("MODEL", "Hy4.1-flash-Q4_K_M")
 
@@ -42,16 +59,52 @@ SHARED = "System specification document: " + " ".join(
     f"Clause {i}: telemetry node {i} reports status nominal." for i in range(40))
 
 
+class ProbeError(Exception):
+    """Clean, actionable probe failure (connection refused, socket error, bad server reply)."""
+
+
+def parse_base(base):
+    raw = base if "://" in base else "http://" + base
+    u = urlsplit(raw)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ProbeError(f"invalid --base URL {base!r}: expected http://host:port")
+    port = u.port or (443 if u.scheme == "https" else 80)
+    scheme = u.scheme
+    host = u.hostname
+    clean = f"{scheme}://{host}:{port}{u.path.rstrip('/')}"
+    return scheme, host, port, clean
+
+
+def connection_failure(base, err):
+    _, host, port, clean = parse_base(base)
+    return ProbeError(
+        f"cannot reach server at {clean} ({type(err).__name__}: {err}). "
+        f"Start an integrator-owned private NInfer listener on 127.0.0.1:{port} (never probe the "
+        f"live service on port 8080), confirm the model and --host/--port arguments, then re-run."
+    )
+
+
 def post_stream(base, path, body, timeout=1800):
-    host, port = base.replace("http://", "").split(":")
-    conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
-    conn.request("POST", path, body=json.dumps(body).encode(),
-                 headers={"Content-Type": "application/json"})
-    return conn, conn.getresponse()
+    scheme, host, port, _ = parse_base(base)
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=json.dumps(body).encode(),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        return conn, resp
+    except (OSError, socket.timeout, TimeoutError, http.client.HTTPException) as err:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise connection_failure(base, err) from None
 
 
 def chat_stream(base, messages, max_tokens=384, temp=0.0, thinking=False, tools=None,
-                logprobs=False, seed=1234):
+                logprobs=False, seed=1234, top_logprobs=20):
+    if top_logprobs < 1 or top_logprobs > 20:
+        raise ProbeError(f"top_logprobs {top_logprobs} outside M4's supported 1..20 range")
     body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temp,
             "stream": True, "stream_options": {"include_usage": True}, "seed": seed}
     if thinking is not None:
@@ -60,13 +113,15 @@ def chat_stream(base, messages, max_tokens=384, temp=0.0, thinking=False, tools=
         body["tools"] = tools
     if logprobs:
         body["logprobs"] = True
-        body["top_logprobs"] = 20
+        body["top_logprobs"] = top_logprobs
     t0 = time.time()
     out = {"content": "", "reasoning": "", "tool_calls": {}, "usage": {}, "timings": {},
            "finish_reason": None, "chunks": 0, "first_any": None, "first_visible": None,
-           "top": [], "tokens": [], "events": [], "sse_ok": True, "done": False}
-    conn, resp = post_stream(base, "/v1/chat/completions", body)
+           "top": [], "tokens": [], "events": [], "sse_ok": True, "done": False,
+           "top_logprobs_requested": top_logprobs if logprobs else 0}
+    conn = resp = None
     try:
+        conn, resp = post_stream(base, "/v1/chat/completions", body)
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
             if not line:
@@ -118,8 +173,19 @@ def chat_stream(base, messages, max_tokens=384, temp=0.0, thinking=False, tools=
                         cur["name"] += fn["name"]
                     if fn.get("arguments"):
                         cur["arguments"] += fn["arguments"]
+    except (OSError, socket.timeout, TimeoutError, http.client.HTTPException) as err:
+        raise connection_failure(base, err) from None
     finally:
-        conn.close()
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     out["wall"] = round(time.time() - t0, 3)
     out["tool_calls"] = [out["tool_calls"][k] for k in sorted(out["tool_calls"])]
     out["cached"] = (out["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
@@ -128,11 +194,25 @@ def chat_stream(base, messages, max_tokens=384, temp=0.0, thinking=False, tools=
     return out
 
 
+def fetch_stats(base):
+    _, _, _, clean = parse_base(base)
+    try:
+        with urllib.request.urlopen(f"{clean}/stats", timeout=60) as r:
+            return json.loads(r.read())
+    except (OSError, socket.timeout, TimeoutError, urllib.error.URLError,
+            json.JSONDecodeError) as err:
+        raise connection_failure(base, err) from None
+
+
 def tokenize(base, text):
-    with urllib.request.urlopen(urllib.request.Request(
-            f"{base}/tokenize", data=json.dumps({"content": text}).encode(),
-            headers={"Content-Type": "application/json"}), timeout=60) as r:
-        return json.loads(r.read())["tokens"]
+    _, _, _, clean = parse_base(base)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{clean}/tokenize", data=json.dumps({"content": text}).encode(),
+                headers={"Content-Type": "application/json"}), timeout=60) as r:
+            return json.loads(r.read())["tokens"]
+    except (OSError, socket.timeout, TimeoutError, urllib.error.URLError) as err:
+        raise connection_failure(base, err) from None
 
 
 def run_functional(base, out_dir):
@@ -181,19 +261,33 @@ def run_functional(base, out_dir):
                                           "content": "Write a 500-word essay about ocean tides."}],
             "max_tokens": 512, "temperature": 0.0, "stream": True,
             "chat_template_kwargs": {"enable_thinking": False}}
-    host, port = base.replace("http://", "").split(":")
-    conn = http.client.HTTPConnection(host, int(port), timeout=30)
-    conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
-                 headers={"Content-Type": "application/json"})
-    resp = conn.getresponse()
+    _, host, port, _ = parse_base(base)
+    conn_cls = http.client.HTTPSConnection if parse_base(base)[0] == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=30)
+    resp = None
     chunks = 0
-    for _ in range(12):
-        line = resp.readline()
-        if not line:
-            break
-        if line.startswith(b"data: "):
-            chunks += 1
-    conn.close()
+    try:
+        conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        for _ in range(12):
+            line = resp.readline()
+            if not line:
+                break
+            if line.startswith(b"data: "):
+                chunks += 1
+    except (OSError, socket.timeout, TimeoutError, http.client.HTTPException) as err:
+        raise connection_failure(base, err) from None
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
     t_cancel = time.time()
     after = chat_stream(base, [{"role": "user", "content": "Reply with exactly OK."}],
                         max_tokens=16, thinking=False)
@@ -248,6 +342,10 @@ def run_functional(base, out_dir):
                                "ok": "OK" in short["content"].upper()}
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out["stats_after"] = fetch_stats(base)
+    with open(Path(out_dir) / "stats-after.json", "w") as f:
+        f.write(json.dumps(out["stats_after"], indent=1, sort_keys=True) + "\n")
+    del out["stats_after"]
     with open(Path(out_dir) / "functional.json", "w") as f:
         f.write(json.dumps(out, indent=1, sort_keys=True) + "\n")
     print(json.dumps(out, indent=1, sort_keys=True))
@@ -293,13 +391,25 @@ def run_parser(base, out_dir, tasks_py):
     return out
 
 
-def run_parity(base, out_dir, mode):
-    """Captures each generated position's token and top-20 log-probabilities, for one server mode."""
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
+def run_parity(base, out_dir, mode, top_logprobs=20):
+    """Captures each generated position's token and top-logprobs, for one server launch mode.
+
+    Writes into <out>/<mode>/ so capturing plain, drafted and raw-head baselines into one --out
+    directory never overwrites an earlier mode's files. Mode is a server launch property (the
+    caller must start the private server with the matching flags); recorded in parity-meta.json.
+    """
+    if mode not in ("plain", "drafted", "adaptive", "raw-head"):
+        raise ProbeError(f"unknown parity --mode {mode!r}; expected plain, drafted, adaptive or raw-head")
+    mode_dir = Path(out_dir) / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    stats_before = fetch_stats(base)
+    with open(mode_dir / "stats-before.json", "w") as f:
+        f.write(json.dumps(stats_before, indent=1, sort_keys=True) + "\n")
     ids = {}
+    summary = {}
     for name, prompt, think in PARITY:
         r = chat_stream(base, [{"role": "user", "content": prompt}], max_tokens=192, temp=0.0,
-                        thinking=think, logprobs=True)
+                        thinking=think, logprobs=True, top_logprobs=top_logprobs)
         rows = []
         for pos, (token, top) in enumerate(zip(r["tokens"], r["top"])):
             entries = []
@@ -309,33 +419,67 @@ def run_parity(base, out_dir, mode):
                 entries.append({"id": ids[key], "logprob": t["logprob"]})
             rows.append({"position": pos, "history": f"{name}:{pos}", "token": token,
                          "top": entries})
-        with open(Path(out_dir) / f"parity-{name}.jsonl", "w") as f:
+        with open(mode_dir / f"parity-{name}.jsonl", "w") as f:
             for row in rows:
                 f.write(json.dumps(row) + "\n")
-        with open(Path(out_dir) / f"parity-{name}.txt", "w") as f:
+        with open(mode_dir / f"parity-{name}.txt", "w") as f:
             f.write(r["content"] + "\n--reasoning--\n" + r["reasoning"] + "\n")
-        print(f"{name}: {len(rows)} positions, {r['completion_tokens']} tokens, "
+        summary[name] = {"positions": len(rows), "completion_tokens": r["completion_tokens"],
+                         "finish_reason": r["finish_reason"], "wall_s": r["wall"]}
+        print(f"[{mode}] {name}: {len(rows)} positions, {r['completion_tokens']} tokens, "
               f"finish {r['finish_reason']}, wall {r['wall']}s")
-    with open(Path(out_dir) / "parity-ids.json", "w") as f:
+    stats_after = fetch_stats(base)
+    with open(mode_dir / "stats-after.json", "w") as f:
+        f.write(json.dumps(stats_after, indent=1, sort_keys=True) + "\n")
+    with open(mode_dir / "parity-ids.json", "w") as f:
         f.write(json.dumps({v: k.decode("utf-8", "replace") for k, v in ids.items()},
                            indent=1, sort_keys=True) + "\n")
+    meta = {"mode": mode, "base": base, "top_logprobs": top_logprobs,
+            "mode_source": "server launch flags (label recorded by --mode, not inferred)",
+            "files": summary}
+    with open(mode_dir / "parity-meta.json", "w") as f:
+        f.write(json.dumps(meta, indent=1, sort_keys=True) + "\n")
+    return meta
 
 
-def main() -> int:
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", default="http://127.0.0.1:18080")
-    ap.add_argument("command", choices=["functional", "parser", "parity"])
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--mode", default="plain")
+    ap.add_argument("--base", default="http://127.0.0.1:18080",
+                    help="base URL of the integrator-owned private listener (never live :8080)")
+    ap.add_argument("command", choices=["functional", "parser", "parity", "stats"])
+    ap.add_argument("--out", required=True, help="output directory (never a legacy evidence dir)")
+    ap.add_argument("--mode", default="plain",
+                    choices=["plain", "drafted", "adaptive", "raw-head"],
+                    help="parity mode label; server must be launched in the matching mode")
+    ap.add_argument("--top-logprobs", type=int, default=20,
+                    help="top_logprobs for parity logprobs capture (M4 supports 1..20)")
     ap.add_argument("--tasks", default="/home/matt/nemochonk-opt/hy41-ninfer-port-20261225/tasks.py")
-    a = ap.parse_args()
-    if a.command == "functional":
-        run_functional(a.base, a.out)
-    elif a.command == "parser":
-        run_parser(a.base, a.out, a.tasks)
-    else:
-        run_parity(a.base, a.out, a.mode)
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if a.top_logprobs < 1 or a.top_logprobs > 20:
+        ap.error(f"--top-logprobs must be in 1..20 (M4 kMaximumTokenLogprobs is 20), got {a.top_logprobs}")
+    try:
+        parse_base(a.base)
+        if a.command == "functional":
+            run_functional(a.base, a.out)
+        elif a.command == "parser":
+            run_parser(a.base, a.out, a.tasks)
+        elif a.command == "stats":
+            Path(a.out).mkdir(parents=True, exist_ok=True)
+            doc = fetch_stats(a.base)
+            with open(Path(a.out) / "stats.json", "w") as f:
+                f.write(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+            print(f"wrote {Path(a.out) / 'stats.json'} (uptime {doc.get('uptime_seconds')})")
+        else:
+            run_parity(a.base, a.out, a.mode, a.top_logprobs)
+    except ProbeError as err:
+        print(f"PROBE FAILED: {err}", file=sys.stderr)
+        return 2
     return 0
 
 

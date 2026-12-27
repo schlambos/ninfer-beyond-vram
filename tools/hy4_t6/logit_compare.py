@@ -16,7 +16,7 @@ Rows are matched by (request, position, history hash). Two rows with different h
 different widths, are not compared: the tool stops and says so.
 
 Usage:
-  logit_compare.py full REF.nlg CAND.nlg [--json OUT]
+  logit_compare.py full REF.nlg CAND.nlg [--allow-width-diff] [--json OUT]
   logit_compare.py sparse REF.jsonl CAND.jsonl [--top 20] [--json OUT]
 """
 from __future__ import annotations
@@ -107,7 +107,7 @@ def summarise(kls, top1, nll_p, nll_q):
     }
 
 
-def compare_full(ref_path, cand_path):
+def compare_full(ref_path, cand_path, allow_width_diff=False):
     ref_rows, cand_rows = list(read_nlg(ref_path)), list(read_nlg(cand_path))
     if len(ref_rows) != len(cand_rows):
         raise SystemExit(f"{len(ref_rows)} and {len(cand_rows)} rows: different lengths")
@@ -121,8 +121,14 @@ def compare_full(ref_path, cand_path):
                              f"{rm['position']} hash {rm['history']:#x}, candidate position "
                              f"{cm['position']} hash {cm['history']:#x})")
         if rm["width"] != cm["width"] or rm["column"] != cm["column"]:
-            raise SystemExit(f"row {i}: width {rm['width']}/{cm['width']} column "
-                             f"{rm['column']}/{cm['column']}: match the width before comparing")
+            if not allow_width_diff:
+                raise SystemExit(f"row {i}: width {rm['width']}/{cm['width']} column "
+                                 f"{rm['column']}/{cm['column']}: match the width before comparing "
+                                 "(or pass --allow-width-diff for decode vs verify columns at the "
+                                 "same position/history/fed token)")
+            if rm["fed"] != cm["fed"] or rm["next"] != cm["next"]:
+                raise SystemExit(f"row {i}: cross-width rows do not share fed/next tokens "
+                                 f"({rm['fed']}/{cm['fed']}, {rm['next']}/{cm['next']})")
         bits_equal = bool(np.array_equal(rl.view(np.uint32), cl.view(np.uint32)))
         kl, lse_p, lse_q = kl_full(rl, cl)
         rt, _, rgap = margin(rl)
@@ -155,7 +161,8 @@ def _sparse_margin(values):
 
 def compare_sparse(ref_path, cand_path, top):
     def load(path):
-        return [json.loads(line) for line in open(path) if line.strip()]
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
     ref, cand = load(ref_path), load(cand_path)
     if len(ref) != len(cand):
         raise SystemExit(f"{len(ref)} and {len(cand)} positions: different lengths")
@@ -213,9 +220,12 @@ def main() -> int:
     ap.add_argument("reference")
     ap.add_argument("candidate")
     ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--allow-width-diff", action="store_true",
+                    help="full mode: compare rows of different forward widths (e.g. decode "
+                         "width 1 vs verify width w) at the same position, history and fed token")
     ap.add_argument("--json")
     a = ap.parse_args()
-    out = compare_full(a.reference, a.candidate) if a.mode == "full" else \
+    out = compare_full(a.reference, a.candidate, a.allow_width_diff) if a.mode == "full" else \
         compare_sparse(a.reference, a.candidate, a.top)
     text = json.dumps(out, indent=1, sort_keys=True)
     if a.json:

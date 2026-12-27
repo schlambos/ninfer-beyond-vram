@@ -2,12 +2,17 @@
 """Offline check of the probes against a fake NInfer server: python3 tools/hy4_t6/test_probes.py
 
 The fake server answers with the shapes the real one does (SSE deltas, a usage chunk, a [DONE]
-terminator, a tool call with an emitted id, log-probability entries). The probes must parse them,
-must return the tool call under the id the server emitted, and must record what the server did.
+terminator, a tool call with an emitted id, log-probability entries, /stats JSON). The probes must
+parse them, must return the tool call under the id the server emitted, close every socket and file
+cleanly (run with PYTHONWARNINGS=error::ResourceWarning), fail cleanly on connection refusal, and
+keep plain/drafted parity captures in separate directories.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -40,17 +45,31 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _send(self, payload, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if self.path == "/stats":
+            doc = {"object": "ninfer.stats", "model": "fake-hy4", "uptime_seconds": 12.5,
+                   "experts": {"transferred_bytes": 1000, "miss_read_bytes": 500},
+                   "counters": {"committed_decode_tokens": 4, "decode_rounds": 2}}
+            self._send(json.dumps(doc).encode(), "application/json")
+            return
+        self._send(b"{}", "application/json")
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/tokenize":
-            payload = json.dumps({"tokens": [1, 2, 3]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-            return
+        self.close_connection = True
         messages = body.get("messages", [])
         last = messages[-1]["role"] if messages else "user"
         text = " ".join(m.get("content") or "" for m in messages)
@@ -84,33 +103,37 @@ class Handler(BaseHTTPRequestHandler):
             chunks = [{"content": "nominal"}]
             usage["prompt_tokens_details"]["cached_tokens"] = 39 if "project code" in text else 0
         if body.get("logprobs"):
+            top_n = min(int(body.get("top_logprobs", 2)), 2)
+            full_top = [{"token": "abc", "logprob": -0.1, "bytes": [97, 98, 99]},
+                        {"token": "abd", "logprob": -2.0, "bytes": [97, 98, 100]},
+                        {"token": "abe", "logprob": -3.0, "bytes": [97, 98, 101]}][:top_n]
             chunks = [{"content": "abc", "logprobs": {"content": [
-                {"token": "abc", "logprob": -0.1,
-                 "top_logprobs": [{"token": "abc", "logprob": -0.1, "bytes": [97, 98, 99]},
-                                  {"token": "abd", "logprob": -2.0, "bytes": [97, 98, 100]}]}]}}]
+                {"token": "abc", "logprob": -0.1, "top_logprobs": full_top}]}}]
         payload = sse(chunks, usage, finish)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        try:
-            self.wfile.write(payload)
-        except BrokenPipeError:
-            pass
+        self._send(payload, "text/event-stream")
+
+
+class CleanServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
 
 
 class ProbeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server = CleanServer(("127.0.0.1", 0), Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base = f"http://127.0.0.1:{cls.server.server_port}"
-        cls.dir = tempfile.mkdtemp(prefix="probes-")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="probes-test-")
+        cls.dir = cls.tmp.name
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.thread.join(timeout=5)
+        cls.server.server_close()
+        cls.tmp.cleanup()
 
     def test_functional_probe(self):
         out = probes.run_functional(self.base, self.dir)
@@ -130,9 +153,11 @@ class ProbeTest(unittest.TestCase):
                     "prefix_long_document", "short_after_long"):
             self.assertIn(key, out)
         self.assertEqual(out["prefix_two_turn"]["turn2_cached_tokens"], 39)
+        with open(Path(self.dir) / "stats-after.json") as f:
+            st = json.load(f)
+        self.assertEqual(st["object"], "ninfer.stats")
 
     def test_a_missing_tool_id_fails_the_probe(self):
-        # The probe must not fall back to an invented id: a server that emits none fails.
         original = probes.chat_stream
 
         def no_id(base, messages, **kw):
@@ -142,14 +167,16 @@ class ProbeTest(unittest.TestCase):
             return r
         probes.chat_stream = no_id
         try:
-            out = probes.run_functional(self.base, self.dir)
+            out = probes.run_functional(self.base, str(Path(self.dir) / "no-id"))
         finally:
             probes.chat_stream = original
         self.assertFalse(out["tool_roundtrip"]["id_returned_verbatim"])
         self.assertFalse(out["tool_roundtrip"]["roundtrip_ok"])
 
     def test_parser_probe_keeps_the_budget_and_reports_latency(self):
-        tasks = Path(self.dir) / "tasks.py"
+        tmp = tempfile.TemporaryDirectory(prefix="probes-parser-")
+        self.addCleanup(tmp.cleanup)
+        tasks = Path(tmp.name) / "tasks.py"
         tasks.write_text(
             "import re, subprocess, sys, tempfile, os\n"
             "PARSER = 'Write a Python arithmetic expression parser as exprparser'\n"
@@ -157,7 +184,7 @@ class ProbeTest(unittest.TestCase):
             "def grade_parser(text):\n"
             "    blocks = re.findall(r'```(?:python)?\\n(.*?)```', text, re.S)\n"
             "    return len(blocks) >= 2, f'{len(blocks)} blocks'\n")
-        out = probes.run_parser(self.base, self.dir, str(tasks))
+        out = probes.run_parser(self.base, tmp.name, str(tasks))
         self.assertEqual(out["max_tokens"], 8192)
         self.assertEqual(out["finish_reason"], "length")
         self.assertEqual(out["reasoning_tokens"], 6144)
@@ -165,15 +192,64 @@ class ProbeTest(unittest.TestCase):
         self.assertTrue(out["sse_ok"])
         self.assertTrue(out["done"])
 
-    def test_parity_capture_writes_rows_with_shared_ids(self):
-        probes.run_parity(self.base, self.dir, "plain")
-        rows = [json.loads(l) for l in open(Path(self.dir) / "parity-code.jsonl")]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["position"], 0)
-        self.assertEqual(len(rows[0]["top"]), 2)
-        self.assertTrue(all(isinstance(t["id"], int) for t in rows[0]["top"]))
-        ids = json.load(open(Path(self.dir) / "parity-ids.json"))
-        self.assertEqual(len(ids), 2)
+    def test_parity_modes_separate_dirs_and_top_logprobs(self):
+        base_dir = Path(self.dir) / "parity-modes"
+        probes.run_parity(self.base, str(base_dir), "plain", top_logprobs=2)
+        probes.run_parity(self.base, str(base_dir), "drafted", top_logprobs=2)
+        for mode in ("plain", "drafted"):
+            mdir = base_dir / mode
+            with open(mdir / "parity-code.jsonl") as f:
+                rows = [json.loads(l) for l in f]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["position"], 0)
+            self.assertEqual(len(rows[0]["top"]), 2)
+            self.assertTrue(all(isinstance(t["id"], int) for t in rows[0]["top"]))
+            with open(mdir / "parity-ids.json") as f:
+                ids = json.load(f)
+            self.assertEqual(len(ids), 2)
+            for fname in ("stats-before.json", "stats-after.json", "parity-meta.json"):
+                self.assertTrue((mdir / fname).exists(), (mode, fname))
+            with open(mdir / "parity-meta.json") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["mode"], mode)
+            self.assertEqual(meta["top_logprobs"], 2)
+        # Custom top_logprobs value flows into the request body (fake server caps at 3, asks 3).
+        r = probes.chat_stream(self.base, [{"role": "user", "content": "hi"}], logprobs=True,
+                               top_logprobs=3)
+        self.assertEqual(r["top_logprobs_requested"], 3)
+
+    def test_stats_and_cli_argument_parsing(self):
+        out_dir = str(Path(self.dir) / "stats-cli")
+        self.assertEqual(probes.main(["--base", self.base, "stats", "--out", out_dir]), 0)
+        with open(Path(out_dir) / "stats.json") as f:
+            self.assertEqual(json.load(f)["object"], "ninfer.stats")
+        # Invalid --top-logprobs is rejected by argument parsing without touching a server.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                probes.main(["--base", "http://127.0.0.1:1", "parity", "--out", out_dir,
+                             "--top-logprobs", "21"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_connection_refusal_fails_cleanly_without_server(self):
+        # Bind then close an ephemeral port so nothing is listening on it.
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        dead_base = f"http://127.0.0.1:{port}"
+        with self.assertRaises(probes.ProbeError) as ctx:
+            probes.chat_stream(dead_base, [{"role": "user", "content": "hi"}], max_tokens=4)
+        self.assertIn(str(port), str(ctx.exception))
+        self.assertIn("private", str(ctx.exception))
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = probes.main(["--base", dead_base, "parity", "--out",
+                              str(Path(self.dir) / "dead"), "--mode", "plain"])
+        self.assertEqual(rc, 2)
+        msg = err_buf.getvalue()
+        self.assertIn("PROBE FAILED", msg)
+        self.assertNotIn("Traceback", msg)
 
 
 if __name__ == "__main__":

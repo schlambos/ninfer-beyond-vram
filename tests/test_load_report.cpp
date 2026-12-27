@@ -3,6 +3,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -20,7 +22,7 @@ int check(bool condition, const char* message) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int failures = 0;
 
     ninfer::EngineOptions engine;
@@ -189,6 +191,94 @@ int main() {
                           queued.at("entries")[0].at("wait_seconds") == 2.5 &&
                           queued.at("entries")[1].at("position") == 2,
                       "the stats report did not list the waiting requests in order");
+
+    // T6: scoped checks of the new /stats keys: lookahead object with nullable byte fields,
+    // nullable graph_wait object, and top-level delivery counters; unmeasured values serialize
+    // as JSON null, never as fake zero and never as omitted measured fields.
+    failures += check(stats.at("experts").contains("lookahead") &&
+                          stats.at("experts").at("lookahead").is_object(),
+                      "experts.lookahead object present");
+    failures += check(stats.at("experts").at("lookahead").at("gpu_copied_bytes").is_null() &&
+                          stats.at("experts").at("lookahead").at("nvme_read_bytes").is_null(),
+                      "unmeasured lookahead byte counters serialize as null");
+    failures += check(stats.at("experts").at("graph_wait").is_null(),
+                      "unmeasured graph_wait serializes as null");
+    failures += check(stats.at("experts").contains("misses") &&
+                          stats.at("experts").contains("evictions") &&
+                          stats.at("experts").contains("bank_reuses") &&
+                          stats.at("experts").contains("submitted_read_bytes") &&
+                          stats.at("experts").contains("promoted_bytes"),
+                      "top-level T6 interval counters present in /stats");
+
+    auto t6_sample = sample;
+    t6_sample.stats.experts.misses             = 12345;
+    t6_sample.stats.experts.evictions          = 678;
+    t6_sample.stats.experts.bank_reuses        = 901;
+    t6_sample.stats.experts.promoted_bytes     = 98765432ULL;
+    t6_sample.stats.experts.submitted_read_bytes = 777777ULL;
+    t6_sample.stats.experts.la_gpu_issued       = 40;
+    t6_sample.stats.experts.la_gpu_hits         = 15;
+    // Even if byte fields have stale nonzero contents, measured=false must serialize null.
+    t6_sample.stats.experts.la_gpu_copied_bytes = 999;
+    t6_sample.stats.experts.bank_wait_graph_ns  = 8888;
+    const Json unmeasured_stats =
+        Json::parse(make_stats_report(capacity, t6_sample));
+    failures += check(unmeasured_stats.at("experts").at("lookahead").at("gpu_copied_bytes").is_null() &&
+                          unmeasured_stats.at("experts").at("lookahead").at("nvme_read_bytes")
+                              .is_null() &&
+                          unmeasured_stats.at("experts").at("graph_wait").is_null(),
+                      "measured=false flags force lookahead bytes and graph_wait to null");
+    failures += check(unmeasured_stats.at("experts").at("misses") == 12345 &&
+                          unmeasured_stats.at("experts").at("evictions") == 678 &&
+                          unmeasured_stats.at("experts").at("bank_reuses") == 901 &&
+                          unmeasured_stats.at("experts").at("submitted_read_bytes") == 777777ULL &&
+                          unmeasured_stats.at("experts").at("promoted_bytes") == 98765432ULL,
+                      "T6 top-level delivery counters serialize their exact values");
+
+    auto measured_sample = t6_sample;
+    measured_sample.stats.experts.lookahead_bytes_measured = true;
+    measured_sample.stats.experts.la_gpu_copied_bytes     = 4'500'000'000ULL;
+    measured_sample.stats.experts.la_nvme_read_bytes      = 3'200'000'000ULL;
+    measured_sample.stats.experts.graph_wait_measured     = true;
+    measured_sample.stats.experts.bank_wait_graph_ns      = 1'234'567'890ULL;
+    measured_sample.stats.experts.bank_wait_graph_samples = 321;
+    measured_sample.stats.experts.bank_wait_graph_lost    = 0;
+    const Json measured_stats =
+        Json::parse(make_stats_report(capacity, measured_sample));
+    failures += check(measured_stats.at("experts").at("lookahead").at("gpu_copied_bytes") ==
+                          4'500'000'000ULL &&
+                          measured_stats.at("experts").at("lookahead").at("nvme_read_bytes") ==
+                          3'200'000'000ULL,
+                      "measured lookahead byte counters serialize as exact integers");
+    failures += check(measured_stats.at("experts").at("graph_wait").is_object() &&
+                          measured_stats.at("experts").at("graph_wait").at("device_ns") ==
+                              1'234'567'890ULL &&
+                          measured_stats.at("experts").at("graph_wait").at("samples") == 321 &&
+                          measured_stats.at("experts").at("graph_wait").at("lost") == 0,
+                      "measured graph_wait object serializes device_ns, samples and lost");
+    // Zero-valued but measured counters are measured (not null): a measured 0 is honest when
+    // the mechanism actually measured 0 device waits with samples > 0 (e.g. 0-duration waits).
+    auto zero_measured = measured_sample;
+    zero_measured.stats.experts.bank_wait_graph_ns = 0;
+    const Json zero_measured_stats =
+        Json::parse(make_stats_report(capacity, zero_measured));
+    failures += check(!zero_measured_stats.at("experts").at("graph_wait").is_null() &&
+                          zero_measured_stats.at("experts").at("graph_wait").at("device_ns") == 0,
+                      "measured zero device_ns is distinct from null unmeasured");
+
+    // Cross-owner Hy4 core mapping check: publish_t6_counters sets graph_wait_measured only when
+    // actual device waits were sampled/lost; here verify load_report respects flags alone and
+    // the serialized documents round-trip through stats_delta.py paths (done by test_stats_delta).
+    if (argc > 1 && argv[1] != nullptr) {
+        const std::filesystem::path out_dir = argv[1];
+        std::filesystem::create_directories(out_dir);
+        std::ofstream(out_dir / "stats-unmeasured.json") <<
+            make_stats_report(capacity, t6_sample) << '\n';
+        std::ofstream(out_dir / "stats-measured.json") <<
+            make_stats_report(capacity, measured_sample) << '\n';
+        std::ofstream(out_dir / "stats-zero-device-wait.json") <<
+            make_stats_report(capacity, zero_measured) << '\n';
+    }
 
     if (failures != 0) { std::cerr << failures << " load report check(s) failed\n"; }
     return failures == 0 ? 0 : 1;
