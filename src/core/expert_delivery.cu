@@ -729,6 +729,7 @@ struct ExpertDelivery::Impl {
     std::vector<std::int16_t> pf_map; // [layers * max_experts] -> slot or -1
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_filtered_low_w_ctr{0};
     // T6: completed lookahead drive read bytes (completed payload, attributed at completion).
     std::atomic<std::uint64_t> pf_nvme_read_bytes_ctr{0};
     struct ServePfWait {
@@ -2072,10 +2073,11 @@ struct ExpertDelivery::Impl {
         if (la_enabled) {
             std::fprintf(stderr,
                          "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
-                         "nvme_inflight=%llu gpu_issued=%llu gpu_hits=%llu\n",
+                         "nvme_inflight=%llu nvme_filtered_low_w=%llu gpu_issued=%llu gpu_hits=%llu\n",
                          static_cast<unsigned long long>(counters.la_nvme_issued),
                          static_cast<unsigned long long>(counters.la_nvme_hits),
                          static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
+                         static_cast<unsigned long long>(pf_nvme_filtered_low_w_ctr.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(counters.la_gpu_issued),
                          static_cast<unsigned long long>(counters.la_gpu_hits));
         }
@@ -5002,7 +5004,10 @@ struct ExpertDelivery::Impl {
                             const std::uint32_t bits = sign | ((exp + 112U) << 23) | (mant << 13);
                             std::memcpy(&w, &bits, sizeof(w));
                         }
-                        if (!(w >= la_nvme_min_w)) { continue; }
+                        if (!(w >= la_nvme_min_w)) {
+                            pf_nvme_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
                     }
                     const std::size_t key = std::size_t(tli) * max_experts + std::size_t(e);
                     if (vram_present && vram_present[key].load(std::memory_order_relaxed)) { continue; }
