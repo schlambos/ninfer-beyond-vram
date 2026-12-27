@@ -169,10 +169,11 @@ int main() {
         std::vector<std::uint16_t> bf16_row(vocab);
         const auto* src_bytes = static_cast<const char*>(tensor.data) +
                                 std::size_t(column) * std::size_t(tensor.ne[0]) * sizeof(std::uint16_t);
+        // Do not block delivery on the driver lock for a pageable D2H.
+        CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
         CUDA_CHECK(cudaMemcpyAsync(bf16_row.data(), src_bytes, std::size_t(vocab) * sizeof(std::uint16_t),
                                    cudaMemcpyDeviceToHost, executor.head_stream()));
         CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
-        executor.check_experts();
         executor.check_experts();
         for (std::size_t i = 0; i < vocab; ++i) {
             const std::uint32_t bits = std::uint32_t(bf16_row[i]) << 16;

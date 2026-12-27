@@ -148,6 +148,8 @@ int main() {
             const auto logits = executor.logits(rows);
             const std::size_t count = std::size_t(logits.ne[0]) * std::size_t(rows);
             std::vector<std::uint16_t> values(count);
+            // Do not block delivery on the driver lock for a pageable D2H.
+            CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
             CUDA_CHECK(cudaMemcpyAsync(values.data(), logits.data, count * sizeof(std::uint16_t),
                                        cudaMemcpyDeviceToHost, executor.head_stream()));
             CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));

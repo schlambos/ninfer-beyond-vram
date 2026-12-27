@@ -572,6 +572,11 @@ struct ExpertDelivery::Impl {
     // Bounded, synchronized fence ownership: the producer creates, records, queries and destroys
     // its CUDA events; T2 polls through xport_poll_fences() and never touches this state.
     std::vector<std::pair<std::uint64_t, cudaEvent_t>> xport_fences;
+    // Separate take_event/spare_events pool: only this pool is shared with the fence poller.
+    struct FenceEvents {
+        std::vector<cudaEvent_t> all, free;
+        ~FenceEvents() { for (auto event : all) { cudaEventDestroy(event); } }
+    } xport_events;
     std::mutex xport_fence_mu;
     std::vector<transport::TransferKey> xport_pending_projections; // sealed at the flush's end
     // Zero tails of this flush, split by the destination they re-zero. Single-writer,
@@ -1747,6 +1752,22 @@ struct ExpertDelivery::Impl {
         copies      = create_copy_stream(copy_kernel);
         if (copy_kernel) { xport_split_ready = false; }
         xport_ready_stream = copies;
+        // Never allocate or destroy CUDA events under a graph waiting for host delivery.
+        if (xport_split_ready) {
+            xport_events.all.reserve(xport_event_cap);
+            xport_events.free.reserve(xport_event_cap);
+            xport_fences.reserve(xport_event_cap);
+            for (std::size_t i = 0; i < xport_event_cap; ++i) {
+                cudaEvent_t event = nullptr;
+                if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    ++xport_fence_errors;
+                    break;
+                }
+                xport_events.all.push_back(event);
+                xport_events.free.push_back(event);
+            }
+        }
         try {
             rounds       = create_copy_stream(copy_kernel);
             ahead_copies = create_copy_stream(copy_kernel);
@@ -4632,29 +4653,29 @@ struct ExpertDelivery::Impl {
             ++xport_whole_fallbacks;
             return false;
         }
-        cudaEvent_t event = nullptr;
-        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
-            (void)cudaGetLastError();
-            ++xport_fence_errors;
+        if (xport_events.free.empty()) {
+            ++xport_fence_cap_hits;
             ++xport_whole_fallbacks;
             return false;
         }
+        const auto event = xport_events.free.back();
+        xport_events.free.pop_back();
         if (cudaEventRecord(event, xport_ready_stream) != cudaSuccess) {
             (void)cudaGetLastError();
-            cudaEventDestroy(event);
+            xport_events.free.push_back(event);
             ++xport_fence_errors;
             ++xport_whole_fallbacks;
             return false;
         }
         const std::uint64_t fence = xport_next_fence++;
         if (!xport_tracker.mark_device_submitted(key, fence)) {
-            cudaEventDestroy(event);
+            xport_events.free.push_back(event);
             ++xport_whole_fallbacks;
             return false;
         }
         if (xport_fence_table.publish(fence, reinterpret_cast<std::uint64_t>(event)) !=
             transport::FenceTable::Insert::Ok) {
-            cudaEventDestroy(event);
+            xport_events.free.push_back(event);
             ++xport_whole_fallbacks;
             return false;
         }
@@ -4729,7 +4750,7 @@ struct ExpertDelivery::Impl {
                 if (it->first != id) { continue; }
                 std::uint64_t handle = 0;
                 xport_fence_table.retire(id, &handle);
-                cudaEventDestroy(it->second);
+                xport_events.free.push_back(it->second);
                 xport_fences.erase(it);
                 break;
             }
@@ -4743,7 +4764,7 @@ struct ExpertDelivery::Impl {
                 if (it->first != id) { continue; }
                 std::uint64_t handle = 0;
                 xport_fence_table.retire(id, &handle);
-                cudaEventDestroy(it->second);
+                xport_events.free.push_back(it->second);
                 xport_fences.erase(it);
                 break;
             }
@@ -4753,9 +4774,7 @@ struct ExpertDelivery::Impl {
     void xport_clear_fences() noexcept {
         std::lock_guard lk(xport_fence_mu);
         xport_fence_table.shutdown();
-        for (const auto handle : xport_fence_table.drain()) {
-            cudaEventDestroy(reinterpret_cast<cudaEvent_t>(handle));
-        }
+        (void)xport_fence_table.drain(); // FenceEvents owns all handles until teardown.
         xport_fences.clear();
     }
 
