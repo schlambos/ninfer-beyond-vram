@@ -353,7 +353,7 @@ void test_wave_protocol(cudaStream_t compute) {
                 require(rgpu.retired_word(w) == cur, "epoch graph retired sequence mismatch");
             }
             for (std::uint32_t w = 0; w < W; ++w) {
-                while (!rgpu.try_release_retired(w)) { std::this_thread::yield(); }
+                require(rgpu.try_release_retired(w), "epoch replay slot not retired/released after sync");
             }
         }
         check(cudaGraphExecDestroy(ge), "destroy epoch graph exec");
@@ -673,6 +673,7 @@ struct ProductFixture {
             const auto seq = ggpu.sequence();
             require(ggpu.publish_sequence(0, m0.data(), gen, seq), "graph wave 0 publish");
             check(cudaGraphLaunch(ge, stream), "launch product graph");
+            check(cudaEventRecord(ev_local.event, stream), "record product graph event");
             require(ggpu.publish_sequence(1, m1.data(), gen, seq), "graph wave 1 publish late");
             require(wait_event_bounded(ev_local.event, std::chrono::milliseconds(15000)),
                     "product graph replay timed out");
@@ -681,7 +682,7 @@ struct ProductFixture {
             d_fixed_wave.copy_to_host(wave_fixed.data(), d_fixed_wave.bytes);
             require(wave_fixed == expected_fixed, "graph replay wave fixed sums differ from reference");
             for (std::uint32_t w = 0; w < 2; ++w) {
-                while (!ggpu.try_release_retired(w)) { std::this_thread::yield(); }
+                require(ggpu.try_release_retired(w), "product graph wave not retired/released");
             }
         }
         // Per-pair GU and middle bitwise check on the full-coverage rep (rep 0+1 union covers 0..7):
@@ -701,7 +702,7 @@ struct ProductFixture {
             std::vector<std::int32_t> all_mask(kExperts, 1);
             compare_products(all_mask, reference_gu, reference_mid);
             for (std::uint32_t w = 0; w < 2; ++w) {
-                while (!ggpu.try_release_retired(w)) { std::this_thread::yield(); }
+                require(ggpu.try_release_retired(w), "full product graph wave not retired/released");
             }
         }
         check(cudaGraphExecDestroy(ge), "destroy product graph exec");
