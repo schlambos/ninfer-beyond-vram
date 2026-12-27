@@ -65,19 +65,25 @@ struct alignas(64) ReadyFirstEpoch {
     std::uint32_t call_error = 0;                 // set on wave failure/abort; skips later waves
 };
 
-[[nodiscard]] inline std::uint32_t next_sequence_token(std::uint32_t previous) noexcept {
+#if defined(__CUDACC__)
+#    define NINFER_WAVE_HD __host__ __device__
+#else
+#    define NINFER_WAVE_HD
+#endif
+
+[[nodiscard]] NINFER_WAVE_HD inline std::uint32_t next_sequence_token(std::uint32_t previous) noexcept {
     const std::uint32_t next = previous + 1u;
     return next == 0u ? 1u : next;
 }
 
 // First-stage check: call ONLY after an acquire-load of box sequence and a load of epoch sequence.
 // Never inspect state/generation/mask before this returns true.
-[[nodiscard]] inline bool wave_token_ready(std::uint32_t published_sequence,
+[[nodiscard]] NINFER_WAVE_HD inline bool wave_token_ready(std::uint32_t published_sequence,
                                            std::uint32_t epoch_sequence) noexcept {
     return epoch_sequence != 0u && published_sequence == epoch_sequence;
 }
 
-[[nodiscard]] inline bool wave_abort_requested(std::uint32_t abort_sequence,
+[[nodiscard]] NINFER_WAVE_HD inline bool wave_abort_requested(std::uint32_t abort_sequence,
                                                std::uint32_t epoch_sequence,
                                                std::uint32_t call_error) noexcept {
     return (epoch_sequence != 0u && abort_sequence == epoch_sequence) || call_error != 0u;
@@ -85,7 +91,7 @@ struct alignas(64) ReadyFirstEpoch {
 
 // Second-stage check: call ONLY after wave_token_ready() (or after loading abort/call_error).
 // `state`, `pub_gen_*` are plain values loaded after the acquire-load of sequence.
-[[nodiscard]] inline WaveDecision classify_wave_payload(
+[[nodiscard]] NINFER_WAVE_HD inline WaveDecision classify_wave_payload(
     std::uint32_t state, std::uint32_t pub_gen_lo, std::uint32_t pub_gen_hi,
     std::uint32_t expected_gen_lo, std::uint32_t expected_gen_hi,
     std::uint32_t abort_sequence, std::uint32_t epoch_sequence,
@@ -110,13 +116,15 @@ struct alignas(64) ReadyFirstEpoch {
 // is Ready (status 1), the call has not failed/aborted, the expert id is in [0, experts) and the
 // current generation's mask marks it. `mask_value` must only be loaded by the caller for an
 // in-range expert id.
-[[nodiscard]] inline std::int32_t filter_route_from_mask(
+[[nodiscard]] NINFER_WAVE_HD inline std::int32_t filter_route_from_mask(
     std::int32_t expert, int wave_status, std::uint32_t call_error,
     std::int32_t mask_value, std::uint32_t experts) noexcept {
     if (wave_status != 1 || call_error != 0) { return -1; }
     if (expert < 0 || static_cast<std::uint32_t>(expert) >= experts) { return -1; }
     return mask_value != 0 ? expert : -1;
 }
+
+#undef NINFER_WAVE_HD
 
 namespace hostproto {
 inline std::atomic_ref<std::uint32_t> atom(std::uint32_t& word) noexcept {
