@@ -740,6 +740,10 @@ struct ExpertDelivery::Impl {
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
     std::atomic<std::uint64_t> pf_nvme_filtered_low_w_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_score_cnt_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_score_sum_milli_ctr{0};
+    std::atomic<float> pf_nvme_score_min_ctr{1e9F};
+    std::atomic<float> pf_nvme_score_max_ctr{-1e9F};
     // T6: completed lookahead drive read bytes (completed payload, attributed at completion).
     std::atomic<std::uint64_t> pf_nvme_read_bytes_ctr{0};
     struct ServePfWait {
@@ -1962,7 +1966,7 @@ struct ExpertDelivery::Impl {
                     if (const char* mw = std::getenv("NINFER_LA_NVME_MIN_W"); mw && mw[0]) {
                         char* end = nullptr;
                         const float v = std::strtof(mw, &end);
-                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 1.0F) {
+                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 10.0F) {
                             la_nvme_min_w = v;
                         }
                     }
@@ -2127,13 +2131,19 @@ struct ExpertDelivery::Impl {
         // Keep the worker alive until the last graph's waits and consumers finish.
         ninfer::wait_for_stream(rank.stream);
         if (la_enabled) {
+            const std::uint64_t sc_n = pf_nvme_score_cnt_ctr.load(std::memory_order_relaxed);
+            const double sc_avg = sc_n ? double(pf_nvme_score_sum_milli_ctr.load(std::memory_order_relaxed)) / (1000.0 * double(sc_n)) : 0.0;
+            const float sc_min = sc_n ? pf_nvme_score_min_ctr.load(std::memory_order_relaxed) : 0.0F;
+            const float sc_max = sc_n ? pf_nvme_score_max_ctr.load(std::memory_order_relaxed) : 0.0F;
             std::fprintf(stderr,
                          "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
-                         "nvme_inflight=%llu nvme_filtered_low_w=%llu gpu_issued=%llu gpu_hits=%llu\n",
+                         "nvme_inflight=%llu nvme_filtered_low_w=%llu nvme_score(n=%llu min=%.3f avg=%.3f max=%.3f) "
+                         "gpu_issued=%llu gpu_hits=%llu\n",
                          static_cast<unsigned long long>(counters.la_nvme_issued),
                          static_cast<unsigned long long>(counters.la_nvme_hits),
                          static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
                          static_cast<unsigned long long>(pf_nvme_filtered_low_w_ctr.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(sc_n), double(sc_min), sc_avg, double(sc_max),
                          static_cast<unsigned long long>(counters.la_gpu_issued),
                          static_cast<unsigned long long>(counters.la_gpu_hits));
         }
@@ -5069,7 +5079,20 @@ struct ExpertDelivery::Impl {
                             const std::uint32_t bits = sign | ((exp + 112U) << 23) | (mant << 13);
                             std::memcpy(&w, &bits, sizeof(w));
                         }
-                        if (!(w >= la_nvme_min_w)) {
+                        if (std::isfinite(w)) {
+                            pf_nvme_score_cnt_ctr.fetch_add(1, std::memory_order_relaxed);
+                            if (w > 0.0F) {
+                                pf_nvme_score_sum_milli_ctr.fetch_add(
+                                    std::uint64_t(double(w) * 1000.0), std::memory_order_relaxed);
+                            }
+                            float cur_min = pf_nvme_score_min_ctr.load(std::memory_order_relaxed);
+                            while (w < cur_min && !pf_nvme_score_min_ctr.compare_exchange_weak(
+                                                      cur_min, w, std::memory_order_relaxed)) {}
+                            float cur_max = pf_nvme_score_max_ctr.load(std::memory_order_relaxed);
+                            while (w > cur_max && !pf_nvme_score_max_ctr.compare_exchange_weak(
+                                                      cur_max, w, std::memory_order_relaxed)) {}
+                        }
+                        if (use_min_w && !(w >= la_nvme_min_w)) {
                             pf_nvme_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
