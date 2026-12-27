@@ -1821,7 +1821,7 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
         MlaAttentionArgs red = args;
         red.splits           = mma_splits;
         const int th         = red.tokens * red.heads;
-        mla_attention_reduce_kernel<<<th, 256, 0, stream>>>(red);
+        mma_decode::mla_attention_reduce_mma_kernel<<<th, 256, 0, stream>>>(red);
         NINFER_CUDA_CHECK(cudaGetLastError());
         return;
     }
