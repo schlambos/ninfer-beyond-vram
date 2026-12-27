@@ -25,8 +25,10 @@ struct alignas(64) ExpertLookaheadSlot {
     std::uint32_t top_k;
     std::uint32_t count;
     std::uint32_t kind;
-    std::uint32_t pad[2];
+    std::uint8_t has_scores; // 1 when score_fp16[0..count) holds IEEE binary16 router weights
+    std::uint8_t pad_b[7];
     std::int32_t ids[kExpertLookaheadMaxIds];
+    std::uint16_t score_fp16[kExpertLookaheadMaxIds];
 };
 
 struct alignas(64) ExpertLookaheadRing {
