@@ -271,10 +271,14 @@ struct T5ControllerConfig {
     // On hot streaks (per-sequence hist[0] > cliff_hot_hist), smoothly relax from cliff_cum_p
     // toward cliff_hot_p so code_t0/edit_t0/think_math keep high-acceptance T=5..8 bursts while
     // cold prose/JSON rounds stay tight at T<=4.
-    int cliff_draft_idx  = 3;
-    float cliff_cum_p    = 0.73F;
-    float cliff_hot_p    = 0.55F;
-    float cliff_hot_hist = 0.68F;
+    int cliff_draft_idx    = 3;
+    float cliff_cum_p      = 0.73F;
+    float cliff_hot_p      = 0.55F;
+    float cliff_hot_hist   = 0.68F;
+    // Lightweight online acceptance calibration (per-depth EMA ratio actual / predicted,
+    // clamped [0.60, 1.30]). Struct default false keeps unit tests deterministic; enabled in
+    // serving via t5_controller_config_from_env() (NINFER_DFLY_T5_CAL, default 1).
+    bool enable_online_cal = false;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -311,6 +315,7 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.cliff_cum_p           = parse_float("NINFER_DFLY_T5_CLIFF_P", 0.73F, 0.0F, 1.0F);
     cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.55F, 0.0F, 1.0F);
     cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
+    cfg.enable_online_cal     = parse_bool("NINFER_DFLY_T5_CAL", true);
     return cfg;
 }
 
@@ -387,16 +392,55 @@ public:
         return true;
     }
 
+    // Lightweight online acceptance calibration: ratio of EMA actual accepted vs predicted p
+    // per depth bucket (0, 1, 2+), bounded [0.60, 1.30] with neutral prior 1.0.
+    [[nodiscard]] float cal_ratio(int j) const noexcept {
+        if (!cfg_.enable_online_cal) { return 1.0F; }
+        const int b = std::clamp(j, 0, 2);
+        const double num = kCalPrior + cal_act_[b];
+        const double den = kCalPrior + cal_pred_[b];
+        return float(std::clamp(num / std::max(1e-6, den), 0.60, 1.30));
+    }
+
+    [[nodiscard]] float calibrated_p(int j, float p) const noexcept {
+        if (!cfg_.enable_online_cal || !std::isfinite(p)) { return p; }
+        return std::clamp(p * cal_ratio(j), 0.01F, 0.99F);
+    }
+
+    void observe_acceptance(const float* pred_probs, int verified_drafts, int accepted) noexcept {
+        if (!cfg_.enable_online_cal || !pred_probs || verified_drafts <= 0) { return; }
+        const int tested = std::min({verified_drafts, accepted + 1, kT5MaxDrafts});
+        for (int b = 0; b < 3; ++b) {
+            cal_pred_[b] *= kCalDecay;
+            cal_act_[b] *= kCalDecay;
+        }
+        for (int j = 0; j < tested; ++j) {
+            const int b   = std::min(j, 2);
+            const float p = std::isfinite(pred_probs[j]) ? std::clamp(pred_probs[j], 0.01F, 0.99F) : 0.5F;
+            cal_pred_[b] += double(p);
+            cal_act_[b] += (j < accepted) ? 1.0 : 0.0;
+        }
+    }
+
     // Effective cumulative-survival threshold at draft depth j >= cliff_draft_idx.
+    // Combines per-sequence acceptance hotness (hist[0]) with live T=4->5 marginal cost ratio
+    // once the round-cost model is warmed.
     [[nodiscard]] float effective_cliff_p(const float (&hist)[kT5HistSlots]) const noexcept {
         if (!(cfg_.cliff_cum_p > 0.0F)) { return 0.0F; }
-        if (cfg_.cliff_hot_p >= cfg_.cliff_cum_p || cfg_.cliff_hot_hist >= 1.0F) {
-            return cfg_.cliff_cum_p;
+        if (cfg_.cliff_hot_p >= cfg_.cliff_cum_p) { return cfg_.cliff_cum_p; }
+        float t_hot = 0.0F;
+        if (cfg_.cliff_hot_hist < 1.0F && hist[0] > cfg_.cliff_hot_hist) {
+            const float span = std::max(0.05F, 0.85F - cfg_.cliff_hot_hist);
+            t_hot            = std::clamp((hist[0] - cfg_.cliff_hot_hist) / span, 0.0F, 1.0F);
         }
-        const float h0 = hist[0];
-        if (h0 <= cfg_.cliff_hot_hist) { return cfg_.cliff_cum_p; }
-        const float span = std::max(0.05F, 0.85F - cfg_.cliff_hot_hist);
-        const float t    = std::clamp((h0 - cfg_.cliff_hot_hist) / span, 0.0F, 1.0F);
+        float t_cost = 0.0F;
+        if (cost_.observations() >= cfg_.full_weight_rounds && cost_rows_[4] > 0.0) {
+            const float ratio = float(cost_rows_[5] / cost_rows_[4]);
+            if (ratio < 1.24F) {
+                t_cost = std::clamp((1.24F - ratio) / 0.14F, 0.0F, 1.0F);
+            }
+        }
+        const float t = std::max(t_hot, t_cost);
         return cfg_.cliff_cum_p + t * (cfg_.cliff_hot_p - cfg_.cliff_cum_p);
     }
 
@@ -410,7 +454,7 @@ public:
         const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
-            c *= double(t5_chance(hist[i], probs[i]));
+            c *= double(t5_chance(hist[i], calibrated_p(i, probs[i])));
             if (i >= cfg_.cliff_draft_idx && cliff_p > 0.0F && c < double(cliff_p)) {
                 return false;
             }
@@ -443,7 +487,7 @@ public:
                 !(probs[j] >= cfg_.floor[std::min(j, 2)])) {
                 break;
             }
-            c *= double(probs ? t5_chance(hist[j], probs[j]) : hist[j]);
+            c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j])) : hist[j]);
             if (probs != nullptr && j >= cfg_.cliff_draft_idx && cliff_p > 0.0F &&
                 c < double(cliff_p)) {
                 break;
@@ -519,6 +563,9 @@ private:
     double cost_plain_ = 1.0;
     double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
     double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
+    static constexpr double kCalDecay = 0.96, kCalPrior = 4.0;
+    double cal_pred_[3]{};
+    double cal_act_[3]{};
 };
 
 } // namespace ninfer::models::hy4_flash
