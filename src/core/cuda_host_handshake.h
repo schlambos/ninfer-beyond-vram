@@ -43,7 +43,24 @@ public:
     void wait_completed(cudaStream_t stream);
     void retire(cudaStream_t stream);
 
+    // T2 ready-first: phase i is an independent, sequence-tagged publication
+    // for wave i, not an early form of the final prepared/completed states.
+    // The producer publishes phase i only after that wave's destination,
+    // pointer table, copies and fences are visible.  A captured wait therefore
+    // never depends on later work on its own blocked stream.  The final
+    // wait_prepared() remains the whole-call barrier and safe fallback.
+    std::uint64_t wait_prepared_phase(cudaStream_t stream, std::uint32_t phase);
+    void prepared_phase(std::uint32_t sequence, std::uint32_t phase) noexcept;
+    // Releases every current wait for this sequence without marking the request
+    // prepared or completed.  A failed read can consequently never become
+    // logits; the owner still checks its latched error before publishing output.
+    void abort(std::uint32_t sequence) noexcept;
+    [[nodiscard]] bool aborted(std::uint32_t sequence) const noexcept;
+
     [[nodiscard]] std::optional<Request> pending(std::uint32_t last_sequence) const noexcept;
+    // The currently published request word, for validating a producer's
+    // sequence-tagged phase publication.  It is not a completion indication.
+    [[nodiscard]] std::uint32_t requested_sequence() const noexcept;
     void prepared(std::uint32_t sequence) noexcept;
     void completed(std::uint32_t sequence) noexcept;
     [[nodiscard]] bool retired(std::uint32_t sequence) const noexcept;

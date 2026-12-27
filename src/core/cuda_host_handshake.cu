@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <new>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -22,10 +23,14 @@ bool capturing(cudaStream_t stream) {
     return status != cudaStreamCaptureStatusNone;
 }
 
-void wait_host(Mailbox& box, bool complete) {
+void wait_host(Mailbox& box, bool complete,
+               std::uint32_t ready = handshake::kMaxReadyPhases) {
     const auto sequence = Atomic(box.requested).load(cuda::memory_order_acquire);
-    auto& phase = complete ? box.completed : box.prepared;
-    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) {
+    auto& phase = ready < handshake::kMaxReadyPhases
+                      ? box.ready[ready].value
+                      : (complete ? box.completed : box.prepared);
+    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence &&
+           Atomic(box.aborted).load(cuda::memory_order_acquire) != sequence) {
         std::this_thread::yield();
     }
 }
@@ -44,7 +49,17 @@ __global__ void publish_request(DeviceMailbox mailbox, std::uint32_t tag, std::u
 __global__ void wait_phase(DeviceMailbox mailbox, bool complete) {
     const auto sequence = *mailbox.sequence;
     auto& phase         = complete ? mailbox.box->completed : mailbox.box->prepared;
-    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) {
+    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence &&
+           Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) != sequence) {
+        core::device_poll_pause(256);
+    }
+}
+
+__global__ void wait_ready_phase(DeviceMailbox mailbox, std::uint32_t index) {
+    const auto sequence = *mailbox.sequence;
+    auto& phase         = mailbox.box->ready[index].value;
+    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence &&
+           Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) != sequence) {
         core::device_poll_pause(256);
     }
 }
@@ -52,7 +67,8 @@ __global__ void wait_phase(DeviceMailbox mailbox, bool complete) {
 __global__ void retire_request(DeviceMailbox mailbox) {
     const auto sequence = *mailbox.sequence;
     Atomic(mailbox.box->retired).store(sequence, cuda::memory_order_release);
-    while (Atomic(mailbox.box->released).load(cuda::memory_order_acquire) != sequence) {
+    while (Atomic(mailbox.box->released).load(cuda::memory_order_acquire) != sequence &&
+           Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) != sequence) {
         core::device_poll_pause(256);
     }
 }
@@ -92,7 +108,8 @@ std::string CudaHostHandshake::describe() const {
     return owner_ + ": requested " + word(box.requested) + " (tag " + std::to_string(box.tag) +
            ", width " + std::to_string(box.width) + "), prepared " + word(box.prepared) +
            ", completed " + word(box.completed) + ", retired " + word(box.retired) +
-           ", released " + word(box.released) + "; " + phase_.load(std::memory_order_acquire) +
+           ", released " + word(box.released) + ", aborted " + word(box.aborted) + "; " +
+           phase_.load(std::memory_order_acquire) +
            " for " + std::to_string((steady_ns() - since) / 1'000'000'000) + " s";
 }
 
@@ -127,6 +144,22 @@ std::uint64_t CudaHostHandshake::wait_prepared(cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
     return 0;
 }
+std::uint64_t CudaHostHandshake::wait_prepared_phase(cudaStream_t stream, std::uint32_t phase) {
+    if (phase >= handshake::kMaxReadyPhases) {
+        throw std::invalid_argument("cuda host handshake: ready phase outside mailbox");
+    }
+    if (!capturing(stream)) {
+        // Match wait_prepared(): no eager device wait may hold up lazy kernel
+        // loading or the worker's DMA calls while the host thread is blocked.
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const auto start = steady_ns();
+        wait_host(*static_cast<Mailbox*>(host_), false, phase);
+        return std::uint64_t(steady_ns() - start);
+    }
+    wait_ready_phase<<<1, 1, 0, stream>>>(device(), phase);
+    CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
 void CudaHostHandshake::wait_completed(cudaStream_t stream) {
     if (!capturing(stream)) {
         wait_host(*static_cast<Mailbox*>(host_), true);
@@ -147,6 +180,23 @@ std::optional<CudaHostHandshake::Request> CudaHostHandshake::pending(std::uint32
     const auto sequence = Atomic(box.requested).load(cuda::memory_order_acquire);
     if (sequence == last) { return std::nullopt; }
     return Request{sequence, box.tag, box.width, box.flags};
+}
+std::uint32_t CudaHostHandshake::requested_sequence() const noexcept {
+    return Atomic(static_cast<Mailbox*>(host_)->requested).load(cuda::memory_order_acquire);
+}
+void CudaHostHandshake::prepared_phase(std::uint32_t sequence, std::uint32_t phase) noexcept {
+    if (phase >= handshake::kMaxReadyPhases) { return; }
+    Atomic(static_cast<Mailbox*>(host_)->ready[phase].value)
+        .store(sequence, cuda::memory_order_release);
+    note_host_service_progress(ordinal_);
+}
+void CudaHostHandshake::abort(std::uint32_t sequence) noexcept {
+    Atomic(static_cast<Mailbox*>(host_)->aborted).store(sequence, cuda::memory_order_release);
+    note_host_service_progress(ordinal_);
+}
+bool CudaHostHandshake::aborted(std::uint32_t sequence) const noexcept {
+    return Atomic(static_cast<Mailbox*>(host_)->aborted).load(cuda::memory_order_acquire) ==
+           sequence;
 }
 void CudaHostHandshake::prepared(std::uint32_t sequence) noexcept {
     Atomic(static_cast<Mailbox*>(host_)->prepared).store(sequence, cuda::memory_order_release);
