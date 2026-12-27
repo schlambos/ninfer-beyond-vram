@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace ninfer::hy41_t2 {
 namespace {
@@ -663,7 +667,10 @@ void GraphReadyFirstController::execute_layer(std::size_t layer,
     const std::uint32_t wave_slots = cfg_.wave_slots;
     const std::uint32_t table_experts =
         std::min(cfg_.experts, bound_delivery()->ready_first_max_experts());
-    std::vector<std::uint8_t> routed_mask(cfg_.experts, 0), resident_mask(cfg_.experts, 0);
+    auto& routed_mask   = lc.eager_routed;
+    auto& resident_mask = lc.eager_resident;
+    std::fill(routed_mask.begin(), routed_mask.end(), std::uint8_t{0});
+    std::fill(resident_mask.begin(), resident_mask.end(), std::uint8_t{0});
     const std::uint32_t* needed = bound_delivery()->ready_first_needed_host();
     for (std::uint32_t e = 0; e < table_experts && e < cfg_.experts; ++e) {
         const std::uint32_t word = needed[e]; // plain host read after stream sync; kernel complete
@@ -688,10 +695,14 @@ void GraphReadyFirstController::execute_layer(std::size_t layer,
     bool end_counted = false;
     bool failed_flag_local = false;
     std::string reason = "graph ready-first: eager wave failure or cancellation";
-    std::vector<bool> slot_pub(wave_slots, false);
-    std::vector<PlannedWave> steps(wave_slots);
-    std::vector<PlannedWave> produced;
-    std::vector<CompletionEvent> batch;
+    auto& slot_pub = lc.eager_slot_pub;
+    auto& steps    = lc.eager_steps;
+    auto& produced = lc.eager_produced;
+    auto& batch    = lc.eager_batch;
+    auto& mask     = lc.eager_mask;
+    std::fill(slot_pub.begin(), slot_pub.end(), false);
+    produced.clear();
+    batch.clear();
     std::uint32_t consume = 0;
     bool before_done = false;
 
@@ -751,10 +762,10 @@ void GraphReadyFirstController::execute_layer(std::size_t layer,
         while (!aborted) {
             auto step = plan.next_publication(fallback);
             if (!step) { break; }
-            std::vector<std::int32_t> mask(cfg_.experts, 0);
-            for (const auto e : step->experts) { mask[std::size_t(e)] = 1; }
             bool pub_ok = false;
             if (step->state == WaveState::Ready) {
+                std::fill(mask.begin(), mask.end(), std::int32_t{0});
+                for (const auto e : step->experts) { mask[std::size_t(e)] = 1; }
                 pub_ok = gpu.publish_sequence(step->slot, mask.data(), G, S);
             } else {
                 pub_ok = gpu.publish_empty_sequence(step->slot, G, S);
@@ -803,7 +814,7 @@ void GraphReadyFirstController::execute_layer(std::size_t layer,
         if (consume == wave_slots) { break; }
         if (aborted) { break; }
         std::unique_lock lock(mu_);
-        cv_.wait_for(lock, std::chrono::microseconds(std::max<std::uint32_t>(20, cfg_.poll_interval_us)));
+        cv_.wait_for(lock, std::chrono::microseconds(std::max<std::uint32_t>(1, cfg_.poll_interval_us)));
     }
 
     if (aborted || failed_flag_local) {
@@ -855,14 +866,47 @@ void GraphReadyFirstController::worker_loop() {
         std::unique_ptr<WavePlanSession> plan;
         std::vector<PlannedWave> produced;
         std::vector<std::uint8_t> routed_mask;
+
+        void reset_reuse() {
+            active = false;
+            abort = false;
+            abort_counted = false;
+            cancel_kind = false;
+            reason.clear();
+            seq = 0;
+            gen = 0;
+            hseq = 0;
+            cancel_base = 0;
+            fail_base = 0;
+            fallback = false;
+            plan.reset();
+            produced.clear();
+        }
     };
     std::vector<RSess> sess(cfg_.moe_layers);
+    for (auto& rs : sess) {
+        rs.routed_mask.resize(cfg_.experts, 0);
+        rs.produced.reserve(cfg_.wave_slots);
+    }
+    // Pre-allocated worker scratch buffers (zero per-layer / per-wave heap allocations).
+    std::vector<std::uint8_t> scratch_routed(cfg_.experts, 0);
+    std::vector<std::uint8_t> scratch_resident(cfg_.experts, 0);
+    std::vector<std::int32_t> scratch_mask(cfg_.experts, 0);
     std::vector<CompletionEvent> batch;
-    auto next_poll = std::chrono::steady_clock::now();
+    batch.reserve(64);
+    const std::uint32_t spin_us = []() {
+        const char* e = std::getenv("NINFER_T2_SPIN_US");
+        if (!e || !e[0]) { return 200U; }
+        const long v = std::strtol(e, nullptr, 10);
+        return (v >= 0 && v <= 5000) ? std::uint32_t(v) : 200U;
+    }();
+    auto last_work = std::chrono::steady_clock::now();
+    auto next_poll = last_work;
 
     while (!stop_.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
         // 1. Periodic fence polling outside controller locks (T4.3 ordered fence events).
-        if (next_poll <= std::chrono::steady_clock::now()) {
+        if (next_poll <= now) {
             std::function<void()> poller;
             {
                 std::lock_guard lock(mu_);
@@ -871,29 +915,30 @@ void GraphReadyFirstController::worker_loop() {
             if (poller) {
                 try { poller(); } catch (...) {}
             }
-            next_poll = std::chrono::steady_clock::now() +
-                        std::chrono::microseconds(std::max<std::uint32_t>(20, cfg_.poll_interval_us));
+            next_poll = now + std::chrono::microseconds(std::max<std::uint32_t>(1, cfg_.poll_interval_us));
         }
 
         bool any_active = false;
+        bool made_progress = false;
         for (std::uint32_t li = 0; li < cfg_.moe_layers; ++li) {
             auto& lc = *layers_[li];
-            {
-                // The eager caller owns retirement until EagerGuard releases the layer.
-                // Serialize the check and release against its claim under the same mutex.
+            auto& s  = sess[li];
+            if (lc.eager_busy.load(std::memory_order_acquire)) { continue; }
+            const bool awaiting_rel = lc.graph_awaiting_release.load(std::memory_order_acquire);
+            if (awaiting_rel || s.active || lc.gpu->unreleased_count() != 0) {
+                // Only acquire mu_ when this layer actually has slots to release.
                 std::lock_guard lock(mu_);
                 if (lc.eager_busy.load(std::memory_order_acquire)) { continue; }
                 release_layer_slots(li);
             }
-            if (lc.graph_awaiting_release.load(std::memory_order_acquire) &&
-                !sess[li].active && lc.gpu->unreleased_count() == 0) {
+            if (awaiting_rel && !s.active && lc.gpu->unreleased_count() == 0) {
                 lc.graph_awaiting_release.store(false, std::memory_order_release);
                 graph_completed_sessions_.fetch_add(1, std::memory_order_relaxed);
                 completed_sessions_.fetch_add(1, std::memory_order_relaxed);
+                made_progress = true;
             }
 
             if (lc.eager_busy.load(std::memory_order_acquire)) { continue; }
-            auto& s = sess[li];
 
             if (!s.active) {
 #ifdef NINFER_HY41_T2_READY_FIRST
@@ -917,13 +962,13 @@ void GraphReadyFirstController::worker_loop() {
                 const std::uint32_t table_experts =
                     std::min(cfg_.experts, bound_delivery()->ready_first_max_experts());
                 const std::uint32_t* needed = bound_delivery()->ready_first_needed_host();
-                std::vector<std::uint8_t> routed_mask(cfg_.experts, 0),
-                    resident_mask(cfg_.experts, 0);
+                std::fill(scratch_routed.begin(), scratch_routed.end(), std::uint8_t{0});
+                std::fill(scratch_resident.begin(), scratch_resident.end(), std::uint8_t{0});
                 for (std::uint32_t e = 0; e < table_experts && e < cfg_.experts; ++e) {
                     const std::uint32_t word = needed[e];
                     if ((word & kSplitCountMask) != 0) {
-                        routed_mask[e] = 1;
-                        if ((word & kSplitHitBit) != 0) { resident_mask[e] = 1; }
+                        scratch_routed[e] = 1;
+                        if ((word & kSplitHitBit) != 0) { scratch_resident[e] = 1; }
                     }
                 }
                 const auto gen = lc.gpu->generation();
@@ -934,7 +979,7 @@ void GraphReadyFirstController::worker_loop() {
                     if (seq != lc.gpu->sequence() ||
                         seq == lc.last_replay_epoch_seq.load(std::memory_order_relaxed)) { continue; }
                     lc.last_replay_epoch_seq.store(seq, std::memory_order_relaxed);
-                    s = RSess{};
+                    s.reset_reuse();
                     s.active = true;
                     s.seq = seq;
                     s.gen = gen;
@@ -942,10 +987,11 @@ void GraphReadyFirstController::worker_loop() {
                     s.cancel_base = cancel_gen_.load(std::memory_order_acquire);
                     s.fail_base = fail_gen_.load(std::memory_order_acquire);
                     s.fallback = (prep == req && ab != req);
-                    s.routed_mask = std::move(routed_mask);
+                    std::copy(scratch_routed.begin(), scratch_routed.end(), s.routed_mask.begin());
                     s.plan = std::make_unique<WavePlanSession>(
                         cfg_.experts, cfg_.wave_slots, cfg_.early_experts_per_wave,
-                        s.routed_mask, resident_mask);
+                        s.routed_mask, scratch_resident);
+                    made_progress = true;
                 }
 #else
                 continue;
@@ -1008,12 +1054,15 @@ void GraphReadyFirstController::worker_loop() {
 
             if (!s.abort && !s.plan->fully_published()) {
                 while (auto step = s.plan->next_publication(s.fallback)) {
-                    std::vector<std::int32_t> mask(cfg_.experts, 0);
-                    for (const auto e : step->experts) { mask[std::size_t(e)] = 1; }
                     bool ok = false;
                     try {
                         if (step->state == WaveState::Ready) {
-                            ok = lc.gpu->publish_sequence(step->slot, mask.data(), s.gen, s.seq);
+                            std::fill(scratch_mask.begin(), scratch_mask.end(), std::int32_t{0});
+                            for (const auto e : step->experts) {
+                                scratch_mask[std::size_t(e)] = 1;
+                            }
+                            ok = lc.gpu->publish_sequence(step->slot, scratch_mask.data(), s.gen,
+                                                          s.seq);
                         } else {
                             ok = lc.gpu->publish_empty_sequence(step->slot, s.gen, s.seq);
                         }
@@ -1028,10 +1077,12 @@ void GraphReadyFirstController::worker_loop() {
                         }
                         break;
                     }
-                    s.produced.push_back(*step);
-                    if (!s.fallback && step->state == WaveState::Ready && !step->experts.empty()) {
+                    made_progress = true;
+                    s.produced.push_back(std::move(*step));
+                    const auto& pushed = s.produced.back();
+                    if (!s.fallback && pushed.state == WaveState::Ready && !pushed.experts.empty()) {
                         early_waves_.fetch_add(1, std::memory_order_relaxed);
-                        if (step->has_missing) {
+                        if (pushed.has_missing) {
                             early_missing_waves_.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
@@ -1081,8 +1132,34 @@ void GraphReadyFirstController::worker_loop() {
             }
         }
 
-        const auto sleep_us = any_active ? cfg_.poll_interval_us
-                                         : std::max<std::uint32_t>(200, cfg_.poll_interval_us * 4);
+        if (made_progress || any_active) {
+            last_work = std::chrono::steady_clock::now();
+            if (spin_us > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#else
+                std::this_thread::yield();
+#endif
+                continue;
+            }
+        } else if (spin_us > 0 &&
+                   std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - last_work)
+                           .count() < spin_us) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+            continue;
+        }
+        const auto idle_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - last_work)
+                .count();
+        const auto sleep_us =
+            idle_us < 2000 ? std::max<std::uint32_t>(1, cfg_.poll_interval_us)
+                           : std::max<std::uint32_t>(200, cfg_.poll_interval_us * 4);
         std::unique_lock lock(mu_);
         cv_.wait_for(lock, std::chrono::microseconds(sleep_us));
     }

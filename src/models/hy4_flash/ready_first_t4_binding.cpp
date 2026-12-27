@@ -45,6 +45,7 @@ void T43WaveProducerBinding::attach(ExpertDelivery* delivery) {
 
 void T43WaveProducerBinding::loop(ExpertDelivery* delivery, std::uint32_t poll_us) {
     std::vector<ExpertDeliveryReadyEvent> events(256);
+    std::uint32_t idle_polls = 0;
     while (!stop_.load(std::memory_order_acquire)) {
         try {
             delivery->poll_transport_fences();
@@ -53,13 +54,17 @@ void T43WaveProducerBinding::loop(ExpertDelivery* delivery, std::uint32_t poll_u
                 delivery->take_transport_device_ready(events.data(), events.size());
             for (std::size_t i = 0; i < n; ++i) {
                 const auto& ev = events[i];
-                // Early waves are restricted to stable-generation cache Slot destinations
-                // (transport::DestinationKind::Slot == 1) and demand `serve` handshakes:
-                // ready_first_handshake_for_flush returns 0 for lookahead/post/background
-                // flushes and for expired entries, which are intentionally not early waves.
-                if (!ev.device_ready ||
-                    ev.destination_kind !=
-                        static_cast<std::uint8_t>(transport::DestinationKind::Slot)) {
+                // Accept stable-generation cache Slot destinations and mini-bank Scratch
+                // destinations (when tagged with nonzero generation from T4.3 fix), restricting
+                // forwarding to demand `serve` handshakes (hseq != 0).
+                const bool is_slot =
+                    ev.destination_kind ==
+                    static_cast<std::uint8_t>(transport::DestinationKind::Slot);
+                const bool is_scratch =
+                    ev.destination_kind ==
+                        static_cast<std::uint8_t>(transport::DestinationKind::Scratch) &&
+                    ev.destination_generation != 0;
+                if (!ev.device_ready || (!is_slot && !is_scratch)) {
                     rejected_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -74,12 +79,19 @@ void T43WaveProducerBinding::loop(ExpertDelivery* delivery, std::uint32_t poll_u
                     ev.destination_generation, uint64_t(hseq));
                 forwarded_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (n > 0) { continue; } // keep draining bursts promptly
+            if (n > 0) {
+                idle_polls = 0;
+                continue; // keep draining bursts promptly
+            }
         } catch (...) {
             // Never let a polling error kill the thread silently while work is outstanding;
             // controller observes delivery->check()/handshake abort via its own checks.
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
+        // Gently back off polling when completely idle (e.g., T4_TRANSPORT=0 or between requests).
+        ++idle_polls;
+        const std::uint32_t sleep_us =
+            idle_polls > 200U ? std::max<std::uint32_t>(200U, poll_us * 4U) : poll_us;
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
     }
 }
 
