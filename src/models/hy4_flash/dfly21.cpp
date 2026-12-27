@@ -992,6 +992,7 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                     const bool got_nodes =
                         (cnt_err == cudaSuccess) && (num_nodes > 0) &&
                         (cudaGraphGetNodes(g, nodes.data(), &num_nodes) == cudaSuccess);
+                    if (!got_nodes) { (void)cudaGetLastError(); }
 
                     std::vector<bool> matched(p.hp.n_layer, false);
                     entry.mla_nodes.assign(p.hp.n_layer, nullptr);
@@ -1007,10 +1008,15 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                             cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
                             if (cudaGraphNodeGetType(nodes[ni], &ntype) != cudaSuccess ||
                                 ntype != cudaGraphNodeTypeKernel) {
+                                (void)cudaGetLastError();
                                 continue;
                             }
                             cudaKernelNodeParams kp{};
                             if (cudaGraphKernelNodeGetParams(nodes[ni], &kp) != cudaSuccess) {
+                                // Driver/cuBLAS kernel nodes can return cudaErrorInvalidDeviceFunction
+                                // from the Runtime API and latch it in cudaGetLastError(); clear it
+                                // so subsequent NINFER_CUDA_CHECK(cudaGetLastError()) calls stay clean.
+                                (void)cudaGetLastError();
                                 continue;
                             }
                             if (kp.gridDim.x != static_cast<unsigned>(Q * heads) ||
@@ -1080,6 +1086,7 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                         entry.key   = key;
                         entry.graph = g;
                         entry.exec  = ex;
+                        (void)cudaGetLastError();
                         std::fprintf(stderr,
                                      "hy4_flash dfly21: captured graph Q=%d (%zu nodes, %zu mla)\n",
                                      Q, num_nodes, found_mla);
