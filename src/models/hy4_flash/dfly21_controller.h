@@ -279,6 +279,17 @@ struct T5ControllerConfig {
     // clamped [0.60, 1.30]). Struct default false keeps unit tests deterministic; enabled in
     // serving via t5_controller_config_from_env() (NINFER_DFLY_T5_CAL, default 1).
     bool enable_online_cal = false;
+    // Separate greedy vs sampled online calibration prior/clamps (matches w2-e greedy 635.8G SSD /
+    // 97.1% edit_t0 [4.0, 0.60..1.30] and w3-e sampled prose_sampled 21.0 tok/s [12.0, 0.75..1.25]).
+    float cal_prior         = 4.0F;
+    float cal_min           = 0.60F;
+    float cal_max           = 1.30F;
+    float cal_sampled_prior = 12.0F;
+    float cal_sampled_min   = 0.75F;
+    float cal_sampled_max   = 1.25F;
+    // When true (NINFER_DFLY_T5_CAL_FLOOR, default 0 for safe A/B), apply calibrated_p(j, probs[j])
+    // to floor[j] for j >= 1 (keeping j == 0 strictly on raw probs[0] for M4 greedy parity!).
+    bool cal_floor_j1      = false;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -316,6 +327,13 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.55F, 0.0F, 1.0F);
     cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
     cfg.enable_online_cal     = parse_bool("NINFER_DFLY_T5_CAL", true);
+    cfg.cal_prior             = parse_float("NINFER_DFLY_T5_CAL_PRIOR", 4.0F, 0.5F, 64.0F);
+    cfg.cal_min               = parse_float("NINFER_DFLY_T5_CAL_MIN", 0.60F, 0.10F, 1.0F);
+    cfg.cal_max               = parse_float("NINFER_DFLY_T5_CAL_MAX", 1.30F, 1.0F, 2.0F);
+    cfg.cal_sampled_prior     = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_PRIOR", 12.0F, 0.5F, 64.0F);
+    cfg.cal_sampled_min       = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_MIN", 0.75F, 0.10F, 1.0F);
+    cfg.cal_sampled_max       = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_MAX", 1.25F, 1.0F, 2.0F);
+    cfg.cal_floor_j1          = parse_bool("NINFER_DFLY_T5_CAL_FLOOR", false);
     return cfg;
 }
 
@@ -398,32 +416,39 @@ public:
     }
 
     // Lightweight online acceptance calibration: ratio of EMA actual accepted vs predicted p
-    // per depth bucket (0, 1, 2+), bounded [0.60, 1.30] with neutral prior 1.0.
-    [[nodiscard]] float cal_ratio(int j) const noexcept {
+    // per depth bucket (0, 1, 2+), with separate greedy (w2-e: prior=4.0, [0.60, 1.30]) and
+    // sampled (w3-e: prior=12.0, [0.75, 1.25]) stats and clamps.
+    [[nodiscard]] float cal_ratio(int j, bool greedy = true) const noexcept {
         if (!cfg_.enable_online_cal) { return 1.0F; }
-        const int b = std::clamp(j, 0, 2);
-        const double num = kCalPrior + cal_act_[b];
-        const double den = kCalPrior + cal_pred_[b];
-        return float(std::clamp(num / std::max(1e-6, den), 0.75, 1.25));
+        const int b      = std::clamp(j, 0, 2);
+        const int r      = greedy ? 0 : 1;
+        const double pri = double(greedy ? cfg_.cal_prior : cfg_.cal_sampled_prior);
+        const double lo  = double(greedy ? cfg_.cal_min : cfg_.cal_sampled_min);
+        const double hi  = double(greedy ? cfg_.cal_max : cfg_.cal_sampled_max);
+        const double num = pri + cal_act_[r][b];
+        const double den = pri + cal_pred_[r][b];
+        return float(std::clamp(num / std::max(1e-6, den), lo, hi));
     }
 
-    [[nodiscard]] float calibrated_p(int j, float p) const noexcept {
+    [[nodiscard]] float calibrated_p(int j, float p, bool greedy = true) const noexcept {
         if (!cfg_.enable_online_cal || !std::isfinite(p)) { return p; }
-        return std::clamp(p * cal_ratio(j), 0.01F, 0.99F);
+        return std::clamp(p * cal_ratio(j, greedy), 0.01F, 0.99F);
     }
 
-    void observe_acceptance(const float* pred_probs, int verified_drafts, int accepted) noexcept {
+    void observe_acceptance(const float* pred_probs, int verified_drafts, int accepted,
+                            bool greedy = true) noexcept {
         if (!cfg_.enable_online_cal || !pred_probs || verified_drafts <= 0) { return; }
+        const int r      = greedy ? 0 : 1;
         const int tested = std::min({verified_drafts, accepted + 1, kT5MaxDrafts});
         for (int b = 0; b < 3; ++b) {
-            cal_pred_[b] *= kCalDecay;
-            cal_act_[b] *= kCalDecay;
+            cal_pred_[r][b] *= kCalDecay;
+            cal_act_[r][b] *= kCalDecay;
         }
         for (int j = 0; j < tested; ++j) {
             const int b   = std::min(j, 2);
             const float p = std::isfinite(pred_probs[j]) ? std::clamp(pred_probs[j], 0.01F, 0.99F) : 0.5F;
-            cal_pred_[b] += double(p);
-            cal_act_[b] += (j < accepted) ? 1.0 : 0.0;
+            cal_pred_[r][b] += double(p);
+            cal_act_[r][b] += (j < accepted) ? 1.0 : 0.0;
         }
     }
 
@@ -452,14 +477,16 @@ public:
     // Streaming decision while drafting: keep draft j (probs[0..j] are calibrated probabilities).
     // Removes draft_base_ms_ sunk bias from keep() comparison (only marginal per-draft step_ms
     // applies when costs are in ms) and enforces adaptive T=4->5+ cumulative survival cliff.
-    [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots]) const noexcept {
+    [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots],
+                            bool greedy = true) const noexcept {
         if (j < 0 || j >= kT5MaxDrafts) { return false; }
-        if (!(probs[j] >= cfg_.floor[std::min(j, 2)])) { return false; }
+        const float fp = (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j], greedy) : probs[j];
+        if (!(fp >= cfg_.floor[std::min(j, 2)])) { return false; }
         const float cliff_p  = effective_cliff_p(hist);
         const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
-            c *= double(t5_chance(hist[i], calibrated_p(i, probs[i])));
+            c *= double(t5_chance(hist[i], calibrated_p(i, probs[i], greedy)));
             if (i >= cfg_.cliff_draft_idx && cliff_p > 0.0F && c < double(cliff_p)) {
                 return false;
             }
@@ -478,7 +505,8 @@ public:
     // committed tokens (the target's own token included) over measured-and-predicted round time.
     // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor and adaptive cliff gate.
     [[nodiscard]] int choose(const float* probs, int made, const float (&hist)[kT5HistSlots],
-                             double drafted_ms, double* expected = nullptr) const noexcept {
+                             double drafted_ms, double* expected = nullptr,
+                             bool greedy = true) const noexcept {
         made = std::clamp(made, 0, kT5MaxDrafts);
         const float cliff_p = effective_cliff_p(hist);
         const double sunk   = std::max(0.0, drafted_ms);
@@ -488,11 +516,12 @@ public:
         double best_e = 1.0;
         for (int k = 1; k <= made; ++k) {
             const int j = k - 1;
-            if (probs != nullptr && cfg_.enforce_choose_floor &&
-                !(probs[j] >= cfg_.floor[std::min(j, 2)])) {
-                break;
+            if (probs != nullptr && cfg_.enforce_choose_floor) {
+                const float fp =
+                    (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j], greedy) : probs[j];
+                if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
             }
-            c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j])) : hist[j]);
+            c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j], greedy)) : hist[j]);
             if (probs != nullptr && j >= cfg_.cliff_draft_idx && cliff_p > 0.0F &&
                 c < double(cliff_p)) {
                 break;
@@ -568,9 +597,9 @@ private:
     double cost_plain_ = 1.0;
     double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
     double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
-    static constexpr double kCalDecay = 0.96, kCalPrior = 12.0;
-    double cal_pred_[3]{};
-    double cal_act_[3]{};
+    static constexpr double kCalDecay = 0.96;
+    double cal_pred_[2][3]{}; // [0]=greedy, [1]=sampled
+    double cal_act_[2][3]{};
 };
 
 } // namespace ninfer::models::hy4_flash
