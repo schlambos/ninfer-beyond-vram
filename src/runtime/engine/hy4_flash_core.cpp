@@ -714,6 +714,7 @@ struct Hy4FlashCore::Impl {
     float lookup_min_surv          = 0.0F;
     float t5_last_probs[8]{};
     int t5_last_probs_n           = 0;
+    bool t5_last_greedy           = true;
     models::hy4_flash::T5DemandCounters t5_demand_before;
     std::uint32_t t5_last_rows = 1;
 
@@ -3114,15 +3115,17 @@ struct Hy4FlashCore::Impl {
                                         if (greedy && j == 0) {
                                             return models::hy4_flash::dfly21_draft_rule_keep(c, j, rule);
                                         }
-                                        return t5_width.keep(c, j, rule.hist);
+                                        return t5_width.keep(c, j, rule.hist, greedy);
                                     });
                                 const double ms = seconds(dt0, Clock::now()) * 1e3;
                                 dfly_draft_ms += ms;
                                 t5_drafts_made = std::max(0, int(made));
-                                const int take = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
+                                const int take =
+                                    t5_width.choose(conf, t5_drafts_made, rule.hist, ms, nullptr, greedy);
                                 if (take > 0) {
                                     std::copy_n(conf, std::min(take, 8), t5_last_probs);
                                     t5_last_probs_n = std::min(take, 8);
+                                    t5_last_greedy  = greedy;
                                     dfly_step_kind = 1 + take;
                                     proposal.resize(std::size_t(take));
                                     proposals.push_back(std::move(proposal));
@@ -3657,7 +3660,8 @@ struct Hy4FlashCore::Impl {
                 r.dfly_survival.observe(int(draft_extents[j]), int(drafts_n));
                 r.t5_dfly.observe(int(draft_extents[j]), int(drafts_n));
                 if (b == 1 && t5_last_probs_n > 0) {
-                    t5_width.observe_acceptance(t5_last_probs, int(draft_extents[j]), int(drafts_n));
+                    t5_width.observe_acceptance(t5_last_probs, int(draft_extents[j]), int(drafts_n),
+                                                t5_last_greedy);
                     t5_last_probs_n = 0;
                 }
             }
