@@ -5288,6 +5288,11 @@ struct ExpertDelivery::Impl {
                     transfer(copies, pbase + slot_offset[b], hp[b], dp[b],
                              std::size_t(blobs[b].bytes), cudaMemcpyHostToDevice);
                 }
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    if (blobs[b].zero_tail) {
+                        zero(copies, pbase + slot_offset[b] + blobs[b].bytes, blobs[b].zero_tail);
+                    }
+                }
                 bank.entries.push_back({e, pslot});
                 ++queued_now;
                 for (const auto& blob : blobs) { queued_bytes += blob.bytes; } // T6
@@ -6586,6 +6591,18 @@ struct ExpertDelivery::Impl {
         abort_host_stages();
         pieces.clear();
         zeroes.clear();
+    }
+
+    // Unlike a persistent slot, compact scratch and sweep slots have no written ledger.
+    // A new, shorter projection must not inherit bytes from the previous size class.
+    void compact_tails(std::byte* base, std::size_t li, std::int32_t e) {
+        const auto& blobs = layers[li].source.experts[std::size_t(e)];
+        for (std::size_t b = 0; b < blobs.size(); ++b) {
+            const auto& blob = blobs[b];
+            if (blob.zero_tail) {
+                zeroes.push_back({base + slot_offset[b] + blob.bytes, blob.zero_tail});
+            }
+        }
     }
 
     // Bytes of blob b written into slot s: zero what a larger earlier blob left past them, so the
@@ -8236,6 +8253,7 @@ struct ExpertDelivery::Impl {
                         static_cast<std::byte*>(banks[0].p) + std::size_t(scratch_cur++) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
                                       !call_prompt_transport);
+                    compact_tails(sbase, li, e);
                     point(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
                           [&](std::size_t b) {
                               return layer.source.experts[std::size_t(e)][b].pal2_bytes != 0;
@@ -10977,6 +10995,7 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
             const auto alias = layer.source.aliases[a];
             htbl[a * n + std::size_t(e)] = slot_base + p.slot_offset[alias.blob] + alias.offset;
         }
+        p.compact_tails(slot_base, li, e);
         p.add_expert_pieces(li, e,
                             [&](std::size_t b) { return slot_base + p.slot_offset[b]; },
                             admit_host);

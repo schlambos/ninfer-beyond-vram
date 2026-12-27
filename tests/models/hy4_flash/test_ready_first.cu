@@ -311,6 +311,8 @@ void test_wave_protocol(cudaStream_t compute) {
 
     // ---------------- Captured begin_replay_epoch (no host begin between replays) ----------------
     {
+        // Restore the reference input after the five replays rotated d_ids.
+        check(cudaMemcpy(d_ids.p, ids0.data(), d_ids.bytes, cudaMemcpyHostToDevice), "restore ids0");
         ReadyFirstGpu rgpu(pairs, experts, W);
         rgpu.begin(1, pairs);
         check(cudaStreamSynchronize(compute), "sync before epoch graph capture");

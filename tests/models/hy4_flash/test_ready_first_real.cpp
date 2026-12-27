@@ -298,6 +298,7 @@ int main() {
 
             // 3. Failure injection and cancellation on eager early: no committed tokens,
             //    then short recovery after cancellation.
+            ControllerScope fault_scope(&controller);
             std::uint64_t committed_tokens_before = prompt.size();
             for (int mode = 0; mode < 2; ++mode) {
                 executor.reset(0);
@@ -305,6 +306,7 @@ int main() {
                 save_logits(executor, 1);
                 std::atomic<bool> decode_threw{false};
                 std::thread worker([&] {
+                    ControllerScope worker_scope(&controller);
                     try {
                         const std::uint32_t seq = 0;
                         const std::int32_t tok = 7;
@@ -383,6 +385,7 @@ int main() {
                 save_logits(executor, 1);
                 std::atomic<bool> decode_threw{false};
                 std::thread worker([&] {
+                    ControllerScope worker_scope(&controller);
                     try {
                         const std::uint32_t seq = 0;
                         const std::int32_t tok = 3;

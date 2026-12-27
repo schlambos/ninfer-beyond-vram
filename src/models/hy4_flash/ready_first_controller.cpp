@@ -878,7 +878,13 @@ void GraphReadyFirstController::worker_loop() {
         bool any_active = false;
         for (std::uint32_t li = 0; li < cfg_.moe_layers; ++li) {
             auto& lc = *layers_[li];
-            release_layer_slots(li);
+            {
+                // The eager caller owns retirement until EagerGuard releases the layer.
+                // Serialize the check and release against its claim under the same mutex.
+                std::lock_guard lock(mu_);
+                if (lc.eager_busy.load(std::memory_order_acquire)) { continue; }
+                release_layer_slots(li);
+            }
             if (lc.graph_awaiting_release.load(std::memory_order_acquire) &&
                 !sess[li].active && lc.gpu->unreleased_count() == 0) {
                 lc.graph_awaiting_release.store(false, std::memory_order_release);
@@ -925,6 +931,8 @@ void GraphReadyFirstController::worker_loop() {
                 {
                     std::lock_guard lock(mu_);
                     if (lc.eager_busy.load(std::memory_order_acquire)) { continue; }
+                    if (seq != lc.gpu->sequence() ||
+                        seq == lc.last_replay_epoch_seq.load(std::memory_order_relaxed)) { continue; }
                     lc.last_replay_epoch_seq.store(seq, std::memory_order_relaxed);
                     s = RSess{};
                     s.active = true;
