@@ -132,14 +132,35 @@ class T5RoundCost {
 public:
     static constexpr int kFeatures = 4;
 
-    void observe(int rows, double ms, const T5RoundDemand& d) noexcept {
+    void observe(int rows, double ms, const T5RoundDemand& d, double winsor_lo = 0.50,
+                 double winsor_hi = 1.60) noexcept {
         if (rows < 1 || rows > kT5MaxRows || !std::isfinite(ms) || !(ms > 0.0)) { return; }
         if (warm_[rows] < 2) { ++warm_[rows]; return; } // a width's first rounds capture graphs
+        double ms_fit = ms;
+        double ref    = 0.0;
+        if (solved_ && n_ >= 8.0) {
+            ref = theta_[0] + theta_[1] * double(rows - 1);
+            if (demand_seen_ && d.valid) {
+                ref += theta_[2] * d.ram_misses + theta_[3] * d.file_misses;
+            }
+        } else if (row_n_[rows] >= 3) {
+            ref = row_ema_[rows];
+        }
+        if (ref > 0.0 && std::isfinite(ref) && winsor_hi > 1.0 && winsor_lo > 0.0 &&
+            winsor_lo < 1.0) {
+            ms_fit = std::clamp(ms_fit, winsor_lo * ref, winsor_hi * ref);
+        }
+        if (row_n_[rows] == 0) {
+            row_ema_[rows] = ms_fit;
+        } else {
+            row_ema_[rows] += 0.25 * (ms_fit - row_ema_[rows]);
+        }
+        row_n_[rows] = std::min(row_n_[rows] + 1, 1 << 20);
         const double x[kFeatures] = {1.0, double(rows - 1), d.valid ? d.ram_misses : 0.0,
                                      d.valid ? d.file_misses : 0.0};
         for (int i = 0; i < kFeatures; ++i) {
             for (int j = 0; j < kFeatures; ++j) { a_[i][j] = kForget * a_[i][j] + x[i] * x[j]; }
-            b_[i] = kForget * b_[i] + x[i] * ms;
+            b_[i] = kForget * b_[i] + x[i] * ms_fit;
         }
         n_ = kForget * n_ + 1.0;
         demand_seen_ = demand_seen_ || d.valid;
@@ -193,6 +214,8 @@ private:
     double b_[kFeatures]{};
     double n_ = 0.0;
     int warm_[kT5MaxRows + 1]{};
+    double row_ema_[kT5MaxRows + 1]{};
+    int row_n_[kT5MaxRows + 1]{};
     bool demand_seen_ = false;
     mutable double theta_[kFeatures]{};
     mutable bool solved_ = false;
@@ -291,6 +314,23 @@ struct T5ControllerConfig {
     // When true (NINFER_DFLY_T5_CAL_FLOOR, default 0 for safe A/B), apply calibrated_p(j, probs[j])
     // to floor[j] for j >= 1 (keeping j == 0 strictly on raw probs[0] for M4 greedy parity!).
     bool cal_floor_j1      = false;
+    // When true (NINFER_DFLY_T5_CLIFF_ONCE, default 0), enforce the T=4->5 cumulative cliff gate
+    // strictly at i == cliff_draft_idx rather than re-gating T=6..8 against the T=4->5 threshold.
+    bool cliff_once        = false;
+    // Robust round-cost conditioning against single cold NVMe latency spikes (#174):
+    // winsorize observe() ms to [cost_winsor_lo, cost_winsor_hi] * ref once warmed, and bound
+    // cost_rows_[t] against both step ratio and linear slope from cost_rows_[1] (physical NVMe
+    // envelope derived from #21 routes.bin; preserves all hot/cold unit-test ratios <= 1.75x).
+    double cost_winsor_lo      = 0.50;
+    double cost_winsor_hi      = 1.60;
+    double max_step_cost_ratio = 1.75;
+    double max_row_cost_slope  = 0.75;
+    // Anti-collapse guard for proven high-survival streaks (enabled in serving via
+    // NINFER_DFLY_T5_COLLAPSE_H=0.70, NINFER_DFLY_T5_COLLAPSE_P=0.55; struct default 0.0 keeps
+    // synthetic unit tests exact). Prevents cal_ratio dip / noisy cost spike from collapsing a
+    // hist[0] >= 0.70 request whose draft 0 already passed greedy j==0 into plain T=1 steps.
+    float collapse_guard_hist  = 0.0F;
+    float collapse_guard_p     = 0.55F;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -335,6 +375,13 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.cal_sampled_min       = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_MIN", 0.75F, 0.10F, 1.0F);
     cfg.cal_sampled_max       = parse_float("NINFER_DFLY_T5_CAL_SAMPLED_MAX", 1.25F, 1.0F, 2.0F);
     cfg.cal_floor_j1          = parse_bool("NINFER_DFLY_T5_CAL_FLOOR", false);
+    cfg.cliff_once            = parse_bool("NINFER_DFLY_T5_CLIFF_ONCE", false);
+    cfg.cost_winsor_lo        = double(parse_float("NINFER_DFLY_T5_WINSOR_LO", 0.50F, 0.10F, 0.99F));
+    cfg.cost_winsor_hi        = double(parse_float("NINFER_DFLY_T5_WINSOR_HI", 1.60F, 1.05F, 10.0F));
+    cfg.max_step_cost_ratio   = double(parse_float("NINFER_DFLY_T5_MAX_STEP_RATIO", 1.75F, 1.0F, 4.0F));
+    cfg.max_row_cost_slope    = double(parse_float("NINFER_DFLY_T5_MAX_ROW_SLOPE", 0.75F, 0.05F, 4.0F));
+    cfg.collapse_guard_hist   = parse_float("NINFER_DFLY_T5_COLLAPSE_H", 0.70F, 0.0F, 1.0F);
+    cfg.collapse_guard_p      = parse_float("NINFER_DFLY_T5_COLLAPSE_P", 0.55F, 0.0F, 1.0F);
     return cfg;
 }
 
@@ -375,9 +422,17 @@ public:
             if (!(c > 0.0) || !std::isfinite(c)) { c = m4c > 0.0 ? m4c : 1.0; }
             cost_rows_[rows] = c;
         }
-        // A wider round never costs less than a narrower one.
+        // A wider round never costs less than a narrower one, and a noisy cold NVMe spike can
+        // never push marginal cost past the physical step/slope envelope from cost_rows_[1].
         for (int rows = 2; rows <= kT5MaxRows; ++rows) {
-            cost_rows_[rows] = std::max(cost_rows_[rows], cost_rows_[rows - 1]);
+            double c = std::max(cost_rows_[rows], cost_rows_[rows - 1]);
+            if (cfg_.max_step_cost_ratio > 1.0) {
+                c = std::min(c, cost_rows_[rows - 1] * cfg_.max_step_cost_ratio);
+            }
+            if (cfg_.max_row_cost_slope > 0.0) {
+                c = std::min(c, cost_rows_[1] * (1.0 + cfg_.max_row_cost_slope * double(rows - 1)));
+            }
+            cost_rows_[rows] = c;
         }
         const double m40 = m4.cost[0] > 0.0F ? double(m4.cost[0]) : cost_rows_[1];
         cost_plain_ = w > 0.0 && cost_.solved() ? std::min(m40, cost_rows_[1]) : m40;
@@ -488,7 +543,9 @@ public:
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
             c *= double(t5_chance(hist[i], calibrated_p(i, probs[i], greedy)));
-            if (i >= cfg_.cliff_draft_idx && cliff_p > 0.0F && c < double(cliff_p)) {
+            const bool check_cliff =
+                cfg_.cliff_once ? (i == cfg_.cliff_draft_idx) : (i >= cfg_.cliff_draft_idx);
+            if (check_cliff && cliff_p > 0.0F && c < double(cliff_p)) {
                 return false;
             }
             e += c;
@@ -523,8 +580,9 @@ public:
                 if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
             }
             c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j], greedy)) : hist[j]);
-            if (probs != nullptr && j >= cfg_.cliff_draft_idx && cliff_p > 0.0F &&
-                c < double(cliff_p)) {
+            const bool check_cliff =
+                cfg_.cliff_once ? (j == cfg_.cliff_draft_idx) : (j >= cfg_.cliff_draft_idx);
+            if (probs != nullptr && check_cliff && cliff_p > 0.0F && c < double(cliff_p)) {
                 break;
             }
             e += c;
@@ -534,6 +592,14 @@ public:
                 best_k = k;
                 best_e = e;
             }
+        }
+        // Anti-collapse guard: never drop a proven-hot sequence (hist[0] >= collapse_guard_hist)
+        // back to plain T=1 when draft 0 was already made and meets collapse_guard_p.
+        if (probs != nullptr && made >= 1 && best_k == 0 && cfg_.collapse_guard_hist > 0.0F &&
+            hist[0] >= cfg_.collapse_guard_hist && std::isfinite(probs[0]) &&
+            probs[0] >= cfg_.collapse_guard_p) {
+            best_k = 1;
+            best_e = 1.0 + double(t5_chance(hist[0], calibrated_p(0, probs[0], greedy)));
         }
         if (expected) { *expected = best_e; }
         return best_k;
@@ -556,7 +622,7 @@ public:
     // After a round that verified `rows` rows (1 = a plain step): its verification ms, the
     // drafter's ms and drafts (0 when it did not run), and its demand counters.
     void observe(int rows, double verify_ms, double draft_ms, int drafts, const T5RoundDemand& d) noexcept {
-        cost_.observe(rows, verify_ms, d);
+        cost_.observe(rows, verify_ms, d, cfg_.cost_winsor_lo, cfg_.cost_winsor_hi);
         demand_.observe(rows, d);
         if (drafts > 0 && std::isfinite(draft_ms) && draft_ms > 0.0 && draft_ms < 1e3) {
             // draft_ms = base + step * drafts: decayed least squares against the M4 prior.
