@@ -320,6 +320,14 @@ struct Executor::Impl {
     DeviceBuffer d_dec_sh_gate;
     // Tiny decode-only scratch for hidden-state lookahead routing (< 1.5 MiB)
     DeviceBuffer d_la_h, d_la_scr, d_la_pre, d_la_post, d_la_nf, d_la_nb, d_la_rlg, d_la_ids, d_la_wt, d_moe_x_q8;
+    // Dedicated low-priority non-blocking stream overlapping lookahead projection/routing with
+    // main-stream attention/norms and MoE compute. Adapted from schlambos/ninfer-nemochonk-3090
+    // aw2-qwen4-max-throughput (8a4361b40) src/models/qwen4_exp/executor.cpp commit_stream
+    // (Apache-2.0). Gated by NINFER_HY4_LA_STREAM (default 1).
+    cudaStream_t la_stream = nullptr;
+    cudaEvent_t la_fork    = nullptr;
+    cudaEvent_t la_done    = nullptr;
+    bool la_stream_enabled = true;
     DeviceBuffer d_dec_sh_up;
     DeviceBuffer d_dec_sh_mid;
 
@@ -798,6 +806,28 @@ struct Executor::Impl {
             d_la_ids  = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
             d_la_wt    = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
             d_moe_x_q8 = alloc(std::size_t(kMaxDecodeGraphT) * std::size_t(cfg.expert_latent_size) * 2);
+            la_stream_enabled = []() {
+                const char* e = std::getenv("NINFER_HY4_LA_STREAM");
+                return !(e && e[0] == '0');
+            }();
+            if (la_stream_enabled) {
+                int low_prio = 0, high_prio = 0;
+                if (cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio) == cudaSuccess) {
+                    check_cuda(cudaStreamCreateWithPriority(&la_stream, cudaStreamNonBlocking,
+                                                            low_prio),
+                               "create la_stream");
+                } else {
+                    (void)cudaGetLastError();
+                    check_cuda(cudaStreamCreateWithFlags(&la_stream, cudaStreamNonBlocking),
+                               "create la_stream");
+                }
+                check_cuda(cudaEventCreateWithFlags(&la_fork, cudaEventDisableTiming), "la_fork");
+                check_cuda(cudaEventCreateWithFlags(&la_done, cudaEventDisableTiming), "la_done");
+            }
+        }
+        // Opt Split-KV Tensor-Core decode MLA kernels into dynamic SMEM outside graph capture.
+        if (cfg.kv_lora_rank == 512 && cfg.qk_rope_head_dim == 64) {
+            kernels::prepare_decode_mla_mma();
         }
 
         phase_max_k = max_k;
@@ -1123,6 +1153,11 @@ struct Executor::Impl {
         for (int b = 0; b < 2; ++b) {
             if (sweep_bank_done[b]) { (void)cudaEventDestroy(sweep_bank_done[b]); }
         }
+        decode_graphs.clear();
+        if (la_stream) { (void)cudaStreamSynchronize(la_stream); }
+        if (la_done) { (void)cudaEventDestroy(la_done); }
+        if (la_fork) { (void)cudaEventDestroy(la_fork); }
+        if (la_stream) { (void)cudaStreamDestroy(la_stream); }
     }
 
     void recount_kv_bytes() noexcept {
@@ -2355,31 +2390,76 @@ struct Executor::Impl {
         const bool mini_bank_wide = offload && (T > 8) && (delivery->mini_bank_slots() > 0);
         const bool la_active = offload && !is_prefill && T <= kMaxDecodeGraphT &&
                                delivery->lookahead_enabled();
-        auto emit_lookahead = [&](const PreparedLayer& tgt, std::uint32_t kind) {
-            check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
-                                       cudaMemcpyDeviceToDevice, stream),
-                       "la h copy");
+        const bool use_la_stream = la_active && la_stream != nullptr;
+        bool la_pending          = false;
+        auto join_la = [&]() {
+            if (la_pending) {
+                check_cuda(cudaStreamWaitEvent(stream, la_done, 0), "la join");
+                la_pending = false;
+            }
+        };
+        struct LaJoinGuard {
+            bool& pending;
+            cudaStream_t st;
+            cudaEvent_t done;
+            ~LaJoinGuard() {
+                if (pending && st != nullptr && done != nullptr) {
+                    (void)cudaStreamWaitEvent(st, done, 0);
+                    pending = false;
+                }
+            }
+        } la_join_guard{la_pending, stream, la_done};
+        auto run_lookahead_on = [&](const PreparedLayer& tgt, std::uint32_t kind,
+                                    cudaStream_t ls, bool copy_h) {
+            if (copy_h) {
+                check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                           cudaMemcpyDeviceToDevice, ls),
+                           "la h copy");
+            }
             kernels::ihc_mix_split({static_cast<float*>(d_la_h.p), tgt.hc_ffn.fn,
                                     static_cast<float*>(d_la_scr.p), T, S, H, tgt.hc_ffn.scale,
                                     tgt.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
                                     static_cast<float*>(d_la_pre.p),
                                     static_cast<float*>(d_la_post.p)},
-                                   stream);
+                                   ls);
             kernels::ihc_pre_norm(static_cast<const float*>(d_la_h.p),
                                   static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
                                   cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
-                                  static_cast<float*>(d_la_nf.p), stream);
+                                  static_cast<float*>(d_la_nf.p), ls);
             kernels::gemm_f32(int(cfg.num_experts), T, H, tgt.router,
                               static_cast<const float*>(d_la_nf.p),
-                              static_cast<float*>(d_la_rlg.p), stream);
+                              static_cast<float*>(d_la_rlg.p), ls);
             kernels::route_sigmoid_bias(static_cast<const float*>(d_la_rlg.p), tgt.router_bias, T,
                                         int(cfg.num_experts), 24, cfg.routed_scaling_factor,
                                         static_cast<std::int32_t*>(d_la_ids.p),
-                                        static_cast<float*>(d_la_wt.p), stream, {});
+                                        static_cast<float*>(d_la_wt.p), ls, {});
             kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(d_la_ids.p), T, 24,
                                               std::uint32_t(tgt.moe_idx), kind,
                                               delivery->lookahead_seq_device(),
-                                              delivery->lookahead_ring_device(), stream);
+                                              delivery->lookahead_ring_device(), ls);
+        };
+        // Snapshots h_ptr -> d_la_h on `stream` before forking la_stream so la_stream NEVER
+        // aliases h_ptr (safe across Engram/post-iHC in-place writes on `stream`) and joins
+        // cleanly before the next emit or end of execute_body (100% CUDA Graph capture safe).
+        auto emit_lookahead_pair = [&](const PreparedLayer* tgt1, std::uint32_t kind1,
+                                       const PreparedLayer* tgt2 = nullptr,
+                                       std::uint32_t kind2       = 0) {
+            if (!tgt1 && !tgt2) { return; }
+            if (use_la_stream) {
+                join_la();
+                check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "la h copy");
+                check_cuda(cudaEventRecord(la_fork, stream), "la fork");
+                check_cuda(cudaStreamWaitEvent(la_stream, la_fork, 0), "la wait fork");
+                if (tgt1) { run_lookahead_on(*tgt1, kind1, la_stream, false); }
+                if (tgt2) { run_lookahead_on(*tgt2, kind2, la_stream, false); }
+                check_cuda(cudaEventRecord(la_done, la_stream), "la done");
+                la_pending = true;
+            } else {
+                if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, true); }
+                if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, true); }
+            }
         };
         if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
@@ -2691,13 +2771,16 @@ struct Executor::Impl {
                             project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
                                         static_cast<float*>(d_shared_f32.p));
                             if (la_active) {
-                                if (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
-                                    emit_lookahead(layers[il + 1], kLookaheadPreL1);
-                                }
-                                if (delivery->lookahead_wants_pre2() &&
-                                    il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense) {
-                                    emit_lookahead(layers[il + 2], kLookaheadPreL2);
-                                }
+                                const PreparedLayer* t1 =
+                                    (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense)
+                                        ? &layers[il + 1]
+                                        : nullptr;
+                                const PreparedLayer* t2 =
+                                    (delivery->lookahead_wants_pre2() &&
+                                     il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense)
+                                        ? &layers[il + 2]
+                                        : nullptr;
+                                emit_lookahead_pair(t1, kLookaheadPreL1, t2, kLookaheadPreL2);
                             }
                         };
                     }
@@ -2814,7 +2897,7 @@ struct Executor::Impl {
                 t6::dump("hidden", std::uint32_t(il), h_ptr, std::uint32_t(T),
                          std::uint32_t(S * H), 0, stream);
                 if (la_active && il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
-                    emit_lookahead(layers[il + 1], kLookaheadPostL1);
+                    emit_lookahead_pair(&layers[il + 1], kLookaheadPostL1);
                 }
             }
             if (pl.is_dense) {
@@ -2822,16 +2905,20 @@ struct Executor::Impl {
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
                                             T, S, H, cfg.rms_norm_eps, stream);
                 if (la_active) {
-                    if (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
-                        emit_lookahead(layers[il + 1], kLookaheadPostL1);
-                    }
-                    if (delivery->lookahead_wants_pre2() &&
-                        il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense) {
-                        emit_lookahead(layers[il + 2], kLookaheadPreL2);
-                    }
+                    const PreparedLayer* t1 =
+                        (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense)
+                            ? &layers[il + 1]
+                            : nullptr;
+                    const PreparedLayer* t2 =
+                        (delivery->lookahead_wants_pre2() && il + 2 < cfg.num_hidden_layers &&
+                         !layers[il + 2].is_dense)
+                            ? &layers[il + 2]
+                            : nullptr;
+                    emit_lookahead_pair(t1, kLookaheadPostL1, t2, kLookaheadPreL2);
                 }
             }
         }
+        join_la();
         if (mini_bank_wide) { delivery->sweep_finish(stream); }
 
         // 3. Output iHC collapse + final norm + output head for the last `logit_rows` tokens
