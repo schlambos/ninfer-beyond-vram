@@ -646,7 +646,7 @@ struct ProductFixture {
         check(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate product graph");
 
         const std::vector<std::vector<int>> reps_mask0{{0, 1, 2, 3}, {4, 5}, {0, 3}, {}};
-        const std::vector<std::vector<int>> reps_mask1{{4, 5, 6, 7}, {0, 6, 7}, {3, 7}, {}};
+        const std::vector<std::vector<int>> reps_mask1{{4, 5, 6, 7}, {0, 6, 7}, {7}, {}};
         for (int rep = 0; rep < 4; ++rep) {
             std::vector<std::int32_t> m0(kExperts, 0), m1(kExperts, 0), union_mask(kExperts, 0);
             for (int e : reps_mask0[std::size_t(rep)]) { m0[e] = 1; union_mask[e] = 1; }

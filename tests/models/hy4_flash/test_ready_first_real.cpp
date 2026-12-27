@@ -319,6 +319,8 @@ int main() {
                 if (mode == 0) { controller.fail_active("injected failure in test fixture"); }
                 else { controller.cancel(); }
                 worker.join();
+                // decode may only enqueue a graph. Join its device work before consuming the error token.
+                CUDA_CHECK(cudaDeviceSynchronize());
                 bool check_threw = false;
                 try { executor.check_experts(); } catch (...) { check_threw = true; }
                 if (!check_threw || committed_tokens_before != prompt.size()) {
@@ -397,6 +399,8 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 controller.cancel();
                 worker.join();
+                // decode may only enqueue a graph. Join its device work before consuming the error token.
+                CUDA_CHECK(cudaDeviceSynchronize());
                 bool check_threw = false;
                 try { executor.check_experts(); } catch (...) { check_threw = true; }
                 if (!check_threw || !controller.wait_idle(10000)) {
