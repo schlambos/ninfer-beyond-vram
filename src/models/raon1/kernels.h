@@ -3,16 +3,24 @@
 // KRAFTON Raon-1 Mini CUDA kernels:
 // - 4-stream Helmert mHC (ported from krafton-ai/llama.cpp raon-hc-fuse.cu)
 // - 18-layer Raon Delta Attention: depthwise conv1d+SiLU, distinct erase/write gates,
-//   L2-norm, and KDA recurrent scan (ported from krafton-ai/llama.cpp gated_delta_net.cu)
-// - 7-layer NoPE Gated MLA with 16-bit BF16 KV cache (adapted from models/hy4_flash/kernels.cu)
+//   L2-norm, and KDA recurrent scan (ported from krafton-ai/llama.cpp gated_delta_net.cu,
+//   plus bit-exact smem-tiled BT=16 prefill scan and Turing sm_75 chunked WY BT=16 Tensor Core
+//   recurrence adapted from NInfer ops/linear_attention/gated_delta_net/chunked/)
+// - 7-layer NoPE Gated MLA with 16-bit BF16 KV cache:
+//   * Unabsorbed query-tiled causal Turing sm_75 Flash-MLA (DKQ=192, DV=128) ported/adapted from
+//     krafton-ai/llama.cpp build_attn_mla_expand + NInfer ops/softmax_attention/dense/causal_cache/bf16/prompt_sm75.cuh
+//   * Absorbed Turing sm_75 FP16-TC split-K decode/verify with CUDA-graph-safe exact FP32 overflow fallback
+//     (adapted from NInfer small_t_sm75.cuh + common/bf16_attention.cuh)
 // - SiTU-GLU 4/25 (reusing models/inkling2/situ.h bit-for-bit with CPU experts)
+// - Streaming span-grouped prompt MoE helpers (adapted from KurrynDev13/Basalt-Ada prompt_moe.cpp)
 // - Sigmoid+bias top-6 routing, 2^-32 fixed-point MoE combine, 5-layer effort steering
-// - Turing sm_75-tuned BF16 GEMV/GEMM avoiding slow cuBLAS BF16 software emulation
+// - Turing sm_75-tuned FP16-TC GEMM helpers avoiding slow cuBLAS BF16 software emulation
 
 #include "core/expert_route_bias.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -20,9 +28,24 @@
 
 namespace ninfer::models::raon1::kernels {
 
+// Initialize dynamic shared memory attributes outside CUDA Graph capture.
+void init_sm75_kernels();
+
 // FP32 matrix product: out[t][m] = sum_k w[m][k] * x[t][k].
 // Column-independent for n <= 8 (bit-exact plain vs drafted).
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream);
+
+// FP16-in / FP32-accum matrix product on Tensor Cores: out[t][m] = sum_k w[m][k] * x[t][k].
+void gemm_f16_f32(int m, int n, int k, const __half* w, const __half* x, float* out,
+                  cudaStream_t stream);
+
+// BF16 -> FP16 conversion with FP16 range check (< 65504, matching bf16_attention.cuh).
+// Sets *overflow_flag = 1 if any element exceeds FP16 range (or is non-finite).
+void bf16_to_f16_checked(const __nv_bfloat16* in, __half* out, std::int64_t n, int* overflow_flag,
+                         cudaStream_t stream);
+
+// Verifies every FP16 value is finite; sets *overflow_flag = 1 if any Inf/NaN is found.
+void check_f16_finite(const __half* in, std::int64_t n, int* overflow_flag, cudaStream_t stream);
 
 // BF16 matrix product with FP32 output: out[t][m] = sum_k w[m][k] * x[t][k].
 // Column-independent custom warp-GEMV for n <= 8; on sm_75 (cc < 800) uses FP32-cast cublasSgemm
@@ -63,33 +86,30 @@ void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const fl
               __nv_bfloat16* out_bf16, float* out_f32, cudaStream_t stream);
 
 // --- RDA (Raon Delta Attention) kernels ---
-// Causal depthwise conv1d (kernel=4) + SiLU on [T][dim] using conv_state_in [3][dim].
-// Writes silu(conv) to out [T][dim] and updated state [3][dim] to conv_state_out (may alias in).
 void rda_conv_silu(const float* x_in, const float* conv_state_in, const float* conv_w, int tokens,
                    int dim, float* x_out, float* conv_state_out, cudaStream_t stream);
 
-// Slide conv_state_live [3][dim] forward by `kept` tokens (0..tokens) using saved raw verify inputs.
 void rda_conv_commit(float* conv_state_live, const float* raw_x, int kept, int dim,
                      cudaStream_t stream);
 
-// Fused RDA gates + erase/write ratio + Q/K L2-normalization (eps=1e-6):
-//   g_out[t][h][d] = gate_lb * sigmoid(-ssm_a[h] * (fb_out[t][h][d] + dt_bias[h][d]))
-//   v[t][h][d]    *= exp(softplus(-beta_raw[t][h]) - softplus(-(beta_raw[t][h] + rda_raw[t][h])))
-//   beta_out[t][h] = sigmoid(beta_raw[t][h])
-//   q[t][h], k[t][h] /= max(||.||_2, 1e-6)
 void rda_prep_gates_and_norm(float* q, float* k, float* v, const float* fb_out,
                              const float* dt_bias, const float* ssm_a, const float* beta_raw,
                              const float* rda_raw, int tokens, int heads, int head_dim,
                              float gate_lb, float* g_out, float* beta_out, cudaStream_t stream);
 
-// KDA recurrence scan (ported from krafton-ai/llama.cpp gated_delta_net_cuda<128, KDA=true>):
-//   curr_state / next_state: [heads][128][128] FP32 (M[h][col][i] = S[h][i][col], may alias).
-//   attn_out: [T][heads][128] FP32 (may be null during commit fast-forward).
 void rda_recurrence(const float* q, const float* k, const float* v, const float* g,
                     const float* beta, const float* curr_state, float* attn_out, float* next_state,
                     int tokens, int heads, cudaStream_t stream);
 
-// Per-head RMSNorm(attn_out, o_norm, rms_eps) * sigmoid(g2) -> BF16 [T][heads * head_dim].
+// Turing sm_75 chunked WY (BT=16, D=128) FP16-in/FP32-accum Tensor Core KDA prefill recurrence
+// with zero-sync device-side exact FP32 fallback on FP16 range overflow.
+[[nodiscard]] std::size_t rda_recurrence_chunk16_tc_workspace_bytes(int tokens, int heads);
+void rda_recurrence_chunk16_tc_sm75(const float* q, const float* k, const float* v, const float* g,
+                                    const float* beta, const float* curr_state, float* attn_out,
+                                    float* next_state, int tokens, int heads, void* workspace,
+                                    float* state_backup, int* chunk_overflow_flag,
+                                    cudaStream_t stream);
+
 void rda_norm_gate(const float* attn_out, const float* o_norm, const float* g2, int tokens,
                    int heads, int head_dim, float rms_eps, __nv_bfloat16* out_bf16,
                    cudaStream_t stream);
@@ -106,6 +126,46 @@ void kv_norm_append_bf16(const float* kv_a, const float* kv_a_norm, int tokens, 
 
 void pack_q_absorbed_bf16(const float* q_abs, const __nv_bfloat16* q_extra, int tokens, int heads,
                           int kv_lora, int qk_extra, __nv_bfloat16* q_packed, cudaStream_t stream);
+
+// Unabsorbed causal MLA prefill helpers (DKQ=192=128+64, DV=128, exact bilinear equivalence)
+void scatter_q_head_major_f16(const float* q_chunk, int chunk_off, int chunk_len, int span_tokens,
+                              int heads, int qk_nope, int qk_extra, __half* q_nope_out,
+                              __half* q_ex_out, int* overflow_flag, cudaStream_t stream);
+
+void extract_mla_kv_f16(const __nv_bfloat16* kv_cache, int kv_base, int s_kv, int kv_lora,
+                        int qk_extra, __half* c_kv_out, __half* k_ex_out, int* overflow_flag,
+                        cudaStream_t stream);
+
+// Expands compressed KV chunk c_kv_f16 [s_kv, kv_lora] into head-major FP16 K_nope & V [heads, s_kv, head_dim].
+void mla_expand_kv_f16(int heads, int s_kv, int kv_lora, int head_dim, const __half* w_kb_f16,
+                       const __half* w_vb_f16, const __half* c_kv_f16, __half* k_nope_out,
+                       __half* v_out, cudaStream_t stream);
+
+struct MlaUnabsArgs {
+    const __half* q_nope = nullptr; // [heads][T_q][128]
+    const __half* q_ex   = nullptr; // [heads][T_q][64]
+    const __half* k_nope = nullptr; // [heads][S_kv][128]
+    const __half* k_ex   = nullptr; // [S_kv][64]
+    const __half* v_mat  = nullptr; // [heads][S_kv][128]
+    float* o_acc         = nullptr; // [heads][T_q][128] FP32
+    float* m_buf         = nullptr; // [heads][T_q] FP32
+    float* l_buf         = nullptr; // [heads][T_q] FP32
+    int heads            = 40;
+    int t_q              = 0;
+    int s_kv             = 0;
+    int q_base_pos       = 0;
+    int kv_base_pos      = 0;
+    float scale          = 0.0F;
+    bool first_kv_chunk  = true;
+    bool final_kv_chunk  = true;
+};
+void mla_unabs_prefill_sm75(const MlaUnabsArgs& args, cudaStream_t stream);
+
+// Fused transpose-read + sigmoid gate multiply from head-major [heads, span_tokens, v_dim]
+// to token-major BF16 [chunk_len, heads * v_dim].
+void mla_gate_mul_head_major(const float* attn_head_major, int chunk_off, int chunk_len,
+                             int span_tokens, int heads, int v_dim, const float* gate_tok_major,
+                             __nv_bfloat16* out_tok_major, cudaStream_t stream);
 
 struct MlaAttentionArgs {
     const __nv_bfloat16* q_packed = nullptr; // [T][heads][kv_lora + qk_extra]
@@ -130,20 +190,34 @@ void mla_attention_bf16(const MlaAttentionArgs& args, cudaStream_t stream);
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
 
-// --- SiTU-GLU, MoE, Steering, Helpers ---
+// --- SiTU-GLU, Streaming Prompt MoE, Steering, Helpers ---
 void situ_dense(const float* gate, const float* up, int rows, int width, float gate_cap,
                 float up_cap, __nv_bfloat16* out, cudaStream_t stream);
+
+void situ_dense_f16(const float* gate, const float* up, int rows, int width, float gate_cap,
+                    float up_cap, __half* out, cudaStream_t stream);
 
 void situ_interleaved(const float* gu, int pairs, int width, float gate_cap, float up_cap,
                       __nv_bfloat16* out, cudaStream_t stream);
 
-// Fused SiTU -> BF16 round -> Q8_1 vector activation (ported from inkling2/kernels.cu:situ_q8_f4).
+void situ_interleaved_f16(const float* gu, int n, int width, float gate_cap, float up_cap,
+                          __half* out, cudaStream_t stream);
+
 void situ_q8(const float* gu, int pairs, int width, float gate_cap, float up_cap,
              void* q8_out, cudaStream_t stream);
 
 void situ_matrix(const float* gu, int pairs, int width, float gate_cap, float up_cap,
                  const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
                  void* out, cudaStream_t stream);
+
+void gather_rows_bf16_to_f16(const __nv_bfloat16* src, const std::int32_t* tok_idx, int n,
+                             int hidden, __half* dst, int* overflow_flag, cudaStream_t stream);
+
+void gather_rows_bf16(const __nv_bfloat16* src, const std::int32_t* tok_idx, int n, int hidden,
+                      __nv_bfloat16* dst, cudaStream_t stream);
+
+void scatter_add_weighted_f32(float* dst, const float* src, const std::int32_t* tok_idx,
+                              const float* wt, int n, int hidden, cudaStream_t stream);
 
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
@@ -157,7 +231,6 @@ void add_fixed(unsigned long long* sums, const void* products, const std::int32_
 
 void add_f32(float* dst, const float* src, std::int64_t n, cudaStream_t stream);
 
-// Per-token effort steering: dst[t][d] += alphas[t] * steer[d].
 void add_effort_steer(float* dst, const float* steer, const float* alphas, int tokens, int width,
                       cudaStream_t stream);
 

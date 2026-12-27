@@ -157,6 +157,8 @@ public:
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
+    void set_mid_span_checkpoint(std::uint32_t sequence, std::uint32_t position);
+    [[nodiscard]] std::optional<SequenceSnapshot> take_mid_span_checkpoint(std::uint32_t sequence);
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
     [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
 

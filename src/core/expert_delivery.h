@@ -563,6 +563,21 @@ public:
     void prompt_phase(bool active);
     std::size_t idle_rebalance();
     void invalidate();
+
+    // Prompt-span bank loan: drains pending work, reclaims bank 0 if lent (leaving the persistent
+    // hot-expert VRAM cache untouched), clears bank 0 table references, and returns bank 0's raw
+    // device buffer for streaming span-grouped prompt MoE / unabsorbed MLA scratch.
+    struct PromptBankLoan {
+        void* data        = nullptr;
+        std::size_t bytes = 0;
+    };
+    PromptBankLoan borrow_prompt_bank();
+    void release_prompt_bank();
+    // While delivery is drained (e.g., during a prompt bank loan), writes the persistent VRAM
+    // cache blob pointers (blob 0 = gate_up, blob 1 = down) for each resident expert of `layer`
+    // (nullptr for non-resident or compressed experts).
+    void resident_expert_ptrs(std::size_t layer, std::span<const void*> gate_up_out,
+                              std::span<const void*> down_out) const;
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency
     [[nodiscard]] std::uint64_t state_backing_bytes() const noexcept;

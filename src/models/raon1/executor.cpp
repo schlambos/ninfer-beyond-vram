@@ -20,6 +20,8 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -238,6 +240,8 @@ struct SeqState {
     std::uint32_t ckpt_pos           = 0;
     float ckpt_effort_alpha          = 0.0F;
     std::array<std::uint64_t, 2> ckpt_lora{};
+    std::uint32_t pending_mid_ckpt   = 0;
+    bool mid_ckpt_ready              = false;
 };
 
 struct GraphEntry {
@@ -246,6 +250,8 @@ struct GraphEntry {
     bool warmed = false;
     bool failed = false;
 };
+
+
 
 } // namespace
 
@@ -302,16 +308,40 @@ struct Executor::Impl {
     // CUDA Graph cache for decode (T=1) & verify (T=2..max_verify_w)
     std::unordered_map<std::uint32_t, GraphEntry> graphs;
     std::unique_ptr<PinnedHostBuffer> h_meta;
-    // Lazy pinned host staging for layer-major prompt spans (zero VRAM cost, 1x layer bank copy per 4096 tokens!)
-    static constexpr std::uint32_t kPromptSpanTokens = 8192;
+    // Lazy pinned host staging for layer-major prompt spans (zero VRAM cost!)
+    static constexpr std::uint32_t kPromptSpanTokens = 32768;
+    static constexpr int kMlaSubSpan                 = 4096;
     std::unique_ptr<PinnedHostBuffer> h_span_meta;
     std::unique_ptr<PinnedHostBuffer> h_span;
     std::unique_ptr<PinnedHostBuffer> h_span_taps;
+    std::unique_ptr<PinnedHostBuffer> h_span_mid_taps;
+    std::unique_ptr<PinnedHostBuffer> h_route_ids_pin;
+    std::unique_ptr<PinnedHostBuffer> h_route_wt_pin;
+    std::unique_ptr<PinnedHostBuffer> h_grp_tok_pin;
+    std::unique_ptr<PinnedHostBuffer> h_grp_wt_pin;
+
+    // Dual full-duplex async copy streams (H2D + D2H) & triple-buffer events
+    static constexpr int kExpRingSlots     = 4;
+    static constexpr int kExpBatch         = 2048;
+    static constexpr int kMaxMlaSliceEv    = 8;
+    cudaStream_t copy_stream = nullptr;
+    cudaStream_t d2h_stream  = nullptr;
+    cudaEvent_t ev_ring_copied[kExpRingSlots]{};
+    cudaEvent_t ev_ring_done[kExpRingSlots]{};
+    cudaEvent_t ev_h2d_done[kMaxMlaSliceEv]{};
+    cudaEvent_t ev_d2h_done[kMaxMlaSliceEv]{};
+    cudaEvent_t ev_comp_done[kMaxMlaSliceEv]{};
+    bool sm75_fp16_tc       = false;
+    bool all_experts_pinned = false;
+    DeviceBuffer d_overflow_buf;
+    DeviceBuffer d_rda_ovf_buf;
+    DeviceBuffer d_ident_idx;
+    std::unique_ptr<PinnedHostBuffer> h_overflow_pin;
 
     // Persistent step buffers + single aliased phase WorkspaceArena
     int max_T              = 0;
     int logits_cap         = 0;
-    int max_mla_splits     = 16;
+    int max_mla_splits     = 30;
     std::uint64_t ws_bytes = 0;
 
     DeviceBuffer d_tokens, d_positions, d_sequences, d_effort_alphas;
@@ -360,6 +390,34 @@ struct Executor::Impl {
         device_ordinal = device.rank(0).device;
         stream         = device.rank(0).stream;
         check_cuda(cudaSetDevice(device_ordinal), "cudaSetDevice");
+        kernels::init_sm75_kernels();
+        {
+            int maj = 0, min = 0;
+            check_cuda(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_ordinal), "cc maj");
+            check_cuda(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, device_ordinal), "cc min");
+            const int cc = maj * 100 + min * 10;
+            sm75_fp16_tc = (cc >= 750 && cc < 800);
+        }
+        check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "create copy_stream");
+        check_cuda(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking), "create d2h_stream");
+        for (int i = 0; i < kExpRingSlots; ++i) {
+            check_cuda(cudaEventCreateWithFlags(&ev_ring_copied[i], cudaEventDisableTiming), "ev_ring_copied");
+            check_cuda(cudaEventCreateWithFlags(&ev_ring_done[i], cudaEventDisableTiming), "ev_ring_done");
+        }
+        for (int i = 0; i < kMaxMlaSliceEv; ++i) {
+            check_cuda(cudaEventCreateWithFlags(&ev_h2d_done[i], cudaEventDisableTiming), "ev_h2d_done");
+            check_cuda(cudaEventCreateWithFlags(&ev_d2h_done[i], cudaEventDisableTiming), "ev_d2h_done");
+            check_cuda(cudaEventCreateWithFlags(&ev_comp_done[i], cudaEventDisableTiming), "ev_comp_done");
+        }
+        d_overflow_buf = alloc_ws(256);
+        d_rda_ovf_buf  = alloc_ws(256);
+        h_overflow_pin = std::make_unique<PinnedHostBuffer>(256);
+        {
+            std::vector<std::int32_t> id_host(kExpBatch);
+            for (int i = 0; i < kExpBatch; ++i) { id_host[std::size_t(i)] = i; }
+            d_ident_idx = alloc_ws(std::size_t(kExpBatch) * sizeof(std::int32_t));
+            d_ident_idx.copy_from_host(id_host.data(), std::size_t(kExpBatch) * sizeof(std::int32_t));
+        }
 
         token_embedding = LinearMatrix::from(model, model.weights().token_embedding);
         output_head     = LinearMatrix::from(model, model.weights().output_head);
@@ -591,10 +649,21 @@ struct Executor::Impl {
             align256(std::size_t(max_T) * rda_d * 2) +
             std::max(lin_act_b, bf16_f32_b) + align256(gguf::vector_activation_bytes(H, max_T)) + 4096;
 
-        // Phase 2: MLA peak
+        // Phase 2: MLA peak (split-K decode/verify + unabsorbed single-seq prefill up to max_T)
         const std::size_t mla_partial_b = align256(
-            kernels::mla_attention_workspace_floats(int(max_verify_w * options.sequences), n_h,
-                                                    kv_lora, max_mla_splits) * 4);
+            std::max(kernels::mla_attention_workspace_floats(1, n_h, kv_lora, 30),
+                     kernels::mla_attention_workspace_floats(
+                         int(max_verify_w * options.sequences), n_h, kv_lora, 12)) *
+            4);
+        const std::size_t mla_unabs_single_b =
+            align256(std::size_t(n_h) * max_T * qk_n * 2) +
+            align256(std::size_t(n_h) * max_T * qk_e * 2) +
+            align256(std::size_t(n_h) * max_T * v_dim * 4) +
+            align256(std::size_t(n_h) * max_T * 4) * 2 +
+            align256(std::size_t(n_h) * 512 * qk_n * 2) * 2 +
+            align256(std::size_t(512) * kv_lora * 2) +
+            align256(std::size_t(512) * qk_e * 2) +
+            align256(std::size_t(n_h) * kv_lora * qk_n * 2) * 2 + 8192;
         const std::size_t mla_peak =
             align256(std::size_t(max_T) * q_lora * 4) +
             align256(std::size_t(max_T) * q_lora * 2) +
@@ -604,7 +673,7 @@ struct Executor::Impl {
             align256(std::size_t(max_T) * n_h * qk_e * 2) +
             align256(std::size_t(max_T) * n_h * kv_lora * 4) +
             align256(std::size_t(max_T) * n_h * (kv_lora + qk_e) * 2) +
-            mla_partial_b +
+            std::max(mla_partial_b, mla_unabs_single_b) +
             align256(std::size_t(max_T) * n_h * kv_lora * 2) +
             align256(std::size_t(max_T) * n_h * v_dim * 4) * 2 +
             align256(std::size_t(max_T) * n_h * v_dim * 2) +
@@ -767,6 +836,19 @@ struct Executor::Impl {
             }
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
+            all_experts_pinned = !model.expert_banks().empty();
+            for (const auto& bank : model.expert_banks()) {
+                for (const auto& exp_blobs : bank.delivery.experts) {
+                    if (exp_blobs.size() < 2 || exp_blobs[0].pinned == nullptr ||
+                        exp_blobs[1].pinned == nullptr || exp_blobs[0].stored_bytes != 0 ||
+                        exp_blobs[1].stored_bytes != 0 || exp_blobs[0].pal2_bytes != 0 ||
+                        exp_blobs[1].pal2_bytes != 0) {
+                        all_experts_pinned = false;
+                        break;
+                    }
+                }
+                if (!all_experts_pinned) { break; }
+            }
             for (auto& pl : layers) {
                 if (pl.moe_idx < 0) { continue; }
                 const auto l        = std::size_t(pl.moe_idx);
@@ -778,6 +860,38 @@ struct Executor::Impl {
         }
     }
 
+    ~Impl() {
+        if (copy_stream) {
+            (void)cudaStreamSynchronize(copy_stream);
+            cudaStreamDestroy(copy_stream);
+        }
+        if (d2h_stream) {
+            (void)cudaStreamSynchronize(d2h_stream);
+            cudaStreamDestroy(d2h_stream);
+        }
+        for (int i = 0; i < kExpRingSlots; ++i) {
+            if (ev_ring_copied[i]) { cudaEventDestroy(ev_ring_copied[i]); }
+            if (ev_ring_done[i]) { cudaEventDestroy(ev_ring_done[i]); }
+        }
+        for (int i = 0; i < kMaxMlaSliceEv; ++i) {
+            if (ev_h2d_done[i]) { cudaEventDestroy(ev_h2d_done[i]); }
+            if (ev_d2h_done[i]) { cudaEventDestroy(ev_d2h_done[i]); }
+            if (ev_comp_done[i]) { cudaEventDestroy(ev_comp_done[i]); }
+        }
+    }
+
+    int* overflow_dev() const { return static_cast<int*>(d_overflow_buf.p); }
+    void reset_overflow() {
+        check_cuda(cudaMemsetAsync(d_overflow_buf.p, 0, sizeof(int), stream), "reset overflow");
+    }
+    bool read_overflow() {
+        auto* hp = static_cast<int*>(h_overflow_pin->data());
+        check_cuda(cudaMemcpyAsync(hp, d_overflow_buf.p, sizeof(int), cudaMemcpyDeviceToHost,
+                                   stream), "read overflow");
+        check_cuda(ninfer::wait_for_stream(stream), "overflow sync");
+        return *hp != 0;
+    }
+
     // Projection using pre-quantized Q8_1 vector activation (avoids redundant quantizations!)
     void project_f32_q8(const LinearMatrix& m, const void* q8_act, int T, float* out) {
         const gguf::VectorOutput vout{.f32 = out, .column_stride = m.rows};
@@ -785,9 +899,27 @@ struct Executor::Impl {
     }
 
     // Generic linear projection: out[T][m.rows] FP32 = x[T][m.k] BF16 @ W.T
-    void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out) {
+    // On Turing sm_75 (T > 8), avoids slow cuBLAS BF16 software emulation (2.31 TFLOP/s):
+    // - BF16 weights: FP16-TC when caller passes a shared `ovf_flag` (0 per-call syncs), else
+    //   exact FP32-cast cublasSgemm (5.2 TFLOP/s, 0 syncs, exact FP32).
+    // - Non-MMQ GGUF weights (rows % 128 != 0 or k % 512 != 0, e.g. shared_gate/up/down 1088,
+    //   mla_q_a 576): FP16-TC (13.41 TFLOP/s) with overflow check.
+    void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out,
+                     int* ovf_flag = nullptr) {
         auto sc = phase_arena->scope();
         if (m.is_bf16) {
+            if (sm75_fp16_tc && T > 8 && ovf_flag != nullptr &&
+                std::size_t(m.rows) * m.k + std::size_t(T) * m.k <=
+                    std::size_t(5120) * 512 + std::size_t(max_T) * cfg.hidden_size + 4096) {
+                auto* w16 = static_cast<__half*>(
+                    phase_arena->alloc_bytes(std::size_t(m.rows) * m.k * 2).data);
+                auto* x16 = static_cast<__half*>(
+                    phase_arena->alloc_bytes(std::size_t(T) * m.k * 2).data);
+                kernels::bf16_to_f16_checked(m.bf16, w16, std::int64_t(m.rows) * m.k, ovf_flag, stream);
+                kernels::bf16_to_f16_checked(x, x16, std::int64_t(T) * m.k, ovf_flag, stream);
+                kernels::gemm_f16_f32(m.rows, T, m.k, w16, x16, out, stream);
+                return;
+            }
             const std::size_t scratch_floats = std::size_t(m.rows) * m.k + std::size_t(T) * m.k;
             float* scratch = nullptr;
             if (T > 8 && scratch_floats <= std::size_t(576) * cfg.hidden_size + std::size_t(max_T) * cfg.hidden_size + 4096) {
@@ -803,12 +935,213 @@ struct Executor::Impl {
             project_f32_q8(m, act, T, out);
             return;
         }
-        // Reuse NInfer's ops::linear for all wide quantized shapes: automatically dispatches
-        // MMQ (with tail for k%256!=0 like shared_down/mlp_down) and dequant+cuBLAS GEMM for
-        // non-128 row shapes (shared_gate/up 1088, mla_q_a 576)!
+        // On sm_75, non-MMQ GGUF weights (shared_gate/up/down 1088, mla_q_a 576) bypass
+        // gguf::dequantized_product's 2.31 TFLOP/s BF16 emulation and run 13.41 TFLOP/s FP16-TC!
+        if (sm75_fp16_tc && ((m.rows % 128 != 0) || (m.k % 512 != 0)) &&
+            std::size_t(m.rows) * m.k <= std::size_t(2560) * 2560) {
+            auto* w16 = static_cast<__half*>(
+                phase_arena->alloc_bytes(std::size_t(m.rows) * m.k * 2).data);
+            auto* x16 = static_cast<__half*>(
+                phase_arena->alloc_bytes(std::size_t(T) * m.k * 2).data);
+            gguf::dequantize_rows(m.ggml, m.w.qdata, m.row_bytes, m.k, nullptr, m.rows, w16, m.k,
+                                  stream);
+            if (ovf_flag == nullptr) { reset_overflow(); }
+            int* flg = ovf_flag ? ovf_flag : overflow_dev();
+            kernels::bf16_to_f16_checked(x, x16, std::int64_t(T) * m.k, flg, stream);
+            kernels::gemm_f16_f32(m.rows, T, m.k, w16, x16, out, stream);
+            if (ovf_flag != nullptr || !read_overflow()) { return; }
+        }
         Tensor x_t(const_cast<__nv_bfloat16*>(x), DType::BF16, {m.k, T, 1, 1});
         Tensor out_t(out, DType::FP32, {m.rows, T, 1, 1});
         ops::linear(x_t, m.w, out_t, m.policy, *phase_arena, stream);
+    }
+
+    struct RdaFp16Weights {
+        const __half* w_fa   = nullptr;
+        const __half* w_fb   = nullptr;
+        const __half* w_beta = nullptr;
+        const __half* w_rda  = nullptr;
+        int* ovf_flag        = nullptr;
+        void* wy_ws          = nullptr;
+        float* s_backup      = nullptr;
+    };
+
+    // Shared-activation RDA projection helper: quantizes cur_bf16 ONCE for Q/K/V/G on wide steps!
+    void run_rda_attention_chunk(const PreparedLayer& pl, std::uint32_t seq, int T,
+                                 const __nv_bfloat16* cur_bf16, float* sub_out, bool is_prefill,
+                                 bool is_verify, int mid_ckpt_offset = -1,
+                                 const RdaFp16Weights* rda_f16 = nullptr) {
+        const int H      = int(cfg.hidden_size);
+        const int rda_d  = int(cfg.rda_dim());
+        const int rda_h  = int(cfg.rda_num_heads);
+        const int rda_hd = int(cfg.rda_head_dim);
+        const int live_sl = seqs[seq].rda_live_slot;
+        const int dst_sl  = is_verify ? (1 - live_sl) : live_sl;
+        const bool wide   = T > 8;
+
+        auto sc        = phase_arena->scope();
+        auto* raw_tmp  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* q_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* k_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* v_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* g_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* g2_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* fb_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* out_buf  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+        auto* fa_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 4).data);
+        auto* fa_bf16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 2).data);
+        auto* beta_raw = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
+        auto* rda_raw  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
+        auto* beta_buf = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
+        auto* gated16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 2).data);
+
+        // Reuse single Q8_1 (narrow) OR single MMQ matrix activation (wide) across Q/K/V/G!
+        void* cur_q8  = nullptr;
+        void* cur_mat = nullptr;
+        if (!wide && !pl.rda_q.is_bf16 && T <= gguf::vector_columns(pl.rda_q.ggml) &&
+            !gguf::vector_activation_transposed(pl.rda_q.ggml, T)) {
+            cur_q8 = phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data;
+            gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, cur_q8, stream, false);
+        } else if (wide && !pl.rda_q.is_bf16 && gguf::has_matrix_kernel(pl.rda_q.ggml) &&
+                   (pl.rda_q.rows % 128 == 0) && (H % 512 == 0)) {
+            cur_mat = phase_arena->alloc_bytes(gguf::matrix_activation_bytes(H, T)).data;
+            gguf::quantize_matrix_activation(pl.rda_q.ggml, cur_bf16, H, T, nullptr, cur_mat, stream);
+        }
+        const auto proj_cur = [&](const LinearMatrix& m, float* dst) {
+            if (cur_q8 != nullptr && !m.is_bf16 && m.ggml == pl.rda_q.ggml) {
+                project_f32_q8(m, cur_q8, T, dst);
+            } else if (cur_mat != nullptr && !m.is_bf16 && m.ggml == pl.rda_q.ggml &&
+                       (m.rows % 128 == 0)) {
+                gguf::matrix_product(m.ggml, m.w.qdata, m.row_bytes, m.rows, H, cur_mat, T, dst,
+                                     m.rows, d_gguf_fixup.p, stream, false);
+            } else {
+                project_f32(m, cur_bf16, T, dst);
+            }
+        };
+
+        float* cq_live = rda_conv_ptr(seq, pl.rda_idx, 0);
+        float* ck_live = rda_conv_ptr(seq, pl.rda_idx, 1);
+        float* cv_live = rda_conv_ptr(seq, pl.rda_idx, 2);
+        float* cq_out  = is_verify ? static_cast<float*>(d_rda_conv_tmp.p) : cq_live;
+        float* ck_out  = is_verify ? (cq_out + 3 * rda_d) : ck_live;
+        float* cv_out  = is_verify ? (ck_out + 3 * rda_d) : cv_live;
+        float* raw_dst = is_verify
+                             ? (static_cast<float*>(d_verify_raw_qkv.p) +
+                                std::size_t(pl.rda_idx) * max_verify_w * 3 * rda_d)
+                             : nullptr;
+
+        const bool split_ckpt = (!is_verify && mid_ckpt_offset > 0 && mid_ckpt_offset <= T &&
+                                 options.checkpoints);
+        auto run_conv_maybe_ckpt = [&](const float* src, float* conv_live, const float* conv_w,
+                                       float* dst_buf, float* conv_out, int qkv_idx) {
+            if (!split_ckpt) {
+                kernels::rda_conv_silu(src, conv_live, conv_w, T, rda_d, dst_buf, conv_out, stream);
+                return;
+            }
+            const int n1 = mid_ckpt_offset;
+            const int n2 = T - n1;
+            kernels::rda_conv_silu(src, conv_live, conv_w, n1, rda_d, dst_buf, conv_live, stream);
+            float* ckpt_c = static_cast<float*>(rda_conv_ckpt[seq].p) +
+                            (std::size_t(pl.rda_idx) * 3 + std::size_t(qkv_idx)) * 3 * rda_d;
+            check_cuda(cudaMemcpyAsync(ckpt_c, conv_live, std::size_t(3) * rda_d * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "mid-span rda conv ckpt");
+            if (n2 > 0) {
+                kernels::rda_conv_silu(src + std::size_t(n1) * rda_d, conv_live, conv_w, n2, rda_d,
+                                       dst_buf + std::size_t(n1) * rda_d, conv_live, stream);
+            }
+        };
+
+        proj_cur(pl.rda_q, is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+        run_conv_maybe_ckpt(
+            is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+            cq_live, pl.rda_conv_q, q_buf, cq_out, 0);
+        proj_cur(pl.rda_k, is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+        run_conv_maybe_ckpt(
+            is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+            ck_live, pl.rda_conv_k, k_buf, ck_out, 1);
+        proj_cur(pl.rda_v, is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+        run_conv_maybe_ckpt(
+            is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+            cv_live, pl.rda_conv_v, v_buf, cv_out, 2);
+        if (rda_f16 != nullptr && wide) {
+            auto fsc   = phase_arena->scope();
+            auto* x16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(T) * H * 2).data);
+            auto* fa16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 2).data);
+            kernels::bf16_to_f16_checked(cur_bf16, x16, std::int64_t(T) * H, rda_f16->ovf_flag, stream);
+            kernels::gemm_f16_f32(int(cfg.rda_time_step_rank), T, H, rda_f16->w_fa, x16, fa_buf, stream);
+            kernels::f32_to_bf16(fa_buf, fa_bf16, std::int64_t(T) * cfg.rda_time_step_rank, stream);
+            kernels::bf16_to_f16_checked(fa_bf16, fa16, std::int64_t(T) * cfg.rda_time_step_rank, rda_f16->ovf_flag, stream);
+            kernels::gemm_f16_f32(rda_d, T, int(cfg.rda_time_step_rank), rda_f16->w_fb, fa16, fb_buf, stream);
+            kernels::gemm_f16_f32(rda_h, T, H, rda_f16->w_beta, x16, beta_raw, stream);
+            kernels::gemm_f16_f32(rda_h, T, H, rda_f16->w_rda, x16, rda_raw, stream);
+        } else {
+            project_f32(pl.rda_f_a, cur_bf16, T, fa_buf);
+            kernels::f32_to_bf16(fa_buf, fa_bf16, std::int64_t(T) * cfg.rda_time_step_rank, stream);
+            project_f32(pl.rda_f_b, fa_bf16, T, fb_buf);
+            project_f32(pl.rda_beta, cur_bf16, T, beta_raw);
+            project_f32(pl.rda_rda, cur_bf16, T, rda_raw);
+        }
+        proj_cur(pl.rda_g, g2_buf);
+        kernels::rda_prep_gates_and_norm(q_buf, k_buf, v_buf, fb_buf, pl.rda_dt_bias,
+                                         pl.rda_ssm_a, beta_raw, rda_raw, T, rda_h, rda_hd,
+                                         cfg.rda_gate_lower_bound, g_buf, beta_buf, stream);
+
+        if (is_verify) {
+            auto* qkvg = static_cast<float*>(d_verify_qkvg.p) +
+                         std::size_t(pl.rda_idx) * max_verify_w * 4 * rda_d;
+            check_cuda(cudaMemcpyAsync(qkvg + 0 * std::size_t(max_verify_w) * rda_d, q_buf,
+                                       std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
+                                       stream), "save verify q");
+            check_cuda(cudaMemcpyAsync(qkvg + 1 * std::size_t(max_verify_w) * rda_d, k_buf,
+                                       std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
+                                       stream), "save verify k");
+            check_cuda(cudaMemcpyAsync(qkvg + 2 * std::size_t(max_verify_w) * rda_d, v_buf,
+                                       std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
+                                       stream), "save verify v");
+            check_cuda(cudaMemcpyAsync(qkvg + 3 * std::size_t(max_verify_w) * rda_d, g_buf,
+                                       std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
+                                       stream), "save verify g");
+            auto* bdst = static_cast<float*>(d_verify_beta.p) +
+                         std::size_t(pl.rda_idx) * max_verify_w * rda_h;
+            check_cuda(cudaMemcpyAsync(bdst, beta_buf, std::size_t(T) * rda_h * 4,
+                                       cudaMemcpyDeviceToDevice, stream), "save verify b");
+        }
+
+        float* s_live = rda_state_ptr(seq, live_sl, pl.rda_idx);
+        float* s_dst  = rda_state_ptr(seq, dst_sl, pl.rda_idx);
+        auto run_rec  = [&](const float* qq, const float* kk, const float* vv, const float* gg,
+                           const float* bb, const float* s_in, float* oo, float* s_out, int n) {
+            if (!is_verify && sm75_fp16_tc && rda_f16 != nullptr && rda_f16->wy_ws != nullptr &&
+                n >= 32) {
+                kernels::rda_recurrence_chunk16_tc_sm75(
+                    qq, kk, vv, gg, bb, s_in, oo, s_out, n, rda_h, rda_f16->wy_ws,
+                    rda_f16->s_backup, static_cast<int*>(d_rda_ovf_buf.p), stream);
+            } else {
+                kernels::rda_recurrence(qq, kk, vv, gg, bb, s_in, oo, s_out, n, rda_h, stream);
+            }
+        };
+        if (!split_ckpt) {
+            run_rec(q_buf, k_buf, v_buf, g_buf, beta_buf, s_live, out_buf, s_dst, T);
+        } else {
+            const int n1 = mid_ckpt_offset;
+            const int n2 = T - n1;
+            run_rec(q_buf, k_buf, v_buf, g_buf, beta_buf, s_live, out_buf, s_live, n1);
+            float* ckpt_s = static_cast<float*>(rda_s_ckpt[seq].p) +
+                            std::size_t(pl.rda_idx) * rda_s_elems;
+            check_cuda(cudaMemcpyAsync(ckpt_s, s_live, rda_s_elems * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "mid-span rda state ckpt");
+            if (n2 > 0) {
+                run_rec(q_buf + std::size_t(n1) * rda_d, k_buf + std::size_t(n1) * rda_d,
+                        v_buf + std::size_t(n1) * rda_d, g_buf + std::size_t(n1) * rda_d,
+                        beta_buf + std::size_t(n1) * rda_h, s_live,
+                        out_buf + std::size_t(n1) * rda_d, s_live, n2);
+            }
+        }
+        kernels::rda_norm_gate(out_buf, pl.rda_o_norm, g2_buf, T, rda_h, rda_hd,
+                               cfg.rms_norm_eps, gated16, stream);
+        project_f32(pl.rda_output, gated16, T, sub_out);
     }
 
     const __nv_bfloat16* head_weights_bf16(const LinearMatrix& m, void* deq_buf) {
@@ -976,11 +1309,9 @@ struct Executor::Impl {
     }
 
     bool run_layer_step(std::uint32_t seq, std::uint32_t il, int T, int logit_rows,
-                        bool is_prefill, bool is_verify, int splits_override, bool store_tap) {
+                        bool is_prefill, bool is_verify, int splits_override, bool store_tap,
+                        int base_pos_hint = -1) {
         const int H        = int(cfg.hidden_size);
-        const int rda_d    = int(cfg.rda_dim());
-        const int rda_h    = int(cfg.rda_num_heads);
-        const int rda_hd   = int(cfg.rda_head_dim);
         const int n_h      = int(cfg.num_attention_heads);
         const int q_lora   = int(cfg.q_lora_rank);
         const int kv_lora  = int(cfg.kv_lora_rank);
@@ -991,8 +1322,6 @@ struct Executor::Impl {
         const int K        = int(cfg.top_k_experts);
         const auto* d_pos  = static_cast<const std::int32_t*>(d_positions.p);
         auto* h_ptr        = static_cast<float*>(d_h.p);
-        const int live_sl  = seqs[seq].rda_live_slot;
-        const int dst_sl   = is_verify ? (1 - live_sl) : live_sl;
         const bool offload = delivery != nullptr;
         const bool wide    = T > 8;
         const auto& pl     = layers[il];
@@ -1023,99 +1352,8 @@ struct Executor::Impl {
 
             // 2b. Attention: RDA (18 layers) or NoPE Gated MLA (7 layers)
             if (!pl.is_mla) {
-                auto sc        = phase_arena->scope();
-                auto* raw_tmp  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* q_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* k_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* v_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* g_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* g2_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* fb_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* out_buf  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
-                auto* fa_buf   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 4).data);
-                auto* fa_bf16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 2).data);
-                auto* beta_raw = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
-                auto* rda_raw  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
-                auto* beta_buf = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_h * 4).data);
-                auto* gated16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 2).data);
-
-                // Reuse single Q8_1 quantization across rda_q, rda_k, rda_v, rda_g when narrow & quantized!
-                void* cur_q8 = nullptr;
-                if (!wide && !pl.rda_q.is_bf16 && T <= gguf::vector_columns(pl.rda_q.ggml) &&
-                    !gguf::vector_activation_transposed(pl.rda_q.ggml, T)) {
-                    cur_q8 = phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data;
-                    gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, cur_q8, stream, false);
-                }
-                const auto proj_cur = [&](const LinearMatrix& m, float* dst) {
-                    if (cur_q8 != nullptr && !m.is_bf16 && m.ggml == pl.rda_q.ggml) {
-                        project_f32_q8(m, cur_q8, T, dst);
-                    } else {
-                        project_f32(m, cur_bf16, T, dst);
-                    }
-                };
-
-                float* cq_live = rda_conv_ptr(seq, pl.rda_idx, 0);
-                float* ck_live = rda_conv_ptr(seq, pl.rda_idx, 1);
-                float* cv_live = rda_conv_ptr(seq, pl.rda_idx, 2);
-                float* cq_out  = is_verify ? static_cast<float*>(d_rda_conv_tmp.p) : cq_live;
-                float* ck_out  = is_verify ? (cq_out + 3 * rda_d) : ck_live;
-                float* cv_out  = is_verify ? (ck_out + 3 * rda_d) : cv_live;
-                float* raw_dst = is_verify
-                                     ? (static_cast<float*>(d_verify_raw_qkv.p) +
-                                        std::size_t(pl.rda_idx) * max_verify_w * 3 * rda_d)
-                                     : nullptr;
-
-                // Sequential single raw_tmp reuse across Q -> conv, K -> conv, V -> conv!
-                proj_cur(pl.rda_q, is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-                kernels::rda_conv_silu(is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-                                       cq_live, pl.rda_conv_q, T, rda_d, q_buf, cq_out, stream);
-
-                proj_cur(pl.rda_k, is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-                kernels::rda_conv_silu(is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-                                       ck_live, pl.rda_conv_k, T, rda_d, k_buf, ck_out, stream);
-
-                proj_cur(pl.rda_v, is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-                kernels::rda_conv_silu(is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-                                       cv_live, pl.rda_conv_v, T, rda_d, v_buf, cv_out, stream);
-
-                project_f32(pl.rda_f_a, cur_bf16, T, fa_buf);
-                kernels::f32_to_bf16(fa_buf, fa_bf16, std::int64_t(T) * cfg.rda_time_step_rank, stream);
-                project_f32(pl.rda_f_b, fa_bf16, T, fb_buf);
-                project_f32(pl.rda_beta, cur_bf16, T, beta_raw);
-                project_f32(pl.rda_rda, cur_bf16, T, rda_raw);
-                proj_cur(pl.rda_g, g2_buf);
-
-                kernels::rda_prep_gates_and_norm(q_buf, k_buf, v_buf, fb_buf, pl.rda_dt_bias,
-                                                 pl.rda_ssm_a, beta_raw, rda_raw, T, rda_h, rda_hd,
-                                                 cfg.rda_gate_lower_bound, g_buf, beta_buf, stream);
-
-                if (is_verify) {
-                    auto* qkvg = static_cast<float*>(d_verify_qkvg.p) +
-                                 std::size_t(pl.rda_idx) * max_verify_w * 4 * rda_d;
-                    check_cuda(cudaMemcpyAsync(qkvg + 0 * std::size_t(max_verify_w) * rda_d, q_buf,
-                                               std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
-                                               stream), "save verify q");
-                    check_cuda(cudaMemcpyAsync(qkvg + 1 * std::size_t(max_verify_w) * rda_d, k_buf,
-                                               std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
-                                               stream), "save verify k");
-                    check_cuda(cudaMemcpyAsync(qkvg + 2 * std::size_t(max_verify_w) * rda_d, v_buf,
-                                               std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
-                                               stream), "save verify v");
-                    check_cuda(cudaMemcpyAsync(qkvg + 3 * std::size_t(max_verify_w) * rda_d, g_buf,
-                                               std::size_t(T) * rda_d * 4, cudaMemcpyDeviceToDevice,
-                                               stream), "save verify g");
-                    auto* bdst = static_cast<float*>(d_verify_beta.p) +
-                                 std::size_t(pl.rda_idx) * max_verify_w * rda_h;
-                    check_cuda(cudaMemcpyAsync(bdst, beta_buf, std::size_t(T) * rda_h * 4,
-                                               cudaMemcpyDeviceToDevice, stream), "save verify b");
-                }
-
-                kernels::rda_recurrence(q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                        rda_state_ptr(seq, live_sl, pl.rda_idx), out_buf,
-                                        rda_state_ptr(seq, dst_sl, pl.rda_idx), T, rda_h, stream);
-                kernels::rda_norm_gate(out_buf, pl.rda_o_norm, g2_buf, T, rda_h, rda_hd,
-                                       cfg.rms_norm_eps, gated16, stream);
-                project_f32(pl.rda_output, gated16, T, static_cast<float*>(d_sub_out.p));
+                run_rda_attention_chunk(pl, seq, T, cur_bf16, static_cast<float*>(d_sub_out.p),
+                                        is_prefill, is_verify);
             } else {
                 // NoPE Gated MLA
                 auto sc        = phase_arena->scope();
@@ -1123,23 +1361,8 @@ struct Executor::Impl {
                 auto* m_qa16   = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * q_lora * 2).data);
                 auto* m_qb     = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * (qk_n + qk_e) * 4).data);
                 auto* m_kva    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * (kv_lora + qk_e) * 4).data);
-                auto* m_qnope  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * qk_n * 2).data);
-                auto* m_qextra = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * qk_e * 2).data);
-                auto* m_qabs   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * kv_lora * 4).data);
-                auto* m_qpack  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * (kv_lora + qk_e) * 2).data);
-                auto* m_lat    = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * kv_lora * 2).data);
-                auto* m_v      = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 4).data);
                 auto* m_gate   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 4).data);
                 auto* m_g16    = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 2).data);
-                const int splits = splits_override;
-                float* m_partial =
-                    splits > 1
-                        ? static_cast<float*>(phase_arena->alloc_bytes(
-                              kernels::mla_attention_workspace_floats(T, n_h, kv_lora, splits) * 4).data)
-                        : nullptr;
-                void* deq_buf = (!pl.mla_k_b.is_bf16 || !pl.mla_v_b.is_bf16)
-                                    ? phase_arena->alloc_bytes(std::size_t(n_h) * kv_lora * qk_n * 2).data
-                                    : nullptr;
 
                 project_f32(pl.mla_q_a, cur_bf16, T, m_qa);
                 kernels::rms_rows(m_qa, q_lora, q_lora, T, pl.mla_q_a_norm, cfg.mla_latent_norm_eps,
@@ -1150,25 +1373,95 @@ struct Executor::Impl {
                                              cfg.mla_latent_norm_eps, d_pos, nullptr, int(seq),
                                              mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
 
-                kernels::split_q_nope_extra(m_qb, T, n_h, qk_n, qk_e, m_qnope, m_qextra, stream);
-                const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.mla_k_b, deq_buf);
-                kernels::batched_head_gemm_bf16_f32(T, n_h, kv_lora, qk_n, m_qnope, kb_bf16, m_qabs,
-                                                    stream);
-                kernels::pack_q_absorbed_bf16(m_qabs, m_qextra, T, n_h, kv_lora, qk_e, m_qpack,
-                                              stream);
+                bool ran_unabs = false;
+                if (is_prefill && sm75_fp16_tc && T >= 64 && base_pos_hint >= 0 &&
+                    pl.mla_k_b.is_bf16 && pl.mla_v_b.is_bf16 && n_h == 40 && kv_lora == 512 &&
+                    qk_n == 128 && qk_e == 64 && v_dim == 128) {
+                    auto usc       = phase_arena->scope();
+                    constexpr int kSkv = 512;
+                    const int tot_kv   = base_pos_hint + T;
+                    auto* qn16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * T * 128 * 2).data);
+                    auto* qe16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * T * 64 * 2).data);
+                    auto* o_hm  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(n_h) * T * 128 * 4).data);
+                    auto* m_buf = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(n_h) * T * 4).data);
+                    auto* l_buf = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(n_h) * T * 4).data);
+                    auto* wkb16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * 512 * 128 * 2).data);
+                    auto* wvb16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * 128 * 512 * 2).data);
+                    auto* ckv16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(kSkv) * 512 * 2).data);
+                    auto* kex16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(kSkv) * 64 * 2).data);
+                    auto* kn16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * kSkv * 128 * 2).data);
+                    auto* vm16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(n_h) * kSkv * 128 * 2).data);
 
-                kernels::mla_attention_bf16(
-                    {m_qpack, T, n_h, kv_lora, qk_e, d_pos, nullptr, int(seq),
-                     mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride,
-                     1.0F / std::sqrt(float(cfg.qk_head_dim())), splits, m_partial, m_lat},
-                    stream);
+                    reset_overflow();
+                    int* ovf = overflow_dev();
+                    kernels::scatter_q_head_major_f16(m_qb, 0, T, T, n_h, 128, 64, qn16, qe16,
+                                                      ovf, stream);
+                    kernels::bf16_to_f16_checked(pl.mla_k_b.bf16, wkb16,
+                                                 std::int64_t(n_h) * 512 * 128, ovf, stream);
+                    kernels::bf16_to_f16_checked(pl.mla_v_b.bf16, wvb16,
+                                                 std::int64_t(n_h) * 128 * 512, ovf, stream);
+                    const __nv_bfloat16* kv_seq_ptr =
+                        mla_kv[pl.mla_idx].ptr + std::int64_t(seq) * mla_kv_seq_stride;
+                    const float scale = 1.0F / std::sqrt(float(cfg.qk_head_dim()));
+                    for (int kv_b = 0; kv_b < tot_kv; kv_b += kSkv) {
+                        const int cur_kv = std::min(kSkv, tot_kv - kv_b);
+                        kernels::extract_mla_kv_f16(kv_seq_ptr, kv_b, cur_kv, 512, 64, ckv16,
+                                                    kex16, ovf, stream);
+                        kernels::mla_expand_kv_f16(n_h, cur_kv, 512, 128, wkb16, wvb16, ckv16,
+                                                   kn16, vm16, stream);
+                        kernels::check_f16_finite(kn16, std::int64_t(n_h) * cur_kv * 128, ovf,
+                                                  stream);
+                        kernels::check_f16_finite(vm16, std::int64_t(n_h) * cur_kv * 128, ovf,
+                                                  stream);
+                        kernels::mla_unabs_prefill_sm75(
+                            {qn16, qe16, kn16, kex16, vm16, o_hm, m_buf, l_buf, n_h, T, cur_kv,
+                             base_pos_hint, kv_b, scale, kv_b == 0, kv_b + cur_kv >= tot_kv},
+                            stream);
+                    }
+                    if (!read_overflow()) {
+                        project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                        kernels::mla_gate_mul_head_major(o_hm, 0, T, T, n_h, v_dim, m_gate,
+                                                         m_g16, stream);
+                        project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
+                        ran_unabs = true;
+                    }
+                }
 
-                const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.mla_v_b, deq_buf);
-                kernels::batched_head_gemm_bf16_f32(T, n_h, v_dim, kv_lora, m_lat, vb_bf16, m_v,
-                                                    stream);
-                project_f32(pl.mla_gate, cur_bf16, T, m_gate);
-                kernels::mla_gate_mul(m_v, m_gate, T, n_h * v_dim, m_g16, stream);
-                project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
+                if (!ran_unabs) {
+                    auto asc       = phase_arena->scope();
+                    auto* m_qnope  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * qk_n * 2).data);
+                    auto* m_qextra = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * qk_e * 2).data);
+                    auto* m_qabs   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * kv_lora * 4).data);
+                    auto* m_qpack  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * (kv_lora + qk_e) * 2).data);
+                    auto* m_lat    = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * kv_lora * 2).data);
+                    auto* m_v      = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 4).data);
+                    const int splits = splits_override;
+                    float* m_partial =
+                        splits > 1
+                            ? static_cast<float*>(phase_arena->alloc_bytes(
+                                  kernels::mla_attention_workspace_floats(T, n_h, kv_lora, splits) * 4).data)
+                            : nullptr;
+                    void* deq_buf = (!pl.mla_k_b.is_bf16 || !pl.mla_v_b.is_bf16)
+                                        ? phase_arena->alloc_bytes(std::size_t(n_h) * kv_lora * qk_n * 2).data
+                                        : nullptr;
+                    kernels::split_q_nope_extra(m_qb, T, n_h, qk_n, qk_e, m_qnope, m_qextra, stream);
+                    const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.mla_k_b, deq_buf);
+                    kernels::batched_head_gemm_bf16_f32(T, n_h, kv_lora, qk_n, m_qnope, kb_bf16, m_qabs,
+                                                        stream);
+                    kernels::pack_q_absorbed_bf16(m_qabs, m_qextra, T, n_h, kv_lora, qk_e, m_qpack,
+                                                  stream);
+                    kernels::mla_attention_bf16(
+                        {m_qpack, T, n_h, kv_lora, qk_e, d_pos, nullptr, int(seq),
+                         mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride,
+                         1.0F / std::sqrt(float(cfg.qk_head_dim())), splits, m_partial, m_lat},
+                        stream);
+                    const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.mla_v_b, deq_buf);
+                    kernels::batched_head_gemm_bf16_f32(T, n_h, v_dim, kv_lora, m_lat, vb_bf16, m_v,
+                                                        stream);
+                    project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                    kernels::mla_gate_mul(m_v, m_gate, T, n_h * v_dim, m_g16, stream);
+                    project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
+                }
             }
 
             // 2c. Attention mHC post update
@@ -1262,8 +1555,9 @@ struct Executor::Impl {
                         cpu_in     = cpu_arr;
                     }
                     // Publish routes + CPU inputs immediately so H2D + CPU workers overlap shared expert!
-                    auto call = delivery->begin(std::size_t(pl.moe_idx), e_ids,
-                                                std::uint32_t(pairs), stream, cpu_in);
+                    ExpertDelivery::Call call{};
+                    call = delivery->begin(std::size_t(pl.moe_idx), e_ids,
+                                           std::uint32_t(pairs), stream, cpu_in);
                     run_shared();
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
                     run_experts_gpu(pl, tables, e_ids, e_wt, cur_bf16, prequant_act, T, wide,
@@ -1333,11 +1627,9 @@ struct Executor::Impl {
         }
     }
 
-    // Layer-major prompt span: runs chunks of `prefill_chunk` through each layer before moving to
-    // the next layer so each MoE layer's 128 experts load into the layer bank ONCE per span!
-    // Keeps h_span in pinned host RAM (zero VRAM cost, leaving the persistent expert cache intact).
-    void run_prompt_span(std::uint32_t seq, std::span<const std::int32_t> tokens,
-                         std::uint32_t logit_rows, std::uint32_t state_at) {
+    // Legacy layer-major prompt span fallback (disk experts, non-sm_75, or tiny bank).
+    void run_prompt_span_legacy(std::uint32_t seq, std::span<const std::int32_t> tokens,
+                                std::uint32_t logit_rows, std::uint32_t state_at) {
         const int total    = int(tokens.size());
         const int chunk    = int(options.prefill_chunk);
         const int H        = int(cfg.hidden_size);
@@ -1436,7 +1728,8 @@ struct Executor::Impl {
                                            stream), "span h H2D");
                 const auto [splits, _] = mla_splits_for(base_pos + std::uint32_t(ck.off), ck.len);
                 const bool ran_full =
-                    run_layer_step(seq, il, ck.len, ck_lrows, true, false, splits, /*store_tap=*/false);
+                    run_layer_step(seq, il, ck.len, ck_lrows, true, false, splits, /*store_tap=*/false,
+                                   int(base_pos + std::uint32_t(ck.off)));
                 if (!is_last_layer && ran_full) {
                     check_cuda(cudaMemcpyAsync(h_host + std::size_t(ck.off) * row_bytes, d_h.p,
                                                std::size_t(ck.len) * row_bytes,
@@ -1480,11 +1773,1182 @@ struct Executor::Impl {
         }
     }
 
+    // Streaming span-grouped prompt prefill (adapted from KurrynDev13/Basalt-Ada prompt_moe.cpp +
+    // krafton-ai/llama.cpp build_attn_mla_expand + NInfer sm_75 Flash-MLA):
+    // Borrows bank 0 (leaving the persistent hot-expert VRAM cache untouched), runs 16K-token
+    // spans with fused Layer 0, fused Pass C[il-1]+Pass A[il] double-buffered async h_span
+    // H2D/D2H, full-span unabsorbed sm_75 Flash-MLA (DKQ=192, DV=128), 4-slot async streaming
+    // expert-grouped MoE ring (skipping VRAM-resident experts), Layer 24 final-logit fast path,
+    // and inline mid-span RDA+DFlash2 checkpoint capture.
+    void run_prompt_span(std::uint32_t seq, std::span<const std::int32_t> tokens,
+                         std::uint32_t logit_rows, std::uint32_t state_at) {
+        const int total    = int(tokens.size());
+        const int chunk    = int(options.prefill_chunk);
+        const int H        = int(cfg.hidden_size);
+        const int E        = int(cfg.num_experts);
+        const int K        = int(cfg.top_k_experts);
+        const int W_moe    = int(cfg.moe_intermediate);
+        const int n_h      = int(cfg.num_attention_heads);
+        const int q_lora   = int(cfg.q_lora_rank);
+        const int kv_lora  = int(cfg.kv_lora_rank);
+        const int qk_n     = int(cfg.qk_nope_head_dim);
+        const int qk_e     = int(cfg.qk_extra_head_dim);
+        const int v_dim    = int(cfg.v_head_dim);
+        const bool ok_geom = (delivery != nullptr && all_experts_pinned && sm75_fp16_tc &&
+                              n_h == 40 && kv_lora == 512 && qk_n == 128 && qk_e == 64 &&
+                              v_dim == 128 && cfg.num_hidden_layers >= 2 &&
+                              layers[0].is_dense && !layers[0].is_mla);
+        if (!ok_geom) {
+            run_prompt_span_legacy(seq, tokens, logit_rows, state_at);
+            return;
+        }
+
+        // Compute dynamic span capacity inside bank 0 so every region is strictly disjoint.
+        struct BankLoanGuard {
+            ExpertDelivery* d = nullptr;
+            void release() {
+                if (d) { d->release_prompt_bank(); d = nullptr; }
+            }
+            ~BankLoanGuard() { release(); }
+        };
+        check_cuda(ninfer::wait_for_stream(stream), "span borrow sync");
+        const auto loan = delivery->borrow_prompt_bank();
+        BankLoanGuard loan_guard{loan.data ? delivery.get() : nullptr};
+        if (!loan.data || loan.bytes < (256ULL << 20)) {
+            loan_guard.release();
+            run_prompt_span_legacy(seq, tokens, logit_rows, state_at);
+            return;
+        }
+
+        const std::size_t row_bytes  = std::size_t(4) * H * sizeof(float);
+        const std::size_t h_one_b    = align256(std::size_t(chunk) * row_bytes);
+        const std::size_t h_stage_b  = 2 * h_one_b; // stage1 + stage2 (paired with d_h.p -> triple buffer!)
+        constexpr int kSpanSkv       = 2048;
+        // Per-expert blob byte sizes (uniform across MoE layers in Raon-1).
+        std::size_t max_gu_bytes = 0, max_dn_bytes = 0;
+        for (const auto& pl : layers) {
+            if (pl.moe_idx < 0) { continue; }
+            max_gu_bytes = std::max(max_gu_bytes, std::size_t(2) * W_moe * std::size_t(pl.exp_gu_rb));
+            max_dn_bytes = std::max(max_dn_bytes, std::size_t(H) * std::size_t(pl.exp_dn_rb));
+        }
+        const std::size_t gu_pad = align256(max_gu_bytes + 512);
+        const std::size_t dn_pad = align256(max_dn_bytes + 512);
+        const std::size_t ring_b = std::size_t(kExpRingSlots) * (gu_pad + dn_pad);
+        const std::size_t act_mmq_b =
+            align256(std::max(gguf::moe_matrix_activation_bytes(H, kExpBatch),
+                              gguf::moe_matrix_activation_bytes(W_moe, kExpBatch)));
+        const std::size_t exp_scr_b =
+            align256(std::size_t(2) * W_moe * H * 2) +
+            align256(std::size_t(H) * W_moe * 2) +
+            align256(std::size_t(kExpBatch) * H * 2) +
+            align256(std::size_t(kExpBatch) * 2 * W_moe * 4) +
+            align256(std::size_t(kExpBatch) * W_moe * 2) +
+            align256(std::size_t(kExpBatch) * H * 4) +
+            act_mmq_b + 4096;
+
+        const std::size_t avail = loan.bytes > h_stage_b + 8192 ? (loan.bytes - h_stage_b - 8192) : 0;
+        // Region A holds all S span tokens for MoE (484 MiB at S=32768); MLA overlays strictly
+        // ABOVE Region A in slices of Q_sub <= kMlaSubSpan (4096) INCLUDING exact FP32 d_mla_h
+        // (160 MiB) kept in VRAM across Sub-passes 1->3 (halving MLA PCIe h_span traffic!).
+        auto layout_fits = [&](int s_cand) -> bool {
+            if (s_cand <= 0) { return false; }
+            const std::size_t s  = std::size_t(s_cand);
+            const std::size_t qs = std::size_t(std::min(s_cand, kMlaSubSpan));
+            const std::size_t reg_a = align256(s * H * 4) + align256(s * 4 * 4) +
+                                      align256(s * 16 * 4) + align256(s * H * 2) +
+                                      align256(s * K * 4) * 2;
+            const std::size_t mla_overlay =
+                align256(qs * row_bytes) +
+                align256(qs * H * 2) + align256(qs * 4 * 4) + align256(qs * 16 * 4) +
+                align256(std::size_t(n_h) * qs * v_dim * 4) +
+                align256(std::size_t(n_h) * qs * qk_n * 2) +
+                align256(std::size_t(n_h) * qs * qk_e * 2) +
+                align256(std::size_t(n_h) * qs * 4) * 2 +
+                align256(std::size_t(n_h) * kv_lora * qk_n * 2) * 2 +
+                align256(std::size_t(kSpanSkv) * kv_lora * 2) +
+                align256(std::size_t(kSpanSkv) * qk_e * 2) +
+                align256(std::size_t(n_h) * kSpanSkv * qk_n * 2) * 2 +
+                align256(std::size_t(q_lora) * H * 2) +
+                align256(std::size_t(kv_lora + qk_e) * H * 2) + 4096;
+            const std::size_t pass_b_end =
+                reg_a + ring_b + align256(s * K * 4) * 2 + exp_scr_b;
+            return (reg_a + mla_overlay) <= avail && pass_b_end <= avail;
+        };
+
+        int S_cap = std::min<int>(total, int(kPromptSpanTokens));
+        while (S_cap >= chunk && !layout_fits(S_cap)) { S_cap -= chunk; }
+        if (!layout_fits(S_cap)) {
+            loan_guard.release();
+            run_prompt_span_legacy(seq, tokens, logit_rows, state_at);
+            return;
+        }
+
+        // If total > S_cap, process sequentially in sub-spans of <= S_cap; on G7 S_cap = 32768.
+        if (total > S_cap) {
+            loan_guard.release();
+            const std::uint32_t saved_pos = seqs[seq].position;
+            for (int off = 0; off < total; off += S_cap) {
+                const int sub_n = std::min(S_cap, total - off);
+                const bool last = (off + sub_n == total);
+                seqs[seq].position = saved_pos + std::uint32_t(off);
+                run_prompt_span(seq, tokens.subspan(std::size_t(off), std::size_t(sub_n)),
+                                last ? logit_rows : 0U, state_at);
+            }
+            seqs[seq].position = saved_pos;
+            return;
+        }
+
+        const int S                  = total;
+        const int Q_sub              = std::min(S, kMlaSubSpan);
+        auto& st                     = seqs[seq];
+        const std::uint32_t base_pos = st.position;
+        const std::uint32_t mid_ckpt_pos =
+            (options.checkpoints && st.pending_mid_ckpt > base_pos &&
+             st.pending_mid_ckpt < base_pos + std::uint32_t(S))
+                ? st.pending_mid_ckpt
+                : 0U;
+        const int mid_ckpt_rel = mid_ckpt_pos != 0 ? int(mid_ckpt_pos - base_pos) : 0;
+
+        // Carve strictly disjoint regions inside borrowed bank 0!
+        auto* bank_base = static_cast<std::uint8_t*>(loan.data);
+        std::size_t cur_off = 0;
+        auto bump = [&](std::size_t bytes) -> void* {
+            void* p = bank_base + cur_off;
+            cur_off += align256(bytes);
+            return p;
+        };
+        // Region A (0 .. reg_a_end): MoE persistent across Pass A -> B -> C (484 MiB at S=32768)
+        auto* d_moe_y     = static_cast<float*>(bump(std::size_t(S) * H * 4));
+        auto* d_ffn_post  = static_cast<float*>(bump(std::size_t(S) * 4 * 4));
+        auto* d_ffn_comb  = static_cast<float*>(bump(std::size_t(S) * 16 * 4));
+        auto* d_moe_x     = static_cast<__nv_bfloat16*>(bump(std::size_t(S) * H * 2));
+        auto* d_route_ids = static_cast<std::int32_t*>(bump(std::size_t(S) * K * 4));
+        auto* d_route_wt  = static_cast<float*>(bump(std::size_t(S) * K * 4));
+        const std::size_t reg_a_end = cur_off;
+
+        // MLA Overlay (strictly above Region A, sized for Q_sub <= 4096 + exact FP32 d_mla_h -> 379 MiB)
+        auto* d_mla_h     = static_cast<float*>(bump(std::size_t(Q_sub) * row_bytes));
+        auto* d_mla_cur   = static_cast<__nv_bfloat16*>(bump(std::size_t(Q_sub) * H * 2));
+        auto* d_mla_post  = static_cast<float*>(bump(std::size_t(Q_sub) * 4 * 4));
+        auto* d_mla_comb  = static_cast<float*>(bump(std::size_t(Q_sub) * 16 * 4));
+        auto* d_mla_o     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * v_dim * 4));
+        auto* d_mla_qnope = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_n * 2));
+        auto* d_mla_qex   = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_e * 2));
+        auto* d_mla_m     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
+        auto* d_mla_l     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
+        auto* d_w_kb16    = static_cast<__half*>(bump(std::size_t(n_h) * kv_lora * qk_n * 2));
+        auto* d_w_vb16    = static_cast<__half*>(bump(std::size_t(n_h) * v_dim * kv_lora * 2));
+        auto* d_ckv16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * kv_lora * 2));
+        auto* d_kex16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * qk_e * 2));
+        auto* d_knope16   = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * qk_n * 2));
+        auto* d_v16       = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * v_dim * 2));
+        auto* d_w_qa16    = static_cast<__half*>(bump(std::size_t(q_lora) * H * 2));
+        auto* d_w_kva16   = static_cast<__half*>(bump(std::size_t(kv_lora + qk_e) * H * 2));
+
+        // RDA layer-once FP16 BF16-weight staging + chunked WY KDA workspace (26 MiB total,
+        // overlays dead MLA region during RDA Pass A -> zero extra VRAM!).
+        std::size_t rda_off = reg_a_end;
+        auto bump_rda = [&](std::size_t bytes) -> void* {
+            void* p = bank_base + rda_off;
+            rda_off += align256(bytes);
+            return p;
+        };
+        auto* d_rda_w_fa   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_time_step_rank) * H * 2));
+        auto* d_rda_w_fb   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_dim()) * cfg.rda_time_step_rank * 2));
+        auto* d_rda_w_beta = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
+        auto* d_rda_w_rda  = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
+        void* d_rda_wy_ws  = bump_rda(
+            kernels::rda_recurrence_chunk16_tc_workspace_bytes(chunk, int(cfg.rda_num_heads)));
+        auto* d_rda_s_bak  = static_cast<float*>(bump_rda(rda_s_elems * sizeof(float)));
+
+        // Pass B MoE streaming ring + batch scratch (overlays dead MLA/RDA region from reg_a_end)
+        std::size_t pb_off = reg_a_end;
+        auto bump_pb = [&](std::size_t bytes) -> void* {
+            void* p = bank_base + pb_off;
+            pb_off += align256(bytes);
+            return p;
+        };
+        void* ring_gu[kExpRingSlots]{};
+        void* ring_dn[kExpRingSlots]{};
+        for (int s = 0; s < kExpRingSlots; ++s) {
+            ring_gu[s] = bump_pb(gu_pad);
+            ring_dn[s] = bump_pb(dn_pad);
+        }
+        auto* d_grp_tok  = static_cast<std::int32_t*>(bump_pb(std::size_t(S) * K * 4));
+        auto* d_grp_wt   = static_cast<float*>(bump_pb(std::size_t(S) * K * 4));
+        auto* d_w_gu16   = static_cast<__half*>(bump_pb(std::size_t(2) * W_moe * H * 2));
+        auto* d_w_dn16   = static_cast<__half*>(bump_pb(std::size_t(H) * W_moe * 2));
+        auto* d_x_exp16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * H * 2));
+        auto* d_gu_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * 2 * W_moe * 4));
+        auto* d_mid_f16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * W_moe * 2));
+        auto* d_dn_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * H * 4));
+        void* d_act_mmq  = bump_pb(act_mmq_b);
+
+        // Region E (top of bank 0): 2 extra h staging buffers paired with d_h.p -> 3-buffer ring
+        // so Compute (buf[i%3]), D2H (buf[(i-1)%3]), and H2D (buf[(i+1)%3]) run simultaneously!
+        const std::size_t stage_top = (loan.bytes - h_stage_b) & ~std::size_t(255);
+        void* d_h_stage1  = bank_base + stage_top;
+        void* d_h_stage2  = bank_base + stage_top + h_one_b;
+        float* d_h_buf[3] = {static_cast<float*>(d_h.p), static_cast<float*>(d_h_stage1),
+                             static_cast<float*>(d_h_stage2)};
+
+        // Zero the 512-byte safety tails of all 4 expert ring slots once.
+        for (int s = 0; s < kExpRingSlots; ++s) {
+            check_cuda(cudaMemsetAsync(static_cast<std::uint8_t*>(ring_gu[s]) + max_gu_bytes, 0,
+                                       gu_pad - max_gu_bytes, stream), "zero ring_gu tail");
+            check_cuda(cudaMemsetAsync(static_cast<std::uint8_t*>(ring_dn[s]) + max_dn_bytes, 0,
+                                       dn_pad - max_dn_bytes, stream), "zero ring_dn tail");
+        }
+
+        // Lazy pinned host staging buffers (grow lazily from 4K up to 32K; zero VRAM cost).
+        const std::size_t span_tier =
+            (S <= 4096) ? 4096 : ((S <= 8192) ? 8192 : std::size_t(kPromptSpanTokens));
+        const std::size_t span_bytes = std::size_t(S) * row_bytes;
+        if (!h_span || h_span->size() < span_bytes) {
+            h_span = std::make_unique<PinnedHostBuffer>(
+                std::max<std::size_t>(span_bytes, span_tier * row_bytes));
+        }
+        auto* h_host = static_cast<std::uint8_t*>(h_span->data());
+
+        const std::size_t pair_bytes = std::size_t(S) * K * sizeof(std::int32_t);
+        const std::size_t pair_cap   = std::max<std::size_t>(
+            pair_bytes, span_tier * K * sizeof(std::int32_t));
+        if (!h_route_ids_pin || h_route_ids_pin->size() < pair_bytes) {
+            h_route_ids_pin = std::make_unique<PinnedHostBuffer>(pair_cap);
+            h_route_wt_pin  = std::make_unique<PinnedHostBuffer>(pair_cap);
+            h_grp_tok_pin   = std::make_unique<PinnedHostBuffer>(pair_cap);
+            h_grp_wt_pin    = std::make_unique<PinnedHostBuffer>(pair_cap);
+        }
+
+        // DFlash2 trailing tap windows (end-of-span + optional mid-span checkpoint).
+        const int n_taps            = spine ? int(model.dflash2_config().target_layer_ids.size()) : 0;
+        const std::size_t tap_row_b = std::size_t(4) * H * sizeof(__nv_bfloat16);
+        const std::int64_t end_pos =
+            state_at == 0 ? std::int64_t(base_pos) + S : std::int64_t(state_at);
+        const int tap_from = spine
+            ? int(std::clamp<std::int64_t>(
+                  end_pos - std::int64_t(spine->window()) - std::int64_t(base_pos), 0, S))
+            : S;
+        const int tap_len = S - tap_from;
+        std::uint8_t* taps_host = nullptr;
+        if (spine && tap_len > 0) {
+            const std::size_t need = std::size_t(n_taps) * std::size_t(tap_len) * tap_row_b;
+            if (!h_span_taps || h_span_taps->size() < need) {
+                h_span_taps = std::make_unique<PinnedHostBuffer>(
+                    std::max<std::size_t>(need, std::size_t(n_taps) * spine->window() * tap_row_b));
+            }
+            taps_host = static_cast<std::uint8_t*>(h_span_taps->data());
+        }
+        const int mid_tap_from = (spine && mid_ckpt_pos != 0)
+            ? std::max(0, mid_ckpt_rel - int(spine->window()))
+            : mid_ckpt_rel;
+        const int mid_tap_len = (spine && mid_ckpt_pos != 0) ? (mid_ckpt_rel - mid_tap_from) : 0;
+        std::uint8_t* mid_taps_host = nullptr;
+        if (spine && mid_tap_len > 0) {
+            const std::size_t need = std::size_t(n_taps) * std::size_t(mid_tap_len) * tap_row_b;
+            if (!h_span_mid_taps || h_span_mid_taps->size() < need) {
+                h_span_mid_taps = std::make_unique<PinnedHostBuffer>(
+                    std::max<std::size_t>(need, std::size_t(n_taps) * spine->window() * tap_row_b));
+            }
+            mid_taps_host = static_cast<std::uint8_t*>(h_span_mid_taps->data());
+        }
+
+        // Populate pinned token/position/alpha metadata once.
+        const std::size_t span_cap  = std::max<std::size_t>(std::size_t(S), kPromptSpanTokens);
+        const std::size_t meta_need = span_cap * 3 * sizeof(std::int32_t);
+        if (!h_span_meta || h_span_meta->size() < meta_need) {
+            h_span_meta = std::make_unique<PinnedHostBuffer>(meta_need);
+        }
+        auto* h_span_tok = static_cast<std::int32_t*>(h_span_meta->data());
+        auto* h_span_pos = h_span_tok + span_cap;
+        auto* h_span_alp = reinterpret_cast<float*>(h_span_pos + span_cap);
+        std::memcpy(h_span_tok, tokens.data(), std::size_t(S) * 4);
+        for (int i = 0; i < S; ++i) {
+            h_span_pos[i] = int(base_pos) + i;
+            h_span_alp[i] = st.effort_alpha;
+        }
+        auto upload_span_chunk = [&](int off, int len) {
+            check_cuda(cudaMemcpyAsync(d_tokens.p, h_span_tok + off, std::size_t(len) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span upload tokens");
+            check_cuda(cudaMemcpyAsync(d_positions.p, h_span_pos + off, std::size_t(len) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span upload positions");
+            check_cuda(cudaMemcpyAsync(d_effort_alphas.p, h_span_alp + off, std::size_t(len) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span upload alphas");
+        };
+
+        struct SpanChunk { int off; int len; };
+        std::vector<SpanChunk> chunks;
+        for (int off = 0; off < S; off += chunk) {
+            chunks.push_back({off, std::min(chunk, S - off)});
+        }
+        const int n_chunks = int(chunks.size());
+
+        // Helper: synchronize copy_stream + d2h_stream with compute stream.
+        auto sync_copy_to_compute = [&]() {
+            check_cuda(cudaEventRecord(ev_h2d_done[0], copy_stream), "rec h2d barrier");
+            check_cuda(cudaStreamWaitEvent(stream, ev_h2d_done[0], 0), "wait h2d barrier");
+            check_cuda(cudaEventRecord(ev_d2h_done[0], d2h_stream), "rec d2h barrier");
+            check_cuda(cudaStreamWaitEvent(stream, ev_d2h_done[0], 0), "wait d2h barrier");
+        };
+        auto sync_compute_to_copy = [&]() {
+            check_cuda(cudaEventRecord(ev_comp_done[0], stream), "rec compute barrier");
+            check_cuda(cudaStreamWaitEvent(copy_stream, ev_comp_done[0], 0), "wait compute h2d");
+            check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[0], 0), "wait compute d2h");
+        };
+
+        // Helper: capture DFlash2 taps for layer `il_tap` from `h_ptr` of chunk `ck`.
+        auto capture_taps = [&](std::uint32_t il_tap, const SpanChunk& ck, const float* h_ptr) {
+            if (!spine) { return; }
+            const int tap_idx = spine_tap_after[il_tap];
+            if (tap_idx < 0) { return; }
+            if (tap_len > 0 && ck.off + ck.len > tap_from) {
+                const int s0       = std::max(0, tap_from - ck.off);
+                const int sn       = ck.len - s0;
+                const float* src_h = h_ptr + std::int64_t(s0) * 4 * H;
+                kernels::f32_to_bf16(src_h, static_cast<__nv_bfloat16*>(d_spine_tap_bf16.p),
+                                     std::int64_t(sn) * 4 * H, stream);
+                const std::size_t dst_off =
+                    (std::size_t(tap_idx) * std::size_t(tap_len) +
+                     std::size_t(ck.off + s0 - tap_from)) * tap_row_b;
+                check_cuda(cudaMemcpyAsync(taps_host + dst_off, d_spine_tap_bf16.p,
+                                           std::size_t(sn) * tap_row_b, cudaMemcpyDeviceToHost,
+                                           stream), "span tap D2H");
+            }
+            if (mid_tap_len > 0 && ck.off < mid_ckpt_rel && ck.off + ck.len > mid_tap_from) {
+                const int ms0      = std::max(0, mid_tap_from - ck.off);
+                const int ms1      = std::min(ck.len, mid_ckpt_rel - ck.off);
+                const int msn      = ms1 - ms0;
+                const float* src_h = h_ptr + std::int64_t(ms0) * 4 * H;
+                kernels::f32_to_bf16(src_h, static_cast<__nv_bfloat16*>(d_spine_tap_bf16.p),
+                                     std::int64_t(msn) * 4 * H, stream);
+                const std::size_t dst_off =
+                    (std::size_t(tap_idx) * std::size_t(mid_tap_len) +
+                     std::size_t(ck.off + ms0 - mid_tap_from)) * tap_row_b;
+                check_cuda(cudaMemcpyAsync(mid_taps_host + dst_off, d_spine_tap_bf16.p,
+                                           std::size_t(msn) * tap_row_b, cudaMemcpyDeviceToHost,
+                                           stream), "span mid tap D2H");
+            }
+        };
+
+        // Helper: apply Pass C of previous MoE layer (il-1) onto `h_ptr` of chunk `ck`.
+        auto apply_prev_moe_post = [&](std::uint32_t prev_il, const SpanChunk& ck, float* h_ptr) {
+            const auto& prev_pl = layers[prev_il];
+            float* moe_y_ck     = d_moe_y + std::int64_t(ck.off) * H;
+            if (prev_pl.effort_steer != nullptr) {
+                kernels::add_effort_steer(moe_y_ck, prev_pl.effort_steer,
+                                          static_cast<const float*>(d_effort_alphas.p), ck.len, H,
+                                          stream);
+            }
+            kernels::hc_post_inplace(h_ptr, moe_y_ck,
+                                     d_ffn_post + std::int64_t(ck.off) * 4,
+                                     d_ffn_comb + std::int64_t(ck.off) * 16, ck.len, H, stream);
+            capture_taps(prev_il, ck, h_ptr);
+        };
+
+        // Helper: FFN pre-norm + router (shared expert runs span-batched once per layer at Pass B!).
+        auto run_moe_prep_router = [&](const PreparedLayer& pl, const SpanChunk& ck,
+                                       const float* h_ptr, bool d2h_h_after_pre, int buf_idx) {
+            float* post_ck = d_ffn_post + std::int64_t(ck.off) * 4;
+            float* comb_ck = d_ffn_comb + std::int64_t(ck.off) * 16;
+            auto* x_ck     = d_moe_x + std::int64_t(ck.off) * H;
+            auto* ids_ck   = d_route_ids + std::int64_t(ck.off) * K;
+            auto* wt_ck    = d_route_wt + std::int64_t(ck.off) * K;
+
+            kernels::hc_pre_norm(h_ptr, pl.hc_ffn_fn, pl.hc_ffn_scale, pl.hc_ffn_base,
+                                 pl.ffn_norm, ck.len, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                 cfg.mhc_magnitude, post_ck, comb_ck, x_ck,
+                                 static_cast<float*>(d_norm_f32.p), stream);
+            if (d2h_h_after_pre) {
+                check_cuda(cudaEventRecord(ev_comp_done[buf_idx], stream), "rec comp done");
+                check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[buf_idx], 0), "d2h wait");
+                check_cuda(cudaMemcpyAsync(h_host + std::size_t(ck.off) * row_bytes, h_ptr,
+                                           std::size_t(ck.len) * row_bytes,
+                                           cudaMemcpyDeviceToHost, d2h_stream), "span h D2H");
+                check_cuda(cudaEventRecord(ev_d2h_done[buf_idx], d2h_stream), "rec d2h done");
+            }
+            auto sc    = phase_arena->scope();
+            auto* r_lg = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * E * 4).data);
+            kernels::gemm_f32(E, ck.len, H, pl.router,
+                              static_cast<const float*>(d_norm_f32.p), r_lg, stream);
+            ExpertRouteBias held_bias{};
+            if (options.expert_route_bias != 0.0F && options.expert_route_bias_prompts) {
+                held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
+                                                 options.expert_route_bias);
+            }
+            kernels::route_sigmoid_bias(r_lg, pl.router_bias, ck.len, E, K,
+                                        cfg.routed_scaling_factor, ids_ck, wt_ck, stream,
+                                        held_bias);
+        };
+
+        // Helper: triple-buffered, dual-DMA full-duplex chunk pass over chunks[c_begin .. c_end).
+        // Compute (buf[i%3]), D2H on d2h_stream (buf[(i-1)%3]), and H2D on copy_stream (buf[(i+1)%3])
+        // run 100% simultaneously (~11 GB/s bidirectional PCIe Gen3 x8)!
+        auto run_chunked_h_range = [&](int c_begin, int c_end, bool need_d2h, auto&& body_fn) {
+            const int cnt = c_end - c_begin;
+            if (cnt <= 0) { return; }
+            sync_compute_to_copy();
+            for (int pre = 0; pre < std::min(3, cnt); ++pre) {
+                const auto& pck = chunks[c_begin + pre];
+                check_cuda(cudaMemcpyAsync(d_h_buf[pre],
+                                           h_host + std::size_t(pck.off) * row_bytes,
+                                           std::size_t(pck.len) * row_bytes,
+                                           cudaMemcpyHostToDevice, copy_stream), "span h H2D pre");
+                check_cuda(cudaEventRecord(ev_h2d_done[pre], copy_stream), "rec h2d pre");
+            }
+            for (int i = 0; i < cnt; ++i) {
+                const int ci = c_begin + i;
+                const int b  = i % 3;
+                check_cuda(cudaStreamWaitEvent(stream, ev_h2d_done[b], 0), "wait h2d");
+                const bool d2h_issued_inside = body_fn(ci, chunks[ci], d_h_buf[b], b);
+                if (!d2h_issued_inside) {
+                    check_cuda(cudaEventRecord(ev_comp_done[b], stream), "rec comp");
+                    if (need_d2h) {
+                        check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[b], 0), "d2h wait");
+                        check_cuda(cudaMemcpyAsync(h_host + std::size_t(chunks[ci].off) * row_bytes,
+                                                   d_h_buf[b],
+                                                   std::size_t(chunks[ci].len) * row_bytes,
+                                                   cudaMemcpyDeviceToHost, d2h_stream), "span h D2H");
+                        check_cuda(cudaEventRecord(ev_d2h_done[b], d2h_stream), "rec d2h");
+                    }
+                }
+                if (i + 3 < cnt) {
+                    const auto& nck = chunks[ci + 3];
+                    check_cuda(cudaStreamWaitEvent(copy_stream,
+                                                   need_d2h ? ev_d2h_done[b] : ev_comp_done[b], 0),
+                               "h2d wait buf free");
+                    check_cuda(cudaMemcpyAsync(d_h_buf[b],
+                                               h_host + std::size_t(nck.off) * row_bytes,
+                                               std::size_t(nck.len) * row_bytes,
+                                               cudaMemcpyHostToDevice, copy_stream), "span h H2D");
+                    check_cuda(cudaEventRecord(ev_h2d_done[b], copy_stream), "rec h2d");
+                }
+            }
+            sync_copy_to_compute();
+        };
+        auto run_chunked_h_pass = [&](bool need_d2h, auto&& body_fn) {
+            run_chunked_h_range(0, n_chunks, need_d2h, body_fn);
+        };
+
+        // Helper: Pass B streaming span-grouped MoE with 4-slot async H2D ring!
+        std::vector<const void*> res_gu(std::size_t(E), nullptr);
+        std::vector<const void*> res_dn(std::size_t(E), nullptr);
+        std::vector<int> exp_cnt(std::size_t(E), 0);
+        std::vector<int> exp_off(std::size_t(E + 1), 0);
+        std::vector<int> exp_cur(std::size_t(E), 0);
+        std::vector<int> res_list;
+        std::vector<int> miss_list;
+        res_list.reserve(std::size_t(E));
+        miss_list.reserve(std::size_t(E));
+
+        auto run_moe_pass_b = [&](const PreparedLayer& pl) {
+            const int pairs = S * K;
+            auto* h_ids     = static_cast<std::int32_t*>(h_route_ids_pin->data());
+            auto* h_wt      = static_cast<float*>(h_route_wt_pin->data());
+            auto* h_gtok    = static_cast<std::int32_t*>(h_grp_tok_pin->data());
+            auto* h_gwt     = static_cast<float*>(h_grp_wt_pin->data());
+
+            check_cuda(cudaMemcpyAsync(h_ids, d_route_ids, std::size_t(pairs) * 4,
+                                       cudaMemcpyDeviceToHost, stream), "route ids D2H");
+            check_cuda(cudaMemcpyAsync(h_wt, d_route_wt, std::size_t(pairs) * 4,
+                                       cudaMemcpyDeviceToHost, stream), "route wt D2H");
+            check_cuda(ninfer::wait_for_stream(stream), "route D2H sync");
+
+            std::fill(exp_cnt.begin(), exp_cnt.end(), 0);
+            for (int p = 0; p < pairs; ++p) {
+                const int e = h_ids[p];
+                if (e >= 0 && e < E) { exp_cnt[std::size_t(e)]++; }
+            }
+            exp_off[0] = 0;
+            for (int e = 0; e < E; ++e) {
+                exp_off[std::size_t(e + 1)] = exp_off[std::size_t(e)] + exp_cnt[std::size_t(e)];
+                exp_cur[std::size_t(e)]     = exp_off[std::size_t(e)];
+            }
+            for (int t = 0; t < S; ++t) {
+                for (int k = 0; k < K; ++k) {
+                    const int p = t * K + k;
+                    const int e = h_ids[p];
+                    if (e >= 0 && e < E) {
+                        const int pos = exp_cur[std::size_t(e)]++;
+                        h_gtok[pos]   = t;
+                        h_gwt[pos]    = h_wt[p];
+                    }
+                }
+            }
+            check_cuda(cudaMemcpyAsync(d_grp_tok, h_gtok, std::size_t(pairs) * 4,
+                                       cudaMemcpyHostToDevice, stream), "grp tok H2D");
+            check_cuda(cudaMemcpyAsync(d_grp_wt, h_gwt, std::size_t(pairs) * 4,
+                                       cudaMemcpyHostToDevice, stream), "grp wt H2D");
+
+            delivery->resident_expert_ptrs(std::size_t(pl.moe_idx), res_gu, res_dn);
+            const auto& bank = model.expert_banks()[std::size_t(pl.moe_idx)];
+            res_list.clear();
+            miss_list.clear();
+            for (int e = 0; e < E; ++e) {
+                if (exp_cnt[std::size_t(e)] == 0) { continue; }
+                if (res_gu[std::size_t(e)] != nullptr && res_dn[std::size_t(e)] != nullptr) {
+                    res_list.push_back(e);
+                } else {
+                    miss_list.push_back(e);
+                }
+            }
+
+            const bool can_mmq_gu = gguf::has_matrix_kernel(pl.exp_gu_ggml) &&
+                                    ((2 * W_moe) % 128 == 0) && (H % 512 == 0);
+            const bool use_mmq    = can_mmq_gu;
+            const auto plan_gu    = can_mmq_gu
+                                        ? gguf::moe_matrix_activation(pl.exp_gu_ggml, H, false)
+                                        : gguf::MoeMatrixActivation{};
+
+            // Span-batched FP16-TC shared expert: initializes d_moe_y[0..S) in 16 batches (for 32K)
+            // with 1x weight dequantization per layer and ZERO per-chunk GPU syncs, while
+            // overlapping with copy_stream prefetching the first 4 missing ring experts!
+            const int W_sh = int(cfg.shared_intermediate());
+            const bool can_sh_f16 = (!pl.shared_gate.is_bf16 && !pl.shared_up.is_bf16 &&
+                                     !pl.shared_down.is_bf16 && W_sh <= W_moe);
+            auto run_shared_span_exact = [&]() {
+                for (const auto& ck : chunks) {
+                    auto sc       = phase_arena->scope();
+                    auto* sh_gate = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * W_sh * 4).data);
+                    auto* sh_up   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * W_sh * 4).data);
+                    auto* sh_mid  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * W_sh * 2).data);
+                    const auto* x_ck = d_moe_x + std::int64_t(ck.off) * H;
+                    project_f32(pl.shared_gate, x_ck, ck.len, sh_gate);
+                    project_f32(pl.shared_up, x_ck, ck.len, sh_up);
+                    kernels::situ_dense(sh_gate, sh_up, ck.len, W_sh, cfg.situ_beta,
+                                        cfg.situ_linear_beta, sh_mid, stream);
+                    project_f32(pl.shared_down, sh_mid, ck.len, d_moe_y + std::int64_t(ck.off) * H);
+                }
+            };
+            auto run_shared_span_f16 = [&](int* ovf) {
+                if (!can_sh_f16) {
+                    run_shared_span_exact();
+                    return;
+                }
+                __half* w_sh_g = d_w_gu16;
+                __half* w_sh_u = d_w_gu16 + std::size_t(W_sh) * H;
+                __half* w_sh_d = d_w_dn16;
+                gguf::dequantize_rows(pl.shared_gate.ggml, pl.shared_gate.w.qdata,
+                                      pl.shared_gate.row_bytes, H, nullptr, W_sh, w_sh_g, H,
+                                      stream);
+                gguf::dequantize_rows(pl.shared_up.ggml, pl.shared_up.w.qdata,
+                                      pl.shared_up.row_bytes, H, nullptr, W_sh, w_sh_u, H,
+                                      stream);
+                gguf::dequantize_rows(pl.shared_down.ggml, pl.shared_down.w.qdata,
+                                      pl.shared_down.row_bytes, W_sh, nullptr, H, w_sh_d, W_sh,
+                                      stream);
+                for (int bo = 0; bo < S; bo += kExpBatch) {
+                    const int cur_n = std::min(kExpBatch, S - bo);
+                    kernels::bf16_to_f16_checked(d_moe_x + std::int64_t(bo) * H, d_x_exp16,
+                                                 std::int64_t(cur_n) * H, ovf, stream);
+                    float* sh_g = d_gu_f32;
+                    float* sh_u = d_gu_f32 + std::size_t(cur_n) * W_sh;
+                    kernels::gemm_f16_f32(W_sh, cur_n, H, w_sh_g, d_x_exp16, sh_g, stream);
+                    kernels::gemm_f16_f32(W_sh, cur_n, H, w_sh_u, d_x_exp16, sh_u, stream);
+                    kernels::situ_dense_f16(sh_g, sh_u, cur_n, W_sh, cfg.situ_beta,
+                                            cfg.situ_linear_beta, d_mid_f16, stream);
+                    kernels::gemm_f16_f32(H, cur_n, W_sh, w_sh_d, d_mid_f16,
+                                          d_moe_y + std::int64_t(bo) * H, stream);
+                }
+            };
+
+            // Hybrid MMQ Q6_K gate_up (k=2560, 0 dequant, IMMA) + FP16-TC Q8_0 down (k=1088, exact!)
+            auto compute_expert = [&](const void* gu_ptr, const void* dn_ptr, int off, int cnt,
+                                      bool force_mmq, int* ovf) {
+                if (force_mmq) {
+                    gguf::dequantize_rows(pl.exp_dn_ggml, dn_ptr, pl.exp_dn_rb, W_moe, nullptr, H,
+                                          d_w_dn16, W_moe, stream);
+                    for (int bo = 0; bo < cnt; bo += kExpBatch) {
+                        const int cur_n = std::min(kExpBatch, cnt - bo);
+                        gguf::MoeRouting gu_routing{};
+                        gu_routing.sorted = d_grp_tok + off + bo;
+                        gguf::quantize_moe_matrix_activation(plan_gu, d_moe_x, gu_routing, cur_n, 1,
+                                                             d_act_mmq, stream);
+                        gguf::matrix_product(pl.exp_gu_ggml, gu_ptr, pl.exp_gu_rb, 2 * W_moe, H,
+                                             d_act_mmq, cur_n, d_gu_f32, 2 * W_moe,
+                                             d_gguf_fixup.p, stream, false);
+                        kernels::situ_interleaved_f16(d_gu_f32, cur_n, W_moe, cfg.situ_beta,
+                                                      cfg.situ_linear_beta, d_mid_f16, stream);
+                        kernels::gemm_f16_f32(H, cur_n, W_moe, d_w_dn16, d_mid_f16, d_dn_f32,
+                                              stream);
+                        kernels::scatter_add_weighted_f32(d_moe_y, d_dn_f32, d_grp_tok + off + bo,
+                                                          d_grp_wt + off + bo, cur_n, H, stream);
+                    }
+                    return;
+                }
+                gguf::dequantize_rows(pl.exp_gu_ggml, gu_ptr, pl.exp_gu_rb, H, nullptr, 2 * W_moe,
+                                      d_w_gu16, H, stream);
+                gguf::dequantize_rows(pl.exp_dn_ggml, dn_ptr, pl.exp_dn_rb, W_moe, nullptr, H,
+                                      d_w_dn16, W_moe, stream);
+                for (int bo = 0; bo < cnt; bo += kExpBatch) {
+                    const int cur_n = std::min(kExpBatch, cnt - bo);
+                    kernels::gather_rows_bf16_to_f16(d_moe_x, d_grp_tok + off + bo, cur_n, H,
+                                                     d_x_exp16, ovf, stream);
+                    kernels::gemm_f16_f32(2 * W_moe, cur_n, H, d_w_gu16, d_x_exp16, d_gu_f32,
+                                          stream);
+                    kernels::situ_interleaved_f16(d_gu_f32, cur_n, W_moe, cfg.situ_beta,
+                                                  cfg.situ_linear_beta, d_mid_f16, stream);
+                    kernels::gemm_f16_f32(H, cur_n, W_moe, d_w_dn16, d_mid_f16, d_dn_f32, stream);
+                    kernels::scatter_add_weighted_f32(d_moe_y, d_dn_f32, d_grp_tok + off + bo,
+                                                      d_grp_wt + off + bo, cur_n, H, stream);
+                }
+            };
+
+            auto run_ring = [&](bool force_mmq, bool run_shared_f16_inside, int* ovf) {
+                const int M = int(miss_list.size());
+                // Ensure zero-tail memsets / prior stream work complete before copy_stream writes ring.
+                sync_compute_to_copy();
+                // Prefill up to kExpRingSlots on copy_stream while GPU runs shared + resident experts!
+                for (int mi = 0; mi < std::min(kExpRingSlots, M); ++mi) {
+                    const int e     = miss_list[std::size_t(mi)];
+                    const auto& bls = bank.delivery.experts[std::size_t(e)];
+                    check_cuda(cudaMemcpyAsync(ring_gu[mi], bls[0].pinned, bls[0].bytes,
+                                               cudaMemcpyHostToDevice, copy_stream), "ring gu pre");
+                    check_cuda(cudaMemcpyAsync(ring_dn[mi], bls[1].pinned, bls[1].bytes,
+                                               cudaMemcpyHostToDevice, copy_stream), "ring dn pre");
+                    check_cuda(cudaEventRecord(ev_ring_copied[mi], copy_stream), "rec ring pre");
+                }
+                if (run_shared_f16_inside) { run_shared_span_f16(ovf); }
+
+                // Compute persistent VRAM cache experts FIRST (overlaps initial 4-slot H2D!).
+                if (!res_list.empty()) {
+                    for (const int e : res_list) {
+                        compute_expert(res_gu[std::size_t(e)], res_dn[std::size_t(e)],
+                                       exp_off[std::size_t(e)], exp_cnt[std::size_t(e)],
+                                       force_mmq, ovf);
+                    }
+                }
+
+                // Stream non-resident experts through 4-slot async ring!
+                if (M > 0) {
+                    for (int mi = 0; mi < M; ++mi) {
+                        const int slot = mi % kExpRingSlots;
+                        const int e    = miss_list[std::size_t(mi)];
+                        check_cuda(cudaStreamWaitEvent(stream, ev_ring_copied[slot], 0),
+                                   "wait ring copied");
+                        compute_expert(ring_gu[slot], ring_dn[slot],
+                                       exp_off[std::size_t(e)], exp_cnt[std::size_t(e)],
+                                       force_mmq, ovf);
+                        check_cuda(cudaEventRecord(ev_ring_done[slot], stream), "rec ring done");
+                        if (mi + kExpRingSlots < M) {
+                            const int next_e = miss_list[std::size_t(mi + kExpRingSlots)];
+                            const auto& bls  = bank.delivery.experts[std::size_t(next_e)];
+                            check_cuda(cudaStreamWaitEvent(copy_stream, ev_ring_done[slot], 0),
+                                       "copy wait ring done");
+                            check_cuda(cudaMemcpyAsync(ring_gu[slot], bls[0].pinned,
+                                                       bls[0].bytes, cudaMemcpyHostToDevice,
+                                                       copy_stream), "ring gu H2D");
+                            check_cuda(cudaMemcpyAsync(ring_dn[slot], bls[1].pinned,
+                                                       bls[1].bytes, cudaMemcpyHostToDevice,
+                                                       copy_stream), "ring dn H2D");
+                            check_cuda(cudaEventRecord(ev_ring_copied[slot], copy_stream),
+                                       "rec ring copied");
+                        }
+                    }
+                }
+                sync_copy_to_compute();
+            };
+
+            reset_overflow();
+            run_ring(use_mmq, /*run_shared_f16_inside=*/true, overflow_dev());
+            if (read_overflow() && can_mmq_gu) {
+                // Rare FP16 activation overflow (> 65504): replay shared in exact BF16 + MMQ gate_up.
+                run_shared_span_exact();
+                run_ring(/*force_mmq=*/true, /*run_shared_f16_inside=*/false, nullptr);
+            }
+        };
+
+        // Helper: pre-convert an RDA layer's 4 tiny BF16 weights to FP16 ONCE per layer (2.27 MiB).
+        auto prep_rda_fp16 = [&](const PreparedLayer& pl, RdaFp16Weights& out) -> bool {
+            if (!pl.rda_f_a.is_bf16 || !pl.rda_f_b.is_bf16 || !pl.rda_beta.is_bf16 ||
+                !pl.rda_rda.is_bf16) {
+                return false;
+            }
+            reset_overflow();
+            int* ovf = overflow_dev();
+            kernels::bf16_to_f16_checked(pl.rda_f_a.bf16, d_rda_w_fa,
+                                         std::int64_t(cfg.rda_time_step_rank) * H, ovf, stream);
+            kernels::bf16_to_f16_checked(pl.rda_f_b.bf16, d_rda_w_fb,
+                                         std::int64_t(cfg.rda_dim()) * cfg.rda_time_step_rank, ovf,
+                                         stream);
+            kernels::bf16_to_f16_checked(pl.rda_beta.bf16, d_rda_w_beta,
+                                         std::int64_t(cfg.rda_num_heads) * H, ovf, stream);
+            kernels::bf16_to_f16_checked(pl.rda_rda.bf16, d_rda_w_rda,
+                                         std::int64_t(cfg.rda_num_heads) * H, ovf, stream);
+            out = {d_rda_w_fa, d_rda_w_fb, d_rda_w_beta, d_rda_w_rda, ovf, d_rda_wy_ws, d_rda_s_bak};
+            return true;
+        };
+
+        // =====================================================================
+        // Step 1: Fused Embed + Layer 0 (RDA + Dense MLP) -> async D2H to h_host
+        // =====================================================================
+        {
+            const auto& pl0 = layers[0];
+            RdaFp16Weights rda0_f16{};
+            const RdaFp16Weights* rda0_ptr = prep_rda_fp16(pl0, rda0_f16) ? &rda0_f16 : nullptr;
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                const auto& ck = chunks[ci];
+                const int b    = ci % 3;
+                if (ci >= 3) {
+                    check_cuda(cudaStreamWaitEvent(stream, ev_d2h_done[b], 0), "l0 wait d2h");
+                }
+                upload_span_chunk(ck.off, ck.len);
+                float* h_ptr = d_h_buf[b];
+                if (token_embedding.is_bf16) {
+                    kernels::gather_bf16_to_f32(token_embedding.bf16,
+                                                static_cast<const std::int32_t*>(d_tokens.p),
+                                                ck.len, H, std::int64_t(4) * H, h_ptr, stream);
+                } else {
+                    gguf::dequantize_rows(token_embedding.ggml, token_embedding.w.qdata,
+                                          token_embedding.row_bytes, H,
+                                          static_cast<const std::int32_t*>(d_tokens.p), ck.len,
+                                          h_ptr, std::int64_t(4) * H, stream);
+                }
+                kernels::expand_streams(h_ptr, ck.len, 4, H, stream);
+                kernels::hc_pre_norm(h_ptr, pl0.hc_attn_fn, pl0.hc_attn_scale, pl0.hc_attn_base,
+                                     pl0.input_norm, ck.len, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                     cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
+                                     static_cast<float*>(d_hc_comb.p),
+                                     static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                     static_cast<float*>(d_norm_f32.p), stream);
+                const int mid_off = (mid_ckpt_pos != 0 && ck.off < mid_ckpt_rel &&
+                                     mid_ckpt_rel <= ck.off + ck.len)
+                                        ? (mid_ckpt_rel - ck.off)
+                                        : -1;
+                run_rda_attention_chunk(pl0, seq, ck.len,
+                                        static_cast<const __nv_bfloat16*>(d_norm_bf16.p),
+                                        static_cast<float*>(d_sub_out.p), true, false, mid_off,
+                                        rda0_ptr);
+                kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                         static_cast<const float*>(d_hc_post.p),
+                                         static_cast<const float*>(d_hc_comb.p), ck.len, H,
+                                         stream);
+                kernels::hc_pre_norm(h_ptr, pl0.hc_ffn_fn, pl0.hc_ffn_scale, pl0.hc_ffn_base,
+                                     pl0.ffn_norm, ck.len, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                     cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
+                                     static_cast<float*>(d_hc_comb.p),
+                                     static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                     static_cast<float*>(d_norm_f32.p), stream);
+                {
+                    auto sc       = phase_arena->scope();
+                    auto* m_gate  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * cfg.intermediate_size * 4).data);
+                    auto* m_up    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * cfg.intermediate_size * 4).data);
+                    auto* m_mid16 = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * cfg.intermediate_size * 2).data);
+                    project_f32(pl0.mlp_gate, static_cast<const __nv_bfloat16*>(d_norm_bf16.p),
+                                ck.len, m_gate);
+                    project_f32(pl0.mlp_up, static_cast<const __nv_bfloat16*>(d_norm_bf16.p),
+                                ck.len, m_up);
+                    kernels::situ_dense(m_gate, m_up, ck.len, int(cfg.intermediate_size),
+                                        cfg.situ_beta, cfg.situ_linear_beta, m_mid16, stream);
+                    project_f32(pl0.mlp_down, m_mid16, ck.len, static_cast<float*>(d_sub_out.p));
+                }
+                kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                         static_cast<const float*>(d_hc_post.p),
+                                         static_cast<const float*>(d_hc_comb.p), ck.len, H,
+                                         stream);
+                capture_taps(0, ck, h_ptr);
+                check_cuda(cudaEventRecord(ev_comp_done[b], stream), "l0 rec comp");
+                check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[b], 0), "l0 d2h wait");
+                check_cuda(cudaMemcpyAsync(h_host + std::size_t(ck.off) * row_bytes, h_ptr,
+                                           std::size_t(ck.len) * row_bytes,
+                                           cudaMemcpyDeviceToHost, d2h_stream), "l0 h D2H");
+                check_cuda(cudaEventRecord(ev_d2h_done[b], d2h_stream), "l0 rec d2h");
+            }
+            sync_copy_to_compute();
+        }
+
+        // =====================================================================
+        // Step 2: MoE Layers 1 .. 23 (fused Pass C[il-1] + Pass A[il] -> Pass B)
+        // =====================================================================
+        for (std::uint32_t il = 1; il + 1 < cfg.num_hidden_layers; ++il) {
+            const auto& pl    = layers[il];
+            const bool has_pc = (il > 1);
+            if (!pl.is_mla) {
+                RdaFp16Weights rda_f16{};
+                const RdaFp16Weights* rda_ptr = prep_rda_fp16(pl, rda_f16) ? &rda_f16 : nullptr;
+                // Fused Pass C[il-1] + RDA Attention + FFN Pre + Router (triple-buffered dual-DMA!)
+                run_chunked_h_pass(/*need_d2h=*/true, [&](int, const SpanChunk& ck, float* h_ptr,
+                                                          int b) -> bool {
+                    upload_span_chunk(ck.off, ck.len);
+                    if (has_pc) { apply_prev_moe_post(il - 1, ck, h_ptr); }
+                    kernels::hc_pre_norm(h_ptr, pl.hc_attn_fn, pl.hc_attn_scale,
+                                         pl.hc_attn_base, pl.input_norm, ck.len, H, cfg.mhc_eps,
+                                         cfg.rms_norm_eps, cfg.mhc_magnitude,
+                                         static_cast<float*>(d_hc_post.p),
+                                         static_cast<float*>(d_hc_comb.p),
+                                         static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                         static_cast<float*>(d_norm_f32.p), stream);
+                    const int mid_off = (mid_ckpt_pos != 0 && ck.off < mid_ckpt_rel &&
+                                         mid_ckpt_rel <= ck.off + ck.len)
+                                            ? (mid_ckpt_rel - ck.off)
+                                            : -1;
+                    run_rda_attention_chunk(pl, seq, ck.len,
+                                            static_cast<const __nv_bfloat16*>(d_norm_bf16.p),
+                                            static_cast<float*>(d_sub_out.p), true, false, mid_off,
+                                            rda_ptr);
+                    kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                             static_cast<const float*>(d_hc_post.p),
+                                             static_cast<const float*>(d_hc_comb.p), ck.len, H,
+                                             stream);
+                    run_moe_prep_router(pl, ck, h_ptr, /*d2h_h_after_pre=*/true, b);
+                    return true;
+                });
+                run_moe_pass_b(pl);
+            } else {
+                // MLA layers: convert W_kb, W_vb, mla_q_a, mla_kv_a_mqa ONCE per layer, then
+                // process in slices of <= kMlaSubSpan (4096) keeping exact FP32 d_mla_h in VRAM
+                // across Sub-pass 1 -> 2 -> 3 (cutting MLA h_span PCIe traffic in HALF!).
+                const int sub_chunks_per_slice = std::max(1, kMlaSubSpan / chunk);
+                const bool qa_is_gguf          = !pl.mla_q_a.is_bf16;
+                if (qa_is_gguf) {
+                    gguf::dequantize_rows(pl.mla_q_a.ggml, pl.mla_q_a.w.qdata, pl.mla_q_a.row_bytes,
+                                          H, nullptr, q_lora, d_w_qa16, H, stream);
+                }
+                reset_overflow();
+                int* ovf      = overflow_dev();
+                bool kv_w_ok  = pl.mla_k_b.is_bf16 && pl.mla_v_b.is_bf16;
+                bool kva_w_ok = pl.mla_kv_a_mqa.is_bf16;
+                if (kv_w_ok) {
+                    kernels::bf16_to_f16_checked(pl.mla_k_b.bf16, d_w_kb16,
+                                                 std::int64_t(n_h) * kv_lora * qk_n, ovf, stream);
+                    kernels::bf16_to_f16_checked(pl.mla_v_b.bf16, d_w_vb16,
+                                                 std::int64_t(n_h) * v_dim * kv_lora, ovf, stream);
+                }
+                if (kva_w_ok) {
+                    kernels::bf16_to_f16_checked(pl.mla_kv_a_mqa.bf16, d_w_kva16,
+                                                 std::int64_t(kv_lora + qk_e) * H, ovf, stream);
+                }
+                if ((kv_w_ok || kva_w_ok) && read_overflow()) {
+                    kv_w_ok  = false;
+                    kva_w_ok = false;
+                }
+
+                for (int c_beg = 0; c_beg < n_chunks; c_beg += sub_chunks_per_slice) {
+                    const int c_end  = std::min(n_chunks, c_beg + sub_chunks_per_slice);
+                    const int q_base = chunks[c_beg].off;
+                    const int q_len  = (chunks[c_end - 1].off + chunks[c_end - 1].len) - q_base;
+                    reset_overflow();
+
+                    // MLA Sub-pass 1: pre-queue ALL <= 8 async H2D chunks on copy_stream upfront
+                    // so PCIe streams continuously while GPU runs Pass C[il-1] + Q/KV proj!
+                    sync_compute_to_copy();
+                    const int scnt = c_end - c_beg;
+                    for (int i = 0; i < scnt; ++i) {
+                        const auto& ck    = chunks[c_beg + i];
+                        const int loc_off = ck.off - q_base;
+                        float* h_dst      = d_mla_h + std::int64_t(loc_off) * 4 * H;
+                        check_cuda(cudaMemcpyAsync(h_dst, h_host + std::size_t(ck.off) * row_bytes,
+                                                   std::size_t(ck.len) * row_bytes,
+                                                   cudaMemcpyHostToDevice, copy_stream),
+                                   "mla s1 H2D");
+                        check_cuda(cudaEventRecord(ev_h2d_done[i % kMaxMlaSliceEv], copy_stream),
+                                   "mla s1 rec");
+                    }
+                    for (int i = 0; i < scnt; ++i) {
+                        const auto& ck    = chunks[c_beg + i];
+                        const int loc_off = ck.off - q_base;
+                        float* h_dst      = d_mla_h + std::int64_t(loc_off) * 4 * H;
+                        check_cuda(cudaStreamWaitEvent(stream, ev_h2d_done[i % kMaxMlaSliceEv], 0),
+                                   "mla s1 wait");
+
+                        upload_span_chunk(ck.off, ck.len);
+                        if (has_pc) { apply_prev_moe_post(il - 1, ck, h_dst); }
+                        auto* cur_ck  = d_mla_cur + std::int64_t(loc_off) * H;
+                        auto* post_ck = d_mla_post + std::int64_t(loc_off) * 4;
+                        auto* comb_ck = d_mla_comb + std::int64_t(loc_off) * 16;
+                        kernels::hc_pre_norm(h_dst, pl.hc_attn_fn, pl.hc_attn_scale,
+                                             pl.hc_attn_base, pl.input_norm, ck.len, H,
+                                             cfg.mhc_eps, cfg.rms_norm_eps, cfg.mhc_magnitude,
+                                             post_ck, comb_ck, cur_ck,
+                                             static_cast<float*>(d_norm_f32.p), stream);
+                        auto sc      = phase_arena->scope();
+                        auto* m_qa   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * q_lora * 4).data);
+                        auto* m_qa16 = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * q_lora * 2).data);
+                        auto* m_qb   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * (qk_n + qk_e) * 4).data);
+                        auto* m_kva  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * (kv_lora + qk_e) * 4).data);
+                        __half* x16  = nullptr;
+                        if (qa_is_gguf || kva_w_ok) {
+                            x16 = static_cast<__half*>(
+                                phase_arena->alloc_bytes(std::size_t(ck.len) * H * 2).data);
+                            kernels::bf16_to_f16_checked(cur_ck, x16, std::int64_t(ck.len) * H,
+                                                         ovf, stream);
+                        }
+                        if (qa_is_gguf) {
+                            kernels::gemm_f16_f32(q_lora, ck.len, H, d_w_qa16, x16, m_qa, stream);
+                        } else {
+                            project_f32(pl.mla_q_a, cur_ck, ck.len, m_qa, ovf);
+                        }
+                        kernels::rms_rows(m_qa, q_lora, q_lora, ck.len, pl.mla_q_a_norm,
+                                          cfg.mla_latent_norm_eps, m_qa16, nullptr, stream);
+                        project_f32(pl.mla_q_b, m_qa16, ck.len, m_qb);
+                        kernels::scatter_q_head_major_f16(m_qb, loc_off, ck.len, q_len, n_h,
+                                                          qk_n, qk_e, d_mla_qnope, d_mla_qex,
+                                                          ovf, stream);
+                        if (kva_w_ok) {
+                            kernels::gemm_f16_f32(kv_lora + qk_e, ck.len, H, d_w_kva16, x16,
+                                                  m_kva, stream);
+                        } else {
+                            project_f32(pl.mla_kv_a_mqa, cur_ck, ck.len, m_kva);
+                        }
+                        kernels::kv_norm_append_bf16(
+                            m_kva, pl.mla_kv_a_norm, ck.len, kv_lora, qk_e,
+                            cfg.mla_latent_norm_eps,
+                            static_cast<const std::int32_t*>(d_positions.p), nullptr, int(seq),
+                            mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
+                    }
+                    sync_copy_to_compute();
+
+                    // MLA Sub-pass 2: Unabsorbed sm_75 Flash-MLA for slice [q_base, q_base + q_len)
+                    bool mla_ovf = false;
+                    if (kv_w_ok) {
+                        const __nv_bfloat16* kv_seq_ptr =
+                            mla_kv[pl.mla_idx].ptr + std::int64_t(seq) * mla_kv_seq_stride;
+                        const int tot_kv  = int(base_pos) + q_base + q_len;
+                        const float scale = 1.0F / std::sqrt(float(cfg.qk_head_dim()));
+                        for (int kv_b = 0; kv_b < tot_kv; kv_b += kSpanSkv) {
+                            const int cur_kv = std::min(kSpanSkv, tot_kv - kv_b);
+                            kernels::extract_mla_kv_f16(kv_seq_ptr, kv_b, cur_kv, kv_lora, qk_e,
+                                                        d_ckv16, d_kex16, ovf, stream);
+                            kernels::mla_expand_kv_f16(n_h, cur_kv, kv_lora, qk_n, d_w_kb16,
+                                                       d_w_vb16, d_ckv16, d_knope16, d_v16,
+                                                       stream);
+                            kernels::check_f16_finite(d_knope16,
+                                                      std::int64_t(n_h) * cur_kv * qk_n, ovf,
+                                                      stream);
+                            kernels::check_f16_finite(d_v16, std::int64_t(n_h) * cur_kv * v_dim,
+                                                      ovf, stream);
+                            kernels::mla_unabs_prefill_sm75(
+                                {d_mla_qnope, d_mla_qex, d_knope16, d_kex16, d_v16, d_mla_o,
+                                 d_mla_m, d_mla_l, n_h, q_len, cur_kv, int(base_pos) + q_base,
+                                 kv_b, scale, kv_b == 0, kv_b + cur_kv >= tot_kv},
+                                stream);
+                        }
+                        mla_ovf = read_overflow();
+                    } else {
+                        mla_ovf = true;
+                    }
+
+                    // MLA Sub-pass 3: reads d_mla_h DIRECTLY from VRAM (ZERO H2D!), applies MLA
+                    // hc_post + FFN pre + router, and overlaps async D2H -> h_host on d2h_stream!
+                    for (int i = 0; i < scnt; ++i) {
+                        const auto& ck      = chunks[c_beg + i];
+                        const int loc_off   = ck.off - q_base;
+                        float* h_ptr        = d_mla_h + std::int64_t(loc_off) * 4 * H;
+                        const auto* cur_ck  = d_mla_cur + std::int64_t(loc_off) * H;
+                        const auto* post_ck = d_mla_post + std::int64_t(loc_off) * 4;
+                        const auto* comb_ck = d_mla_comb + std::int64_t(loc_off) * 16;
+                        upload_span_chunk(ck.off, ck.len);
+                        if (!mla_ovf) {
+                            auto sc      = phase_arena->scope();
+                            auto* m_gate = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * v_dim * 4).data);
+                            auto* m_g16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * v_dim * 2).data);
+                            project_f32(pl.mla_gate, cur_ck, ck.len, m_gate);
+                            kernels::mla_gate_mul_head_major(d_mla_o, loc_off, ck.len, q_len,
+                                                             n_h, v_dim, m_gate, m_g16, stream);
+                            project_f32(pl.mla_output, m_g16, ck.len,
+                                        static_cast<float*>(d_sub_out.p));
+                        } else {
+                            // Exact BF16 absorbed fallback (also re-writes exact KV if kva_w_ok overflowed).
+                            auto sc       = phase_arena->scope();
+                            auto* m_qa    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * q_lora * 4).data);
+                            auto* m_qa16  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * q_lora * 2).data);
+                            auto* m_qb    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * (qk_n + qk_e) * 4).data);
+                            auto* m_kva   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * (kv_lora + qk_e) * 4).data);
+                            auto* m_qnope = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * qk_n * 2).data);
+                            auto* m_qex   = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * qk_e * 2).data);
+                            auto* m_qabs  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * kv_lora * 4).data);
+                            auto* m_qpack = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * (kv_lora + qk_e) * 2).data);
+                            auto* m_lat   = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * kv_lora * 2).data);
+                            auto* m_v     = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * v_dim * 4).data);
+                            auto* m_gate  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * v_dim * 4).data);
+                            auto* m_g16   = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(ck.len) * n_h * v_dim * 2).data);
+                            void* deq_buf = (!pl.mla_k_b.is_bf16 || !pl.mla_v_b.is_bf16)
+                                                ? phase_arena->alloc_bytes(std::size_t(n_h) * kv_lora * qk_n * 2).data
+                                                : nullptr;
+                            project_f32(pl.mla_kv_a_mqa, cur_ck, ck.len, m_kva);
+                            kernels::kv_norm_append_bf16(
+                                m_kva, pl.mla_kv_a_norm, ck.len, kv_lora, qk_e,
+                                cfg.mla_latent_norm_eps,
+                                static_cast<const std::int32_t*>(d_positions.p), nullptr, int(seq),
+                                mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
+                            project_f32(pl.mla_q_a, cur_ck, ck.len, m_qa);
+                            kernels::rms_rows(m_qa, q_lora, q_lora, ck.len, pl.mla_q_a_norm,
+                                              cfg.mla_latent_norm_eps, m_qa16, nullptr, stream);
+                            project_f32(pl.mla_q_b, m_qa16, ck.len, m_qb);
+                            kernels::split_q_nope_extra(m_qb, ck.len, n_h, qk_n, qk_e, m_qnope,
+                                                        m_qex, stream);
+                            const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.mla_k_b, deq_buf);
+                            kernels::batched_head_gemm_bf16_f32(ck.len, n_h, kv_lora, qk_n, m_qnope,
+                                                                kb_bf16, m_qabs, stream);
+                            kernels::pack_q_absorbed_bf16(m_qabs, m_qex, ck.len, n_h, kv_lora, qk_e,
+                                                          m_qpack, stream);
+                            kernels::mla_attention_bf16(
+                                {m_qpack, ck.len, n_h, kv_lora, qk_e,
+                                 static_cast<const std::int32_t*>(d_positions.p), nullptr, int(seq),
+                                 mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride,
+                                 1.0F / std::sqrt(float(cfg.qk_head_dim())), 1, nullptr, m_lat},
+                                stream);
+                            const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.mla_v_b, deq_buf);
+                            kernels::batched_head_gemm_bf16_f32(ck.len, n_h, v_dim, kv_lora, m_lat,
+                                                                vb_bf16, m_v, stream);
+                            project_f32(pl.mla_gate, cur_ck, ck.len, m_gate);
+                            kernels::mla_gate_mul(m_v, m_gate, ck.len, n_h * v_dim, m_g16, stream);
+                            project_f32(pl.mla_output, m_g16, ck.len,
+                                        static_cast<float*>(d_sub_out.p));
+                        }
+                        kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                                 post_ck, comb_ck, ck.len, H, stream);
+                        run_moe_prep_router(pl, ck, h_ptr, /*d2h_h_after_pre=*/true, i % 3);
+                    }
+                    sync_copy_to_compute();
+                }
+                run_moe_pass_b(pl);
+            }
+        }
+
+        // =====================================================================
+        // Step 3: Final Layer (Layer 24) fast path: Pass C[23] + KV append for all S tokens;
+        // full Layer 24 MLA + MoE + head ONLY for the trailing `logit_rows` (usually 0 or 1)!
+        // =====================================================================
+        {
+            const std::uint32_t last_il = cfg.num_hidden_layers - 1;
+            const auto& pl_last         = layers[last_il];
+            const int lrows             = int(logit_rows);
+            const int logit_start       = S - lrows;
+            bool last_kva_f16           = pl_last.is_mla && pl_last.mla_kv_a_mqa.is_bf16;
+            if (last_kva_f16) {
+                reset_overflow();
+                kernels::bf16_to_f16_checked(pl_last.mla_kv_a_mqa.bf16, d_w_kva16,
+                                             std::int64_t(kv_lora + qk_e) * H, overflow_dev(),
+                                             stream);
+                if (read_overflow()) { last_kva_f16 = false; }
+            }
+            auto run_last_kv = [&](bool use_f16) {
+                if (use_f16) { reset_overflow(); }
+                run_chunked_h_pass(/*need_d2h=*/false, [&](int, const SpanChunk& ck, float* h_ptr,
+                                                           int) -> bool {
+                    upload_span_chunk(ck.off, ck.len);
+                    if (last_il > 1) { apply_prev_moe_post(last_il - 1, ck, h_ptr); }
+                    if (lrows > 0 && ck.off + ck.len > logit_start) {
+                        const int s0       = std::max(0, logit_start - ck.off);
+                        const int sn       = ck.len - s0;
+                        const float* src_h = h_ptr + std::int64_t(s0) * 4 * H;
+                        check_cuda(cudaMemcpyAsync(
+                                       h_host + std::size_t(ck.off + s0 - logit_start) * row_bytes,
+                                       src_h, std::size_t(sn) * row_bytes, cudaMemcpyDeviceToHost,
+                                       stream), "final layer h tail D2H");
+                    }
+                    if (pl_last.is_mla) {
+                        kernels::hc_pre_norm(h_ptr, pl_last.hc_attn_fn, pl_last.hc_attn_scale,
+                                             pl_last.hc_attn_base, pl_last.input_norm, ck.len,
+                                             H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                             cfg.mhc_magnitude,
+                                             static_cast<float*>(d_hc_post.p),
+                                             static_cast<float*>(d_hc_comb.p),
+                                             static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                             static_cast<float*>(d_norm_f32.p), stream);
+                        auto sc   = phase_arena->scope();
+                        auto* kva = static_cast<float*>(
+                            phase_arena->alloc_bytes(std::size_t(ck.len) * (kv_lora + qk_e) * 4)
+                                .data);
+                        if (use_f16) {
+                            auto* x16 = static_cast<__half*>(
+                                phase_arena->alloc_bytes(std::size_t(ck.len) * H * 2).data);
+                            kernels::bf16_to_f16_checked(
+                                static_cast<const __nv_bfloat16*>(d_norm_bf16.p), x16,
+                                std::int64_t(ck.len) * H, overflow_dev(), stream);
+                            kernels::gemm_f16_f32(kv_lora + qk_e, ck.len, H, d_w_kva16, x16,
+                                                  kva, stream);
+                        } else {
+                            project_f32(pl_last.mla_kv_a_mqa,
+                                        static_cast<const __nv_bfloat16*>(d_norm_bf16.p),
+                                        ck.len, kva);
+                        }
+                        kernels::kv_norm_append_bf16(
+                            kva, pl_last.mla_kv_a_norm, ck.len, kv_lora, qk_e,
+                            cfg.mla_latent_norm_eps,
+                            static_cast<const std::int32_t*>(d_positions.p), nullptr, int(seq),
+                            mla_kv[pl_last.mla_idx].ptr, mla_kv_seq_stride, stream);
+                    }
+                    return false;
+                });
+            };
+            run_last_kv(last_kva_f16);
+            if (last_kva_f16 && read_overflow()) { run_last_kv(false); }
+
+            // Return bank 0 to ExpertDelivery before running narrow Layer 24 tail (uses persistent cache!).
+            check_cuda(ninfer::wait_for_stream(stream), "span release bank sync");
+            loan_guard.release();
+
+            if (lrows > 0) {
+                upload_span_chunk(logit_start, lrows);
+                check_cuda(cudaMemcpyAsync(d_h.p, h_host, std::size_t(lrows) * row_bytes,
+                                           cudaMemcpyHostToDevice, stream), "final layer h tail H2D");
+                const auto [splits, _] = mla_splits_for(base_pos + std::uint32_t(logit_start), lrows);
+                (void)run_layer_step(seq, last_il, lrows, lrows, lrows > 8, false, splits,
+                                     /*store_tap=*/false, int(base_pos + std::uint32_t(logit_start)));
+                run_final_head(lrows, lrows, 0);
+            }
+        }
+
+        // =====================================================================
+        // Step 4: Commit DFlash2 taps (mid-span checkpoint into lane 1 first, then lane 0!)
+        // =====================================================================
+        if (mid_ckpt_pos != 0) {
+            if (spine) {
+                // Preserve pre-span [base_pos - 2048, base_pos) cyclic history in lane 1 before
+                // committing mid-span taps ending at mid_ckpt_pos!
+                spine->copy_lane(spine->lane(seq, 0), spine->lane(seq, 1), stream);
+                for (int off = 0; off < mid_tap_len; off += chunk) {
+                    const int n = std::min(chunk, mid_tap_len - off);
+                    for (int ti = 0; ti < n_taps; ++ti) {
+                        const std::size_t src_off =
+                            (std::size_t(ti) * std::size_t(mid_tap_len) + std::size_t(off)) *
+                            tap_row_b;
+                        check_cuda(cudaMemcpyAsync(d_spine_tap_bf16.p, mid_taps_host + src_off,
+                                                   std::size_t(n) * tap_row_b,
+                                                   cudaMemcpyHostToDevice, stream),
+                                   "span mid tap H2D");
+                        Tensor tap_rows(d_spine_tap_bf16.p, DType::BF16, {4 * H, n, 1, 1});
+                        spine->store_tap(std::uint32_t(ti), tap_rows, 0, stream);
+                    }
+                    spine->commit(spine->lane(seq, 1),
+                                  base_pos + std::uint32_t(mid_tap_from + off), 0,
+                                  std::uint32_t(n), stream);
+                }
+            }
+            st.ckpt_pos          = mid_ckpt_pos;
+            st.ckpt_effort_alpha = st.effort_alpha;
+            st.ckpt_lora         = st.lora_key;
+            st.has_ckpt          = true;
+            st.mid_ckpt_ready    = true;
+            st.pending_mid_ckpt  = 0;
+        }
+        if (spine && tap_len > 0) {
+            for (int off = 0; off < tap_len; off += chunk) {
+                const int n = std::min(chunk, tap_len - off);
+                for (int ti = 0; ti < n_taps; ++ti) {
+                    const std::size_t src_off =
+                        (std::size_t(ti) * std::size_t(tap_len) + std::size_t(off)) *
+                        tap_row_b;
+                    check_cuda(cudaMemcpyAsync(d_spine_tap_bf16.p, taps_host + src_off,
+                                               std::size_t(n) * tap_row_b,
+                                               cudaMemcpyHostToDevice, stream),
+                               "span tap H2D");
+                    Tensor tap_rows(d_spine_tap_bf16.p, DType::BF16, {4 * H, n, 1, 1});
+                    spine->store_tap(std::uint32_t(ti), tap_rows, 0, stream);
+                }
+                spine->commit(spine->lane(seq, 0), base_pos + std::uint32_t(tap_from + off), 0,
+                              std::uint32_t(n), stream);
+            }
+        }
+    }
+
     // Core single-sequence forward body (prefill, decode, or speculative verify).
     void run_single_seq(std::uint32_t seq, int T, int logit_rows, bool is_prefill, bool is_verify,
                         int splits_override, int logit_dst_row = 0) {
-        const int H = int(cfg.hidden_size);
-        auto* h_ptr = static_cast<float*>(d_h.p);
+        const int H        = int(cfg.hidden_size);
+        const int base_pos = is_prefill ? int(seqs[seq].position) : -1;
+        auto* h_ptr        = static_cast<float*>(d_h.p);
         if (token_embedding.is_bf16) {
             kernels::gather_bf16_to_f32(token_embedding.bf16,
                                         static_cast<const std::int32_t*>(d_tokens.p), T, H,
@@ -1498,7 +2962,7 @@ struct Executor::Impl {
         kernels::expand_streams(h_ptr, T, 4, H, stream);
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             if (!run_layer_step(seq, il, T, logit_rows, is_prefill, is_verify, splits_override,
-                                /*store_tap=*/true)) {
+                                /*store_tap=*/true, base_pos)) {
                 break;
             }
         }
@@ -1526,10 +2990,11 @@ struct Executor::Impl {
     }
 
     static std::pair<int, std::uint32_t> mla_splits_for(std::uint32_t, int T) noexcept {
-        // 1 CTA = (token, split) across all 16 heads. Splits depends ONLY on T (zero position
-        // buckets -> no CUDA graph duplication): T=1 -> 16 CTAs, T=2..8 -> 16..64 CTAs, T>8 -> T CTAs.
-        if (T <= 1) { return {16, 0U}; }
-        if (T <= 8) { return {8, 0U}; }
+        // 1 CTA = (token-tile, split) across all 40 heads: on Turing sm_75 (30 SMs),
+        // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses MT4 Bc=16 with 12 splits.
+        // Splits depends ONLY on T (zero position buckets -> no CUDA graph duplication).
+        if (T <= 1) { return {30, 0U}; }
+        if (T <= 8) { return {12, 0U}; }
         return {1, 0U};
     }
 };
@@ -1578,6 +3043,8 @@ void Executor::reset(std::uint32_t sequence, bool) {
     st.has_pending_verify = false;
     st.verify_w           = 0;
     st.has_ckpt           = false;
+    st.pending_mid_ckpt   = 0;
+    st.mid_ckpt_ready     = false;
     st.rda_live_slot      = 0;
     const std::size_t s_bytes = impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float);
     check_cuda(cudaMemsetAsync(impl_->rda_s_slots[sequence].p, 0, s_bytes, impl_->stream),
@@ -1685,6 +3152,18 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
         }
         impl_->run_prompt_span(sequence, tokens, logit_rows, state_at);
         st.position += std::uint32_t(T);
+        return;
+    }
+    if (impl_->options.checkpoints && st.pending_mid_ckpt > st.position &&
+        st.pending_mid_ckpt < st.position + std::uint32_t(T)) {
+        const std::uint32_t mid_pos = st.pending_mid_ckpt;
+        const std::size_t n1        = std::size_t(mid_pos - st.position);
+        st.pending_mid_ckpt         = 0;
+        forward(sequence, tokens.subspan(0, n1), 0U, mid_pos);
+        SequenceSnapshot snap{};
+        snapshot(sequence, snap);
+        st.mid_ckpt_ready = true;
+        forward(sequence, tokens.subspan(n1), logit_rows, state_at);
         return;
     }
     std::vector<std::int32_t> pos(T);
@@ -1954,6 +3433,25 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
     st.effort_alpha       = st.ckpt_effort_alpha;
     st.lora_key           = st.ckpt_lora;
     st.has_pending_verify = false;
+    st.pending_mid_ckpt   = 0;
+    st.mid_ckpt_ready     = false;
+}
+
+void Executor::set_mid_span_checkpoint(std::uint32_t sequence, std::uint32_t position) {
+    auto& st            = impl_->seqs.at(sequence);
+    st.pending_mid_ckpt = position;
+    st.mid_ckpt_ready   = false;
+}
+
+std::optional<SequenceSnapshot> Executor::take_mid_span_checkpoint(std::uint32_t sequence) {
+    auto& st = impl_->seqs.at(sequence);
+    if (!st.mid_ckpt_ready || !st.has_ckpt) { return std::nullopt; }
+    st.mid_ckpt_ready = false;
+    SequenceSnapshot out;
+    out.position     = st.ckpt_pos;
+    out.effort_alpha = st.ckpt_effort_alpha;
+    out.lora         = st.ckpt_lora;
+    return out;
 }
 
 bool Executor::rewind(std::uint32_t, std::uint32_t tokens) { return tokens == 0; }
@@ -2070,6 +3568,8 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     st.effort_alpha       = decode_effort_alpha(image.lora);
     st.has_pending_verify = false;
     st.has_ckpt           = false;
+    st.pending_mid_ckpt   = 0;
+    st.mid_ckpt_ready     = false;
 }
 
 } // namespace ninfer::models::raon1

@@ -993,11 +993,25 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The message checkpoint at a prompt step's end when the steps copy or read the experts
-    // (MessageCheckpoint::on_steps); where they stay on the GPU, as placed.
+    // (MessageCheckpoint::on_steps); where they stay on the GPU or the executor supports
+    // mid-span checkpointing without splitting a span, keep the natural boundary capped to fit
+    // the host context cache budget.
     [[nodiscard]] std::uint32_t checkpoint_on_steps(std::uint32_t at,
                                                     std::span<const std::uint32_t> frontiers,
                                                     std::span<const ContextMediaMark> media,
                                                     std::uint32_t from) const {
+        if constexpr (requires { instance.executor->set_mid_span_checkpoint(0U, 0U); }) {
+            if (store.enabled()) {
+                const std::uint64_t budget = store.host_budget();
+                constexpr std::uint64_t kMargin = 4ULL << 20;
+                while (at > from + MessageCheckpoint::kGrain &&
+                       instance.executor->image_bytes(at) + kMargin > budget) {
+                    at = ((at - 1) / MessageCheckpoint::kGrain) * MessageCheckpoint::kGrain;
+                }
+                if (at > from && instance.executor->image_bytes(at) > budget) { return 0; }
+            }
+            return at;
+        }
         if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
         return MessageCheckpoint::on_steps(at, frontiers, media, instance.executor->prompt_step(),
                                            from);
@@ -1515,11 +1529,22 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
+    // When the executor supports mid-span checkpointing, a single shared/message frontier inside
+    // the span is captured inline without splitting the prompt span into two expert passes.
     [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r) {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
+        bool skipped_one    = false;
         for (const std::uint32_t frontier : r.shared_at) {
             if (frontier > r.prefilled) {
+                if constexpr (requires(typename Instance::Executor& e) {
+                                  e.set_mid_span_checkpoint(0U, 0U);
+                              }) {
+                    if (!skipped_one && frontier < until) {
+                        skipped_one = true;
+                        continue;
+                    }
+                }
                 until = std::min(until, frontier);
                 break;
             }
@@ -1889,6 +1914,21 @@ struct SequenceCore<Instance>::Impl {
             return;
         }
         if (lengths.empty()) {
+            // If a single shared/message checkpoint frontier falls strictly inside this span and
+            // the executor supports mid-span checkpointing, capture it inline without an extra
+            // full-model expert pass.
+            if constexpr (requires { executor.set_mid_span_checkpoint(0U, 0U); }) {
+                std::uint32_t mid_frontier = 0;
+                if (reuse_prefixes && r.reusable) {
+                    for (const std::uint32_t frontier : r.shared_at) {
+                        if (frontier > r.prefilled && frontier < r.prefilled + n) {
+                            mid_frontier = frontier;
+                            break;
+                        }
+                    }
+                }
+                executor.set_mid_span_checkpoint(r.slot, mid_frontier);
+            }
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
@@ -2055,6 +2095,22 @@ struct SequenceCore<Instance>::Impl {
         r.prefilled += n;
         r.progress = Clock::now();
         count_prefill(r, r.prefilled - r.reused, r.progress);
+        if constexpr (requires { executor.take_mid_span_checkpoint(0U); }) {
+            if (const auto mid = executor.take_mid_span_checkpoint(r.slot);
+                mid && reuse_prefixes && r.reusable && mid->position <= slot.fed.size() &&
+                std::binary_search(r.shared_at.begin(), r.shared_at.end(), mid->position)) {
+                std::vector<TokenId> mid_tokens(slot.fed.begin(),
+                                                slot.fed.begin() + std::ptrdiff_t(mid->position));
+                std::vector<MediaMark> mid_media;
+                for (const MediaMark& m : slot.media) {
+                    if (m.begin < mid->position) { mid_media.push_back(m); }
+                }
+                store_image(r.slot, mid_tokens, mid_media, &*mid,
+                            mid->position == r.checkpoint_at || mid->position == r.departure_at
+                                ? PrefixReusePath::PrivateLongAnchor
+                                : PrefixReusePath::SharedStablePrefix);
+            }
+        }
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
             store_image(r.slot, slot.fed, slot.media, nullptr,

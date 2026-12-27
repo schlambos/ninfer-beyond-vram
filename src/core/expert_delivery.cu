@@ -812,8 +812,6 @@ struct ExpertDelivery::Impl {
     // experts are replaced only while a request is served, never one it routes.
     std::int64_t previous_layer = -1;
     bool previous_wide          = false;
-    // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
-    bool settle_pending         = false;
     bool prompting = false;
     std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
@@ -5907,17 +5905,10 @@ struct ExpertDelivery::Impl {
         // round; the call's tables, uploaded after it, carry the round's evictions before
         // any later layer runs. (AW1 bf51e7bde.)
         const auto learn = [&] {
-            // A prompt's narrow tail chunks still teach the tier: freezing every count for the
-            // whole prompt (Wave 1) left long prefills re-missing the same experts chunk after
-            // chunk and starved the idle exchange's route totals.
+            // Ported from upstream iamwavecut/ninfer-all PR #1453 (59fb9ce51):
+            // prompts leave the decode tier's counts and cache undisturbed (no post-prompt settle).
             if (wide) { return; }
             if (!options.fxs) {
-                if (settle_pending) {
-                    // The first narrow call after a prompt: every swap its routes call for.
-                    settle_pending = false;
-                    set_free();
-                    apply_swaps(tier->settle(), delta);
-                }
                 if (new_pass) { round(delta); }
             }
             last_narrow = std::int64_t(li);
@@ -6090,15 +6081,8 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        // Every ordinary wide chunk joins its routes, prompt phase or not; holding them back
-        // until the prompt ended starved long-prefill learning. A small wide control feed stays
-        // out of the tier so its near-uniform routes do not evict the decode's hot set.
-        if (!options.fxs && !call_small_wide && options.top_k != 0 && pool_of(li).count != 0) {
-            std::lock_guard lock(mutex);
-            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
-                         float(options.top_k));
-            settle_pending = true;
-        }
+        // Ported from upstream iamwavecut/ninfer-all PR #1453 (59fb9ce51):
+        // wide prompt calls promote only into already-free slots and leave tier counts to decode.
         if (!options.fxs && pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
             std::vector<std::int32_t> candidates;
@@ -6740,10 +6724,6 @@ void ExpertDelivery::prompt_phase(bool active) {
             std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
         }
         auto& histogram = p.layers[l].last_prompt;
-        if (!active && !histogram.empty()) {
-            p.tier->prompt(l, histogram, float(p.options.top_k));
-            p.settle_pending = true;
-        }
         histogram.clear();
     }
     if (!active && p.options.fxs) {
@@ -7503,6 +7483,68 @@ std::string ExpertDelivery::cpu_description() const {
     if (!impl_->pool) { return {}; }
     return std::to_string(impl_->pool->threads()) +
            (impl_->pool->pinned() ? " pinned threads" : " threads");
+}
+
+ExpertDelivery::PromptBankLoan ExpertDelivery::borrow_prompt_bank() {
+    auto& p = *impl_;
+    if (p.released || p.banks.empty() || p.options.fxs) { return {}; }
+    drain();
+    DeviceBinding bind(p.rank.device);
+    ExpertDeliveryStats delta;
+    if (p.ahead.bank == 0) { p.leave_ahead(delta); }
+    if (!p.bank_lent.empty() && p.bank_lent[0]) { p.reclaim_bank(0, delta); }
+    auto& bank = p.bank_state[0];
+    if (bank.layer >= 0) {
+        const auto li = std::size_t(bank.layer);
+        auto& bl      = p.layers[li];
+        for (std::size_t e = 0; e < bank.valid.size(); ++e) {
+            if (bl.bank_of[e] == 0) {
+                bl.bank_of[e] = -1;
+                if (bl.slot_of[e] < 0 && bl.lent_of[e] < 0) {
+                    p.point_nowhere(li, std::int32_t(e));
+                }
+            }
+        }
+        bank.layer = -1;
+        std::fill(bank.valid.begin(), bank.valid.end(), 0);
+        std::fill(bank.pal_bytes.begin(), bank.pal_bytes.end(), 0);
+    }
+    p.quiet_passes = 0;
+    if (p.ranges_dirty) {
+        p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(), p.host_ranges->size(),
+                   cudaMemcpyHostToDevice);
+        p.ranges_dirty = false;
+    }
+    p.upload_tables();
+    p.finish(p.copies);
+    p.add(delta);
+    return {p.banks[0].p, p.banks[0].bytes};
+}
+
+void ExpertDelivery::release_prompt_bank() {
+    // Bank 0 was cleared and un-lent on borrow; persistent VRAM slots remain intact.
+}
+
+void ExpertDelivery::resident_expert_ptrs(std::size_t layer,
+                                          std::span<const void*> gate_up_out,
+                                          std::span<const void*> down_out) const {
+    const auto& p = *impl_;
+    std::lock_guard lock(p.mutex);
+    if (layer >= p.layers.size()) { return; }
+    const auto& bl = p.layers[layer];
+    const std::size_t n = std::min({bl.slot_of.size(), gate_up_out.size(), down_out.size()});
+    for (std::size_t e = 0; e < n; ++e) {
+        const std::int32_t s = bl.slot_of[e];
+        if (s >= 0 && bl.source.experts[e].size() >= 2 &&
+            p.slots[std::size_t(s)].pal_bytes[0] == 0 &&
+            p.slots[std::size_t(s)].pal_bytes[1] == 0) {
+            gate_up_out[e] = p.slot_blob(s, 0);
+            down_out[e]    = p.slot_blob(s, 1);
+        } else {
+            gate_up_out[e] = nullptr;
+            down_out[e]    = nullptr;
+        }
+    }
 }
 
 } // namespace ninfer
