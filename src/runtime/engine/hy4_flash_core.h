@@ -33,8 +33,13 @@
 #include <utility>
 #include <vector>
 
+namespace ninfer {
+class RouteTrace;
+}
 namespace ninfer::runtime {
 
+// T6: the route trace of a --route-trace run. Declared after the executor so it outlives the
+// expert delivery that writes into it; the delivery holds its own reference as well.
 struct Hy4FlashInstance {
     std::unique_ptr<models::hy4_flash::Model> model;
     models::qwen3_5::Frontend frontend;
@@ -43,6 +48,7 @@ struct Hy4FlashInstance {
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
     std::filesystem::path record_profile;
+    std::shared_ptr<ninfer::RouteTrace> route_trace;
 };
 
 struct ConstructedHy4Flash {

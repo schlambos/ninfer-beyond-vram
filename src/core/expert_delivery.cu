@@ -1011,6 +1011,7 @@ struct ExpertDelivery::Impl {
     // next split, then that call's cached pairs), so post work writes only free slots. Cached
     // experts are replaced only while a request is served, never one it routes.
     std::int64_t previous_layer = -1;
+    std::uint32_t call_sequence = 0; // the handshake sequence of the call being served (T6)
     bool previous_wide          = false;
     // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
     bool settle_pending         = false;
@@ -1042,7 +1043,9 @@ struct ExpertDelivery::Impl {
 
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
-        : rank(r), options(o) {
+        : rank(r), options(std::move(o)) {
+        // T6: a trace the engine offered because its executor does not pass one.
+        if (!options.trace) { options.trace = RouteTrace::take_offered(); }
         DeviceBinding bind(rank.device);
         if (specs.empty() || options.pair_capacity == 0) {
             throw std::invalid_argument("expert delivery: layers and pair capacity are required");
@@ -1713,6 +1716,12 @@ struct ExpertDelivery::Impl {
         try {
             rounds       = create_copy_stream(copy_kernel);
             ahead_copies = create_copy_stream(copy_kernel);
+            if (options.trace && options.trace->v3()) {
+                options.trace->stream("copies", copies);
+                options.trace->stream("rounds", rounds);
+                options.trace->stream("ahead_copies", ahead_copies);
+                options.trace->stream("compute", rank.stream);
+            }
             if (copy_kernel) {
                 call_queue  = std::make_unique<SegmentCopies>(copies, kCallSegments);
                 round_queue = std::make_unique<SegmentCopies>(rounds, kRoundSegments);
@@ -8448,7 +8457,44 @@ struct ExpertDelivery::Impl {
                           1e6 * delta.service_seconds / double(delta.misses));
         }
         delta.tier_cost_ratio = tier->ratio();
-        if (options.trace && (options.top_k == 10 || options.top_k == 16)) {
+        call_sequence = request.sequence;
+        if (options.trace && options.trace->v3()) {
+            // T6: one call record and one record per routed row, all 16 ids of the row in router
+            // order, stamped with this request's explicit handshake sequence. RouteTrace maps
+            // the sequence to its owning trace step and returns a capture-unique call_id for
+            // the route rows. A width that is not a multiple of top_k leaves the pair count
+            // short, which the reader rejects.
+            const unsigned k = options.top_k;
+            const auto* ids  = static_cast<const int*>(host_ids->data());
+            RouteTrace::Call call;
+            call.call         = 0;
+            call.sequence     = request.sequence;
+            call.layer        = std::uint32_t(li);
+            call.pairs        = request.width;
+            call.routes       = delta.routes;
+            call.hits         = delta.hits;
+            call.ram          = delta.ram_miss_count;
+            call.file         = delta.file_miss_count;
+            call.la_gpu       = delta.la_gpu_hits;
+            call.la_nvme      = delta.la_nvme_hits + delta.la_nvme_inflight_hits;
+            call.slots        = allocation.cache_slots + allocation.lent_slots;
+            call.service_ns   = std::uint64_t(delta.service_seconds * 1e9);
+            call.copied_bytes = delta.copied_bytes;
+            call.read_bytes   = delta.read_bytes;
+            call.flags        = std::uint8_t((wide ? route_trace_v3::kCallWide : 0) |
+                                             (cpu_operands ? route_trace_v3::kCallCpu : 0));
+            const std::uint32_t index = options.trace->call(call);
+            for (unsigned i = 0; i + k <= request.width; i += k) {
+                unsigned hits = 0, file = 0;
+                for (unsigned j = 0; j < k; ++j) {
+                    const int e = ids[i + j];
+                    if (e < 0 || e >= experts) { options.trace->dropped(); break; }
+                    if (needed[e] & kHit) hits |= 1u << j;
+                    if (on_file(layer.source.experts[e])) file |= 1u << j;
+                }
+                options.trace->route(index, i / k, {ids + i, k}, hits, file, delta.tier_cost_ratio);
+            }
+        } else if (options.trace && (options.top_k == 10 || options.top_k == 16)) {
             const unsigned k = options.top_k;
             const auto* ids  = static_cast<const int*>(host_ids->data());
             for (unsigned i = 0; i + k <= request.width; i += k) {
@@ -8748,6 +8794,9 @@ struct ExpertDelivery::Impl {
             std::lock_guard lock(mutex);
             if (!failure) { failure = std::current_exception(); }
         }
+        // T6 trace region: a failed delivery can leave a published sequence without its call
+        // records; poison the trace footer to Aborted (non-Complete) so it is never read whole.
+        if (options.trace && options.trace->v3()) { options.trace->abort(); }
         if (!post_pf_host_admits.empty()) {
             std::lock_guard lk(pf_mu);
             for (const auto& pa : post_pf_host_admits) {
@@ -9305,6 +9354,27 @@ std::uint32_t ExpertDelivery::ready_first_max_experts() const noexcept {
 void ExpertDelivery::await(cudaStream_t stream) {
     const auto ns = impl_->handshake->wait_prepared(stream);
     if (ns) { impl_->bank_wait_ns.fetch_add(ns, std::memory_order_relaxed); }
+    if (ns && impl_->options.trace && impl_->options.trace->v3()) {
+        // T6: the eager host wait after the stream caught up. wait_prepared() already synced
+        // the compute stream and waited for box.prepared == the current box.requested sequence,
+        // and the next request cannot publish until this host thread leaves await(): the latest
+        // published mailbox request is therefore the exact sequence and layer THIS await waited
+        // for (never the worker's last-served call_sequence/call_layer). Domain is HostSteady;
+        // the reader converts it to Cupti via Kind::Clock brackets, never mixing raw clocks.
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+        std::uint32_t seq = 0, layer = 0;
+        if (auto req = impl_->handshake->pending(UINT32_MAX)) {
+            seq = req->sequence;
+            layer = req->tag;
+        } else if (auto req0 = impl_->handshake->pending(0)) {
+            seq = req0->sequence;
+            layer = req0->tag;
+        }
+        impl_->options.trace->wait(route_trace_v3::Domain::HostSteady, seq, layer,
+                                   std::uint64_t(now) - ns, std::uint64_t(now), 0);
+    }
     impl_->check();
 }
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
@@ -10452,6 +10522,31 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
             ++delta.pair_hits;
         }
     }
+    if (p.options.trace && p.options.trace->v3()) {
+        // T6: the sweep plan routes every prompt row of this layer; the chunk loads that follow
+        // are separate call records with bytes only.
+        const unsigned k = p.options.top_k;
+        RouteTrace::Call call;
+        call.layer        = std::uint32_t(li);
+        call.pairs        = std::uint32_t(num_ids);
+        call.routes       = delta.routes;
+        call.hits         = delta.hits;
+        call.ram          = delta.ram_miss_count;
+        call.file         = delta.file_miss_count;
+        call.slots        = 0;
+        call.flags        = route_trace_v3::kCallSweep;
+        const std::uint32_t index = p.options.trace->call(call);
+        for (std::size_t i = 0; i + k <= num_ids; i += k) {
+            unsigned hits = 0, file = 0;
+            for (unsigned j = 0; j < k; ++j) {
+                const std::int32_t e = ids_host[i + j];
+                if (e < 0 || std::size_t(e) >= E) { p.options.trace->dropped(); break; }
+                if (out_resident_mask[std::size_t(e)]) hits |= 1u << j;
+                if (!p.expert_in_host_ram(li, e)) file |= 1u << j;
+            }
+            p.options.trace->route(index, std::uint32_t(i / k), {ids_host + i, k}, hits, file, 1.0F);
+        }
+    }
     {
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;
@@ -10534,6 +10629,16 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
     delta.serve_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
     delta.service_seconds = delta.serve_seconds;
+    if (p.options.trace && p.options.trace->v3()) {
+        // T6: the chunk's submitted bytes; it routes nothing of its own.
+        RouteTrace::Call call;
+        call.layer        = std::uint32_t(li);
+        call.service_ns   = std::uint64_t(delta.service_seconds * 1e9);
+        call.copied_bytes = delta.copied_bytes;
+        call.read_bytes   = delta.read_bytes;
+        call.flags        = std::uint8_t(route_trace_v3::kCallSweep | route_trace_v3::kCallChunk);
+        (void)p.options.trace->call(call);
+    }
     {
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;
