@@ -279,6 +279,9 @@ struct T5ControllerConfig {
     // clamped [0.60, 1.30]). Struct default false keeps unit tests deterministic; enabled in
     // serving via t5_controller_config_from_env() (NINFER_DFLY_T5_CAL, default 1).
     bool enable_online_cal = false;
+    // When true (NINFER_DFLY_T5_CAL_FLOOR, default 0 for safe A/B), apply calibrated_p(j, probs[j])
+    // to floor[j] for j >= 1 (keeping j == 0 strictly on raw probs[0] for M4 greedy parity!).
+    bool cal_floor_j1      = false;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -316,6 +319,7 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.55F, 0.0F, 1.0F);
     cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
     cfg.enable_online_cal     = parse_bool("NINFER_DFLY_T5_CAL", true);
+    cfg.cal_floor_j1          = parse_bool("NINFER_DFLY_T5_CAL_FLOOR", false);
     return cfg;
 }
 
@@ -454,7 +458,8 @@ public:
     // applies when costs are in ms) and enforces adaptive T=4->5+ cumulative survival cliff.
     [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots]) const noexcept {
         if (j < 0 || j >= kT5MaxDrafts) { return false; }
-        if (!(probs[j] >= cfg_.floor[std::min(j, 2)])) { return false; }
+        const float fp = (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j]) : probs[j];
+        if (!(fp >= cfg_.floor[std::min(j, 2)])) { return false; }
         const float cliff_p  = effective_cliff_p(hist);
         const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
@@ -488,9 +493,9 @@ public:
         double best_e = 1.0;
         for (int k = 1; k <= made; ++k) {
             const int j = k - 1;
-            if (probs != nullptr && cfg_.enforce_choose_floor &&
-                !(probs[j] >= cfg_.floor[std::min(j, 2)])) {
-                break;
+            if (probs != nullptr && cfg_.enforce_choose_floor) {
+                const float fp = (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j]) : probs[j];
+                if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
             }
             c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j])) : hist[j]);
             if (probs != nullptr && j >= cfg_.cliff_draft_idx && cliff_p > 0.0F &&
