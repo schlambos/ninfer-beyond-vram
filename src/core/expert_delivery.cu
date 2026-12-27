@@ -10854,6 +10854,18 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
                                       std::vector<std::vector<std::int32_t>>& out_chunks,
                                       Phase phase) {
     auto& p = *impl_;
+    if (p.host_cache) {
+        // lookup() and stage_commit() mark the current epoch non-evictable. Rotating
+        // per chunk exposed the *other* bank's RAM to stage_begin() before its copy
+        // finished. Keep one epoch per layer, preserving ping-pong within that layer.
+        for (std::size_t k = 0; k < p.sweep_ready_recorded.size(); ++k) {
+            if (p.sweep_ready_recorded[k]) {
+                CUDA_CHECK(ninfer::wait_for_event(p.sweep_bank_ready[k]));
+                p.sweep_ready_recorded[k] = false;
+            }
+        }
+        p.host_cache->begin_epoch();
+    }
     p.last_sweep_speculative.store(phase == Phase::Speculative, std::memory_order_release);
     p.last_sweep_decode.store(phase == Phase::Decode, std::memory_order_release);
     const auto& layer = p.layers.at(li);
@@ -10996,7 +11008,7 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
     auto** htbl = static_cast<const void**>(p.sweep_host_tables[std::size_t(k)]->data());
     std::memset(htbl, 0, layer.table_bytes);
 
-    if (p.host_cache) { p.host_cache->begin_epoch(); }
+    // The layer owns both banks' HostTier sources until their H2Ds have landed.
     ExpertDeliveryStats delta{};
     p.pieces.clear();
     p.zeroes.clear();
@@ -11064,7 +11076,8 @@ void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
         p.banks[1].growable.unmap(0, p.banks[1].growable.bytes());
         p.allocation.bank_bytes = p.banks[0].backing_bytes();
         (void)p.grow();
-    } else if (p.copy_kernel && p.call_queue) {
+    } else if (p.host_cache || (p.copy_kernel && p.call_queue)) {
+        // A following narrow request may advance the epoch before another sweep.
         p.finish(p.copies);
     }
     p.active_sweep_split_bank0 = false;
