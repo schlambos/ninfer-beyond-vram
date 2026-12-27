@@ -127,20 +127,20 @@ set_tests_properties(ninfer_file_read_queue_priority_test PROPERTIES SKIP_RETURN
 
 # Deterministic fault injection around the real FileReadQueue driver, and the incremental
 # readiness fixture that drives the production seal decision from the real per-read callbacks.
-# Both compile the real queue source against the test ring backend.
+# One test-only instance of the real queue with the deterministic ring. Keep the
+# production library and bundled tests free of the backend override.
+add_library(ninfer_test_ring OBJECT "${CMAKE_CURRENT_LIST_DIR}/../file_read_queue_test_ring.cpp")
+ninfer_test_includes(ninfer_test_ring)
+target_compile_definitions(ninfer_test_ring PUBLIC NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+target_link_libraries(ninfer_test_ring PRIVATE ninfer_core)
+
 ninfer_add_test(ninfer_file_read_queue_faults_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue_faults.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/../../src/core/file_read_queue.cpp"
-  LIBRARIES ninfer_core)
-target_compile_definitions(ninfer_file_read_queue_faults_test
-  PRIVATE NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+  LIBRARIES ninfer_test_ring ninfer_core)
 
 ninfer_add_test(ninfer_incremental_readiness_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_incremental_readiness.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/../../src/core/file_read_queue.cpp"
-  LIBRARIES ninfer_core)
-target_compile_definitions(ninfer_incremental_readiness_test
-  PRIVATE NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+  LIBRARIES ninfer_test_ring ninfer_core)
 
 ninfer_add_test(ninfer_expert_transport_device_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_transport_device.cu"
