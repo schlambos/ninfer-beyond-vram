@@ -320,8 +320,9 @@ struct Dfly21Drafter::Impl {
         std::vector<cudaKernelNodeParams> node_params;
         std::vector<kernels::Dfly21MlaArgs> last_args;
     };
-    bool graph_enabled    = true;
-    bool lc_graph_enabled = true;
+    bool graph_enabled          = true;
+    bool lc_graph_enabled       = true;
+    std::size_t graph_min_free  = 24ULL << 20;
     GraphEntry graphs[kMaxGraphQ]{};
 
     // Per-slot CUDA graph for the fixed-shape LC + argmax + confidence (+ streaming D2H) body
@@ -459,20 +460,35 @@ struct Dfly21Drafter::Impl {
         return m;
     }
 
+    struct ActCache {
+        const __nv_bfloat16* src = nullptr;
+        int k                    = 0;
+        int cols                 = 0;
+        bool guard               = false;
+        bool trans               = false;
+    };
+
     void project_bf16_to_f32(const DevMatrix& m, const __nv_bfloat16* x, int cols, float* out,
-                             cudaStream_t stream) {
-        const bool guard         = gguf::vector_activation_f16_sums(m.ggml);
-        const __nv_bfloat16* xin = x;
-        if (guard) {
-            check_cuda(cudaMemcpyAsync(d_guard_bf16.p, x, std::size_t(cols) * m.k * 2,
-                                       cudaMemcpyDeviceToDevice, stream),
-                       "dfly guard copy");
-            kernels::guard_columns(static_cast<__nv_bfloat16*>(d_guard_bf16.p), m.k, cols,
-                                   static_cast<float*>(d_guard_scale.p), stream);
-            xin = static_cast<const __nv_bfloat16*>(d_guard_bf16.p);
-        }
+                             cudaStream_t stream, ActCache* cache = nullptr) {
+        const bool guard = gguf::vector_activation_f16_sums(m.ggml);
         const bool trans = gguf::vector_activation_transposed(m.ggml, cols);
-        gguf::quantize_vector_activation(xin, m.k, cols, nullptr, d_vec_act.p, stream, trans);
+        const bool hit   = (cache != nullptr && cache->src == x && cache->k == m.k &&
+                            cache->cols == cols && cache->guard == guard && cache->trans == trans);
+        if (!hit) {
+            const __nv_bfloat16* xin = x;
+            if (guard) {
+                check_cuda(cudaMemcpyAsync(d_guard_bf16.p, x, std::size_t(cols) * m.k * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "dfly guard copy");
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(d_guard_bf16.p), m.k, cols,
+                                       static_cast<float*>(d_guard_scale.p), stream);
+                xin = static_cast<const __nv_bfloat16*>(d_guard_bf16.p);
+            }
+            gguf::quantize_vector_activation(xin, m.k, cols, nullptr, d_vec_act.p, stream, trans);
+            if (cache != nullptr) {
+                *cache = ActCache{.src = x, .k = m.k, .cols = cols, .guard = guard, .trans = trans};
+            }
+        }
         gguf::VectorOutput vo;
         vo.f32           = out;
         vo.column_stride = m.rows;
@@ -693,13 +709,19 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
         return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
                  std::strcmp(e, "off") == 0);
     }();
+    p.graph_min_free = [] {
+        const char* e = std::getenv("NINFER_DFLY_GRAPH_MIN_FREE_MIB");
+        if (!e || !e[0]) { return std::size_t(24) << 20; }
+        const long v = std::strtol(e, nullptr, 10);
+        return std::size_t(std::clamp<long>(v, 0, 1024)) << 20;
+    }();
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
-                 "graph=%d, lc_graph=%d, VRAM=%.1f MiB)\n",
+                 "graph=%d, lc_graph=%d, min_free=%zu MiB, VRAM=%.1f MiB)\n",
                  gguf_path.c_str(), p.hp.n_layer, p.hp.block_size, p.max_draft,
                  int(p.hp.enable_logit_correction), int(p.hp.enable_confidence_head),
-                 int(p.graph_enabled), int(p.lc_graph_enabled),
+                 int(p.graph_enabled), int(p.lc_graph_enabled), p.graph_min_free >> 20,
                  double(p.vram_bytes) / 1048576.0);
 }
 
@@ -918,7 +940,17 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                               static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
             const auto* u_bf16 = static_cast<const __nv_bfloat16*>(p.d_norm_bf16.p);
 
-            p.project_bf16_to_f32(L.q_a, u_bf16, Q, static_cast<float*>(p.d_q_a.p), st);
+            // Group sibling projections on u_bf16 back-to-back (q_a, kv_a_mqa, attn_gate) so
+            // d_vec_act / d_guard_scale are quantized once per layer instead of 3x (bit-exact).
+            Impl::ActCache attn_cache{};
+            p.project_bf16_to_f32(L.q_a, u_bf16, Q, static_cast<float*>(p.d_q_a.p), st, &attn_cache);
+            p.project_bf16_to_f32(L.kv_a_mqa, u_bf16, Q, static_cast<float*>(p.d_kv_pe.p), st,
+                                  &attn_cache);
+            if (L.attn_gate.valid) {
+                p.project_bf16_to_f32(L.attn_gate, u_bf16, Q, static_cast<float*>(p.d_attn_gate.p),
+                                      st, &attn_cache);
+            }
+
             kernels::rms_rows(static_cast<const float*>(p.d_q_a.p), q_lora, q_lora, Q,
                               L.q_a_norm.ptr(), eps, static_cast<__nv_bfloat16*>(p.d_q_a_bf16.p),
                               nullptr, st);
@@ -936,7 +968,6 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                                      static_cast<const float*>(p.d_q_pe.p), Q, heads, kv_lora,
                                      qk_rope, static_cast<__half*>(p.d_q_packed.p), st);
 
-            p.project_bf16_to_f32(L.kv_a_mqa, u_bf16, Q, static_cast<float*>(p.d_kv_pe.p), st);
             kernels::mla_kv_post({static_cast<const float*>(p.d_kv_pe.p), Q, kv_lora, qk_rope,
                                   L.kv_a_norm.ptr(), eps, d_pos_ptr, d_slots_ptr, req.freq_sparse,
                                   static_cast<__half*>(p.d_draft_k.p), 0, nullptr, 0, 0},
@@ -956,8 +987,6 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                 static_cast<float*>(p.d_attn_v.p), v_dim, heads * v_dim, st);
 
             if (L.attn_gate.valid) {
-                p.project_bf16_to_f32(L.attn_gate, u_bf16, Q, static_cast<float*>(p.d_attn_gate.p),
-                                      st);
                 kernels::mla_gate_mul(static_cast<const float*>(p.d_attn_v.p),
                                       static_cast<const float*>(p.d_attn_gate.p), Q, heads * v_dim,
                                       static_cast<__nv_bfloat16*>(p.d_attn_gated.p), st);
@@ -975,8 +1004,11 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
 
             kernels::rms_rows(d_h, H, H, Q, L.ffn_norm.ptr(), eps,
                               static_cast<__nv_bfloat16*>(p.d_norm_bf16.p), nullptr, st);
-            p.project_bf16_to_f32(L.ffn_gate, u_bf16, Q, static_cast<float*>(p.d_ffn_gate.p), st);
-            p.project_bf16_to_f32(L.ffn_up, u_bf16, Q, static_cast<float*>(p.d_ffn_up.p), st);
+            Impl::ActCache ffn_cache{};
+            p.project_bf16_to_f32(L.ffn_gate, u_bf16, Q, static_cast<float*>(p.d_ffn_gate.p), st,
+                                  &ffn_cache);
+            p.project_bf16_to_f32(L.ffn_up, u_bf16, Q, static_cast<float*>(p.d_ffn_up.p), st,
+                                  &ffn_cache);
             kernels::swiglu(static_cast<const float*>(p.d_ffn_gate.p),
                             static_cast<const float*>(p.d_ffn_up.p), Q, n_ff,
                             static_cast<__nv_bfloat16*>(p.d_ffn_mid.p), st);
@@ -1011,6 +1043,16 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
             check_cuda(ninfer::wait_for_stream(st), "dfly graph key swap sync");
             p.destroy_graph_entry(entry);
             entry.disabled = false;
+        }
+        if (!entry.disabled && entry.exec == nullptr) {
+            std::size_t free_b = 0, total_b = 0;
+            if (p.graph_min_free > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                free_b < p.graph_min_free) {
+                entry.disabled = true;
+                std::fprintf(stderr,
+                             "hy4_flash dfly21: skipping graph Q=%d (free=%.1f MiB < %zu MiB); using eager\n",
+                             Q, double(free_b) / 1048576.0, p.graph_min_free >> 20);
+            }
         }
         if (!entry.disabled && entry.exec == nullptr) {
             cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
@@ -1317,6 +1359,16 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                 lg.disabled = false;
             }
             if (!lg.disabled && lg.exec == nullptr) {
+                std::size_t free_b = 0, total_b = 0;
+                if (p.graph_min_free > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                    free_b < p.graph_min_free) {
+                    lg.disabled = true;
+                    std::fprintf(stderr,
+                                 "hy4_flash dfly21: skipping lc graph s=%d (free=%.1f MiB < %zu MiB); using eager\n",
+                                 s, double(free_b) / 1048576.0, p.graph_min_free >> 20);
+                }
+            }
+            if (!lg.disabled && lg.exec == nullptr) {
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                     (void)cudaGetLastError();
                     lg.disabled = true;
@@ -1343,8 +1395,10 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
                         (void)cudaGetLastError();
                         lg.disabled = true;
                     } else {
+                        // lc_graphs[s] has zero dynamic node params; release cudaGraph_t immediately.
+                        (void)cudaGraphDestroy(g);
                         lg.key   = lkey;
-                        lg.graph = g;
+                        lg.graph = nullptr;
                         lg.exec  = ex;
                         (void)cudaGetLastError();
                     }
