@@ -376,10 +376,15 @@ public:
     // kProbeInterval rounds, always drafts (no persistent lockout).
     [[nodiscard]] bool skip_drafts(const T5SourceSurvival& seq, const float (&hist)[kT5HistSlots],
                                    int cap) const noexcept {
+        if (cap <= 0) { return true; }
+        // Match M4 Dfly21DraftRuleAdapt::skip_drafts (dfly21_rule.h:301): never lock out a
+        // request whose survival >= 0.22 before conditional confidence filtering can pick
+        // high-certainty runs (fixes w2-a/w2-e prose_sampled lockout at draft_n=5!).
+        if (hist[0] >= 0.22F) { return false; }
         const bool probe = cfg_.enable_periodic_probe
                                ? seq.needs_probe()
                                : (seq.observed_first < T5SourceSurvival::kProbeObservations);
-        if (probe || cap <= 0) { return false; }
+        if (probe) { return false; }
         const double one = 1.0 / cost_plain_;
         double c = 1.0, e = 1.0;
         for (int k = 1; k <= cap && k <= kT5MaxDrafts; ++k) {
@@ -399,7 +404,7 @@ public:
         const int b = std::clamp(j, 0, 2);
         const double num = kCalPrior + cal_act_[b];
         const double den = kCalPrior + cal_pred_[b];
-        return float(std::clamp(num / std::max(1e-6, den), 0.60, 1.30));
+        return float(std::clamp(num / std::max(1e-6, den), 0.75, 1.25));
     }
 
     [[nodiscard]] float calibrated_p(int j, float p) const noexcept {
@@ -563,7 +568,7 @@ private:
     double cost_plain_ = 1.0;
     double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
     double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
-    static constexpr double kCalDecay = 0.96, kCalPrior = 4.0;
+    static constexpr double kCalDecay = 0.96, kCalPrior = 12.0;
     double cal_pred_[3]{};
     double cal_act_[3]{};
 };

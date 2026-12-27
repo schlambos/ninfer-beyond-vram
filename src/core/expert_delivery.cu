@@ -48,6 +48,8 @@
 #include <thread>
 #include <tuple>
 #if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #endif
 #include <utility>
@@ -669,6 +671,14 @@ struct ExpertDelivery::Impl {
     };
     cudaStream_t demote_stream = nullptr;
     std::vector<PendingHostDemote> pending_demotes;
+    std::vector<StagedCopy> deferred_demote_copies;
+    std::vector<StagedCopy> pf_ready_batch;
+    bool demote_low_prio = true;
+    bool demote_defer = true;
+    std::size_t demote_reserve_env = 0;
+    bool pin_threads = false;
+    int pin_cpu_service = 0;
+    int pin_cpu_pf = 1;
     bool host_exclusive = true;
     bool host_demote = true;
     bool decode_scratch_mode = false;
@@ -730,6 +740,10 @@ struct ExpertDelivery::Impl {
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
     std::atomic<std::uint64_t> pf_nvme_filtered_low_w_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_score_cnt_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_score_sum_milli_ctr{0};
+    std::atomic<float> pf_nvme_score_min_ctr{1e9F};
+    std::atomic<float> pf_nvme_score_max_ctr{-1e9F};
     // T6: completed lookahead drive read bytes (completed payload, attributed at completion).
     std::atomic<std::uint64_t> pf_nvme_read_bytes_ctr{0};
     struct ServePfWait {
@@ -1398,6 +1412,35 @@ struct ExpertDelivery::Impl {
             if (const char* env = std::getenv("NINFER_HOST_PREFILL_BYPASS"); env && env[0]) {
                 host_prefill_bypass = (env[0] != '0');
             }
+            if (const char* env = std::getenv("NINFER_DEMOTE_LOW_PRIO"); env && env[0]) {
+                demote_low_prio = (env[0] != '0');
+            }
+            if (const char* env = std::getenv("NINFER_DEMOTE_DEFER"); env && env[0]) {
+                demote_defer = (env[0] != '0');
+            }
+            if (const char* env = std::getenv("NINFER_DEMOTE_RESERVE"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= 0 && v <= 512) { demote_reserve_env = std::size_t(v); }
+            }
+            if (const char* env = std::getenv("NINFER_PIN_THREADS"); env && env[0]) {
+                pin_threads = (env[0] != '0');
+            }
+            if (const char* env = std::getenv("NINFER_PIN_CORES"); env && env[0]) {
+                int c0 = pin_cpu_service, c1 = pin_cpu_pf;
+                if (std::sscanf(env, "%d,%d", &c0, &c1) == 2 && c0 >= 0 && c1 >= 0) {
+                    pin_cpu_service = c0;
+                    pin_cpu_pf = c1;
+                }
+            }
+            if (pin_threads) {
+                const unsigned ncpu = std::thread::hardware_concurrency();
+                if (ncpu > 0 && (unsigned(pin_cpu_service) >= ncpu || unsigned(pin_cpu_pf) >= ncpu)) {
+                    pin_threads = false;
+                } else {
+                    std::fprintf(stderr, "expert delivery: pinning service->cpu%d pf->cpu%d\n",
+                                 pin_cpu_service, pin_cpu_pf);
+                }
+            }
             if (host_prefill_bypass) {
                 std::fprintf(stderr, "expert delivery: HostTier prefill bypass enabled\n");
             }
@@ -1846,7 +1889,24 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaEventCreate(&copies_begun));
             CUDA_CHECK(cudaEventCreate(&copies_done));
             if (host_cache && host_exclusive && host_demote && !options.fxs) {
-                CUDA_CHECK(cudaStreamCreateWithFlags(&demote_stream, cudaStreamNonBlocking));
+                if (demote_low_prio) {
+                    int least_prio = 0, greatest_prio = 0;
+                    if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) ==
+                            cudaSuccess &&
+                        least_prio != greatest_prio) {
+                        CUDA_CHECK(cudaStreamCreateWithPriority(
+                            &demote_stream, cudaStreamNonBlocking, least_prio));
+                    } else {
+                        (void)cudaGetLastError();
+                        CUDA_CHECK(cudaStreamCreateWithFlags(&demote_stream, cudaStreamNonBlocking));
+                    }
+                } else {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&demote_stream, cudaStreamNonBlocking));
+                }
+                std::fprintf(stderr,
+                             "expert delivery: demote_stream prio=%s defer=%d reserve=%zu\n",
+                             demote_low_prio ? "low" : "default", int(demote_defer),
+                             demote_reserve_env ? demote_reserve_env : options.demote_reserve);
             }
             if (options.fxs) {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&fxs_d2h, cudaStreamNonBlocking));
@@ -1906,7 +1966,7 @@ struct ExpertDelivery::Impl {
                     if (const char* mw = std::getenv("NINFER_LA_NVME_MIN_W"); mw && mw[0]) {
                         char* end = nullptr;
                         const float v = std::strtof(mw, &end);
-                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 1.0F) {
+                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 10.0F) {
                             la_nvme_min_w = v;
                         }
                     }
@@ -2071,13 +2131,19 @@ struct ExpertDelivery::Impl {
         // Keep the worker alive until the last graph's waits and consumers finish.
         ninfer::wait_for_stream(rank.stream);
         if (la_enabled) {
+            const std::uint64_t sc_n = pf_nvme_score_cnt_ctr.load(std::memory_order_relaxed);
+            const double sc_avg = sc_n ? double(pf_nvme_score_sum_milli_ctr.load(std::memory_order_relaxed)) / (1000.0 * double(sc_n)) : 0.0;
+            const float sc_min = sc_n ? pf_nvme_score_min_ctr.load(std::memory_order_relaxed) : 0.0F;
+            const float sc_max = sc_n ? pf_nvme_score_max_ctr.load(std::memory_order_relaxed) : 0.0F;
             std::fprintf(stderr,
                          "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
-                         "nvme_inflight=%llu nvme_filtered_low_w=%llu gpu_issued=%llu gpu_hits=%llu\n",
+                         "nvme_inflight=%llu nvme_filtered_low_w=%llu nvme_score(n=%llu min=%.3f avg=%.3f max=%.3f) "
+                         "gpu_issued=%llu gpu_hits=%llu\n",
                          static_cast<unsigned long long>(counters.la_nvme_issued),
                          static_cast<unsigned long long>(counters.la_nvme_hits),
                          static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
                          static_cast<unsigned long long>(pf_nvme_filtered_low_w_ctr.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(sc_n), double(sc_min), sc_avg, double(sc_max),
                          static_cast<unsigned long long>(counters.la_gpu_issued),
                          static_cast<unsigned long long>(counters.la_gpu_hits));
         }
@@ -2392,8 +2458,9 @@ struct ExpertDelivery::Impl {
     }
 
     std::size_t demote_reserve_for(const Pool& pool) const noexcept {
-        return (demote_stream && options.demote_reserve > 0)
-                   ? std::min<std::size_t>(options.demote_reserve, pool.count / 16)
+        const std::size_t req = demote_reserve_env > 0 ? demote_reserve_env : options.demote_reserve;
+        return (demote_stream && req > 0)
+                   ? std::min<std::size_t>(req, pool.count / 16)
                    : 0;
     }
 
@@ -4906,6 +4973,14 @@ struct ExpertDelivery::Impl {
     }
 
     void pf_worker_loop() {
+#if defined(__linux__)
+        if (pin_threads) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(pin_cpu_pf, &set);
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+        }
+#endif
         std::uint32_t last_seq = 0;
         auto active_until = std::chrono::steady_clock::now();
         std::vector<std::pair<std::size_t, std::int32_t>> cand_near;
@@ -4986,7 +5061,7 @@ struct ExpertDelivery::Impl {
                     const int e = local_ids[i];
                     if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
                     seen[e] = 1;
-                    if (use_min_w) {
+                    if (local_has_scores) {
                         const std::uint16_t h = local_scores[i];
                         const std::uint32_t sign = std::uint32_t(h & 0x8000U) << 16;
                         const std::uint32_t exp  = (h >> 10) & 0x1FU;
@@ -5004,7 +5079,20 @@ struct ExpertDelivery::Impl {
                             const std::uint32_t bits = sign | ((exp + 112U) << 23) | (mant << 13);
                             std::memcpy(&w, &bits, sizeof(w));
                         }
-                        if (!(w >= la_nvme_min_w)) {
+                        if (std::isfinite(w)) {
+                            pf_nvme_score_cnt_ctr.fetch_add(1, std::memory_order_relaxed);
+                            if (w > 0.0F) {
+                                pf_nvme_score_sum_milli_ctr.fetch_add(
+                                    std::uint64_t(double(w) * 1000.0), std::memory_order_relaxed);
+                            }
+                            float cur_min = pf_nvme_score_min_ctr.load(std::memory_order_relaxed);
+                            while (w < cur_min && !pf_nvme_score_min_ctr.compare_exchange_weak(
+                                                      cur_min, w, std::memory_order_relaxed)) {}
+                            float cur_max = pf_nvme_score_max_ctr.load(std::memory_order_relaxed);
+                            while (w > cur_max && !pf_nvme_score_max_ctr.compare_exchange_weak(
+                                                      cur_max, w, std::memory_order_relaxed)) {}
+                        }
+                        if (use_min_w && !(w >= la_nvme_min_w)) {
                             pf_nvme_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
@@ -6721,63 +6809,93 @@ struct ExpertDelivery::Impl {
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
         flush_reads(stream, direct ? nullptr : share_reads);
         if (!serve_pf_waits.empty()) {
+            // Ready-first 2-pass poll over serve_pf_waits: launch batched H2D for every
+            // already-landed (state==2) prefetch immediately before spinning on any remaining
+            // in-flight (state==1) straggler so a slow BG6 read never blocks ready SN850 slots.
             bool any_fallback = false;
-            for (const auto& w : serve_pf_waits) {
-                auto& ps = pf_slots[std::size_t(w.slot)];
-                std::uint8_t st = ps.state.load(std::memory_order_acquire);
-                while (st == 1) {
-                    spin_hint();
-                    st = ps.state.load(std::memory_order_acquire);
-                }
-                const auto& blobs = layers[w.li].source.experts[std::size_t(w.exp)];
-                if (st == 2) {
-                    for (std::uint32_t b = 0; b < w.nb; ++b) {
-                        const std::byte* hp = ps.base + ps.off[b] + ps.pfx[b];
-                        const std::byte* dp = ps.dev + ps.off[b] + ps.pfx[b];
-                        transfer(stream, w.dst[b], hp, dp, std::size_t(w.bytes[b]),
-                                 cudaMemcpyHostToDevice);
-                        delta.copied_bytes += w.bytes[b];
-                        if (!tracking) { continue; }
-                        Piece probe{};
-                        probe.target = w.dst[b];
-                        probe.bytes = blobs[b].bytes;
-                        probe.tier_key = tier_key_of(w.li, w.exp, b);
-                        probe.scratch_bank = w.scratch_bank;
-                        probe.scratch_slot = w.scratch_slot;
-                        XportReadId id;
-                        if (!xport_decode_piece(probe, id)) { continue; }
-                        // The joined bytes are already in host memory: declare them preloaded and
-                        // attribute the H2D copy before this destination can be sealed.
-                        transport::RangeSpec spec;
-                        spec.blob = id.blob;
-                        spec.bytes = probe.bytes;
-                        spec.cover_bytes = probe.bytes;
-                        spec.preloaded = true;
-                        spec.destination_offset = 0;
-                        (void)xport_tracker.add_range(id.key, spec);
-                        xport_note_work(id.key, w.bytes[b], transport::DeviceWorkKind::Payload);
-                        xport_try_seal(id.key);
-                    }
-                } else {
-                    for (std::uint32_t b = 0; b < w.nb; ++b) {
-                        Piece fp{};
-                        fp.target = w.dst[b];
-                        fp.bytes = blobs[b].bytes;
-                        fp.extents = blobs[b].extents;
-                        // Keep the compressed-tier key so the fallback's cold reads attach to the
-                        // projection this join already declared: a fallback must still complete.
-                        fp.tier_key = tier_key_of(w.li, w.exp, b);
-                        stage(fp, delta, stream);
-                        delta.copied_bytes += blobs[b].bytes;
-                    }
-                    any_fallback = true;
-                    ++xport_joined_fallbacks;
-                    for (auto& join : xport_pending_joins) {
-                        if (join.layer == std::uint32_t(w.li) &&
-                            join.expert == std::uint32_t(w.exp)) {
-                            join.served_by_prefetch = false;
+            std::vector<std::uint8_t> pf_done(serve_pf_waits.size(), 0);
+            std::vector<std::size_t> ready_indices;
+            ready_indices.reserve(serve_pf_waits.size());
+            std::size_t remaining_waits = serve_pf_waits.size();
+            while (remaining_waits > 0) {
+                pf_ready_batch.clear();
+                ready_indices.clear();
+                bool progressed = false;
+                for (std::size_t wi = 0; wi < serve_pf_waits.size(); ++wi) {
+                    if (pf_done[wi]) { continue; }
+                    const auto& w = serve_pf_waits[wi];
+                    auto& ps = pf_slots[std::size_t(w.slot)];
+                    const std::uint8_t st = ps.state.load(std::memory_order_acquire);
+                    if (st == 1) { continue; }
+                    pf_done[wi] = 1;
+                    --remaining_waits;
+                    progressed = true;
+                    if (st == 2) {
+                        for (std::uint32_t b = 0; b < w.nb; ++b) {
+                            const std::byte* hp = ps.base + ps.off[b] + ps.pfx[b];
+                            const std::byte* dp = ps.dev + ps.off[b] + ps.pfx[b];
+                            pf_ready_batch.push_back(
+                                {w.dst[b], reinterpret_cast<const std::uint8_t*>(hp),
+                                 std::size_t(w.bytes[b]),
+                                 reinterpret_cast<const std::uint8_t*>(dp)});
+                        }
+                        ready_indices.push_back(wi);
+                    } else {
+                        const auto& blobs = layers[w.li].source.experts[std::size_t(w.exp)];
+                        for (std::uint32_t b = 0; b < w.nb; ++b) {
+                            Piece fp{};
+                            fp.target = w.dst[b];
+                            fp.bytes = blobs[b].bytes;
+                            fp.extents = blobs[b].extents;
+                            // Keep the compressed-tier key so the fallback's cold reads attach to
+                            // the projection this join already declared: a fallback must still
+                            // complete.
+                            fp.tier_key = tier_key_of(w.li, w.exp, b);
+                            stage(fp, delta, stream);
+                            delta.copied_bytes += blobs[b].bytes;
+                        }
+                        any_fallback = true;
+                        ++xport_joined_fallbacks;
+                        for (auto& join : xport_pending_joins) {
+                            if (join.layer == std::uint32_t(w.li) &&
+                                join.expert == std::uint32_t(w.exp)) {
+                                join.served_by_prefetch = false;
+                            }
                         }
                     }
+                }
+                if (!pf_ready_batch.empty()) {
+                    transfer_batch(stream, pf_ready_batch, cudaMemcpyHostToDevice);
+                    for (const std::size_t wi : ready_indices) {
+                        const auto& w = serve_pf_waits[wi];
+                        const auto& blobs = layers[w.li].source.experts[std::size_t(w.exp)];
+                        for (std::uint32_t b = 0; b < w.nb; ++b) {
+                            delta.copied_bytes += w.bytes[b];
+                            if (!tracking) { continue; }
+                            Piece probe{};
+                            probe.target = w.dst[b];
+                            probe.bytes = blobs[b].bytes;
+                            probe.tier_key = tier_key_of(w.li, w.exp, b);
+                            probe.scratch_bank = w.scratch_bank;
+                            probe.scratch_slot = w.scratch_slot;
+                            XportReadId id;
+                            if (!xport_decode_piece(probe, id)) { continue; }
+                            // The joined bytes are already in host memory: declare them preloaded
+                            // and attribute the H2D copy before this destination can be sealed.
+                            transport::RangeSpec spec;
+                            spec.blob = id.blob;
+                            spec.bytes = probe.bytes;
+                            spec.cover_bytes = probe.bytes;
+                            spec.preloaded = true;
+                            spec.destination_offset = 0;
+                            (void)xport_tracker.add_range(id.key, spec);
+                            xport_note_work(id.key, w.bytes[b], transport::DeviceWorkKind::Payload);
+                            xport_try_seal(id.key);
+                        }
+                    }
+                }
+                if (!progressed && remaining_waits > 0) {
+                    spin_hint();
                 }
             }
             serve_pf_waits.clear();
@@ -6848,7 +6966,15 @@ struct ExpertDelivery::Impl {
         ++delta.evictions;
     }
 
+    void flush_deferred_demotes() {
+        if (!demote_stream || deferred_demote_copies.empty()) { return; }
+        XportClassGuard bg(*this, transport::TrafficClass::Background);
+        transfer_batch(demote_stream, deferred_demote_copies, cudaMemcpyDeviceToHost);
+        deferred_demote_copies.clear();
+    }
+
     void record_pending_demotes() {
+        flush_deferred_demotes();
         if (!demote_stream || pending_demotes.empty()) { return; }
         bool any_new = false;
         for (const auto& pd : pending_demotes) {
@@ -6967,10 +7093,20 @@ struct ExpertDelivery::Impl {
                                 throw;
                             }
                             try {
-                                for (std::size_t b = 0; b < vblobs.size(); ++b) {
-                                    transfer(demote_stream, host_cache->stage_buf(hslot, b),
-                                             slot_blob(s, b), std::size_t(vblobs[b].bytes),
-                                             cudaMemcpyDeviceToHost);
+                                if (demote_defer) {
+                                    for (std::size_t b = 0; b < vblobs.size(); ++b) {
+                                        deferred_demote_copies.push_back(
+                                            {host_cache->stage_buf(hslot, b),
+                                             reinterpret_cast<const std::uint8_t*>(slot_blob(s, b)),
+                                             std::size_t(vblobs[b].bytes),
+                                             reinterpret_cast<const std::uint8_t*>(slot_blob(s, b))});
+                                    }
+                                } else {
+                                    for (std::size_t b = 0; b < vblobs.size(); ++b) {
+                                        transfer(demote_stream, host_cache->stage_buf(hslot, b),
+                                                 slot_blob(s, b), std::size_t(vblobs[b].bytes),
+                                                 cudaMemcpyDeviceToHost);
+                                    }
                                 }
                             } catch (...) {
                                 throw; // the registered entry is drained by fail()/poll_demotes
@@ -8712,8 +8848,8 @@ struct ExpertDelivery::Impl {
             }
             serve_wait_la_bank = -1;
         }
-        record_pending_demotes();
         launch(copies);
+        record_pending_demotes();
         step("serving, copies by kernel: waiting for the call's copies",
              "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
@@ -9169,6 +9305,7 @@ struct ExpertDelivery::Impl {
         if (fxs_d2h) { ninfer::wait_for_stream(fxs_d2h); }
         // A demotion D2H on demote_stream can still be reading a host staging slot or a slot
         // about to be reused; drain it before any staging reference is released.
+        flush_deferred_demotes();
         if (demote_stream) { ninfer::wait_for_stream(demote_stream); }
         // Nothing can still be reading host staging slots after the copy streams drained;
         // release every pending/prefetch/host-demote reference now.
@@ -9221,6 +9358,14 @@ struct ExpertDelivery::Impl {
 
     void run() {
         DeviceBinding bind(rank.device);
+#if defined(__linux__)
+        if (pin_threads) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(pin_cpu_service, &set);
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+        }
+#endif
         std::uint32_t served = 0;
         auto active_until = std::chrono::steady_clock::now();
         while (!stopping.load(std::memory_order_acquire)) {
