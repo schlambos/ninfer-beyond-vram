@@ -29,6 +29,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -326,6 +327,7 @@ struct Executor::Impl {
     DeviceBuffer d_act_cur_q8, d_act_qa_q8;
     bool cache_q8_act_enabled   = true;
     bool direct_head_q8_enabled = true;
+    bool fuse_q8_vec_enabled    = true;
     // Dedicated low-priority non-blocking stream overlapping lookahead projection/routing with
     // main-stream attention/norms and MoE compute. Adapted from schlambos/ninfer-nemochonk-3090
     // aw2-qwen4-max-throughput (8a4361b40) src/models/qwen4_exp/executor.cpp commit_stream
@@ -801,6 +803,10 @@ struct Executor::Impl {
         }();
         direct_head_q8_enabled = []() {
             const char* e = std::getenv("NINFER_HY4_DIRECT_HEAD_Q8");
+            return e && e[0] == '1';
+        }();
+        fuse_q8_vec_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_FUSE_Q8_VEC");
             return !(e && e[0] == '0');
         }();
         const std::size_t max_head_w =
@@ -1675,6 +1681,52 @@ struct Executor::Impl {
         const __nv_bfloat16* w_bf16 = head_weights_bf16(m);
         kernels::batched_head_gemm_bf16_f32(T, heads, n, k, a, a_head_stride, a_token_stride,
                                             w_bf16, out, out_head_stride, out_token_stride, stream);
+    }
+
+    // Batch up to kMaxVectorJobs sibling Q8_0 decode projections sharing the same K, row_bytes,
+    // and pre-quantized Q8_1 activation into one gguf::vector_products() launch (100% bit-exact:
+    // executes the exact same vec_rows per product; zero new CUDA kernels).
+    struct BatchLinearOut {
+        const LinearMatrix* m = nullptr;
+        float* out            = nullptr;
+    };
+    void project_f32_batch(std::span<const BatchLinearOut> items, const __nv_bfloat16* x, int T,
+                           const void* cached_q8) {
+        if (items.empty()) { return; }
+        bool can_batch = fuse_q8_vec_enabled && cached_q8 != nullptr && items.size() >= 2 &&
+                         items.size() <= std::size_t(gguf::kMaxVectorJobs);
+        if (can_batch) {
+            const LinearMatrix& m0 = *items[0].m;
+            if (m0.is_bf16 || m0.w.qtype != QType::GGUF_Q8_0 ||
+                T < 1 || T > gguf::vector_columns(m0.ggml) ||
+                gguf::vector_activation_f16_sums(m0.ggml)) {
+                can_batch = false;
+            } else {
+                for (std::size_t i = 1; i < items.size(); ++i) {
+                    const LinearMatrix& mi = *items[i].m;
+                    if (mi.is_bf16 || mi.ggml != m0.ggml || mi.row_bytes != m0.row_bytes ||
+                        mi.k != m0.k) {
+                        can_batch = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (can_batch) {
+            const LinearMatrix& m0 = *items[0].m;
+            std::array<gguf::VectorJob, gguf::kMaxVectorJobs> jobs{};
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                gguf::VectorOutput vo;
+                vo.f32           = items[i].out;
+                vo.column_stride = items[i].m->rows;
+                jobs[i]          = {items[i].m->w.qdata, items[i].m->rows, cached_q8, vo};
+            }
+            gguf::vector_products(m0.ggml, m0.row_bytes, m0.k,
+                                  std::span<const gguf::VectorJob>(jobs.data(), items.size()), T,
+                                  stream);
+            return;
+        }
+        for (const auto& it : items) { project_f32(*it.m, x, T, it.out, cached_q8); }
     }
 
     // Helper: quantize a Q8_1 activation buffer once for sibling Q8_0 decode projections.
@@ -2576,13 +2628,36 @@ struct Executor::Impl {
             const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
 
             const void* cur_q8 = maybe_cache_q8(pl.q_a, cur_bf16, T, d_act_cur_q8);
-            project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p), cur_q8);
+            // Batch disjoint Q8_0 projections on cur_bf16 (d_q_a, d_kv_pe, [d_idx_k]).
+            // Note: pl.gate is kept separate because d_attn_gate aliases d_q_a in layout_phase_scratch.
+            if (!pl.is_swa) {
+                const BatchLinearOut attn_in[3] = {
+                    {&pl.q_a, static_cast<float*>(d_q_a.p)},
+                    {&pl.kv_a_mqa, static_cast<float*>(d_kv_pe.p)},
+                    {&pl.idx_k, static_cast<float*>(d_idx_k.p)},
+                };
+                project_f32_batch(attn_in, cur_bf16, T, cur_q8);
+            } else {
+                const BatchLinearOut attn_in[2] = {
+                    {&pl.q_a, static_cast<float*>(d_q_a.p)},
+                    {&pl.kv_a_mqa, static_cast<float*>(d_kv_pe.p)},
+                };
+                project_f32_batch(attn_in, cur_bf16, T, cur_q8);
+            }
             kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
                               int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
                               static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
             const auto* qa_bf16 = static_cast<const __nv_bfloat16*>(d_q_a_bf16.p);
             const void* qa_q8   = maybe_cache_q8(pl.q_b, qa_bf16, T, d_act_qa_q8);
-            project_f32(pl.q_b, qa_bf16, T, static_cast<float*>(d_q_b.p), qa_q8);
+            if (!pl.is_swa) {
+                const BatchLinearOut qa_out[2] = {
+                    {&pl.q_b, static_cast<float*>(d_q_b.p)},
+                    {&pl.idx_q_b, static_cast<float*>(d_idx_q.p)},
+                };
+                project_f32_batch(qa_out, qa_bf16, T, qa_q8);
+            } else {
+                project_f32(pl.q_b, qa_bf16, T, static_cast<float*>(d_q_b.p), qa_q8);
+            }
             kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r,
                                     d_pos, freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
                                     static_cast<float*>(d_q_pe.p), stream);
@@ -2596,8 +2671,7 @@ struct Executor::Impl {
                                      static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
                                      static_cast<__half*>(d_q_packed.p), stream);
 
-            // KV latent -> cache
-            project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p), cur_q8);
+            // KV latent -> cache (pl.kv_a_mqa already written above by project_f32_batch)
             __half* kv_cache = static_cast<__half*>(
                 pl.is_swa ? swa_caches[pl.swa_idx].p : sparse_caches[pl.sparse_idx].p);
             const std::int64_t kv_seq_stride =
@@ -2608,13 +2682,11 @@ struct Executor::Impl {
                  single_seq, pl.is_swa ? swa_ring : 0},
                 stream);
 
-            // Sparse indexer
+            // Sparse indexer (pl.idx_q_b and pl.idx_k already written above by project_f32_batch)
             if (!pl.is_swa) {
                 const int si = pl.sparse_idx;
-                project_f32(pl.idx_q_b, qa_bf16, T, static_cast<float*>(d_idx_q.p), qa_q8);
                 kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r,
                                           d_pos, freq, stream);
-                project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p), cur_q8);
                 kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T,
                                   pl.idx_k_norm, cfg.rms_norm_eps, nullptr,
                                   static_cast<float*>(d_idx_k.p), stream);
@@ -2728,8 +2800,11 @@ struct Executor::Impl {
             // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
             if (pl.is_dense) {
                 const void* ffn_q8 = maybe_cache_q8(pl.mlp_gate, cur_bf16, T, d_act_cur_q8);
-                project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p), ffn_q8);
-                project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p), ffn_q8);
+                const BatchLinearOut dense_gu[2] = {
+                    {&pl.mlp_gate, static_cast<float*>(d_mlp_gate.p)},
+                    {&pl.mlp_up, static_cast<float*>(d_mlp_up.p)},
+                };
+                project_f32_batch(dense_gu, cur_bf16, T, ffn_q8);
                 kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
                                 static_cast<const float*>(d_mlp_up.p), T,
                                 int(cfg.intermediate_size),
@@ -2832,10 +2907,11 @@ struct Executor::Impl {
                     std::function<void()> run_shared_overlapped;
                     if (overlap_shared) {
                         run_shared_overlapped = [&]() {
-                            project_f32(pl.shared_gate, cur_bf16, T,
-                                        static_cast<float*>(d_dec_sh_gate.p), ffn_q8);
-                            project_f32(pl.shared_up, cur_bf16, T,
-                                        static_cast<float*>(d_dec_sh_up.p), ffn_q8);
+                            const BatchLinearOut sh_gu[2] = {
+                                {&pl.shared_gate, static_cast<float*>(d_dec_sh_gate.p)},
+                                {&pl.shared_up, static_cast<float*>(d_dec_sh_up.p)},
+                            };
+                            project_f32_batch(sh_gu, cur_bf16, T, ffn_q8);
                             kernels::swiglu(static_cast<const float*>(d_dec_sh_gate.p),
                                             static_cast<const float*>(d_dec_sh_up.p), T,
                                             int(cfg.shared_intermediate()),
