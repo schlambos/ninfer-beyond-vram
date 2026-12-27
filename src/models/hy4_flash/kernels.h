@@ -198,6 +198,9 @@ struct MlaAttentionArgs {
 };
 [[nodiscard]] std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora,
                                                          int splits);
+// Opts the sm_80+ Split-KV Tensor-Core decode MLA kernels into dynamic shared memory before
+// any CUDA graph capture begins (safe no-op if NINFER_HY4_DECODE_MLA_MMA=0 or pre-sm_80).
+void prepare_decode_mla_mma() noexcept;
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 
 // out[t][i] = bf16(attn[t][i] * sigmoid(gate[t][i])).
