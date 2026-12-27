@@ -686,6 +686,9 @@ struct ExpertDelivery::Impl {
     bool la_gpu_stream_en = true;
     std::uint32_t la_gpu_k = 3;
     std::uint32_t la_gpu_cap = 0;
+    float la_nvme_min_w = 0.0F;
+    std::uint32_t la_nvme_max_batch = 0;
+    bool host_prefill_bypass = false;
     std::uint32_t la_nvme_k_pre1 = 8, la_nvme_k_post1 = 10, la_nvme_k_pre2 = 6;
     ExpertLookaheadRing* la_ring_host = nullptr;
     ExpertLookaheadRing* la_ring_dev  = nullptr;
@@ -726,6 +729,7 @@ struct ExpertDelivery::Impl {
     std::vector<std::int16_t> pf_map; // [layers * max_experts] -> slot or -1
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
+    std::atomic<std::uint64_t> pf_nvme_filtered_low_w_ctr{0};
     // T6: completed lookahead drive read bytes (completed payload, attributed at completion).
     std::atomic<std::uint64_t> pf_nvme_read_bytes_ctr{0};
     struct ServePfWait {
@@ -1391,6 +1395,12 @@ struct ExpertDelivery::Impl {
             if (const char* env = std::getenv("NINFER_HOST_DEMOTE"); env && env[0]) {
                 host_demote = (env[0] != '0');
             }
+            if (const char* env = std::getenv("NINFER_HOST_PREFILL_BYPASS"); env && env[0]) {
+                host_prefill_bypass = (env[0] != '0');
+            }
+            if (host_prefill_bypass) {
+                std::fprintf(stderr, "expert delivery: HostTier prefill bypass enabled\n");
+            }
             wide_min_pairs = options.fxs ? kFxsWideMinPairs : (host_cache != nullptr ? 1024u : 0u);
             if (const char* env = std::getenv("NINFER_WIDE_MIN_PAIRS"); env && env[0]) {
                 const long v = std::strtol(env, nullptr, 10);
@@ -1893,6 +1903,14 @@ struct ExpertDelivery::Impl {
                     la_nvme_k_pre1  = parse_u("NINFER_LA_NVME_PRE1", 1U, 0U, 8U);
                     la_nvme_k_post1 = parse_u("NINFER_LA_NVME_POST1", 1U, 0U, 8U);
                     la_nvme_k_pre2  = parse_u("NINFER_LA_NVME_PRE2", 0U, 0U, 8U);
+                    if (const char* mw = std::getenv("NINFER_LA_NVME_MIN_W"); mw && mw[0]) {
+                        char* end = nullptr;
+                        const float v = std::strtof(mw, &end);
+                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 1.0F) {
+                            la_nvme_min_w = v;
+                        }
+                    }
+                    la_nvme_max_batch = parse_u("NINFER_LA_NVME_MAX_BATCH", 0U, 0U, 8U);
                     const std::uint32_t sc_kib = parse_u("NINFER_COLD_SUBCHUNK_KIB", 512U, 0U, 4096U);
                     cold_subchunk_bytes = std::uint64_t(sc_kib) << 10U;
 
@@ -1991,12 +2009,13 @@ struct ExpertDelivery::Impl {
                         }
                         la_enabled = true;
                         std::fprintf(stderr,
-                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_stream=%s, nvme_k=%u/%u/%u, subchunk=%uKiB)\n",
+                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
                                      la_nvme_active ? kPfRingSlots : std::size_t(0),
                                      double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
                                      la_gpu_k, la_gpu_cap,
                                      la_copies ? "dedicated-low" : "shared-copies",
-                                     la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, sc_kib);
+                                     la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2,
+                                     double(la_nvme_min_w), la_nvme_max_batch, sc_kib);
                     }
                 }
             }
@@ -2054,10 +2073,11 @@ struct ExpertDelivery::Impl {
         if (la_enabled) {
             std::fprintf(stderr,
                          "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
-                         "nvme_inflight=%llu gpu_issued=%llu gpu_hits=%llu\n",
+                         "nvme_inflight=%llu nvme_filtered_low_w=%llu gpu_issued=%llu gpu_hits=%llu\n",
                          static_cast<unsigned long long>(counters.la_nvme_issued),
                          static_cast<unsigned long long>(counters.la_nvme_hits),
                          static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
+                         static_cast<unsigned long long>(pf_nvme_filtered_low_w_ctr.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(counters.la_gpu_issued),
                          static_cast<unsigned long long>(counters.la_gpu_hits));
         }
@@ -4940,7 +4960,12 @@ struct ExpertDelivery::Impl {
                 const std::uint32_t toks = sl.tokens;
                 const std::uint32_t kind = sl.kind;
                 std::int32_t local_ids[kExpertLookaheadMaxIds];
-                for (std::uint32_t i = 0; i < cnt; ++i) { local_ids[i] = sl.ids[i]; }
+                std::uint16_t local_scores[kExpertLookaheadMaxIds];
+                const bool local_has_scores = (sl.has_scores != 0);
+                for (std::uint32_t i = 0; i < cnt; ++i) {
+                    local_ids[i] = sl.ids[i];
+                    local_scores[i] = local_has_scores ? sl.score_fp16[i] : 0U;
+                }
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (sl.seq != seq || tli >= layers.size()) { continue; }
                 if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
@@ -4956,10 +4981,34 @@ struct ExpertDelivery::Impl {
                 auto& dst_vec = (kind == kLookaheadPreL2) ? cand_far : cand_near;
                 std::uint8_t seen[512]{};
                 std::uint32_t added = 0;
+                const bool use_min_w = local_has_scores && (la_nvme_min_w > 0.0F);
                 for (std::uint32_t i = 0; i < hi_cnt && added < cap; ++i) {
                     const int e = local_ids[i];
                     if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
                     seen[e] = 1;
+                    if (use_min_w) {
+                        const std::uint16_t h = local_scores[i];
+                        const std::uint32_t sign = std::uint32_t(h & 0x8000U) << 16;
+                        const std::uint32_t exp  = (h >> 10) & 0x1FU;
+                        const std::uint32_t mant = h & 0x03FFU;
+                        float w = 0.0F;
+                        if (exp == 0) {
+                            if (mant != 0) {
+                                w = std::ldexp(float(mant), -24);
+                                if (sign) { w = -w; }
+                            }
+                        } else if (exp == 31) {
+                            const std::uint32_t bits = sign | 0x7F800000U | (mant << 13);
+                            std::memcpy(&w, &bits, sizeof(w));
+                        } else {
+                            const std::uint32_t bits = sign | ((exp + 112U) << 23) | (mant << 13);
+                            std::memcpy(&w, &bits, sizeof(w));
+                        }
+                        if (!(w >= la_nvme_min_w)) {
+                            pf_nvme_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
                     const std::size_t key = std::size_t(tli) * max_experts + std::size_t(e);
                     if (vram_present && vram_present[key].load(std::memory_order_relaxed)) { continue; }
                     if (host_cache && host_cache->contains_concurrent(tli, e)) { continue; }
@@ -4970,9 +5019,14 @@ struct ExpertDelivery::Impl {
             }
             last_seq = lat;
             cand.clear();
-            // Prioritize immediate L+1 candidates first, then fill up to tight batch of 8 with L+2
-            // so io_uring completes fast (~1.0-1.5 ms) and stays locked on the immediate wavefront!
-            const std::size_t kMaxPfBatch = std::max<std::size_t>(1, std::max<std::size_t>(la_nvme_k_pre1, la_nvme_k_post1));
+            // Prioritize immediate L+1 candidates first, then fill with L+2.
+            // When weight-gated (NINFER_LA_NVME_MIN_W > 0) or NINFER_LA_NVME_MAX_BATCH is set,
+            // allow >=2 high-confidence candidates so both NVMe drives stay fed without flooding.
+            const std::size_t default_batch =
+                std::max<std::size_t>(la_nvme_min_w > 0.0F ? 2U : 1U,
+                                      std::max<std::size_t>(la_nvme_k_pre1, la_nvme_k_post1));
+            const std::size_t kMaxPfBatch =
+                la_nvme_max_batch > 0U ? std::size_t(la_nvme_max_batch) : default_batch;
             for (const auto& kv : cand_near) {
                 if (cand.size() >= kMaxPfBatch) { break; }
                 cand.push_back(kv);
@@ -5010,8 +5064,14 @@ struct ExpertDelivery::Impl {
                             const std::size_t idx = (pf_cursor + tries) % kPfRingSlots;
                             auto& ps = pf_slots[idx];
                             if (ps.pin_count > 0 || ps.state.load(std::memory_order_relaxed) == 1) { continue; }
+                            const int n_layers_i = int(layers.size());
+                            const bool protect_wrap =
+                                (cur_li >= 0 && n_layers_i > 0 &&
+                                 (ps.li == (cur_li + 1) % n_layers_i ||
+                                  ps.li == (cur_li + 2) % n_layers_i));
                             if (pass == 0 && ps.li >= 0 && cur_li >= 0 &&
-                                (ps.li == cur_li || ps.li == cur_li + 1 || ps.li == cur_li + 2)) {
+                                (ps.li == cur_li || ps.li == cur_li + 1 || ps.li == cur_li + 2 ||
+                                 protect_wrap)) {
                                 continue;
                             }
                             picked = std::int16_t(idx);
@@ -5331,7 +5391,10 @@ struct ExpertDelivery::Impl {
             if (kind != kLookaheadPostL1 && kind != kLookaheadPreL1) { continue; }
             const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
             if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
-            if (kind == kLookaheadPreL1 && cur_li >= 0 && int(tli) != cur_li + 1) { continue; }
+            const bool wrap_l0 = (tli == 0U && cur_li >= 0 && cur_li + 1 >= int(layers.size()));
+            if (kind == kLookaheadPreL1 && cur_li >= 0 && int(tli) != cur_li + 1 && !wrap_l0) {
+                continue;
+            }
 
             const std::size_t bi = tli & 1U;
             auto& bank = gpu_pref[bi];
@@ -5630,7 +5693,7 @@ struct ExpertDelivery::Impl {
         auto& written = lent_slots[std::size_t(l)].written;
         std::byte* base = lent_base(l);
         add_expert_pieces(li, e, [&](std::size_t b) { return base + slot_offset[b]; },
-                          !call_prompt_transport);
+                          !call_prompt_transport && !(host_prefill_bypass && call_wide));
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = layers[li].source.experts[std::size_t(e)][b];
             if (!blob.pal2_bytes && written[b] > blob.bytes) {
@@ -8415,7 +8478,8 @@ struct ExpertDelivery::Impl {
                     std::byte* sbase =
                         static_cast<std::byte*>(banks[0].p) + std::size_t(sslot) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
-                                      !call_prompt_transport,
+                                      !call_prompt_transport &&
+                                          !(host_prefill_bypass && (wide || is_prefill_call)),
                                       /*scratch_bank=*/std::int16_t(0),
                                       /*scratch_slot=*/std::int32_t(sslot));
                     compact_tails(sbase, li, e);
@@ -11185,7 +11249,7 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
         p.compact_tails(slot_base, li, e);
         p.add_expert_pieces(li, e,
                             [&](std::size_t b) { return slot_base + p.slot_offset[b]; },
-                            admit_host);
+                            admit_host && !p.host_prefill_bypass);
     }
 
     p.flush_pieces(delta, p.copies);

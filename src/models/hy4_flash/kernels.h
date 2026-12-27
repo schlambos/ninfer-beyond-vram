@@ -345,11 +345,12 @@ void dfly21_argmax_f32(const float* logits, int vocab, float* tmp_val, std::int3
                        std::int32_t* out_tok, cudaStream_t stream,
                        float* out_p_top1 = nullptr, float* out_margin = nullptr);
 
-// Publishes predicted expert IDs in rank-major order [k * tokens + t] to mapped pinned ring.
+// Publishes predicted expert IDs (and optional FP16 router weights) in rank-major order
+// [k * tokens + t] to mapped pinned ring.
 void publish_expert_lookahead(const std::int32_t* d_ids, int tokens, int top_k,
                               std::uint32_t target_li, std::uint32_t kind,
                               std::uint32_t* d_seq, ExpertLookaheadRing* mapped_ring,
-                              cudaStream_t stream);
+                              cudaStream_t stream, const float* d_weights = nullptr);
 
 // Confidence head: *out_prob = sigmoid(dot([h_s; lc_low], conf_w) + *conf_b).
 void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* conf_w,

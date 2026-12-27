@@ -328,6 +328,7 @@ struct Executor::Impl {
     cudaEvent_t la_fork    = nullptr;
     cudaEvent_t la_done    = nullptr;
     bool la_stream_enabled = true;
+    bool la_l0_enabled     = true;
     DeviceBuffer d_dec_sh_up;
     DeviceBuffer d_dec_sh_mid;
 
@@ -808,6 +809,10 @@ struct Executor::Impl {
             d_moe_x_q8 = alloc(std::size_t(kMaxDecodeGraphT) * std::size_t(cfg.expert_latent_size) * 2);
             la_stream_enabled = []() {
                 const char* e = std::getenv("NINFER_HY4_LA_STREAM");
+                return !(e && e[0] == '0');
+            }();
+            la_l0_enabled = []() {
+                const char* e = std::getenv("NINFER_HY4_LA_L0");
                 return !(e && e[0] == '0');
             }();
             if (la_stream_enabled) {
@@ -2436,7 +2441,8 @@ struct Executor::Impl {
             kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(d_la_ids.p), T, 24,
                                               std::uint32_t(tgt.moe_idx), kind,
                                               delivery->lookahead_seq_device(),
-                                              delivery->lookahead_ring_device(), ls);
+                                              delivery->lookahead_ring_device(), ls,
+                                              static_cast<const float*>(d_la_wt.p));
         };
         // Snapshots h_ptr -> d_la_h on `stream` before forking la_stream so la_stream NEVER
         // aliases h_ptr (safe across Engram/post-iHC in-place writes on `stream`) and joins
@@ -2462,6 +2468,11 @@ struct Executor::Impl {
             }
         };
         if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
+        // Emit Layer-0 MoE (layers[1], moe_idx=0) lookahead right after expand_streams so it
+        // overlaps all of dense layer 0 (Engram + Attention + dense MLP). Gated by NINFER_HY4_LA_L0.
+        if (la_active && la_l0_enabled && cfg.num_hidden_layers > 1 && !layers[1].is_dense) {
+            emit_lookahead_pair(&layers[1], kLookaheadPreL1);
+        }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             const auto& pl = layers[il];
 

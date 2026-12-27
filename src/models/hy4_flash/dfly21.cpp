@@ -320,8 +320,33 @@ struct Dfly21Drafter::Impl {
         std::vector<cudaKernelNodeParams> node_params;
         std::vector<kernels::Dfly21MlaArgs> last_args;
     };
-    bool graph_enabled = true;
+    bool graph_enabled    = true;
+    bool lc_graph_enabled = true;
     GraphEntry graphs[kMaxGraphQ]{};
+
+    // Per-slot CUDA graph for the fixed-shape LC + argmax + confidence (+ streaming D2H) body
+    // inside draft(), removing ~14-17 eager kernel launches per draft slot (~100/round).
+    struct LcGraphKey {
+        int s                = -1;
+        bool emb_from_host   = false;
+        bool emb_is_bf16     = false;
+        int emb_ggml         = 0;
+        const void* emb_data = nullptr;
+        bool want_conf       = false;
+        bool streaming_d2h   = false;
+        bool operator==(const LcGraphKey& o) const noexcept {
+            return s == o.s && emb_from_host == o.emb_from_host && emb_is_bf16 == o.emb_is_bf16 &&
+                   emb_ggml == o.emb_ggml && emb_data == o.emb_data && want_conf == o.want_conf &&
+                   streaming_d2h == o.streaming_d2h;
+        }
+    };
+    struct LcGraphEntry {
+        LcGraphKey key{};
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        bool disabled        = false;
+    };
+    LcGraphEntry lc_graphs[kMaxGraphQ]{};
 
     static std::size_t align256(std::size_t n) noexcept {
         return ((std::max<std::size_t>(n, 256) + 255) / 256) * 256;
@@ -360,8 +385,29 @@ struct Dfly21Drafter::Impl {
         e.key = {};
     }
 
+    void destroy_lc_graph_entry(LcGraphEntry& e) noexcept {
+        if (e.exec != nullptr) {
+            const cudaError_t err = cudaGraphExecDestroy(e.exec);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "hy4_flash dfly21: lc cudaGraphExecDestroy failed: %s\n",
+                             cudaGetErrorString(err));
+            }
+            e.exec = nullptr;
+        }
+        if (e.graph != nullptr) {
+            const cudaError_t err = cudaGraphDestroy(e.graph);
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "hy4_flash dfly21: lc cudaGraphDestroy failed: %s\n",
+                             cudaGetErrorString(err));
+            }
+            e.graph = nullptr;
+        }
+        e.key = {};
+    }
+
     void clear_graphs() noexcept {
         for (auto& g : graphs) { destroy_graph_entry(g); }
+        for (auto& lg : lc_graphs) { destroy_lc_graph_entry(lg); }
     }
 
     ~Impl() { clear_graphs(); }
@@ -641,13 +687,20 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
         return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
                  std::strcmp(e, "off") == 0);
     }();
+    p.lc_graph_enabled = p.graph_enabled && [] {
+        const char* e = std::getenv("NINFER_DFLY_LC_GRAPH");
+        if (!e || !e[0]) { return true; }
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "off") == 0);
+    }();
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
-                 "graph=%d, VRAM=%.1f MiB)\n",
+                 "graph=%d, lc_graph=%d, VRAM=%.1f MiB)\n",
                  gguf_path.c_str(), p.hp.n_layer, p.hp.block_size, p.max_draft,
                  int(p.hp.enable_logit_correction), int(p.hp.enable_confidence_head),
-                 int(p.graph_enabled), double(p.vram_bytes) / 1048576.0);
+                 int(p.graph_enabled), int(p.lc_graph_enabled),
+                 double(p.vram_bytes) / 1048576.0);
 }
 
 Dfly21Drafter::~Dfly21Drafter() = default;
@@ -1144,97 +1197,167 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
     int made = 0;
 
     for (int s = 0; s < n_draft; ++s) {
-        const int col      = s + slot_off;
-        const float* h_s   = d_out_h_f32 + std::int64_t(col) * H;
-        float* logits_s    = d_base_logits + std::int64_t(col) * vocab;
-        const float* lc_lo = nullptr;
+        const int col    = s + slot_off;
+        const float* h_s = d_out_h_f32 + std::int64_t(col) * H;
+        float* logits_s  = d_base_logits + std::int64_t(col) * vocab;
 
-        if (p.hp.enable_logit_correction) {
-            const float* e_prev = d_raw_emb;
-            if (s > 0) {
-                auto* ep = static_cast<float*>(p.d_e_prev.p);
-                if (req.token_embedding.host_data != nullptr) {
-                    int prev_tok = 0;
-                    if (streaming) {
-                        prev_tok = h_toks_out[s - 1];
-                    } else {
-                        check_cuda(cudaMemcpyAsync(h_toks_out, d_out_toks + (s - 1), 4,
-                                                   cudaMemcpyDeviceToHost, st),
-                                   "dfly e_prev tok D2H");
-                        check_cuda(ninfer::wait_for_stream(st), "dfly e_prev sync");
-                        prev_tok = h_toks_out[0];
-                    }
-                    const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
-                    const int tid = std::max(0, std::min(req.token_embedding.rows - 1, prev_tok));
-                    auto* dst = h_base + p.emb_off;
-                    std::memcpy(dst, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
-                    check_cuda(cudaMemcpyAsync(p.d_emb_raw_ptr(), dst, rb, cudaMemcpyHostToDevice, st),
-                               "dfly e_prev emb H2D");
-                    if (req.token_embedding.is_bf16) {
-                        kernels::gather_bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_emb_ptr),
-                                                    nullptr, 1, H, H, ep, st);
-                    } else {
-                        gguf::dequantize_rows(req.token_embedding.ggml, d_emb_ptr,
-                                              req.token_embedding.row_bytes, H, nullptr, 1, ep, H, st);
-                    }
-                } else if (req.token_embedding.is_bf16) {
-                    kernels::gather_bf16_to_f32(
-                        static_cast<const __nv_bfloat16*>(req.token_embedding.data),
-                        d_out_toks + (s - 1), 1, H, H, ep, st);
-                } else {
-                    gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
-                                          req.token_embedding.row_bytes, H, d_out_toks + (s - 1), 1,
-                                          ep, H, st);
-                }
-                e_prev = ep;
+        if (p.hp.enable_logit_correction && s > 0 && req.token_embedding.host_data != nullptr) {
+            int prev_tok = 0;
+            if (streaming) {
+                prev_tok = h_toks_out[s - 1];
+            } else {
+                check_cuda(cudaMemcpyAsync(h_toks_out, d_out_toks + (s - 1), 4,
+                                           cudaMemcpyDeviceToHost, st),
+                           "dfly e_prev tok D2H");
+                check_cuda(ninfer::wait_for_stream(st), "dfly e_prev sync");
+                prev_tok = h_toks_out[0];
             }
-            kernels::dfly21_rmsnorm_concat_f32(h_s, p.lc_hidden_norm.ptr(), e_prev,
-                                               p.lc_embed_norm.ptr(), H, eps,
-                                               static_cast<float*>(p.d_cat_2d_f32.p), st);
-            gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_cat_2d_f32.p), 2 * H,
-                                                 1, nullptr, nullptr, p.d_vec_act.p, st);
-            p.project_f32_quantized(p.lc_gate, p.d_vec_act.p, 1, static_cast<float*>(p.d_lc_gate.p),
-                                    gguf::Epilogue::Store, st);
-            p.project_f32_quantized(p.lc_up, p.d_vec_act.p, 1, static_cast<float*>(p.d_lc_up.p),
-                                    gguf::Epilogue::Store, st);
-            kernels::swiglu(static_cast<const float*>(p.d_lc_gate.p),
-                            static_cast<const float*>(p.d_lc_up.p), 1, int(p.hp.lc_intermediate),
-                            static_cast<__nv_bfloat16*>(p.d_lc_mid.p), st);
-            p.project_bf16_to_f32(p.lc_down, static_cast<const __nv_bfloat16*>(p.d_lc_mid.p), 1,
-                                  static_cast<float*>(p.d_lc_low.p), st);
-            kernels::dfly21_scale_f32(static_cast<float*>(p.d_lc_low.p), int(p.hp.lc_rank),
-                                      p.lc_slot_scale.ptr() + s, st);
-            gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_lc_low.p),
-                                                 int(p.hp.lc_rank), 1, nullptr, nullptr,
-                                                 p.d_vec_act.p, st);
-            p.project_f32_quantized(p.lc_out, p.d_vec_act.p, 1, logits_s,
-                                    gguf::Epilogue::Accumulate, st);
-            lc_lo = static_cast<const float*>(p.d_lc_low.p);
+            const std::size_t rb = static_cast<std::size_t>(req.token_embedding.row_bytes);
+            const int tid        = std::max(0, std::min(req.token_embedding.rows - 1, prev_tok));
+            auto* dst            = h_base + p.emb_off;
+            std::memcpy(dst, req.token_embedding.host_data + std::size_t(tid) * rb, rb);
+            check_cuda(cudaMemcpyAsync(p.d_emb_raw_ptr(), dst, rb, cudaMemcpyHostToDevice, st),
+                       "dfly e_prev emb H2D");
         }
 
-        kernels::dfly21_argmax_f32(logits_s, vocab, static_cast<float*>(p.d_argmax_val.p),
-                                   static_cast<std::int32_t*>(p.d_argmax_idx.p), d_out_toks + s,
-                                   st, want_conf ? (d_out_p1 + s) : nullptr, nullptr);
+        auto run_slot = [&]() {
+            const float* lc_lo = nullptr;
+            if (p.hp.enable_logit_correction) {
+                const float* e_prev = d_raw_emb;
+                if (s > 0) {
+                    auto* ep = static_cast<float*>(p.d_e_prev.p);
+                    if (req.token_embedding.host_data != nullptr) {
+                        if (req.token_embedding.is_bf16) {
+                            kernels::gather_bf16_to_f32(
+                                reinterpret_cast<const __nv_bfloat16*>(d_emb_ptr), nullptr, 1, H, H,
+                                ep, st);
+                        } else {
+                            gguf::dequantize_rows(req.token_embedding.ggml, d_emb_ptr,
+                                                  req.token_embedding.row_bytes, H, nullptr, 1, ep,
+                                                  H, st);
+                        }
+                    } else if (req.token_embedding.is_bf16) {
+                        kernels::gather_bf16_to_f32(
+                            static_cast<const __nv_bfloat16*>(req.token_embedding.data),
+                            d_out_toks + (s - 1), 1, H, H, ep, st);
+                    } else {
+                        gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
+                                              req.token_embedding.row_bytes, H,
+                                              d_out_toks + (s - 1), 1, ep, H, st);
+                    }
+                    e_prev = ep;
+                }
+                kernels::dfly21_rmsnorm_concat_f32(h_s, p.lc_hidden_norm.ptr(), e_prev,
+                                                   p.lc_embed_norm.ptr(), H, eps,
+                                                   static_cast<float*>(p.d_cat_2d_f32.p), st);
+                gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_cat_2d_f32.p),
+                                                     2 * H, 1, nullptr, nullptr, p.d_vec_act.p, st);
+                p.project_f32_quantized(p.lc_gate, p.d_vec_act.p, 1,
+                                        static_cast<float*>(p.d_lc_gate.p), gguf::Epilogue::Store,
+                                        st);
+                p.project_f32_quantized(p.lc_up, p.d_vec_act.p, 1, static_cast<float*>(p.d_lc_up.p),
+                                        gguf::Epilogue::Store, st);
+                kernels::swiglu(static_cast<const float*>(p.d_lc_gate.p),
+                                static_cast<const float*>(p.d_lc_up.p), 1,
+                                int(p.hp.lc_intermediate), static_cast<__nv_bfloat16*>(p.d_lc_mid.p),
+                                st);
+                p.project_bf16_to_f32(p.lc_down, static_cast<const __nv_bfloat16*>(p.d_lc_mid.p), 1,
+                                      static_cast<float*>(p.d_lc_low.p), st);
+                kernels::dfly21_scale_f32(static_cast<float*>(p.d_lc_low.p), int(p.hp.lc_rank),
+                                          p.lc_slot_scale.ptr() + s, st);
+                gguf::quantize_vector_activation_f32(static_cast<const float*>(p.d_lc_low.p),
+                                                     int(p.hp.lc_rank), 1, nullptr, nullptr,
+                                                     p.d_vec_act.p, st);
+                p.project_f32_quantized(p.lc_out, p.d_vec_act.p, 1, logits_s,
+                                        gguf::Epilogue::Accumulate, st);
+                lc_lo = static_cast<const float*>(p.d_lc_low.p);
+            }
 
-        if (want_conf) {
-            kernels::dfly21_confidence_head(
-                h_s, lc_lo, p.conf_proj.ptr(),
-                p.conf_proj_b.count > 0 ? p.conf_proj_b.ptr() : nullptr, H, int(p.hp.lc_rank),
-                p.hp.confidence_head_with_lc, d_out_conf + s, st);
+            kernels::dfly21_argmax_f32(logits_s, vocab, static_cast<float*>(p.d_argmax_val.p),
+                                       static_cast<std::int32_t*>(p.d_argmax_idx.p), d_out_toks + s,
+                                       st, want_conf ? (d_out_p1 + s) : nullptr, nullptr);
+
+            if (want_conf) {
+                kernels::dfly21_confidence_head(
+                    h_s, lc_lo, p.conf_proj.ptr(),
+                    p.conf_proj_b.count > 0 ? p.conf_proj_b.ptr() : nullptr, H,
+                    int(p.hp.lc_rank), p.hp.confidence_head_with_lc, d_out_conf + s, st);
+            }
+
+            if (streaming) {
+                check_cuda(cudaMemcpyAsync(h_toks_out + s, d_out_toks + s, 4,
+                                           cudaMemcpyDeviceToHost, st),
+                           "dfly stream tok D2H");
+                if (want_conf) {
+                    check_cuda(cudaMemcpyAsync(h_conf_out + s, d_out_conf + s, 4,
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly stream conf D2H");
+                    check_cuda(cudaMemcpyAsync(h_p1_out + s, d_out_p1 + s, 4,
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly stream p1 D2H");
+                }
+            }
+        };
+
+        bool ran_lc_graph = false;
+        if (p.lc_graph_enabled && s >= 0 && s < Impl::kMaxGraphQ) {
+            auto& lg = p.lc_graphs[s];
+            const Impl::LcGraphKey lkey{
+                .s             = s,
+                .emb_from_host = (s > 0) && emb_from_host,
+                .emb_is_bf16   = req.token_embedding.is_bf16,
+                .emb_ggml      = static_cast<int>(req.token_embedding.ggml),
+                .emb_data      = ((s > 0) && !emb_from_host) ? req.token_embedding.data : nullptr,
+                .want_conf     = want_conf,
+                .streaming_d2h = streaming,
+            };
+            if (lg.exec != nullptr && !(lg.key == lkey)) {
+                check_cuda(ninfer::wait_for_stream(st), "dfly lc graph key swap sync");
+                p.destroy_lc_graph_entry(lg);
+                lg.disabled = false;
+            }
+            if (!lg.disabled && lg.exec == nullptr) {
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    lg.disabled = true;
+                } else {
+                    bool ok = true;
+                    try {
+                        run_slot();
+                    } catch (const std::exception& ex) {
+                        ok = false;
+                        std::fprintf(stderr,
+                                     "hy4_flash dfly21: lc graph capture body failed s=%d (%s); using eager\n",
+                                     s, ex.what());
+                    }
+                    cudaGraph_t g = nullptr;
+                    const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+                    cudaGraphExec_t ex = nullptr;
+                    if (!ok || end_err != cudaSuccess || g == nullptr) {
+                        if (g != nullptr) { (void)cudaGraphDestroy(g); }
+                        (void)cudaGetLastError();
+                        lg.disabled = true;
+                    } else if (cudaGraphInstantiate(&ex, g, 0) != cudaSuccess) {
+                        if (ex != nullptr) { (void)cudaGraphExecDestroy(ex); }
+                        (void)cudaGraphDestroy(g);
+                        (void)cudaGetLastError();
+                        lg.disabled = true;
+                    } else {
+                        lg.key   = lkey;
+                        lg.graph = g;
+                        lg.exec  = ex;
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+            if (!lg.disabled && lg.exec != nullptr) {
+                check_cuda(ninfer::launch_graph(lg.exec, st), "dfly lc graph launch");
+                ran_lc_graph = true;
+            }
         }
+        if (!ran_lc_graph) { run_slot(); }
 
         if (streaming) {
-            check_cuda(cudaMemcpyAsync(h_toks_out + s, d_out_toks + s, 4,
-                                       cudaMemcpyDeviceToHost, st),
-                       "dfly stream tok D2H");
-            if (want_conf) {
-                check_cuda(cudaMemcpyAsync(h_conf_out + s, d_out_conf + s, 4,
-                                           cudaMemcpyDeviceToHost, st),
-                           "dfly stream conf D2H");
-                check_cuda(cudaMemcpyAsync(h_p1_out + s, d_out_p1 + s, 4,
-                                           cudaMemcpyDeviceToHost, st),
-                           "dfly stream p1 D2H");
-            }
             check_cuda(ninfer::wait_for_stream(st), "dfly stream wait");
             const float c_raw = want_conf ? h_conf_out[s] : 1.0F;
             const float p1_s  = want_conf ? h_p1_out[s] : -1.0F;

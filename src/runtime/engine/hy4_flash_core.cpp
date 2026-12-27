@@ -703,9 +703,17 @@ struct Hy4FlashCore::Impl {
     // NINFER_HY4_T5_WIDTH=0, which restores M4's selection exactly. It decides only for a lone
     // decoding request, the case its per-round cost attribution measures.
     models::hy4_flash::T5WidthController t5_width;
-    bool use_t5_width       = true;
-    bool use_t5_lookup_trim = false;
-    bool use_t3_spec_commit = true;
+    bool use_t5_width             = true;
+    bool use_t5_lookup_trim       = false;
+    bool use_t3_spec_commit       = true;
+    bool use_lookup_scale         = false;
+    std::uint32_t lookup_short_cap = 2;
+    std::uint32_t lookup_long_min  = 6;
+    std::uint32_t lookup_long_cap  = 6;
+    std::uint32_t lookup_min_match = 0;
+    float lookup_min_surv          = 0.0F;
+    float t5_last_probs[8]{};
+    int t5_last_probs_n           = 0;
     models::hy4_flash::T5DemandCounters t5_demand_before;
     std::uint32_t t5_last_rows = 1;
 
@@ -842,6 +850,40 @@ struct Hy4FlashCore::Impl {
               const char* e = std::getenv("NINFER_T3_SPEC_COMMIT");
               return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
                              std::strcmp(e, "off") == 0));
+          }()),
+          use_lookup_scale([] {
+              const char* e = std::getenv("NINFER_LOOKUP_SCALE");
+              return e && e[0] &&
+                     (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                      std::strcmp(e, "on") == 0);
+          }()),
+          lookup_short_cap([] {
+              const char* e = std::getenv("NINFER_LOOKUP_SHORT_CAP");
+              if (!e || !e[0]) { return 2U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 0, 7));
+          }()),
+          lookup_long_min([] {
+              const char* e = std::getenv("NINFER_LOOKUP_LONG_MIN");
+              if (!e || !e[0]) { return 6U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 2, 16));
+          }()),
+          lookup_long_cap([] {
+              const char* e = std::getenv("NINFER_LOOKUP_LONG_CAP");
+              if (!e || !e[0]) { return 6U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 1, 7));
+          }()),
+          lookup_min_match([] {
+              const char* e = std::getenv("NINFER_LOOKUP_MIN_MATCH");
+              if (!e || !e[0]) { return 0U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 0, 16));
+          }()),
+          lookup_min_surv([] {
+              const char* e = std::getenv("NINFER_LOOKUP_MIN_SURV");
+              if (!e || !e[0]) { return 0.0F; }
+              char* end = nullptr;
+              const float v = std::strtof(e, &end);
+              if (end == e || !std::isfinite(v)) { return 0.0F; }
+              return std::clamp(v, 0.0F, 1.0F);
           }()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -988,9 +1030,11 @@ struct Hy4FlashCore::Impl {
             std::fprintf(stderr, "Hy4 ready-first disabled (NINFER_T2_READY_FIRST=0)\n");
         }
         std::fprintf(stderr,
-                     "Hy4 runtime gates (t2_rf=%d t3_spec_commit=%d t5_width=%d t5_lookup_trim=%d)\n",
+                     "Hy4 runtime gates (t2_rf=%d t3_spec_commit=%d t5_width=%d t5_lookup_trim=%d "
+                     "lookup_scale=%d short_cap=%u long_min=%u long_cap=%u min_match=%u min_surv=%.2f)\n",
                      int(ready_first != nullptr), int(use_t3_spec_commit), int(use_t5_width),
-                     int(use_t5_lookup_trim));
+                     int(use_t5_lookup_trim), int(use_lookup_scale), lookup_short_cap,
+                     lookup_long_min, lookup_long_cap, lookup_min_match, lookup_min_surv);
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "Hy4-Flash worker");
             device.bind_to_current_thread();
@@ -2960,6 +3004,7 @@ struct Hy4FlashCore::Impl {
         // on (its fallback values feed the controller), and an executor that drafts.
         const bool t5_active = use_t5_width && use_dfly_cost_rule && decoding == 1;
         int t5_drafts_made   = 0;
+        t5_last_probs_n      = 0;
         if (t5_active) {
             const auto es = instance.executor->expert_stats();
             t5_demand_before = {es.ram_miss_count, es.file_miss_count,
@@ -2988,9 +3033,42 @@ struct Hy4FlashCore::Impl {
                 // chooses the multi-row window. Sampled proposals retain the full T5 rule.
                 const bool greedy = sample_row(*request).params->temperature == 0.0F;
                 std::vector<TokenId> proposal(steps);
-                const std::uint32_t lsteps = std::min(steps, lookup_max_draft);
+                const std::uint32_t lsteps =
+                    use_lookup_scale ? std::min(steps, lookup_long_cap)
+                                     : std::min(steps, lookup_max_draft);
                 std::uint32_t found =
                     (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
+                if (found != 0 && use_t5_width && has_dfly21 &&
+                    (lookup_min_match > 0 || lookup_min_surv > 0.0F)) {
+                    // Gate weak lookup matches so they fall through to CUDA-graphed DFly2.1 (#95).
+                    if (lookup_min_surv > 0.0F && request->speculative.ngram_drafted_tokens >= 4) {
+                        float lhist[models::hy4_flash::kT5HistSlots]{};
+                        request->t5_lookup.hist(lhist);
+                        if (lhist[0] < lookup_min_surv) { found = 0; }
+                    }
+                    if (found != 0 && lookup_min_match > 0) {
+                        std::vector<TokenId>& ledger = slots[request->slot].fed;
+                        ledger.push_back(request->feed.front());
+                        const bool ok = runtime::lookup_copies(
+                            ledger, slots[request->slot].lookup_cursor, lookup_min_match);
+                        ledger.pop_back();
+                        if (!ok) { found = 0; }
+                    }
+                }
+                if (found != 0 && use_lookup_scale) {
+                    // Match-length-scaled lookup depth (NINFER_LOOKUP_SCALE=1), reusing
+                    // runtime::lookup_copies (lookup_draft.h:258): exact long copy matches
+                    // (>= lookup_long_min tokens matching cursor.lag) keep up to lookup_long_cap
+                    // drafts; shorter hot re-acquires / short n-grams cap at lookup_short_cap.
+                    std::vector<TokenId>& ledger = slots[request->slot].fed;
+                    ledger.push_back(request->feed.front());
+                    const bool is_long = runtime::lookup_copies(
+                        ledger, slots[request->slot].lookup_cursor, lookup_long_min);
+                    ledger.pop_back();
+                    if (!is_long) {
+                        found = std::min(found, lookup_short_cap);
+                    }
+                }
                 if (found != 0 && t5_active && use_t5_lookup_trim) {
                     // Diagnostic opt-in only (NINFER_HY4_T5_LOOKUP_TRIM=1). Default bypasses
                     // choose_lookup() so zero-cost lookup matches always keep all found drafts
@@ -3043,6 +3121,8 @@ struct Hy4FlashCore::Impl {
                                 t5_drafts_made = std::max(0, int(made));
                                 const int take = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
                                 if (take > 0) {
+                                    std::copy_n(conf, std::min(take, 8), t5_last_probs);
+                                    t5_last_probs_n = std::min(take, 8);
                                     dfly_step_kind = 1 + take;
                                     proposal.resize(std::size_t(take));
                                     proposals.push_back(std::move(proposal));
@@ -3576,6 +3656,10 @@ struct Hy4FlashCore::Impl {
             } else if (has_dfly21) {
                 r.dfly_survival.observe(int(draft_extents[j]), int(drafts_n));
                 r.t5_dfly.observe(int(draft_extents[j]), int(drafts_n));
+                if (b == 1 && t5_last_probs_n > 0) {
+                    t5_width.observe_acceptance(t5_last_probs, int(draft_extents[j]), int(drafts_n));
+                    t5_last_probs_n = 0;
+                }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
