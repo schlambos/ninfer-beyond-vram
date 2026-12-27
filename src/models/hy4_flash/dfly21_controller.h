@@ -1,0 +1,428 @@
+#pragma once
+
+// Hy4.1 M5 T5: cost-aware verification-width controller for DFly2.1 and context-lookup proposals.
+//
+// Chooses how many proposed tokens a round verifies so that the expected committed tokens per
+// millisecond of the round is largest. It changes only the verification width; the target's
+// verification arithmetic, sampling and commit rules are untouched (a row that is verified is
+// verified exactly as M4 verifies it).
+//
+// Reused and adapted code (attribution):
+//  - The window rule (argmax over t of expected tokens / round cost) and the per-depth survival
+//    blend are ported from Basalt-Ada include/basalt/core/draft_cum.hpp DraftRuleAdapt::window and
+//    draft_rule_chance (KurrynDev13/Basalt-Ada 9cee10da1, MIT, Copyright 2026 Jesus Gulfo; itself
+//    adapted from NInfer models/common/speculative/controller.cpp, Apache-2.0). M4 already carries
+//    the keep() form of the same rule in dfly21.h; this header adds the window form.
+//  - The probe that keeps a request from being locked out of drafting by a weak early estimate is
+//    adapted from MtpAdaptiveSignal::needs_probe (schlambos/ninfer-nemochonk-3090
+//    aw2-qwen4-max-throughput 8a4361b40, src/runtime/contract/mtp_adaptive.h, Apache-2.0):
+//    kProbeObservations = 4, kProbeInterval = 8.
+//  - The round-cost prior and the fallback are M4's Dfly21DraftRuleAdapt::cost (dfly21.h), passed
+//    in as the m4_cost array, so an unwarmed or signal-less controller reproduces M4's cost.
+// New in T5 (no donor models expert-miss demand per verified row): the round-cost model below,
+// which regresses measured round time on the round's rows and its RAM and file expert misses, and
+// predicts a candidate width's misses from the recent misses per row.
+//
+// Pure C++ with no CUDA dependency, so the offline fixtures build on any host.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+
+namespace ninfer::models::hy4_flash {
+
+inline constexpr int kT5MaxDrafts = 7;              // Hy4 DFly2.1 and lookup cap at 7 drafts
+inline constexpr int kT5MaxRows   = kT5MaxDrafts + 1;
+inline constexpr int kT5CostSlots = 18;              // matches kDflyRuleMax + 2 in dfly21.h
+inline constexpr int kT5HistSlots = 16;              // matches kDflyRuleMax
+
+// Survival blend identical to dfly21_draft_rule_chance (M4, dfly21.h): 0.20 history, 0.80 draft.
+inline float t5_chance(float hist, float p_cal) noexcept {
+    const float hc = !(hist >= 0.02F) ? 0.02F : (hist > 0.98F ? 0.98F : hist);
+    const float pc = !(p_cal >= 0.01F) ? 0.01F : (p_cal > 0.99F ? 0.99F : p_cal);
+    const float x  = 0.20F * std::log(hc / (1.0F - hc)) + 0.80F * std::log(pc / (1.0F - pc));
+    return 1.0F / (1.0F + std::exp(-x));
+}
+
+// Demand counters of one completed round (ExpertDeliveryStats deltas). `valid` is false when the
+// executor has no expert delivery or the counters went backwards (reset).
+struct T5RoundDemand {
+    double ram_misses  = 0.0;
+    double file_misses = 0.0;
+    bool valid         = false;
+};
+
+// Cumulative counters as ExpertDeliveryStats reports them (ram_miss_count, file_miss_count);
+// t5_demand_delta turns two snapshots into one round's demand.
+struct T5DemandCounters {
+    std::uint64_t ram_misses  = 0;
+    std::uint64_t file_misses = 0;
+    bool present              = false;
+};
+
+inline T5RoundDemand t5_demand_delta(const T5DemandCounters& before, const T5DemandCounters& after) {
+    T5RoundDemand d;
+    if (!before.present || !after.present || after.ram_misses < before.ram_misses ||
+        after.file_misses < before.file_misses) {
+        return d;
+    }
+    d.ram_misses  = double(after.ram_misses - before.ram_misses);
+    d.file_misses = double(after.file_misses - before.file_misses);
+    d.valid       = true;
+    return d;
+}
+
+// Misses a round of `rows` rows is expected to take: m_row * rows^gamma, RAM and file apart, from
+// the recent rounds. gamma < 1 when rows share experts; the M3 route trace replayed at 3,801 slots
+// gave gamma 0.99-1.04 for 2-4 rows (evidence-m5-t5/route_width_3801.txt), hence the 0.95 prior.
+class T5ExpertDemand {
+public:
+    void observe(int rows, const T5RoundDemand& d) noexcept {
+        if (!d.valid || rows < 1 || rows > kT5MaxRows) { return; }
+        const double scale = std::pow(double(rows), gamma_);
+        const double ram   = d.ram_misses / scale;
+        const double file  = d.file_misses / scale;
+        if (n_ < 0.5) {
+            ram_row_  = ram;
+            file_row_ = file;
+        } else {
+            ram_row_ += kAlpha * (ram - ram_row_);
+            file_row_ += kAlpha * (file - file_row_);
+        }
+        n_ = std::min(n_ + 1.0, 1e6);
+        // gamma: a decayed log-log slope of total misses on rows, shrunk toward the prior.
+        const double tot = d.ram_misses + d.file_misses;
+        if (tot >= 1.0) {
+            const double x = std::log(double(rows)), y = std::log(tot);
+            sw_ = kDecay * sw_ + 1.0;
+            sx_ = kDecay * sx_ + x;
+            sy_ = kDecay * sy_ + y;
+            sxx_ = kDecay * sxx_ + x * x;
+            sxy_ = kDecay * sxy_ + x * y;
+            const double mx = sx_ / sw_, my = sy_ / sw_, vx = sxx_ / sw_ - mx * mx;
+            if (vx > 0.02 && sw_ > 8.0) {
+                const double slope = (sxy_ / sw_ - mx * my) / vx;
+                const double w     = std::min(1.0, sw_ * vx / 4.0);
+                gamma_ = std::clamp((1.0 - w) * kGammaPrior + w * slope, kGammaMin, kGammaMax);
+            }
+        }
+    }
+    [[nodiscard]] double ram(int rows) const noexcept { return ram_row_ * std::pow(double(rows), gamma_); }
+    [[nodiscard]] double file(int rows) const noexcept { return file_row_ * std::pow(double(rows), gamma_); }
+    [[nodiscard]] double gamma() const noexcept { return gamma_; }
+    [[nodiscard]] bool warm() const noexcept { return n_ >= 3.0; }
+    [[nodiscard]] double observations() const noexcept { return n_; }
+
+private:
+    static constexpr double kAlpha = 0.25, kDecay = 0.98;
+    static constexpr double kGammaPrior = 0.95, kGammaMin = 0.6, kGammaMax = 1.15;
+    double ram_row_ = 0.0, file_row_ = 0.0, n_ = 0.0, gamma_ = kGammaPrior;
+    double sw_ = 0.0, sx_ = 0.0, sy_ = 0.0, sxx_ = 0.0, sxy_ = 0.0;
+};
+
+// Round time (ms) = b0 + b1 (rows - 1) + b2 ram_misses + b3 file_misses, a ridge regression with
+// exponential forgetting over the measured rounds. Its prior is M4's cost line for b0/b1 and the
+// transfer time of one Hy4 expert (~4.2 MB) for b2/b3: ~0.18 ms over PCIe 4.0 from pinned RAM
+// (M4 diag1a: 23.2 GB/s) and ~0.72 ms from the two NVMe drives (M4: ~5.8 GB/s), both before
+// overlap, which the fit then corrects.
+class T5RoundCost {
+public:
+    static constexpr int kFeatures = 4;
+
+    void observe(int rows, double ms, const T5RoundDemand& d) noexcept {
+        if (rows < 1 || rows > kT5MaxRows || !std::isfinite(ms) || !(ms > 0.0)) { return; }
+        if (warm_[rows] < 2) { ++warm_[rows]; return; } // a width's first rounds capture graphs
+        const double x[kFeatures] = {1.0, double(rows - 1), d.valid ? d.ram_misses : 0.0,
+                                     d.valid ? d.file_misses : 0.0};
+        for (int i = 0; i < kFeatures; ++i) {
+            for (int j = 0; j < kFeatures; ++j) { a_[i][j] = kForget * a_[i][j] + x[i] * x[j]; }
+            b_[i] = kForget * b_[i] + x[i] * ms;
+        }
+        n_ = kForget * n_ + 1.0;
+        demand_seen_ = demand_seen_ || d.valid;
+        solved_ = false;
+    }
+
+    // The fitted coefficients against `prior` (b0, b1 from M4's line; b2, b3 transfer priors).
+    void solve(const double (&prior)[kFeatures]) const noexcept {
+        double m[kFeatures][kFeatures + 1];
+        const double sigma_y = 25.0; // ms, residual scale of a round
+        const double sigma_p[kFeatures] = {15.0, 8.0, 0.15, 0.5};
+        for (int i = 0; i < kFeatures; ++i) {
+            for (int j = 0; j < kFeatures; ++j) { m[i][j] = a_[i][j]; }
+            const double p = (sigma_y * sigma_y) / (sigma_p[i] * sigma_p[i]);
+            m[i][i] += p;
+            m[i][kFeatures] = b_[i] + p * prior[i];
+        }
+        // Gaussian elimination with partial pivoting on the 4x4 (always positive definite).
+        for (int c = 0; c < kFeatures; ++c) {
+            int piv = c;
+            for (int r = c + 1; r < kFeatures; ++r) {
+                if (std::abs(m[r][c]) > std::abs(m[piv][c])) { piv = r; }
+            }
+            if (piv != c) {
+                for (int k = 0; k <= kFeatures; ++k) { std::swap(m[c][k], m[piv][k]); }
+            }
+            const double inv = 1.0 / m[c][c];
+            for (int r = 0; r < kFeatures; ++r) {
+                if (r == c) { continue; }
+                const double f = m[r][c] * inv;
+                for (int k = c; k <= kFeatures; ++k) { m[r][k] -= f * m[c][k]; }
+            }
+        }
+        for (int i = 0; i < kFeatures; ++i) { theta_[i] = m[i][kFeatures] / m[i][i]; }
+        // Bounds: no negative marginal cost, and no coefficient past what the hardware allows.
+        theta_[1] = std::clamp(theta_[1], 0.0, std::max(3.0 * prior[1], 30.0));
+        theta_[2] = std::clamp(theta_[2], 0.0, 1.0);
+        theta_[3] = std::clamp(theta_[3], 0.0, 3.0);
+        theta_[0] = std::max(theta_[0], 0.25 * prior[0]);
+        solved_ = true;
+    }
+
+    [[nodiscard]] double coef(int i) const noexcept { return theta_[i]; }
+    [[nodiscard]] double observations() const noexcept { return n_; }
+    [[nodiscard]] bool demand_seen() const noexcept { return demand_seen_; }
+    [[nodiscard]] bool solved() const noexcept { return solved_; }
+
+private:
+    static constexpr double kForget = 0.985;
+    double a_[kFeatures][kFeatures]{};
+    double b_[kFeatures]{};
+    double n_ = 0.0;
+    int warm_[kT5MaxRows + 1]{};
+    bool demand_seen_ = false;
+    mutable double theta_[kFeatures]{};
+    mutable bool solved_ = false;
+};
+
+// Per-request survival of one proposal source by depth (M4 Dfly21SeqSurvival's decayed counts and
+// Dfly21DraftRuleAdapt::fill's Beta prior), plus the probe state that prevents a lockout.
+struct T5SourceSurvival {
+    static constexpr float kPriorAlpha = 2.0F, kPriorMass = 3.4F;
+    static constexpr int kProbeObservations = 4, kProbeInterval = 8;
+    float attempts[kT5HistSlots]{};
+    float accepts[kT5HistSlots]{};
+    int observed_first = 0; // rounds that verified the first proposal
+    int stale          = 0; // rounds since the first proposal was last verified
+
+    void observe(int proposed, int accepted) noexcept {
+        const float d = proposed > 0 ? 0.92F : 0.95F;
+        for (int j = 0; j < kT5HistSlots; ++j) {
+            attempts[j] *= d;
+            accepts[j] *= d;
+        }
+        const int tested = std::min(proposed, accepted + 1);
+        for (int j = 0; j < tested && j < kT5HistSlots; ++j) {
+            attempts[j] += 1.0F;
+            accepts[j] += j < accepted ? 1.0F : 0.0F;
+        }
+        if (proposed > 0) {
+            observed_first = std::min(observed_first + 1, 1 << 20);
+            stale          = 0;
+        } else {
+            stale = std::min(stale + 1, 1 << 20);
+        }
+    }
+    void hist(float (&out)[kT5HistSlots]) const noexcept {
+        const float emp0   = (kPriorAlpha + accepts[0]) / (kPriorMass + attempts[0]);
+        const float deeper = emp0 < kPriorAlpha / kPriorMass ? kPriorMass * emp0 : kPriorAlpha;
+        for (int j = 0; j < kT5HistSlots; ++j) {
+            const float e = j == 0 ? emp0 : (deeper + accepts[j]) / (kPriorMass + attempts[j]);
+            out[j]        = std::clamp(e, 0.02F, 0.98F);
+        }
+    }
+    [[nodiscard]] bool needs_probe() const noexcept {
+        return observed_first < kProbeObservations || stale >= kProbeInterval;
+    }
+};
+
+// What the core passes in from M4's state, so that every signal the T5 model lacks falls back to
+// exactly what M4 would use.
+struct T5FallbackRule {
+    float cost[kT5CostSlots]{}; // Dfly21DraftRule::cost (index = rows; 0 = a round without drafts)
+    float hist[kT5HistSlots]{}; // Dfly21DraftRule::hist (DFly survival by depth)
+};
+
+struct T5ControllerConfig {
+    // Least calibrated draft probability a kept draft may have (depth 0, 1, 2+): M4's
+    // 0.55/0.60/0.65 (upstream f936fdd / EVICT floor). The offline sweep over 0.30-0.70 on the
+    // selection request picked these same values (evidence-m5-t5/replay/floor_sweep.txt).
+    float floor[3] = {0.55F, 0.60F, 0.65F};
+    // Draft j continues while its window's tokens/ms stays within this fraction of the best so
+    // far: a dip at one depth may be recovered by confident drafts after it.
+    float continue_slack = 0.04F;
+    // Rounds of model evidence at which the T5 cost fully replaces M4's line.
+    double full_weight_rounds = 24.0;
+};
+
+// The controller. One per engine (round costs and demand are the engine's); survival is the
+// request's (T5SourceSurvival for lookup, M4's Dfly21SeqSurvival history for DFly via `hist`).
+class T5WidthController {
+public:
+    explicit T5WidthController(T5ControllerConfig cfg = {}) : cfg_(cfg) {}
+
+    // Before a round: M4's rule values. M4's cost line measures a round with its drafting, so the
+    // drafter's own time is taken off it here; the T5 model measures verification alone.
+    void begin_round(const T5FallbackRule& m4) noexcept {
+        m4_ = m4;
+        const auto m4_verify = [&](int rows) {
+            const double c = double(m4.cost[rows]);
+            const double d = rows >= 2 ? draft_base_ms_ + draft_step_ms_ * (rows - 1) : 0.0;
+            return std::max(0.5 * c, c - d);
+        };
+        const double prior[T5RoundCost::kFeatures] = {
+            std::max(1e-3, m4_verify(1)), std::max(0.0, m4_verify(2) - m4_verify(1)), ram_ms_prior_,
+            file_ms_prior_};
+        if (cost_.observations() > 0.5) { cost_.solve(prior); }
+        const double w = std::min(1.0, cost_.observations() / cfg_.full_weight_rounds);
+        for (int rows = 1; rows <= kT5MaxRows; ++rows) {
+            const double m4c = m4_verify(rows);
+            double c         = m4c;
+            if (cost_.solved() && w > 0.0) {
+                double t5 = cost_.coef(0) + cost_.coef(1) * double(rows - 1);
+                if (cost_.demand_seen() && demand_.warm()) {
+                    t5 += cost_.coef(2) * demand_.ram(rows) + cost_.coef(3) * demand_.file(rows);
+                }
+                c = w * t5 + (1.0 - w) * m4c;
+            }
+            if (!(c > 0.0) || !std::isfinite(c)) { c = m4c > 0.0 ? m4c : 1.0; }
+            cost_rows_[rows] = c;
+        }
+        // A wider round never costs less than a narrower one.
+        for (int rows = 2; rows <= kT5MaxRows; ++rows) {
+            cost_rows_[rows] = std::max(cost_rows_[rows], cost_rows_[rows - 1]);
+        }
+        const double m40 = m4.cost[0] > 0.0F ? double(m4.cost[0]) : cost_rows_[1];
+        cost_plain_ = w > 0.0 && cost_.solved() ? std::min(m40, cost_rows_[1]) : m40;
+    }
+
+    // Predicted verification time of a round of `rows` rows (1..8), ms.
+    [[nodiscard]] double round_cost(int rows) const noexcept {
+        return cost_rows_[std::clamp(rows, 1, kT5MaxRows)];
+    }
+    [[nodiscard]] double draft_step_ms() const noexcept { return draft_step_ms_; }
+    [[nodiscard]] double draft_base_ms() const noexcept { return draft_base_ms_; }
+
+    // Whether to run the drafter at all this round. Survival only (no draft probabilities yet),
+    // as M4's skip_drafts, but a request that has rarely verified a first draft, or not for
+    // kProbeInterval rounds, always drafts (no persistent lockout).
+    [[nodiscard]] bool skip_drafts(const T5SourceSurvival& seq, const float (&hist)[kT5HistSlots],
+                                   int cap) const noexcept {
+        if (seq.needs_probe() || cap <= 0) { return false; }
+        const double one = 1.0 / cost_plain_;
+        double c = 1.0, e = 1.0;
+        for (int k = 1; k <= cap && k <= kT5MaxDrafts; ++k) {
+            c *= double(hist[k - 1]);
+            e += c;
+            const double ms = round_cost(k + 1) + draft_base_ms_ + draft_step_ms_ * k;
+            if (e / ms > one) { return false; }
+        }
+        return true;
+    }
+
+    // Streaming decision while drafting: keep draft j (probs[0..j] are calibrated probabilities).
+    [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots]) const noexcept {
+        if (j < 0 || j >= kT5MaxDrafts) { return false; }
+        if (!(probs[j] >= cfg_.floor[std::min(j, 2)])) { return false; }
+        double c = 1.0, e = 1.0, best = 1.0 / (round_cost(1) + draft_base_ms_);
+        for (int i = 0; i <= j; ++i) {
+            c *= double(t5_chance(hist[i], probs[i]));
+            e += c;
+            const double r = e / (round_cost(i + 2) + draft_base_ms_ + draft_step_ms_ * (i + 1));
+            if (i < j) {
+                best = std::max(best, r);
+            } else {
+                return r >= best * (1.0 - double(cfg_.continue_slack));
+            }
+        }
+        return false;
+    }
+
+    // After drafting `made` drafts: the drafts to verify (0..made), the argmax of expected
+    // committed tokens (the target's own token included) over measured-and-predicted round time.
+    // Basalt-Ada DraftRuleAdapt::window, with the drafts' elapsed time as a sunk constant.
+    [[nodiscard]] int choose(const float* probs, int made, const float (&hist)[kT5HistSlots],
+                             double drafted_ms, double* expected = nullptr) const noexcept {
+        made = std::clamp(made, 0, kT5MaxDrafts);
+        const double sunk = std::max(0.0, drafted_ms);
+        double c = 1.0, e = 1.0;
+        double best = e / (sunk + round_cost(1));
+        int best_k = 0;
+        double best_e = 1.0;
+        for (int k = 1; k <= made; ++k) {
+            c *= double(probs ? t5_chance(hist[k - 1], probs[k - 1]) : hist[k - 1]);
+            e += c;
+            const double r = e / (sunk + round_cost(k + 1));
+            if (r > best) {
+                best   = r;
+                best_k = k;
+                best_e = e;
+            }
+        }
+        if (expected) { *expected = best_e; }
+        return best_k;
+    }
+
+    // Lookup proposals: no per-token probability, so depth survival alone; a request whose lookup
+    // survival is still unmeasured (or stale) verifies what was found, as M4 does.
+    [[nodiscard]] int choose_lookup(int found, const T5SourceSurvival& seq,
+                                    double* expected = nullptr) const noexcept {
+        if (found <= 0) { return 0; }
+        if (seq.needs_probe()) {
+            if (expected) { *expected = -1.0; }
+            return found;
+        }
+        float hist[kT5HistSlots];
+        seq.hist(hist);
+        return choose(nullptr, found, hist, 0.0, expected);
+    }
+
+    // After a round that verified `rows` rows (1 = a plain step): its verification ms, the
+    // drafter's ms and drafts (0 when it did not run), and its demand counters.
+    void observe(int rows, double verify_ms, double draft_ms, int drafts, const T5RoundDemand& d) noexcept {
+        cost_.observe(rows, verify_ms, d);
+        demand_.observe(rows, d);
+        if (drafts > 0 && std::isfinite(draft_ms) && draft_ms > 0.0 && draft_ms < 1e3) {
+            // draft_ms = base + step * drafts: decayed least squares against the M4 prior.
+            const double x = double(drafts);
+            dw_ = kDraftForget * dw_ + 1.0;
+            dx_ = kDraftForget * dx_ + x;
+            dy_ = kDraftForget * dy_ + draft_ms;
+            dxx_ = kDraftForget * dxx_ + x * x;
+            dxy_ = kDraftForget * dxy_ + x * draft_ms;
+            const double lam = 4.0; // prior weight in rounds
+            const double a00 = dw_ + lam, a01 = dx_, a11 = dxx_ + lam;
+            const double r0 = dy_ + lam * kPriorDraftBase, r1 = dxy_ + lam * kPriorDraftStep;
+            const double det = a00 * a11 - a01 * a01;
+            if (det > 1e-9) {
+                draft_base_ms_ = std::clamp((r0 * a11 - a01 * r1) / det, 0.0, 20.0);
+                draft_step_ms_ = std::clamp((a00 * r1 - a01 * r0) / det, 0.0, 5.0);
+            }
+        }
+    }
+
+    // Transfer priors (ms per missed expert) for a different target; defaults are Hy4.1 on schllm.
+    void set_miss_priors(double ram_ms, double file_ms) noexcept {
+        ram_ms_prior_  = std::clamp(ram_ms, 0.0, 1.0);
+        file_ms_prior_ = std::clamp(file_ms, 0.0, 3.0);
+    }
+    [[nodiscard]] const T5RoundCost& cost_model() const noexcept { return cost_; }
+    [[nodiscard]] const T5ExpertDemand& demand() const noexcept { return demand_; }
+
+private:
+    double ram_ms_prior_ = 0.18, file_ms_prior_ = 0.72;
+    // M4 dfly7.jsonl: 3.0 ms for one draft, 4.3 ms for seven (the 5-layer block runs once for the
+    // whole block, the head and logit correction once per draft).
+    static constexpr double kPriorDraftBase = 2.8, kPriorDraftStep = 0.22, kDraftForget = 0.98;
+    T5ControllerConfig cfg_;
+    T5FallbackRule m4_{};
+    T5RoundCost cost_;
+    T5ExpertDemand demand_;
+    double cost_rows_[kT5MaxRows + 1]{};
+    double cost_plain_ = 1.0;
+    double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
+    double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
+};
+
+} // namespace ninfer::models::hy4_flash

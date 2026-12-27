@@ -5,11 +5,13 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -924,7 +926,54 @@ __global__ void engram_apply_kernel(EngramApplyArgs a) {
     }
 }
 
+// One block per token, one thread per expert: the experts are ranked by score plus bias (larger
+// first, lower id on ties) among each warp's best top_k (ops/common/route_rank.cuh), and the best
+// top_k's scores are renormalized over their sum times `scale`. Ported for Hy4.1 M5 T5 from upstream
+// iamwavecut/ninfer-all #1380 (976e0aa19, Apache-2.0, "rank experts in parallel"). It selects the
+// same experts in the same order as the top_k sequential argmax passes it replaces (M4
+// 52cb5229a), and sums the weights in that order with the same expression, so ids and weights keep
+// their bits (tests/models/hy4_flash/test_t5_kernels.cpp compares both kernels).
 __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
+                                          const float* __restrict__ bias, int tokens, int experts,
+                                          int top_k, float scale, std::int32_t* __restrict__ ids,
+                                          float* __restrict__ weights, ExpertRouteBias held) {
+    const int t = blockIdx.x, e = threadIdx.x, warp = e >> 5;
+    if (t >= tokens) { return; }
+    extern __shared__ float s_values[]; // the candidates' values and ids, the chosen scores and ids
+    const int candidates = (blockDim.x >> 5) * top_k;
+    int* s_ids           = reinterpret_cast<int*>(s_values + candidates);
+    float* s_scores      = s_values + 2 * candidates;
+    int* s_chosen        = reinterpret_cast<int*>(s_scores + top_k);
+    const bool real      = e < experts;
+    const float score    = real ? sigmoid_f(logits[std::int64_t(t) * experts + e]) : 0.0F;
+    const float value    = real ? ops::route_order(score + (bias != nullptr ? bias[e] : 0.0F) +
+                                                   expert_route_bonus(held, e))
+                                : -INFINITY;
+    const int place      = ops::warp_route_rank(value);
+    if (place < top_k) {
+        s_values[warp * top_k + place] = value;
+        s_ids[warp * top_k + place]    = e;
+    }
+    __syncthreads();
+    if (real && place < top_k) {
+        const int rank = ops::candidate_route_rank(s_values, s_ids, candidates, value, e);
+        if (rank < top_k) {
+            s_scores[rank] = score;
+            s_chosen[rank] = e;
+        }
+    }
+    __syncthreads();
+    if (e < top_k) {
+        float sum = 0.0F;
+        for (int k = 0; k < top_k; ++k) { sum += s_scores[k]; }
+        ids[t * top_k + e]     = s_chosen[e];
+        weights[t * top_k + e] = s_scores[e] * (scale / fmaxf(sum, 1e-20F));
+    }
+}
+
+// M4's sequential-argmax router (52cb5229a), kept for an exact A/B of the ported ranker and as the
+// fallback past kMaxRoutedExperts / kMaxExpertsPerToken (NINFER_HY4_T5_ROUTER=0 selects it).
+__global__ void route_sigmoid_bias_serial_kernel(const float* __restrict__ logits,
                                           const float* __restrict__ bias, int tokens, int experts,
                                           int top_k, float scale, std::int32_t* __restrict__ ids,
                                           float* __restrict__ weights, ExpertRouteBias held) {
@@ -1756,8 +1805,28 @@ void engram_apply(const EngramApplyArgs& args, cudaStream_t stream) {
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held) {
+    if (tokens <= 0) { return; }
+    static const bool serial = [] {
+        const char* e = std::getenv("NINFER_HY4_T5_ROUTER");
+        return e && e[0] == '0';
+    }();
+    if (serial || experts > kMaxRoutedExperts || top_k > kMaxExpertsPerToken || top_k > experts) {
+        route_sigmoid_bias_serial(logits, bias, tokens, experts, top_k, scale, ids, weights, stream,
+                                  held);
+        return;
+    }
+    const int threads       = (experts + 31) / 32 * 32;
+    const std::size_t shmem = std::size_t(threads / 32 + 1) * top_k * 2 * sizeof(float);
+    route_sigmoid_bias_kernel<<<tokens, threads, shmem, stream>>>(logits, bias, tokens, experts,
+                                                                  top_k, scale, ids, weights, held);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void route_sigmoid_bias_serial(const float* logits, const float* bias, int tokens, int experts,
+                               int top_k, float scale, std::int32_t* ids, float* weights,
+                               cudaStream_t stream, const ExpertRouteBias& held) {
     const std::size_t shmem = std::size_t(experts) * 2 * sizeof(float);
-    route_sigmoid_bias_kernel<<<tokens, 256, shmem, stream>>>(
+    route_sigmoid_bias_serial_kernel<<<tokens, 256, shmem, stream>>>(
         logits, bias, tokens, experts, top_k, scale, ids, weights, held);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }

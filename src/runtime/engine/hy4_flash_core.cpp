@@ -1,5 +1,6 @@
 #include "runtime/engine/hy4_flash_core.h"
 #include "models/hy4_flash/dfly21.h"
+#include "models/hy4_flash/dfly21_controller.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -548,6 +549,8 @@ struct Hy4FlashCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // an Engine with --lookup-ngram only
     models::hy4_flash::Dfly21SeqSurvival dfly_survival;
+    // T5: survival of each proposal source apart (the width controller's probes and lookup rule).
+    models::hy4_flash::T5SourceSurvival t5_dfly, t5_lookup;
 };
 
 struct Hy4FlashCore::Impl {
@@ -598,6 +601,24 @@ struct Hy4FlashCore::Impl {
     models::hy4_flash::Dfly21VramHitTracker dfly_hit_tracker;
     models::hy4_flash::Dfly21DraftRuleAdapt dfly_cost_rule;
     bool use_dfly_cost_rule = true;
+    // Hy4.1 M5 T5 verification-width controller (dfly21_controller.h). Off with
+    // NINFER_HY4_T5_WIDTH=0, which restores M4's selection exactly. It decides only for a lone
+    // decoding request, the case its per-round cost attribution measures.
+    models::hy4_flash::T5WidthController t5_width;
+    bool use_t5_width = true;
+    models::hy4_flash::T5DemandCounters t5_demand_before;
+    std::uint32_t t5_last_rows = 1;
+
+    // M4's cost rule as the T5 controller's fallback (dfly21_controller.h T5FallbackRule).
+    static_assert(models::hy4_flash::kT5CostSlots == models::hy4_flash::kDflyRuleMax + 2 &&
+                  models::hy4_flash::kT5HistSlots == models::hy4_flash::kDflyRuleMax);
+    [[nodiscard]] static models::hy4_flash::T5FallbackRule t5_fallback(
+        const models::hy4_flash::Dfly21DraftRule& rule) noexcept {
+        models::hy4_flash::T5FallbackRule fb{};
+        for (int i = 0; i < models::hy4_flash::kT5CostSlots; ++i) { fb.cost[i] = rule.cost[i]; }
+        for (int i = 0; i < models::hy4_flash::kT5HistSlots; ++i) { fb.hist[i] = rule.hist[i]; }
+        return fb;
+    }
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -688,6 +709,10 @@ struct Hy4FlashCore::Impl {
           use_dfly_cost_rule([] {
               const char* e = std::getenv("NINFER_DFLY_RULE");
               return !(e && (std::strcmp(e, "legacy") == 0 || std::strcmp(e, "0") == 0));
+          }()),
+          use_t5_width([] {
+              const char* e = std::getenv("NINFER_HY4_T5_WIDTH");
+              return !(e && e[0] == '0');
           }()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -2494,6 +2519,15 @@ struct Hy4FlashCore::Impl {
         std::vector<std::shared_ptr<Request>> deferred;
         double dfly_draft_ms = 0.0;
         int dfly_step_kind   = -1;
+        // T5 width controller: a lone decoding request (its round time is its own), M4's cost rule
+        // on (its fallback values feed the controller), and an executor that drafts.
+        const bool t5_active = use_t5_width && use_dfly_cost_rule && decoding == 1;
+        int t5_drafts_made   = 0;
+        if (t5_active) {
+            const auto es = instance.executor->expert_stats();
+            t5_demand_before = {es.ram_miss_count, es.file_miss_count,
+                                (es.hits + es.ram_miss_count + es.file_miss_count) > 0};
+        }
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
@@ -2514,8 +2548,19 @@ struct Hy4FlashCore::Impl {
             if (steps > 0 && speculates(*request)) {
                 std::vector<TokenId> proposal(steps);
                 const std::uint32_t lsteps = std::min(steps, lookup_max_draft);
-                const std::uint32_t found =
+                std::uint32_t found =
                     (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
+                if (found != 0 && t5_active) {
+                    // A lookup is verified to the width its measured survival pays for; one it
+                    // trims to nothing leaves the round to DFly2.1.
+                    if (has_dfly21) {
+                        models::hy4_flash::Dfly21DraftRule rule{};
+                        dfly_cost_rule.fill(request->dfly_survival, rule);
+                        t5_width.begin_round(t5_fallback(rule));
+                    }
+                    found = std::uint32_t(t5_width.choose_lookup(int(found), request->t5_lookup));
+                    if (found == 0) { request->t5_lookup.observe(0, 0); }
+                }
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2529,7 +2574,40 @@ struct Hy4FlashCore::Impl {
                     const std::uint32_t cap = std::uint32_t(std::min<std::size_t>(
                         {steps, dfly_max_draft, rem > 1 ? rem - 1 : std::size_t(0)}));
                     if (cap > 0) {
-                        if (use_dfly_cost_rule) {
+                        if (t5_active) {
+                            models::hy4_flash::Dfly21DraftRule rule{};
+                            dfly_cost_rule.fill(request->dfly_survival, rule);
+                            t5_width.begin_round(t5_fallback(rule));
+                            if (t5_width.skip_drafts(request->t5_dfly, rule.hist, int(cap))) {
+                                request->dfly_survival.observe(0, 0);
+                                request->t5_dfly.observe(0, 0);
+                                dfly_step_kind = 0;
+                            } else {
+                                const auto dt0 = Clock::now();
+                                float conf[8]{};
+                                const std::int32_t made = instance.executor->dfly21_draft(
+                                    request->slot, request->feed.front(), cap, proposal.data(),
+                                    conf, [&](const float* c, int j) {
+                                        return t5_width.keep(c, j, rule.hist);
+                                    });
+                                const double ms = seconds(dt0, Clock::now()) * 1e3;
+                                dfly_draft_ms += ms;
+                                t5_drafts_made = std::max(0, int(made));
+                                const int take = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
+                                if (take > 0) {
+                                    dfly_step_kind = 1 + take;
+                                    proposal.resize(std::size_t(take));
+                                    proposals.push_back(std::move(proposal));
+                                    speculative.push_back(request);
+                                    looked_up.push_back(0);
+                                    continue;
+                                }
+                                // Drafts made but none worth a row: the round is a plain step,
+                                // and the first draft counts as unverified for the probe.
+                                request->t5_dfly.observe(0, 0);
+                                dfly_step_kind = 1;
+                            }
+                        } else if (use_dfly_cost_rule) {
                             models::hy4_flash::Dfly21DraftRule rule{};
                             dfly_cost_rule.fill(request->dfly_survival, rule);
                             if (models::hy4_flash::Dfly21DraftRuleAdapt::skip_drafts(
@@ -2653,6 +2731,18 @@ struct Hy4FlashCore::Impl {
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
         const double step_seconds = seconds(start, Clock::now());
+        if (t5_active && alone.empty() && deferred.empty() &&
+            (batch.size() + speculative.size() == 1)) {
+            // The round's verified rows: the anchor and the drafts the round took (budget-capped
+            // inside speculative_round; t5_last_rows reports them), 1 for a plain step.
+            const int rows = speculative.empty() ? 1 : int(t5_last_rows);
+            const auto es  = instance.executor->expert_stats();
+            const models::hy4_flash::T5DemandCounters after{
+                es.ram_miss_count, es.file_miss_count,
+                (es.hits + es.ram_miss_count + es.file_miss_count) > 0};
+            t5_width.observe(rows, step_seconds * 1e3, dfly_draft_ms, t5_drafts_made,
+                             models::hy4_flash::t5_demand_delta(t5_demand_before, after));
+        }
         if (has_dfly21 && use_dfly_cost_rule && dfly_step_kind >= 0 &&
             alone.empty() && deferred.empty() && (batch.size() + speculative.size() == 1)) {
             dfly_cost_rule.observe_ms(dfly_step_kind, dfly_draft_ms + step_seconds * 1e3);
@@ -2809,6 +2899,7 @@ struct Hy4FlashCore::Impl {
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
         const std::size_t w = k + 1;
         const auto columns  = static_cast<std::int32_t>(w);
+        t5_last_rows        = b == 1 ? std::uint32_t(draft_extents[0] + 1) : std::uint32_t(w);
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
@@ -3023,8 +3114,10 @@ struct Hy4FlashCore::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+                r.t5_lookup.observe(int(draft_extents[j]), int(drafts_n));
             } else if (has_dfly21) {
                 r.dfly_survival.observe(int(draft_extents[j]), int(drafts_n));
+                r.t5_dfly.observe(int(draft_extents[j]), int(drafts_n));
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
