@@ -1772,8 +1772,9 @@ struct ExpertDelivery::Impl {
         if (copy_kernel) { xport_split_ready = false; }
         xport_ready_stream = copies;
         // Preallocate a modest initial T4 event pool (default min(256, cap)) only when
-        // split-ready is enabled; grow lazily up to xport_event_cap if a burst needs more.
-        // Zero events are allocated when NINFER_T4_TRANSPORT=0 or NINFER_T4_SPLIT_READY=0.
+        // split-ready is enabled; NEVER create/destroy CUDA events dynamically under a graph
+        // waiting for host delivery (f46e2d5df driver-lock deadlock). Zero events are allocated
+        // when NINFER_T4_TRANSPORT=0 or NINFER_T4_SPLIT_READY=0.
         if (xport_split_ready) {
             xport_events.all.reserve(xport_event_cap);
             xport_events.free.reserve(xport_event_cap);
@@ -4726,21 +4727,12 @@ struct ExpertDelivery::Impl {
             return false;
         }
         if (xport_events.free.empty()) {
-            if (xport_events.all.size() < xport_event_cap) {
-                cudaEvent_t fresh = nullptr;
-                if (cudaEventCreateWithFlags(&fresh, cudaEventDisableTiming) == cudaSuccess) {
-                    xport_events.all.push_back(fresh);
-                    xport_events.free.push_back(fresh);
-                } else {
-                    (void)cudaGetLastError();
-                    ++xport_fence_errors;
-                }
-            }
-            if (xport_events.free.empty()) {
-                ++xport_fence_cap_hits;
-                ++xport_whole_fallbacks;
-                return false;
-            }
+            // Never call cudaEventCreateWithFlags here: creating a CUDA event while a captured
+            // graph waits for host delivery deadlocks on the CUDA driver lock (f46e2d5df).
+            // Fall back cleanly to whole-expert readiness instead.
+            ++xport_fence_cap_hits;
+            ++xport_whole_fallbacks;
+            return false;
         }
         const auto event = xport_events.free.back();
         xport_events.free.pop_back();
