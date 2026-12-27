@@ -5028,8 +5028,11 @@ struct ExpertDelivery::Impl {
             remaining.assign(alloc_slots.size(), 0);
             sub_tickets.clear();
             sub_reported.clear();
+            std::vector<std::size_t> expert_begin(alloc_slots.size(), 0);
+            std::vector<std::size_t> expert_end(alloc_slots.size(), 0);
             const auto built_ns = transport::monotonic_ns();
             for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
+                expert_begin[idx] = sub_reads.size();
                 const auto s = alloc_slots[idx];
                 auto& ps = pf_slots[std::size_t(s)];
                 const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
@@ -5078,35 +5081,16 @@ struct ExpertDelivery::Impl {
                         done += c_len;
                     }
                 }
+                expert_end[idx] = sub_reads.size();
             }
             pf_nvme_issued_ctr.fetch_add(alloc_slots.size(), std::memory_order_relaxed);
             std::vector<std::uint64_t> slot_success(alloc_slots.size(), 0);
             std::vector<bool> slot_failed(alloc_slots.size(), false);
-            bool cancelled = false, failed = false;
-            // NINFER_T4_TRANSPORT=0 must reproduce M4's prefetch: one submission of the whole
-            // slot group, no deadline or demand interruption between groups, no cancellation.
-            const std::size_t max_group =
-                !xport_enabled ? sub_reads.size()
-                : cold_subchunk_bytes > 0
-                    ? std::max<std::size_t>(1, (1ULL << 20) / cold_subchunk_bytes)
-                    : std::size_t(4);
-            for (std::size_t at = 0; at < sub_reads.size();) {
-                const auto now_ns = transport::monotonic_ns();
-                bool stop_now = xport_enabled &&
-                                (pf_stop.load(std::memory_order_acquire) ||
-                                 demand_io_active.load(std::memory_order_acquire) ||
-                                 xport_pf_gate.demand_active());
-                if (xport_enabled) {
-                    for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                        const auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
-                        if (ps.deadline_ns && now_ns >= ps.deadline_ns) { stop_now = true; }
-                    }
-                }
-                if (stop_now) {
-                    cancelled = true;
-                    break;
-                }
-                const std::size_t end = std::min(sub_reads.size(), at + max_group);
+            std::vector<bool> slot_cancelled(alloc_slots.size(), false);
+            // Submit a contiguous range of sub_reads; tracks per-slot failure/completion so a
+            // stopped or failed slot never discards another slot whose bytes already completed.
+            auto submit_range = [&](std::size_t at, std::size_t end) -> bool {
+                if (at >= end) { return true; }
                 std::vector<QueuedFileRead> group(sub_reads.begin() + std::ptrdiff_t(at),
                                                   sub_reads.begin() + std::ptrdiff_t(end));
                 const auto issue_ns = transport::monotonic_ns();
@@ -5198,33 +5182,62 @@ struct ExpertDelivery::Impl {
                                                      false, now);
                         }
                     }
-                    failed = true;
-                    break;
+                    return false;
                 }
-                at = end;
-            }
-            bool any_failed = failed;
-            for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                if (slot_failed[idx]) { any_failed = true; }
-            }
-            if (!cancelled && !any_failed) {
+                return true;
+            };
+            if (!xport_enabled) {
+                // NINFER_T4_TRANSPORT=0 reproduces M4's prefetch: one submission of the whole
+                // slot group, no deadline or demand interruption, no cancellation.
+                (void)submit_range(0, sub_reads.size());
+            } else {
+                // T4.1 fix: never split a single expert across sequential 1 MiB waits. Submit all
+                // sub-reads of an already-started expert together, and check stop/demand/deadline
+                // ONLY before starting the NEXT expert so completed/in-flight experts are never
+                // discarded mid-read.
                 for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                    if (remaining[idx] == 0) {
-                        pf_slots[std::size_t(alloc_slots[idx])].state.store(
-                            2, std::memory_order_release);
+                    const bool stop_all = pf_stop.load(std::memory_order_acquire) ||
+                                          demand_io_active.load(std::memory_order_acquire) ||
+                                          xport_pf_gate.demand_active();
+                    if (stop_all) {
+                        for (std::size_t j = idx; j < alloc_slots.size(); ++j) {
+                            slot_cancelled[j] = true;
+                        }
+                        break;
+                    }
+                    const auto now_ns = transport::monotonic_ns();
+                    const auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
+                    if (ps.deadline_ns && now_ns >= ps.deadline_ns) {
+                        slot_cancelled[idx] = true;
+                        continue;
+                    }
+                    if (!submit_range(expert_begin[idx], expert_end[idx])) {
+                        for (std::size_t j = idx + 1; j < alloc_slots.size(); ++j) {
+                            slot_cancelled[j] = true;
+                        }
+                        break;
                     }
                 }
             }
             std::vector<std::uint64_t> remaining_bytes(alloc_slots.size(), 0);
+            std::vector<std::uint64_t> slot_bytes_snap(alloc_slots.size(), 0);
             std::vector<bool> gate_used(alloc_slots.size(), false);
+            std::vector<bool> slot_done(alloc_slots.size(), false);
+            for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
+                slot_done[idx] =
+                    !slot_failed[idx] && !slot_cancelled[idx] && remaining[idx] == 0;
+            }
             {
                 std::lock_guard lk(pf_mu);
                 for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
                     auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
+                    slot_bytes_snap[idx] = ps.valid_bytes;
                     remaining_bytes[idx] = ps.valid_bytes > slot_success[idx]
                         ? ps.valid_bytes - slot_success[idx] : 0;
                     gate_used[idx] = ps.outcome_counted;
-                    if (cancelled || any_failed) {
+                    if (slot_done[idx]) {
+                        ps.state.store(2, std::memory_order_release);
+                    } else {
                         if (ps.li >= 0 && ps.exp >= 0) {
                             const std::size_t k =
                                 std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
@@ -5237,20 +5250,20 @@ struct ExpertDelivery::Impl {
             }
             const auto end_ns = transport::monotonic_ns();
             for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                const auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
-                const std::uint64_t bytes = ps.valid_bytes;
-                if (cancelled) {
-                    xport_acct.record_prefetch_cancelled(remaining_bytes[idx]);
-                } else if (any_failed) {
-                    xport_acct.record_prefetch_failed(remaining_bytes[idx]);
-                } else {
+                const std::uint64_t bytes = slot_bytes_snap[idx];
+                if (slot_done[idx]) {
                     xport_acct.record_prefetch_completed(bytes,
                                                          transport::TrafficClass::Prefetch);
+                } else if (slot_failed[idx]) {
+                    xport_acct.record_prefetch_failed(remaining_bytes[idx]);
+                } else {
+                    xport_acct.record_prefetch_cancelled(remaining_bytes[idx]);
                 }
                 if (xport_enabled) {
                     xport_pf_gate.finish(gate_ids[idx], static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(bytes, 0xffffffffULL)),
-                        any_failed, cancelled, gate_used[idx], end_ns);
+                        slot_failed[idx], !slot_done[idx] && !slot_failed[idx],
+                        gate_used[idx], end_ns);
                 }
             }
         }
