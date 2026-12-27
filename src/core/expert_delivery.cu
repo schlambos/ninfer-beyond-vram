@@ -697,7 +697,9 @@ struct ExpertDelivery::Impl {
     std::uint32_t la_gpu_k = 3;
     std::uint32_t la_gpu_cap = 0;
     float la_nvme_min_w = 0.0F;
+    float la_gpu_min_w = 0.0F;
     std::uint32_t la_nvme_max_batch = 0;
+    std::size_t direct_qd = 0;
     bool host_prefill_bypass = false;
     std::uint32_t la_nvme_k_pre1 = 8, la_nvme_k_post1 = 10, la_nvme_k_pre2 = 6;
     ExpertLookaheadRing* la_ring_host = nullptr;
@@ -740,6 +742,7 @@ struct ExpertDelivery::Impl {
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
     std::atomic<std::uint64_t> pf_nvme_filtered_low_w_ctr{0};
+    std::atomic<std::uint64_t> la_gpu_filtered_low_w_ctr{0};
     std::atomic<std::uint64_t> pf_nvme_score_cnt_ctr{0};
     std::atomic<std::uint64_t> pf_nvme_score_sum_milli_ctr{0};
     std::atomic<float> pf_nvme_score_min_ctr{1e9F};
@@ -1460,6 +1463,7 @@ struct ExpertDelivery::Impl {
                     const long v = std::strtol(env, nullptr, 10);
                     if (v >= 1 && v <= 512) { qd = std::size_t(v); }
                 }
+                direct_qd = qd;
                 cold_queue = FileReadQueue::open(all, true, qd);
                 pf_all_files = all;
                 cold_direct_all = (cold_queue != nullptr);
@@ -1970,6 +1974,13 @@ struct ExpertDelivery::Impl {
                             la_nvme_min_w = v;
                         }
                     }
+                    if (const char* gw = std::getenv("NINFER_LA_GPU_MIN_W"); gw && gw[0]) {
+                        char* end = nullptr;
+                        const float v = std::strtof(gw, &end);
+                        if (end != gw && std::isfinite(v) && v >= 0.0F && v <= 10.0F) {
+                            la_gpu_min_w = v;
+                        }
+                    }
                     la_nvme_max_batch = parse_u("NINFER_LA_NVME_MAX_BATCH", 0U, 0U, 8U);
                     const std::uint32_t sc_kib = parse_u("NINFER_COLD_SUBCHUNK_KIB", 512U, 0U, 4096U);
                     cold_subchunk_bytes = std::uint64_t(sc_kib) << 10U;
@@ -1995,7 +2006,8 @@ struct ExpertDelivery::Impl {
                             vram_present[i].store(0, std::memory_order_relaxed);
                         }
                         if (want_nvme_pf) {
-                            pf_queue = FileReadQueue::open(pf_all_files, true, artifact_files != 0 ? 128 : 64);
+                            const std::size_t pf_qd = direct_qd ? direct_qd : (artifact_files != 0 ? 128 : 64);
+                            pf_queue = FileReadQueue::open(pf_all_files, true, pf_qd);
                             if (pf_queue) {
                                 pf_map.assign(layers.size() * max_experts, -1);
                                 auto r4k = [](std::size_t x) { return (x + 4095ULL) & ~4095ULL; };
@@ -2069,10 +2081,10 @@ struct ExpertDelivery::Impl {
                         }
                         la_enabled = true;
                         std::fprintf(stderr,
-                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
+                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_min_w=%.3f, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
                                      la_nvme_active ? kPfRingSlots : std::size_t(0),
                                      double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
-                                     la_gpu_k, la_gpu_cap,
+                                     la_gpu_k, la_gpu_cap, double(la_gpu_min_w),
                                      la_copies ? "dedicated-low" : "shared-copies",
                                      la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2,
                                      double(la_nvme_min_w), la_nvme_max_batch, sc_kib);
@@ -2138,14 +2150,15 @@ struct ExpertDelivery::Impl {
             std::fprintf(stderr,
                          "expert delivery: Lookahead summary: nvme_issued=%llu nvme_hits=%llu "
                          "nvme_inflight=%llu nvme_filtered_low_w=%llu nvme_score(n=%llu min=%.3f avg=%.3f max=%.3f) "
-                         "gpu_issued=%llu gpu_hits=%llu\n",
+                         "gpu_issued=%llu gpu_hits=%llu gpu_filtered_low_w=%llu\n",
                          static_cast<unsigned long long>(counters.la_nvme_issued),
                          static_cast<unsigned long long>(counters.la_nvme_hits),
                          static_cast<unsigned long long>(counters.la_nvme_inflight_hits),
                          static_cast<unsigned long long>(pf_nvme_filtered_low_w_ctr.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(sc_n), double(sc_min), sc_avg, double(sc_max),
                          static_cast<unsigned long long>(counters.la_gpu_issued),
-                         static_cast<unsigned long long>(counters.la_gpu_hits));
+                         static_cast<unsigned long long>(counters.la_gpu_hits),
+                         static_cast<unsigned long long>(la_gpu_filtered_low_w_ctr.load(std::memory_order_relaxed)));
         }
         if (const char* e = std::getenv("NINFER_T4_TRANSPORT_LOG"); e && e[0] && e[0] != '0') {
             const auto s = xport_acct.snapshot();
@@ -4972,6 +4985,23 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    [[nodiscard]] static float decode_fp16_weight(std::uint16_t h) noexcept {
+        const std::uint32_t sign = std::uint32_t(h & 0x8000U) << 16;
+        const std::uint32_t exp  = (h >> 10) & 0x1FU;
+        const std::uint32_t mant = h & 0x03FFU;
+        if (exp == 0) {
+            if (mant == 0) { return 0.0F; }
+            const float v = std::ldexp(float(mant), -24);
+            return sign ? -v : v;
+        }
+        const std::uint32_t bits =
+            (exp == 31) ? (sign | 0x7F800000U | (mant << 13))
+                        : (sign | ((exp + 112U) << 23) | (mant << 13));
+        float w = 0.0F;
+        std::memcpy(&w, &bits, sizeof(w));
+        return w;
+    }
+
     void pf_worker_loop() {
 #if defined(__linux__)
         if (pin_threads) {
@@ -5062,23 +5092,7 @@ struct ExpertDelivery::Impl {
                     if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
                     seen[e] = 1;
                     if (local_has_scores) {
-                        const std::uint16_t h = local_scores[i];
-                        const std::uint32_t sign = std::uint32_t(h & 0x8000U) << 16;
-                        const std::uint32_t exp  = (h >> 10) & 0x1FU;
-                        const std::uint32_t mant = h & 0x03FFU;
-                        float w = 0.0F;
-                        if (exp == 0) {
-                            if (mant != 0) {
-                                w = std::ldexp(float(mant), -24);
-                                if (sign) { w = -w; }
-                            }
-                        } else if (exp == 31) {
-                            const std::uint32_t bits = sign | 0x7F800000U | (mant << 13);
-                            std::memcpy(&w, &bits, sizeof(w));
-                        } else {
-                            const std::uint32_t bits = sign | ((exp + 112U) << 23) | (mant << 13);
-                            std::memcpy(&w, &bits, sizeof(w));
-                        }
+                        const float w = decode_fp16_weight(local_scores[i]);
                         if (std::isfinite(w)) {
                             pf_nvme_score_cnt_ctr.fetch_add(1, std::memory_order_relaxed);
                             if (w > 0.0F) {
@@ -5473,7 +5487,12 @@ struct ExpertDelivery::Impl {
             const std::uint32_t toks = sl.tokens;
             const std::uint32_t kind = sl.kind;
             std::int32_t local_ids[kExpertLookaheadMaxIds];
-            for (std::uint32_t i = 0; i < cnt; ++i) { local_ids[i] = sl.ids[i]; }
+            std::uint16_t local_scores[kExpertLookaheadMaxIds];
+            const bool local_has_scores = (sl.has_scores != 0);
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                local_ids[i] = sl.ids[i];
+                local_scores[i] = local_has_scores ? sl.score_fp16[i] : 0U;
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             if (sl.seq != cur_s || tli >= layers.size()) { continue; }
             if (kind != kLookaheadPostL1 && kind != kLookaheadPreL1) { continue; }
@@ -5518,10 +5537,15 @@ struct ExpertDelivery::Impl {
             }
             std::uint32_t queued_now = 0;
             std::uint64_t queued_bytes = 0; // T6: H2D payload bytes queued in this poll
+            const bool use_gpu_min_w = local_has_scores && (la_gpu_min_w > 0.0F);
             for (std::uint32_t i = 0; i < scan_n && bank.entries.size() < target_k; ++i) {
                 const int e = local_ids[i];
                 if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
                 seen[e] = 1;
+                if (use_gpu_min_w && !(decode_fp16_weight(local_scores[i]) >= la_gpu_min_w)) {
+                    la_gpu_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (layer.slot_of[std::size_t(e)] >= 0 || layer.lent_of[std::size_t(e)] >= 0) { continue; }
                 const auto& blobs = layer.source.experts[std::size_t(e)];
                 if (!on_file(blobs) || blobs.size() > 2) { continue; }
