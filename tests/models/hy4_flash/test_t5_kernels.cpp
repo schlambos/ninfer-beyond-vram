@@ -7,6 +7,7 @@
 // build. It is registered by tests/models/hy4_flash/tests.cmake (integration patch
 // evidence-m5-t5/bind/t5_tests_cmake.patch).
 
+#include "core/device_buffer.h"
 #include "models/hy4_flash/kernels.h"
 
 #include <cuda_runtime.h>
