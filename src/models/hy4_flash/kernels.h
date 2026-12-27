@@ -227,11 +227,19 @@ struct EngramApplyArgs {
 };
 void engram_apply(const EngramApplyArgs& args, cudaStream_t stream);
 
+// The most experts the parallel router ranks and gives a token (upstream #1380); past them
+// route_sigmoid_bias takes the serial form.
+inline constexpr int kMaxRoutedExperts = 1024, kMaxExpertsPerToken = 32;
+
 // Sigmoid + optional bias top-k routing: scores = sigmoid(logits), pick top_k by scores + bias
 // (+ held.bias when device-held), weights = scores[picked] / max(sum, 1e-20) * scale.
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held = {});
+// M4's sequential-argmax form of route_sigmoid_bias, same results (the T5 parity reference).
+void route_sigmoid_bias_serial(const float* logits, const float* bias, int tokens, int experts,
+                               int top_k, float scale, std::int32_t* ids, float* weights,
+                               cudaStream_t stream, const ExpertRouteBias& held = {});
 
 // Unclamped SwiGLU (dense layer 0 & shared expert): out = bf16(silu(gate) * up).
 void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat16* out,
