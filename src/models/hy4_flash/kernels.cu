@@ -803,18 +803,18 @@ __global__ void mla_attention_reduce_kernel(MlaAttentionArgs a) {
                 s_w[s]         = w;
                 denom += ls * w;
             }
-            s_denom = 1.0F / denom;
+            s_denom = denom;
         }
         __syncthreads();
-        const float inv  = s_denom;
-        __nv_bfloat16* o = a.out + std::int64_t(th) * a.kv_lora;
+        const float denom = s_denom;
+        __nv_bfloat16* o  = a.out + std::int64_t(th) * a.kv_lora;
         for (int c = threadIdx.x; c < a.kv_lora; c += blockDim.x) {
             float sum = 0.0F;
             for (int s = 0; s < a.splits; ++s) {
                 const float w = s_w[s];
                 if (w > 0.0F) { sum += base[s * stride + 2 + c] * w; }
             }
-            o[c] = __float2bfloat16(sum * inv);
+            o[c] = __float2bfloat16(sum / denom);
         }
         return;
     }
@@ -2357,6 +2357,7 @@ __global__ void dfly21_argmax_stage2_kernel(const float* __restrict__ tmp_val,
 }
 
 __global__ void publish_expert_lookahead_kernel(const std::int32_t* __restrict__ d_ids,
+                                                const float* __restrict__ d_weights,
                                                 int tokens, int top_k, std::uint32_t target_li,
                                                 std::uint32_t kind, std::uint32_t* __restrict__ d_seq,
                                                 ExpertLookaheadRing* __restrict__ ring) {
@@ -2371,16 +2372,21 @@ __global__ void publish_expert_lookahead_kernel(const std::int32_t* __restrict__
     // Transpose [tokens][top_k] -> rank-major [top_k][tokens] so slot->ids[0..] visits
     // highest-score top-rank predictions across all tokens first.
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int k = i / tokens;
-        const int t = i - k * tokens;
-        slot->ids[i] = d_ids[t * top_k + k];
+        const int k  = i / tokens;
+        const int t  = i - k * tokens;
+        const int si = t * top_k + k;
+        slot->ids[i] = d_ids[si];
+        if (d_weights != nullptr) {
+            slot->score_fp16[i] = __half_as_ushort(__float2half_rn(d_weights[si]));
+        }
     }
     if (threadIdx.x == 0) {
-        slot->target_li = target_li;
-        slot->tokens    = std::uint32_t(tokens);
-        slot->top_k     = std::uint32_t(top_k);
-        slot->count     = std::uint32_t(n);
-        slot->kind      = kind;
+        slot->target_li  = target_li;
+        slot->tokens     = std::uint32_t(tokens);
+        slot->top_k      = std::uint32_t(top_k);
+        slot->count      = std::uint32_t(n);
+        slot->kind       = kind;
+        slot->has_scores = (d_weights != nullptr) ? std::uint8_t{1} : std::uint8_t{0};
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -2463,10 +2469,10 @@ void dfly21_argmax_f32(const float* logits, int vocab, float* tmp_val, std::int3
 void publish_expert_lookahead(const std::int32_t* d_ids, int tokens, int top_k,
                               std::uint32_t target_li, std::uint32_t kind,
                               std::uint32_t* d_seq, ExpertLookaheadRing* mapped_ring,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, const float* d_weights) {
     if (!d_ids || !d_seq || !mapped_ring || tokens <= 0 || top_k <= 0) { return; }
     publish_expert_lookahead_kernel<<<1, 256, 0, stream>>>(
-        d_ids, tokens, top_k, target_li, kind, d_seq, mapped_ring);
+        d_ids, d_weights, tokens, top_k, target_li, kind, d_seq, mapped_ring);
 }
 
 void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* conf_w,
