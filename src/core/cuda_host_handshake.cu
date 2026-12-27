@@ -64,6 +64,23 @@ __global__ void wait_ready_phase(DeviceMailbox mailbox, std::uint32_t index) {
     }
 }
 
+__global__ void wait_phase_status_kernel(DeviceMailbox mailbox, std::uint32_t index,
+                                         std::uint32_t* out_status) {
+    const auto sequence = *mailbox.sequence;
+    auto& phase         = mailbox.box->ready[index].value;
+    for (;;) {
+        if (Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) == sequence) {
+            *out_status = 0u;
+            return;
+        }
+        if (Atomic(phase).load(cuda::memory_order_acquire) == sequence) {
+            *out_status = 1u;
+            return;
+        }
+        core::device_poll_pause(256);
+    }
+}
+
 __global__ void retire_request(DeviceMailbox mailbox) {
     const auto sequence = *mailbox.sequence;
     Atomic(mailbox.box->retired).store(sequence, cuda::memory_order_release);
@@ -160,6 +177,19 @@ std::uint64_t CudaHostHandshake::wait_prepared_phase(cudaStream_t stream, std::u
     CUDA_CHECK(cudaGetLastError());
     return 0;
 }
+void CudaHostHandshake::wait_phase_status(cudaStream_t stream, std::uint32_t phase,
+                                          std::uint32_t* device_status) {
+    if (phase >= handshake::kMaxReadyPhases || device_status == nullptr) {
+        throw std::invalid_argument("cuda host handshake: invalid phase or status pointer");
+    }
+    if (!capturing(stream)) {
+        // Lazy-load safety: no eager device poll before modules load.
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        wait_host(*static_cast<Mailbox*>(host_), false, phase);
+    }
+    wait_phase_status_kernel<<<1, 1, 0, stream>>>(device(), phase, device_status);
+    CUDA_CHECK(cudaGetLastError());
+}
 void CudaHostHandshake::wait_completed(cudaStream_t stream) {
     if (!capturing(stream)) {
         wait_host(*static_cast<Mailbox*>(host_), true);
@@ -183,6 +213,24 @@ std::optional<CudaHostHandshake::Request> CudaHostHandshake::pending(std::uint32
 }
 std::uint32_t CudaHostHandshake::requested_sequence() const noexcept {
     return Atomic(static_cast<Mailbox*>(host_)->requested).load(cuda::memory_order_acquire);
+}
+void CudaHostHandshake::read_words(std::uint32_t* requested, std::uint32_t* prepared,
+                                   std::uint32_t* aborted, std::uint32_t* tag) const noexcept {
+    auto& box = *static_cast<Mailbox*>(host_);
+    if (requested) {
+        *requested = Atomic(box.requested).load(cuda::memory_order_acquire);
+    }
+    if (prepared) {
+        *prepared = Atomic(box.prepared).load(cuda::memory_order_acquire);
+    }
+    if (aborted) {
+        *aborted = Atomic(box.aborted).load(cuda::memory_order_acquire);
+    }
+    if (tag) {
+        // tag is payload written by split_routes before requested's release-store; callers read
+        // tag after an acquire-load of requested via this snapshot's requested field.
+        *tag = Atomic(box.tag).load(cuda::memory_order_acquire);
+    }
 }
 void CudaHostHandshake::prepared_phase(std::uint32_t sequence, std::uint32_t phase) noexcept {
     if (phase >= handshake::kMaxReadyPhases) { return; }

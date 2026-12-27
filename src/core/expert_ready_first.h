@@ -15,11 +15,14 @@
 // opt-in; without a gate/up product completion and a scratch lease, an expert is
 // dispatched only as a whole expert.
 
+#include "core/expert_ready_first_protocol.h"
+
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -251,6 +254,69 @@ public:
 
 private:
     ReadyFirstScheduler& scheduler_;
+};
+
+// Pure fixed-topology wave planner shared by the graph/replay controller and CPU tests.
+//
+// Fixed topology of `wave_slots` slots, each published AT MOST ONCE per call/replay in strictly
+// ascending slot order:
+//   slot 0            : resident/device-visible experts (already ready at split_routes time)
+//   slots 1 .. W-2    : early missing waves (up to `early_experts_per_wave` whole-ready experts);
+//                       Empty once all routed experts are covered or barrier fallback begins
+//   slot W-1          : single final fallback wave with all remaining routed experts (once real
+//                       `prepared` delivery barrier is observed), or Empty once all are covered.
+// Every Ready wave's expert set is disjoint from every other Ready wave's set, and across all
+// slots their union equals the routed expert set. filter_wave_kernel filters the call's full
+// `ids` array against each slot's binary mask, so every logical route ordinal survives in
+// exactly one wave (duplicates at different pair positions stay in that same wave). Slots
+// published Empty produce all `-1` filtered IDs and perform zero expert product work.
+
+enum class PlanEventResult : std::uint8_t { Accepted = 0, Duplicate = 1, Unrouted = 2, Rejected = 3 };
+
+struct PlannedWave {
+    std::uint32_t slot = 0;
+    WaveState state = WaveState::Ready; // Ready or Empty
+    std::vector<std::int32_t> experts;  // unique ascending expert ids (empty when Empty)
+    bool has_missing = false;           // true if any expert is not resident-at-begin
+};
+
+class WavePlanSession {
+public:
+    // T4.3 projection encoding for `kind` in note_device_ready: 0 = Whole, 1 = GateUp, 2 = Down.
+    WavePlanSession(std::uint32_t experts_count, std::uint32_t wave_slots,
+                    std::uint32_t early_experts_per_wave,
+                    const std::vector<std::uint8_t>& routed_mask,
+                    const std::vector<std::uint8_t>& resident_mask);
+
+    PlanEventResult note_device_ready(std::int32_t expert, std::uint8_t kind);
+
+    // Publishes the lowest unpublished slot if ready to publish now. Returns std::nullopt when
+    // more early completions (or allow_fallback) are needed before filling this slot.
+    std::optional<PlannedWave> next_publication(bool allow_fallback);
+
+    void mark_aborted() noexcept { aborted_ = true; }
+    [[nodiscard]] bool aborted() const noexcept { return aborted_; }
+    [[nodiscard]] bool fully_published() const noexcept { return next_slot_ >= wave_slots_; }
+    [[nodiscard]] std::uint32_t next_slot() const noexcept { return next_slot_; }
+    [[nodiscard]] std::uint64_t accepted_events() const noexcept { return accepted_events_; }
+    [[nodiscard]] std::uint64_t duplicate_events() const noexcept { return duplicate_events_; }
+    [[nodiscard]] std::uint64_t unrouted_events() const noexcept { return unrouted_events_; }
+    [[nodiscard]] std::uint64_t rejected_events() const noexcept { return rejected_events_; }
+
+    [[nodiscard]] static bool verify_exact_partition(
+        const std::vector<PlannedWave>& waves, std::uint32_t experts_count,
+        std::uint32_t wave_slots, const std::vector<std::uint8_t>& routed_mask);
+
+private:
+    [[nodiscard]] bool full_ready(std::uint32_t e) const noexcept;
+
+    std::uint32_t experts_count_ = 0, wave_slots_ = 0, early_experts_per_wave_ = 1;
+    std::uint32_t next_slot_ = 0;
+    bool aborted_ = false;
+    std::vector<std::uint8_t> routed_, resident_, ready_bits_, assigned_;
+    std::vector<int> assigned_slot_;
+    std::uint64_t accepted_events_ = 0, duplicate_events_ = 0, unrouted_events_ = 0,
+                  rejected_events_ = 0;
 };
 
 // Exact 2^-32 fixed-point contribution sum, using the same fixed_product as

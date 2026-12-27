@@ -1493,89 +1493,6 @@ struct Executor::Impl {
                          void* dn_buf_p, unsigned long long* fixed_sums, cudaStream_t st,
                          const ExpertDelivery::Call* split = nullptr,
                          const std::function<void()>& before_await = {}) {
-#ifdef NINFER_HY41_T2_READY_FIRST
-        // T2's controller supplies stable, filtered route subsets.  The subset
-        // function is the existing Hy4 product path: vector products add their
-        // fixed-point contributions directly, and its matrix path uses
-        // moe_weighted_rows_add for each wave.  Consequently this branch returns
-        // before run_experts_gpu's final whole-call matrix weighting, which would
-        // otherwise count the rows twice.  Integer accumulation makes the wave
-        // partition invisible to the final sum; route identity is checked by the
-        // controller before any callback is launched.
-        if (split != nullptr) {
-            auto* controller = ::ninfer::hy41_t2::current_controller();
-            if (controller != nullptr &&
-                (controller->active() || controller->deferred_binding())) {
-                // CPU products have their own exact reduction and must retain
-                // the original delivery split.  Dynamic local consumption is
-                // eager-only; capture and CPU-share calls use M4's safe path.
-                if (!is_wide && split->products == nullptr && split->cpu == nullptr &&
-                    controller->can_execute(st)) {
-                    // Wide/matrix calls retain M4's original tile schedule and
-                    // final moe_weighted_rows until per-tile parity is proven.
-                    ::ninfer::hy41_t2::ReadyFirstController::Callbacks callbacks;
-                    callbacks.full = [&](const ::ninfer::hy41_t2::Work&,
-                                         const std::int32_t* wave_ids)
-                        -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
-                        run_experts_subset_gpu(pl, tables, wave_ids, weights, x_bf16, x_guard,
-                                               T, is_wide, fixed_sums, st,
-                                               ExpertSubsetStage::Full);
-                        return {};
-                    };
-                    callbacks.gate_up = [&](const ::ninfer::hy41_t2::Work&,
-                                            const std::int32_t* wave_ids)
-                        -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
-                        run_experts_subset_gpu(pl, tables, wave_ids, weights, x_bf16, x_guard,
-                                               T, is_wide, fixed_sums, st,
-                                               ExpertSubsetStage::GateUp);
-                        return {d_moe_gu_out.p,
-                                std::size_t(T) * std::size_t(cfg.top_k_experts) * 2 *
-                                    std::size_t(cfg.moe_intermediate) * sizeof(float),
-                                0};
-                    };
-                    callbacks.down = [&](const ::ninfer::hy41_t2::Work&,
-                                         const std::int32_t* wave_ids)
-                        -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
-                        run_experts_subset_gpu(pl, tables, wave_ids, weights, x_bf16, x_guard,
-                                               T, is_wide, fixed_sums, st,
-                                               ExpertSubsetStage::Down);
-                        return {};
-                    };
-                    const bool deferred = controller->deferred_binding();
-                    bool barrier_done = false;
-                    try {
-                        if (deferred) {
-                            // Correctness adapter: obtain the real final split
-                            // and device visibility before reading its lists.
-                            delivery->await(st);
-                            barrier_done = true;
-                            controller->bind_after_barrier(
-                                std::size_t(pl.moe_idx), ids,
-                                std::uint32_t(T * cfg.top_k_experts),
-                                std::uint32_t(cfg.top_k_experts), *split, st);
-                        }
-                        controller->execute(callbacks, ids, st, before_await);
-                        if (!deferred) {
-                            // Early waves do not retire the delivery request.
-                            // The original final barrier still joins the worker,
-                            // checks its latched error and orders the next layer.
-                            delivery->await(st);
-                            barrier_done = true;
-                        }
-                    } catch (...) {
-                        const auto error = std::current_exception();
-                        try { controller->cancel(); } catch (...) {}
-                        if (!barrier_done) {
-                            try { delivery->await(st); } catch (...) {}
-                        }
-                        std::rethrow_exception(error);
-                    }
-                    return;
-                }
-                controller->cancel();
-            }
-        }
-#endif
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -1599,25 +1516,34 @@ struct Executor::Impl {
             gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
                                              gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
         }
-        const auto project = [&](const std::int32_t* active_ids) {
+        const auto project = [&](const std::int32_t* active_ids,
+                                 ExpertSubsetStage stage = ExpertSubsetStage::Full) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
-            if (use_mat_gu) {
-                const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p, st);
-                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf_p,
-                                         static_cast<float*>(gu_buf_p), st);
-            } else {
-                void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
-                if (!cache_x_q8) {
-                    gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf_p, st,
-                                                     gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+            if (stage != ExpertSubsetStage::Down) {
+                if (use_mat_gu) {
+                    const auto plan =
+                        gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+                    gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p,
+                                                         st);
+                    gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true,
+                                             act_buf_p, static_cast<float*>(gu_buf_p), st);
+                } else {
+                    void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
+                    if (!cache_x_q8) {
+                        gguf::quantize_vector_activation(
+                            x_bf16, lat, T, nullptr, act_buf_p, st,
+                            gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                    }
+                    gguf::MoeOutput mo;
+                    mo.f32 = static_cast<float*>(gu_buf_p);
+                    const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                    gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T,
+                                             mo, chunk, st);
                 }
-                gguf::MoeOutput mo;
-                mo.f32 = static_cast<float*>(gu_buf_p);
-                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T, mo,
-                                         chunk, st);
             }
+            // GateUp-only leaves its complete product in gu_buf (d_moe_gu_out). T2's
+            // one-expert/one-outstanding scratch guard prevents overwrite before Down.
+            if (stage == ExpertSubsetStage::GateUp) { return; }
 
             if (use_mat_dn) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
@@ -1640,6 +1566,68 @@ struct Executor::Impl {
                                          mo, chunk, st);
             }
         };
+#ifdef NINFER_HY41_T2_READY_FIRST
+        // T2 controller-driven ready-first execution (eager early AND fixed-topology graph
+        // capture; replay executes the captured wave kernels). Narrow non-CPU-share calls only.
+        // Unsupported wide/matrix or CPU-share calls fall through WITHOUT cancelling or
+        // mutating controller state, so they cannot poison later eligible calls.
+        if (split != nullptr) {
+            auto* controller = ::ninfer::hy41_t2::current_controller();
+            if (controller != nullptr) { controller->bind_delivery(delivery.get()); }
+            if (controller != nullptr &&
+                (controller->active() || controller->deferred_binding()) &&
+                controller->supports_layer(std::size_t(pl.moe_idx)) && !is_wide &&
+                split->products == nullptr && split->cpu == nullptr && controller->can_execute(st)) {
+                ::ninfer::hy41_t2::ReadyFirstController::Callbacks callbacks;
+                callbacks.pairs = std::uint32_t(pairs);
+                callbacks.full = [&](const ::ninfer::hy41_t2::Work&,
+                                     const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::Full);
+                    return {};
+                };
+                callbacks.gate_up = [&](const ::ninfer::hy41_t2::Work&,
+                                        const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::GateUp);
+                    return {gu_buf_p,
+                            std::size_t(pairs) * 2 * std::size_t(width) * sizeof(float), 0};
+                };
+                callbacks.down = [&](const ::ninfer::hy41_t2::Work&,
+                                     const std::int32_t* wave_ids)
+                    -> ::ninfer::hy41_t2::ReadyFirstController::StageCompletion {
+                    project(wave_ids, ExpertSubsetStage::Down);
+                    return {};
+                };
+                const bool deferred = controller->deferred_binding();
+                try {
+                    if (deferred) {
+                        // Correctness adapter only: real delivery barrier before bind.
+                        delivery->await(st);
+                        controller->bind_after_barrier(std::size_t(pl.moe_idx), ids,
+                                                       std::uint32_t(pairs),
+                                                       std::uint32_t(cfg.top_k_experts), *split, st);
+                        controller->execute_layer(std::size_t(pl.moe_idx), callbacks, ids, st,
+                                                  before_await);
+                    } else {
+                        // Early eager waves and captured fixed wave topology. Final delivery
+                        // barrier still runs on compute stream after waves to join worker,
+                        // check latched delivery errors and order next layer's split_routes.
+                        controller->execute_layer(std::size_t(pl.moe_idx), callbacks, ids, st,
+                                                  before_await);
+                        delivery->await(st);
+                    }
+                } catch (...) {
+                    const auto error = std::current_exception();
+                    try { controller->cancel(); } catch (...) {}
+                    // Join delivery before unwinding so in-flight reads/copies drain.
+                    try { delivery->await(st); } catch (...) {}
+                    std::rethrow_exception(error);
+                }
+                return;
+            }
+        }
+#endif
         if (split) {
             project(split->cached_ids);
             if (before_await) { before_await(); }

@@ -673,6 +673,180 @@ void ReadyFirstScheduler::set_retire_callback(RetireFn fn) {
     retire_fn_ = std::move(fn);
 }
 
+WavePlanSession::WavePlanSession(std::uint32_t experts_count, std::uint32_t wave_slots,
+                                 std::uint32_t early_experts_per_wave,
+                                 const std::vector<std::uint8_t>& routed_mask,
+                                 const std::vector<std::uint8_t>& resident_mask)
+    : experts_count_(experts_count), wave_slots_(wave_slots),
+      early_experts_per_wave_(early_experts_per_wave),
+      routed_(routed_mask), resident_(resident_mask), ready_bits_(experts_count, 0),
+      assigned_(experts_count, 0), assigned_slot_(experts_count, -1) {
+    if (experts_count == 0 || wave_slots < 2 || early_experts_per_wave == 0 ||
+        routed_mask.size() != experts_count || resident_mask.size() != experts_count) {
+        throw std::invalid_argument("ready-first plan: invalid geometry or mask size");
+    }
+    for (std::uint32_t e = 0; e < experts_count; ++e) {
+        if (resident_[e] != 0) {
+            if (!routed_[e]) {
+                throw std::invalid_argument("ready-first plan: resident expert is not routed");
+            }
+            ready_bits_[e] = 3;
+            assigned_[e] = 1; // assigned to slot 0 by construction
+            assigned_slot_[e] = 0;
+        }
+    }
+}
+
+bool WavePlanSession::full_ready(std::uint32_t e) const noexcept {
+    return (ready_bits_[e] & 3u) == 3u;
+}
+
+PlanEventResult WavePlanSession::note_device_ready(std::int32_t expert, std::uint8_t kind) {
+    if (aborted_ || expert < 0 || static_cast<std::uint32_t>(expert) >= experts_count_ ||
+        kind > 2) {
+        ++rejected_events_;
+        return PlanEventResult::Rejected;
+    }
+    const auto e = static_cast<std::uint32_t>(expert);
+    if (!routed_[e] || resident_[e]) {
+        ++unrouted_events_;
+        return PlanEventResult::Unrouted;
+    }
+    // kind encoding matches T4.3 transport::Projection: 0 Whole, 1 GateUp, 2 Down.
+    const std::uint8_t mask = kind == 0 ? 3u : (kind == 1 ? 1u : 2u);
+    if ((ready_bits_[e] & mask) == mask) {
+        ++duplicate_events_;
+        return PlanEventResult::Duplicate;
+    }
+    ready_bits_[e] |= mask;
+    ++accepted_events_;
+    return PlanEventResult::Accepted;
+}
+
+std::optional<PlannedWave> WavePlanSession::next_publication(bool allow_fallback) {
+    if (aborted_ || next_slot_ >= wave_slots_) { return std::nullopt; }
+    const auto all_assigned = [&] {
+        for (std::uint32_t e = 0; e < experts_count_; ++e) {
+            if (routed_[e] && !assigned_[e]) { return false; }
+        }
+        return true;
+    };
+
+    const std::uint32_t slot = next_slot_;
+    PlannedWave wave;
+    wave.slot = slot;
+
+    if (slot == 0) {
+        wave.state = WaveState::Ready;
+        for (std::uint32_t e = 0; e < experts_count_; ++e) {
+            if (routed_[e] && resident_[e]) { wave.experts.push_back(static_cast<std::int32_t>(e)); }
+        }
+        if (wave.experts.empty()) { wave.state = WaveState::Empty; }
+    } else {
+        const bool last_slot = slot + 1 == wave_slots_;
+        if (allow_fallback) {
+            // All remaining experts belong in the single final fallback wave (slot W-1), which
+            // mirrors M4's whole missing project after `prepared`. Unused early slots are Empty.
+            if (!last_slot) {
+                wave.state = WaveState::Empty;
+            } else {
+                for (std::uint32_t e = 0; e < experts_count_; ++e) {
+                    if (routed_[e] && !assigned_[e]) {
+                        wave.experts.push_back(static_cast<std::int32_t>(e));
+                        wave.has_missing = true;
+                    }
+                }
+                wave.state = wave.experts.empty() ? WaveState::Empty : WaveState::Ready;
+            }
+        } else {
+            // Before the delivery barrier: early missing waves only for whole-ready missing
+            // experts; once every routed expert is already covered, publish deterministic
+            // Empty markers for the remaining slots without waiting for `prepared`.
+            if (last_slot) {
+                // Final slot can publish before `prepared` only when every remaining unassigned
+                // routed expert is already whole-ready (nothing would be left for fallback).
+                bool any_remaining = false;
+                bool all_remaining_ready = true;
+                for (std::uint32_t e = 0; e < experts_count_; ++e) {
+                    if (!routed_[e] || assigned_[e]) { continue; }
+                    any_remaining = true;
+                    if (resident_[e] || !full_ready(e)) { all_remaining_ready = false; }
+                    wave.experts.push_back(static_cast<std::int32_t>(e));
+                    wave.has_missing = true;
+                }
+                if (all_remaining_ready && any_remaining) {
+                    wave.state = WaveState::Ready;
+                } else if (!any_remaining) {
+                    wave.state = WaveState::Empty;
+                    wave.has_missing = false;
+                } else {
+                    wave.experts.clear();
+                    wave.has_missing = false;
+                    return std::nullopt;
+                }
+            } else {
+                for (std::uint32_t e = 0;
+                     e < experts_count_ &&
+                     wave.experts.size() < std::size_t(early_experts_per_wave_);
+                     ++e) {
+                    if (!routed_[e] || assigned_[e] || resident_[e] || !full_ready(e)) {
+                        continue;
+                    }
+                    wave.experts.push_back(static_cast<std::int32_t>(e));
+                    wave.has_missing = true;
+                }
+                if (!wave.experts.empty()) {
+                    wave.state = WaveState::Ready;
+                } else if (all_assigned()) {
+                    wave.state = WaveState::Empty;
+                    wave.has_missing = false;
+                } else {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+
+    if (wave.state == WaveState::Ready) {
+        for (const auto e : wave.experts) {
+            const auto ue = static_cast<std::uint32_t>(e);
+            assigned_[ue] = 1;
+            assigned_slot_[ue] = static_cast<int>(slot);
+        }
+    }
+    ++next_slot_;
+    return wave;
+}
+
+bool WavePlanSession::verify_exact_partition(const std::vector<PlannedWave>& waves,
+                                             std::uint32_t experts_count,
+                                             std::uint32_t wave_slots,
+                                             const std::vector<std::uint8_t>& routed_mask) {
+    if (waves.size() != wave_slots || routed_mask.size() != experts_count) { return false; }
+    std::vector<std::uint8_t> seen(experts_count, 0);
+    for (std::uint32_t s = 0; s < wave_slots; ++s) {
+        const auto& w = waves[s];
+        if (w.slot != s) { return false; }
+        if (w.state == WaveState::Empty) {
+            if (!w.experts.empty()) { return false; }
+            continue;
+        }
+        if (w.state != WaveState::Ready || w.experts.empty()) { return false; }
+        for (std::size_t i = 0; i < w.experts.size(); ++i) {
+            const auto e = w.experts[i];
+            if (e < 0 || static_cast<std::uint32_t>(e) >= experts_count) { return false; }
+            if (i > 0 && w.experts[i - 1] >= e) { return false; } // ascending & unique
+            const auto ue = static_cast<std::uint32_t>(e);
+            if (!routed_mask[ue] || seen[ue]) { return false; }
+            seen[ue] = 1;
+        }
+    }
+    for (std::uint32_t e = 0; e < experts_count; ++e) {
+        if (routed_mask[e] && !seen[e]) { return false; }
+    }
+    return true;
+}
+
 unsigned long long fixed_contribution(float value, float weight) {
     return static_cast<unsigned long long>(ops::fixed_product(value, weight));
 }
