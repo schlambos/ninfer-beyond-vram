@@ -148,6 +148,34 @@ void check_ids(ExpertDelivery& del, DeviceContext& dev, int layer,
     d_ids.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
     d_fail.fill();
     d_vis.fill();
+    // Adapt Executor::run_experts_mini_bank: a compact bank cannot be indexed by
+    // absolute expert id. Validate every routed pair and its tail on the actual subset table.
+    if (del.mini_bank_slots() && ids.size() > 8 * 4) {
+        del.sweep_prepare(dev.stream, true);
+        std::vector<std::int32_t> mask;
+        std::vector<std::vector<std::int32_t>> chunks;
+        del.sweep_plan_layer(layer, ids.data(), ids.size(), mask, chunks);
+        auto subset = [&](const void* const* table) {
+            auto filtered = ids;
+            for (auto& e : filtered) { if (!mask.at(e)) { e = -1; } }
+            d_ids.copy_from_host(filtered.data(), filtered.size() * sizeof(std::int32_t));
+            verify_experts<<<int(ids.size()), 128, 0, dev.stream>>>(
+                table, static_cast<const std::int32_t*>(d_ids.p), int(ids.size()), layer,
+                TwoPoolFixture::down_bytes(layer), static_cast<unsigned long long*>(d_fail.p),
+                static_cast<unsigned long long*>(d_vis.p));
+            CUDA_CHECK(cudaStreamSynchronize(dev.stream));
+        };
+        subset(del.tables(layer));
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+            cudaEvent_t ready = nullptr;
+            auto table = del.sweep_load_chunk(layer, int(c & 1), chunks[c], nullptr, ready, false);
+            mask.assign(kExperts, 0);
+            for (auto e : chunks[c]) { mask.at(e) = 1; }
+            CUDA_CHECK(cudaStreamWaitEvent(dev.stream, ready, 0));
+            subset(table);
+        }
+        del.sweep_finish(dev.stream);
+    } else {
     auto call = del.begin(std::size_t(layer), static_cast<const std::int32_t*>(d_ids.p),
                           std::uint32_t(ids.size()), dev.stream);
     del.await(dev.stream);
@@ -160,6 +188,7 @@ void check_ids(ExpertDelivery& del, DeviceContext& dev, int layer,
         TwoPoolFixture::down_bytes(layer), static_cast<unsigned long long*>(d_fail.p),
         static_cast<unsigned long long*>(d_vis.p));
     CUDA_CHECK(cudaStreamSynchronize(dev.stream));
+    }
     unsigned long long bad = 0, vis = 0;
     d_fail.copy_to_host(&bad, sizeof(bad));
     d_vis.copy_to_host(&vis, sizeof(vis));

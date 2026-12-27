@@ -409,6 +409,8 @@ int test_offer_adoption(const std::filesystem::path& dir) {
     failures += check(RouteTrace::take_offered() == nullptr, "empty offer returned a trace");
     failures += check(RouteTrace::adopted() == 0, "empty offer incremented adopted()");
 
+    std::filesystem::remove(dir / "offer-adopt.bin");
+    std::filesystem::remove(dir / "offer-withdrawn.bin");
     auto t = std::make_shared<RouteTrace>(dir / "offer-adopt.bin", make_schema(4, false));
     RouteTrace::offer(t);
     std::array<std::shared_ptr<RouteTrace>, 16> results{};
@@ -430,6 +432,10 @@ int test_offer_adoption(const std::filesystem::path& dir) {
     failures += check(RouteTrace::adopted() == 1, "withdraw_offer erased adoption count");
     failures += check(RouteTrace::take_offered() == nullptr, "consumed offer returned a second trace");
 
+    // The CUPTI backend has a single process-wide owner, even for a synthetic clock.
+    t->abort();
+    results.fill(nullptr);
+    t.reset();
     // Fresh offer withdrawn before adoption -> adopted stays 0 and no taker finds it.
     auto t2 = std::make_shared<RouteTrace>(dir / "offer-withdrawn.bin", make_schema(4, false));
     RouteTrace::offer(t2);
@@ -437,7 +443,6 @@ int test_offer_adoption(const std::filesystem::path& dir) {
     RouteTrace::withdraw_offer();
     failures += check(RouteTrace::take_offered() == nullptr, "withdrawn offer was still taken");
     failures += check(RouteTrace::adopted() == 0, "withdrawn offer recorded an adoption");
-    t->abort();
     t2->abort();
     return failures;
 }

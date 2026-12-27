@@ -225,6 +225,7 @@ void test_wave_protocol(cudaStream_t compute) {
             ids_r[p] = (p % 6 == replay % 6) ? -1 : (base < 8 ? base : experts + 1);
         }
         std::vector<std::int32_t> masks[W];
+        for (auto& mask : masks) { mask.assign(experts, 0); }
         for (std::uint32_t e = 0; e < experts; ++e) {
             // Partition all experts into 3 disjoint rotating sets.
             const std::uint32_t bucket = (e + std::uint32_t(replay)) % W;

@@ -2153,7 +2153,9 @@ struct ExpertDelivery::Impl {
     // source in place.
     void transfer(cudaStream_t stream, void* target, const void* source, const void* device_source,
                   std::size_t bytes, cudaMemcpyKind kind) {
-        if (auto* queue = queue_of(stream)) {
+        // D2H must run on the caller's stream before its completion event, as in M4.
+        // SegmentCopies only accepts device destinations; a demotion stream is not ahead_copies.
+        if (auto* queue = kind == cudaMemcpyDeviceToHost ? nullptr : queue_of(stream)) {
             queue->queue(target, device_source, bytes);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(target, source, bytes, kind, stream));

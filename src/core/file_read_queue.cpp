@@ -451,7 +451,7 @@ struct FileReadQueue::Impl {
 #endif
     }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
     void rebind_if_needed() {
         if (ops.ctx == nullptr) { return; }
         auto* ring = static_cast<IoUring*>(ops.ctx);
