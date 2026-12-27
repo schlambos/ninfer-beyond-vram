@@ -7127,12 +7127,15 @@ struct ExpertDelivery::Impl {
         call_sequence = request.sequence;
         if (options.trace && options.trace->v3()) {
             // T6: one call record and one record per routed row, all 16 ids of the row in router
-            // order. A row the delivery did not route (a width that is not a multiple of top_k)
-            // leaves the call's pair count short, which the reader rejects.
+            // order, stamped with this request's explicit handshake sequence. RouteTrace maps
+            // the sequence to its owning trace step and returns a capture-unique call_id for
+            // the route rows. A width that is not a multiple of top_k leaves the pair count
+            // short, which the reader rejects.
             const unsigned k = options.top_k;
             const auto* ids  = static_cast<const int*>(host_ids->data());
             RouteTrace::Call call;
             call.call         = 0;
+            call.sequence     = request.sequence;
             call.layer        = std::uint32_t(li);
             call.pairs        = request.width;
             call.routes       = delta.routes;
@@ -7435,6 +7438,9 @@ struct ExpertDelivery::Impl {
             std::lock_guard lock(mutex);
             if (!failure) { failure = std::current_exception(); }
         }
+        // T6 trace region: a failed delivery can leave a published sequence without its call
+        // records; poison the trace footer to Aborted (non-Complete) so it is never read whole.
+        if (options.trace && options.trace->v3()) { options.trace->abort(); }
         if (!post_pf_host_admits.empty()) {
             std::lock_guard lk(pf_mu);
             for (const auto& pa : post_pf_host_admits) {
@@ -7904,13 +7910,25 @@ void ExpertDelivery::await(cudaStream_t stream) {
     const auto ns = impl_->handshake->wait_prepared(stream);
     if (ns) { impl_->bank_wait_ns.fetch_add(ns, std::memory_order_relaxed); }
     if (ns && impl_->options.trace && impl_->options.trace->v3()) {
-        // T6: the eager wait is measured on the host, after the stream caught up. A replayed
-        // graph waits on the device instead; its interval is the CUPTI record of the wait kernel.
+        // T6: the eager host wait after the stream caught up. wait_prepared() already synced
+        // the compute stream and waited for box.prepared == the current box.requested sequence,
+        // and the next request cannot publish until this host thread leaves await(): the latest
+        // published mailbox request is therefore the exact sequence and layer THIS await waited
+        // for (never the worker's last-served call_sequence/call_layer). Domain is HostSteady;
+        // the reader converts it to Cupti via Kind::Clock brackets, never mixing raw clocks.
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
-        impl_->options.trace->wait(route_trace_v3::Domain::HostSteady, impl_->call_sequence,
-                                   impl_->call_layer, std::uint64_t(now) - ns, std::uint64_t(now), 0);
+        std::uint32_t seq = 0, layer = 0;
+        if (auto req = impl_->handshake->pending(UINT32_MAX)) {
+            seq = req->sequence;
+            layer = req->tag;
+        } else if (auto req0 = impl_->handshake->pending(0)) {
+            seq = req0->sequence;
+            layer = req0->tag;
+        }
+        impl_->options.trace->wait(route_trace_v3::Domain::HostSteady, seq, layer,
+                                   std::uint64_t(now) - ns, std::uint64_t(now), 0);
     }
     impl_->check();
 }

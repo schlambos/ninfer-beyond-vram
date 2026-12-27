@@ -10,6 +10,7 @@
 #include "core/host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/route_trace.h"
+#include "core/route_trace_step.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
@@ -100,6 +101,28 @@ bool is_hy4_flash_artifact(const std::filesystem::path& path) {
     }
     return models::hy4_flash::is_hy4_flash(*reader);
 }
+
+namespace {
+// T6: RAII withdrawal of an offered RouteTrace. Until dismissed, destructor withdraws the
+// process-global offer and marks the trace aborted so a failed constructor never leaves a
+// live global offer or a Complete-looking partial trace behind.
+struct TraceOfferGuard {
+    std::shared_ptr<RouteTrace> trace;
+    bool dismissed = false;
+    explicit TraceOfferGuard(std::shared_ptr<RouteTrace> t)
+        : trace(std::move(t)) {
+        RouteTrace::offer(trace);
+    }
+    ~TraceOfferGuard() {
+        RouteTrace::withdraw_offer();
+        if (!dismissed && trace) { trace->abort(); }
+    }
+    void dismiss() {
+        RouteTrace::withdraw_offer();
+        dismissed = true;
+    }
+};
+} // namespace
 
 ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceContext& device) {
     const auto start = Clock::now();
@@ -285,8 +308,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         const char* activity = std::getenv("NINFER_ROUTE_TRACE_ACTIVITY");
         schema.activity = !(activity && std::strcmp(activity, "0") == 0);
         route_trace = std::make_shared<RouteTrace>(hybrid.route_trace, schema);
-        RouteTrace::offer(route_trace);
     }
+    // Offers route_trace to the expert delivery built inside Executor; withdrawn on every exit.
+    std::unique_ptr<TraceOfferGuard> trace_offer;
+    if (route_trace) { trace_offer = std::make_unique<TraceOfferGuard>(route_trace); }
     models::hy4_flash::ExecutorOptions executor;
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context               = options.max_context;
@@ -359,10 +384,12 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     device.synchronize();
     program.complete();
     if (route_trace) {
-        RouteTrace::withdraw_offer();
-        if (RouteTrace::adopted() == 0) {
-            throw std::runtime_error("--route-trace: no expert delivery took the trace, so it "
-                                     "would record steps and no routes");
+        trace_offer->dismiss();
+        trace_offer.reset();
+        if (RouteTrace::adopted() != 1) {
+            route_trace->abort();
+            throw std::runtime_error("--route-trace: expected exactly one expert delivery to "
+                                     "adopt the trace, not zero or more than one");
         }
         instance->route_trace = std::move(route_trace);
     }
@@ -596,11 +623,15 @@ namespace {
 // the branch compiles either way; a delivery without them leaves the report's flags false.
 template <class Delivery, class Report>
 void publish_t6_counters(const Delivery& delivery, Report& report) {
-    if constexpr (requires { delivery.bank_wait_graph_ns; }) {
+    if constexpr (requires { delivery.bank_wait_graph_ns; delivery.bank_wait_graph_samples;
+                        delivery.bank_wait_graph_lost; }) {
         report.bank_wait_graph_ns      = delivery.bank_wait_graph_ns;
         report.bank_wait_graph_samples = delivery.bank_wait_graph_samples;
         report.bank_wait_graph_lost    = delivery.bank_wait_graph_lost;
-        report.graph_wait_measured     = true;
+        // True only once real device wait stamps were harvested (or lost) — never from eager
+        // waits alone, which would otherwise publish device_ns = 0 as a measured value.
+        report.graph_wait_measured     =
+            (delivery.bank_wait_graph_samples + delivery.bank_wait_graph_lost) != 0;
     }
     if constexpr (requires { delivery.la_gpu_copied_bytes; }) {
         report.la_gpu_copied_bytes      = delivery.la_gpu_copied_bytes;
@@ -670,12 +701,13 @@ struct Hy4FlashCore::Impl {
 
     // T6: the route trace of a --route-trace run (null otherwise).
     RouteTrace* trace = nullptr;
-    route_trace_v3::Phase trace_phase = route_trace_v3::Phase::Unknown;
-    std::uint32_t trace_control = 0;
+    // Serializes trace steps across the engine loop and out-of-band score() brackets.
+    std::mutex trace_step_mutex;
+    std::unique_lock<std::mutex> trace_step_lock;
+    TraceStepController trace_ctl;
     struct TraceRow {
         std::shared_ptr<Request> request;
-        std::size_t generated = 0;
-        std::uint32_t prefilled = 0, position = 0, reasoning = 0, drafted = 0, accepted = 0;
+        TraceStepController::Row counters;
     };
     std::vector<TraceRow> trace_rows;
 
@@ -767,6 +799,7 @@ struct Hy4FlashCore::Impl {
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         trace = i.route_trace.get();
+        trace_ctl.reset_trace(trace);
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -1055,48 +1088,54 @@ struct Hy4FlashCore::Impl {
 
     // Not a request's own error: the Engine stops serving, and the cause is logged here, where it
     // is the operator's only lead.
-    // T6: one trace step around one engine step. The phase is decided where the step decides
-    // (step(), decode_step), never inferred from widths.
+    // T6: one trace step around one engine step. Phase and width are resolved by
+    // TraceStepController/RouteTrace from the forwards that actually run (after begin_prefill),
+    // and trace_end runs a compute-stream catch-up barrier before closing StepEnd so async
+    // worker delivery records of this step are written before StepEnd. TraceStepController's
+    // step-close barrier and phase rules are shared verbatim with host-only tests.
+    std::vector<TraceStepController::Row> trace_counter_rows() const {
+        std::vector<TraceStepController::Row> out;
+        out.reserve(trace_rows.size());
+        for (const TraceRow& row : trace_rows) {
+            const Request& r = *row.request;
+            out.push_back({r.generated.size(), r.prefilled, r.position,
+                          r.output.reasoning_tokens(),
+                          std::uint32_t(r.speculative.drafted_tokens),
+                          std::uint32_t(r.speculative.accepted_tokens)});
+        }
+        return out;
+    }
     void trace_begin() {
+        if (!trace) { return; }
+        trace_step_lock = std::unique_lock<std::mutex>(trace_step_mutex);
         trace_rows.clear();
-        trace_control = 0;
-        trace_phase   = route_trace_v3::Phase::Unknown;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
-            const Request& r = *slot.request;
-            trace_rows.push_back({slot.request, r.generated.size(), r.prefilled, r.position,
-                                  r.output.reasoning_tokens(),
-                                  std::uint32_t(r.speculative.drafted_tokens),
-                                  std::uint32_t(r.speculative.accepted_tokens)});
+            trace_rows.push_back({slot.request, {}});
         }
-        trace->step_begin(trace_phase, std::uint32_t(trace_rows.size()),
-                          trace_rows.empty() ? 0 : trace_rows.front().request->id);
+        trace_ctl.begin(route_trace_v3::Phase::Unknown, std::uint32_t(trace_rows.size()),
+                        trace_rows.empty() ? 0 : trace_rows.front().request->id,
+                        trace_counter_rows());
     }
     void trace_end(bool worked) {
-        const auto up = [](std::uint64_t now, std::uint64_t was) {
-            return now > was ? std::uint32_t(now - was) : 0U;
-        };
-        RouteTrace::StepCounts counts;
-        for (const TraceRow& before : trace_rows) {
-            const Request& r = *before.request;
-            counts.proposed += up(r.speculative.drafted_tokens, before.drafted);
-            counts.accepted += up(r.speculative.accepted_tokens, before.accepted);
-            counts.committed += up(r.prefilled, before.prefilled) + up(r.position, before.position);
-            counts.emitted += up(r.generated.size(), before.generated);
-            counts.reasoning += up(r.output.reasoning_tokens(), before.reasoning);
-        }
-        counts.control = trace_control;
-        counts.visible = counts.emitted > counts.reasoning + counts.control
-                             ? counts.emitted - counts.reasoning - counts.control
-                             : 0;
-        trace->step_end(worked ? trace_phase : route_trace_v3::Phase::Deferred,
-                        std::uint32_t(trace_rows.size()), counts);
+        if (!trace || !trace_step_lock.owns_lock()) { return; }
+        const auto after = trace_counter_rows();
+        trace_ctl.end_step(worked, after, [&] {
+            CUDA_CHECK(ninfer::wait_for_stream(instance.executor->head_stream()));
+        });
         trace_rows.clear();
-        trace_phase = route_trace_v3::Phase::Unknown;
+        trace_step_lock.unlock();
+    }
+    void trace_abort() {
+        if (!trace) { return; }
+        trace_ctl.abort_step();
+        trace_rows.clear();
+        if (trace_step_lock.owns_lock()) { trace_step_lock.unlock(); }
     }
 
     void fail_engine(std::exception_ptr error) {
-        if (trace) { trace->dropped(); } // T6: a failed engine's capture is not a complete one
+        trace_abort();
+        if (trace) { trace->abort(); } // T6: a failed engine's footer is Aborted, never Complete
         const auto running = std::count_if(
             slots.begin(), slots.end(), [](const Slot& slot) { return slot.request != nullptr; });
         publish_diagnostic(diagnostics, DiagnosticLevel::Error,
@@ -1147,7 +1186,7 @@ struct Hy4FlashCore::Impl {
                 try {
                     worked = step();
                 } catch (...) {
-                    if (trace) { trace_end(false); }
+                    trace_abort();
                     throw;
                 }
                 if (trace) { trace_end(worked); }
@@ -1234,6 +1273,8 @@ struct Hy4FlashCore::Impl {
                            std::uint32_t(request->prompt_tokens.size()), request->reused,
                            std::uint32_t(request->generated.size()),
                            request->output.reasoning_tokens(), 0);
+            // A failed request's capture is marked Aborted (non-Complete), never a clean trace.
+            trace->abort();
         }
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
@@ -1636,19 +1677,14 @@ struct Hy4FlashCore::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
-                if (trace) {
-                    const std::uint32_t n = prefill_step_tokens(*prefilling);
-                    trace_phase = prefilling->prefilled + n >= prefilling->prompt_tokens.size()
-                                      ? route_trace_v3::Phase::PromptTail
-                                      : route_trace_v3::Phase::Prefill;
-                }
+                // Phase is resolved after begin_prefill (prefix restore, branch eligibility)
+                // from the forward passes feed_prompt / branch_step actually run.
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
-        if (trace) { trace_phase = route_trace_v3::Phase::Decode; }
         decode_step();
         return true;
     }
@@ -2020,10 +2056,12 @@ struct Hy4FlashCore::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        // Instrument every forward_into pass of the call: prompt chunk (n tokens) and each
+        // branch (lengths[b] tokens); forward_prompt_branches runs 1 + lengths.size() passes.
+        trace_ctl.forward_prompt(r.prefilled, n, prompt_n, lengths);
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            if (trace) { trace->forward(n); }
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U);
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -2120,7 +2158,21 @@ struct Hy4FlashCore::Impl {
             columns.push_back(ends ? rows++ : 0);
         }
         try {
-            if (trace) { trace->forward(total); }
+            // Executor::forward_pieces loops forward_into per piece: each piece is one pass
+            // of piece.tokens.size() rows, not one pass of `total` rows.
+            bool all_tail = true;
+            for (const Packed& pk : packed) {
+                if (pk.request->prefilled + pk.tokens !=
+                    pk.request->prompt_tokens.size()) {
+                    all_tail = false;
+                    break;
+                }
+            }
+            const route_trace_v3::Phase piece_phase =
+                all_tail ? route_trace_v3::Phase::PromptTail : route_trace_v3::Phase::Prefill;
+            for (const auto& piece : pieces) {
+                trace_ctl.forward_piece(piece_phase, std::uint32_t(piece.tokens.size()));
+            }
             executor.forward_pieces(pieces);
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
@@ -2233,6 +2285,7 @@ struct Hy4FlashCore::Impl {
         }
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
+        trace_ctl.forward_branch_chunk(n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
@@ -2281,6 +2334,8 @@ struct Hy4FlashCore::Impl {
         std::vector<TokenId> tokens;
         std::vector<std::uint32_t> lengths;
         next_branches(r, executor.options().prefill_chunk, tokens, lengths);
+        // Executor::forward_branches runs one forward_into pass per branch length.
+        trace_ctl.forward_branch_lengths(lengths);
         executor.forward_branches(r.slot, tokens, lengths);
         r.progress = Clock::now();
         read_branches(request, lengths);
@@ -2582,7 +2637,7 @@ struct Hy4FlashCore::Impl {
             }
             r.generated.insert(r.generated.end(), control.begin(), control.end());
             r.budget->commit(static_cast<std::uint32_t>(control.size()));
-            if (trace) { trace_control += std::uint32_t(control.size()); }
+            trace_ctl.add_control(std::uint32_t(control.size()));
             push_events(r, r.output.commit_preview(), std::nullopt);
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
@@ -2772,13 +2827,12 @@ struct Hy4FlashCore::Impl {
         }
         const auto start = Clock::now();
         if (!deferred.empty()) { sample_deferred(deferred); }
-        if (trace && !alone.empty()) { trace_phase = route_trace_v3::Phase::Control; }
         for (const auto& request : alone) {
             // The control span that closes the reasoning, after the token before it: one forward
             // of all of them, then the token after.
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            if (trace) { trace->forward(std::uint32_t(r.feed.size())); }
+            trace_ctl.forward_control(std::uint32_t(r.feed.size()));
             instance.executor->forward(r.slot, r.feed, 1);
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
@@ -2876,10 +2930,7 @@ struct Hy4FlashCore::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
-        if (trace) {
-            trace_phase = route_trace_v3::Phase::Decode;
-            trace->forward(std::uint32_t(batch.size()));
-        }
+        trace_ctl.forward_decode(std::uint32_t(batch.size()));
         executor.decode(sequences, tokens);
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
@@ -2997,10 +3048,7 @@ struct Hy4FlashCore::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        if (trace) {
-            trace_phase = route_trace_v3::Phase::Verify;
-            trace->forward(std::uint32_t(tokens.size()));
-        }
+        trace_ctl.forward_verify(std::uint32_t(tokens.size()));
         executor.verify(sequences, tokens, widths);
 
         const cudaStream_t stream = executor.head_stream();
@@ -3260,6 +3308,26 @@ struct Hy4FlashCore::Impl {
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
+        // T6: score() runs on a caller thread outside loop() and calls executor.forward per
+        // chunk; bracket it in its own Prefill trace step (serialized against loop steps) so
+        // its delivery sequences map to an explicit step interval. Closes after stream sync.
+        if (trace) {
+            std::lock_guard<std::mutex> step_lock(trace_step_mutex);
+            trace->step_begin(route_trace_v3::Phase::Prefill, 0, 0);
+            try {
+                std::vector<float> out = score_window(
+                    executor, tokens, first_target, static_cast<std::int32_t>(domain),
+                    score_targets, score_out);
+                CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+                trace->step_end(route_trace_v3::Phase::Prefill, 0, {});
+                save_expert_profile();
+                return out;
+            } catch (...) {
+                trace->abort();
+                trace->step_end(route_trace_v3::Phase::Prefill, 0, {});
+                throw;
+            }
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);

@@ -51,8 +51,11 @@ public:
     }
 
     // A record that failed validation upstream (an id out of range, a CUPTI interval with
-    // end < start): the footer reports Dropped.
-    void mark_dropped() noexcept { dropped_ = true; }
+    // end < start): the footer reports Dropped. Serialized with emit()/finish() under mutex_.
+    void mark_dropped() noexcept {
+        std::lock_guard lock(mutex_);
+        dropped_ = true;
+    }
     void flush() {
         std::lock_guard lock(mutex_);
         if (out_) { std::fflush(out_); }
