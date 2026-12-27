@@ -30,8 +30,14 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+// A float's bits, to compare two weights exactly.
+union FBits {
+    float f;
+    std::uint32_t u;
+};
+
 void run_case(const char* name, int tokens, int experts, int top_k, const std::vector<float>& logits,
-              const std::vector<float>& bias, float scale, const K::ExpertRouteBias& held,
+              const std::vector<float>& bias, float scale, const ninfer::ExpertRouteBias& held,
               cudaStream_t stream) {
     ninfer::DeviceBuffer dl(logits.size() * 4), db(bias.empty() ? 4 : bias.size() * 4);
     ninfer::DeviceBuffer ids_a(std::size_t(tokens) * top_k * 4), w_a(std::size_t(tokens) * top_k * 4);
@@ -74,11 +80,6 @@ void run_case(const char* name, int tokens, int experts, int top_k, const std::v
         }
     }
 }
-
-union FBits {
-    float f;
-    std::uint32_t u;
-};
 
 } // namespace
 
@@ -129,7 +130,7 @@ int main() {
     // 4. The route bias toward device-held experts (a device-side table, as ExpertDelivery
     //    issues it): a bias large enough to reorder every row must agree between the kernels.
     {
-        K::ExpertRouteBias held{};
+        ninfer::ExpertRouteBias held{};
         held.low   = 0x1000u;
         held.high  = 0x2000u;
         held.bias  = 2.0F;
