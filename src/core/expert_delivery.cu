@@ -439,6 +439,9 @@ struct ExpertDelivery::Impl {
         std::int32_t host_slot = -1;
         std::uint8_t host_blob = 0;
         std::uint32_t host_prefix = 0;
+        // Identified decode mini-bank scratch destination (-1 when not a scratch piece).
+        std::int16_t scratch_bank = -1;
+        std::int32_t scratch_slot = -1;
     };
 
     RankContext rank;
@@ -566,12 +569,16 @@ struct ExpertDelivery::Impl {
     std::uint64_t xport_request = 0;
     std::uint64_t xport_next_fence = 1;
     std::size_t xport_event_cap = 2048;
+    std::size_t xport_event_init = 256;
     std::vector<transport::ProjectionLayout> xport_layouts;
     std::vector<std::uint64_t> xport_table_generation;
     std::vector<std::uint64_t> xport_range_generation;
     // Bounded, synchronized fence ownership: the producer creates, records, queries and destroys
     // its CUDA events; T2 polls through xport_poll_fences() and never touches this state.
     std::vector<std::pair<std::uint64_t, cudaEvent_t>> xport_fences;
+    std::atomic<std::size_t> xport_fences_pending{0};
+    std::vector<std::uint64_t> xport_poll_signalled;
+    std::vector<std::uint64_t> xport_poll_failed;
     // Separate take_event/spare_events pool: only this pool is shared with the fence poller.
     struct FenceEvents {
         std::vector<cudaEvent_t> all, free;
@@ -726,6 +733,8 @@ struct ExpertDelivery::Impl {
         std::size_t li    = 0;
         std::int32_t exp  = -1;
         std::uint32_t nb  = 0;
+        std::int16_t scratch_bank = -1;
+        std::int32_t scratch_slot = -1;
         std::byte* dst[2]{};
         std::uint64_t bytes[2]{};
     };
@@ -1445,6 +1454,11 @@ struct ExpertDelivery::Impl {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 1 && v <= 8192) { xport_event_cap = std::size_t(v); }
         }
+        xport_event_init = std::min<std::size_t>(256, xport_event_cap);
+        if (const char* e = std::getenv("NINFER_T4_EVENT_INIT"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 0 && std::size_t(v) <= xport_event_cap) { xport_event_init = std::size_t(v); }
+        }
         if (const char* e = std::getenv("NINFER_LA_PF_DEADLINE_US"); e && e[0]) {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 0 && v <= 1000000) { pf_deadline_us = std::uint64_t(v); }
@@ -1757,12 +1771,14 @@ struct ExpertDelivery::Impl {
         copies      = create_copy_stream(copy_kernel);
         if (copy_kernel) { xport_split_ready = false; }
         xport_ready_stream = copies;
-        // Never allocate or destroy CUDA events under a graph waiting for host delivery.
+        // Preallocate a modest initial T4 event pool (default min(256, cap)) only when
+        // split-ready is enabled; grow lazily up to xport_event_cap if a burst needs more.
+        // Zero events are allocated when NINFER_T4_TRANSPORT=0 or NINFER_T4_SPLIT_READY=0.
         if (xport_split_ready) {
             xport_events.all.reserve(xport_event_cap);
             xport_events.free.reserve(xport_event_cap);
-            xport_fences.reserve(xport_event_cap);
-            for (std::size_t i = 0; i < xport_event_cap; ++i) {
+            xport_fences.reserve(xport_event_init);
+            for (std::size_t i = 0; i < xport_event_init; ++i) {
                 cudaEvent_t event = nullptr;
                 if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
                     (void)cudaGetLastError();
@@ -4588,9 +4604,18 @@ struct ExpertDelivery::Impl {
             dest.kind = transport::DestinationKind::Lent;
             dest.index = std::uint32_t(l);
             dest.generation = lent_slots[std::size_t(l)].generation;
+        } else if (decode_scratch_mode && piece.scratch_bank >= 0 && piece.scratch_slot >= 0 &&
+                   xport_request > 0) {
+            // Decode mini-bank scratch slots are single-writer per flush and retired before bank
+            // reuse. Encoding (bank_id, scratch_slot) with generation = xport_request gives every
+            // scratch projection a unique, auditable split-ready identity.
+            dest.kind = transport::DestinationKind::Scratch;
+            dest.index = (std::uint32_t(piece.scratch_bank) << 24) |
+                         (std::uint32_t(piece.scratch_slot) & 0x00ffffffU);
+            dest.generation = xport_request;
         } else {
-            // A bank/scratch/promoted destination has no stable generation here. It is tracked
-            // for accounting only and never published as split-ready.
+            // A bank/untagged-scratch/promoted destination has no stable generation here. It is
+            // tracked for accounting only and never published as split-ready.
             dest.kind = decode_scratch_mode ? transport::DestinationKind::Scratch
                                              : transport::DestinationKind::Bank;
             dest.index = expert;
@@ -4601,8 +4626,7 @@ struct ExpertDelivery::Impl {
         out.destination = dest;
         out.blob = blob;
         out.valid = true;
-        out.split_ok = dest.kind == transport::DestinationKind::Slot ||
-                       dest.kind == transport::DestinationKind::Lent;
+        out.split_ok = transport::destination_split_eligible(dest);
         return true;
     }
 
@@ -4702,9 +4726,21 @@ struct ExpertDelivery::Impl {
             return false;
         }
         if (xport_events.free.empty()) {
-            ++xport_fence_cap_hits;
-            ++xport_whole_fallbacks;
-            return false;
+            if (xport_events.all.size() < xport_event_cap) {
+                cudaEvent_t fresh = nullptr;
+                if (cudaEventCreateWithFlags(&fresh, cudaEventDisableTiming) == cudaSuccess) {
+                    xport_events.all.push_back(fresh);
+                    xport_events.free.push_back(fresh);
+                } else {
+                    (void)cudaGetLastError();
+                    ++xport_fence_errors;
+                }
+            }
+            if (xport_events.free.empty()) {
+                ++xport_fence_cap_hits;
+                ++xport_whole_fallbacks;
+                return false;
+            }
         }
         const auto event = xport_events.free.back();
         xport_events.free.pop_back();
@@ -4728,6 +4764,7 @@ struct ExpertDelivery::Impl {
             return false;
         }
         xport_fences.emplace_back(fence, event);
+        xport_fences_pending.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -4751,8 +4788,9 @@ struct ExpertDelivery::Impl {
     // after all of that destination's device work is queued. It never records an event from a
     // completion callback.
     void xport_seal_and_fence() {
-        const std::vector<transport::TransferKey> keys = xport_pending_projections;
-        for (const auto& key : keys) {
+        const std::size_t n = xport_pending_projections.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& key = xport_pending_projections[i];
             const auto st = xport_tracker.state(key);
             if (!st.declared) { continue; }
             if (st.failed || st.cancelled || !st.host_ready) {
@@ -4780,9 +4818,16 @@ struct ExpertDelivery::Impl {
     }
 
     void xport_poll_fences() {
+        if (xport_fences_pending.load(std::memory_order_acquire) == 0) { return; }
         std::lock_guard lk(xport_fence_mu);
-        if (xport_fences.empty()) { return; }
-        std::vector<std::uint64_t> signalled, failed;
+        if (xport_fences.empty()) {
+            xport_fences_pending.store(0, std::memory_order_release);
+            return;
+        }
+        xport_poll_signalled.clear();
+        xport_poll_failed.clear();
+        auto& signalled = xport_poll_signalled;
+        auto& failed = xport_poll_failed;
         xport_fence_table.poll(
             [](std::uint64_t handle) {
                 const auto status = cudaEventQuery(reinterpret_cast<cudaEvent_t>(handle));
@@ -4817,6 +4862,7 @@ struct ExpertDelivery::Impl {
                 break;
             }
         }
+        xport_fences_pending.store(xport_fences.size(), std::memory_order_release);
     }
 
     void xport_clear_fences() noexcept {
@@ -4824,6 +4870,7 @@ struct ExpertDelivery::Impl {
         xport_fence_table.shutdown();
         (void)xport_fence_table.drain(); // FenceEvents owns all handles until teardown.
         xport_fences.clear();
+        xport_fences_pending.store(0, std::memory_order_release);
     }
 
     [[nodiscard]] transport::AccountingSnapshot xport_snapshot() const {
@@ -5400,7 +5447,8 @@ struct ExpertDelivery::Impl {
     }
 
     template <class TargetFn>
-    void add_expert_pieces(std::size_t li, std::int32_t e, TargetFn&& target_fn, bool admit_host) {
+    void add_expert_pieces(std::size_t li, std::int32_t e, TargetFn&& target_fn, bool admit_host,
+                           std::int16_t scratch_bank = -1, std::int32_t scratch_slot = -1) {
         const auto& blobs = layers[li].source.experts[std::size_t(e)];
         if (host_cache && on_file(blobs)) {
             const std::int32_t hslot = host_cache->lookup(li, e, /*count_stats=*/true);
@@ -5413,7 +5461,8 @@ struct ExpertDelivery::Impl {
                         bcopy.pinned_device = hp;
                         bcopy.pinned_region = 0;
                     }
-                    add_piece(target_fn(b), bcopy, tier_key_of(li, e, b));
+                    add_piece(target_fn(b), bcopy, tier_key_of(li, e, b),
+                              -1, 0, 0, scratch_bank, scratch_slot);
                 }
                 return;
             }
@@ -5477,7 +5526,8 @@ struct ExpertDelivery::Impl {
                             bcopy.pinned        = ps.base + ps.off[b] + ps.pfx[b];
                             bcopy.pinned_device = ps.dev + ps.off[b] + ps.pfx[b];
                             bcopy.pinned_region = 0;
-                            add_piece(target_fn(b), bcopy, tier_key_of(li, e, b));
+                            add_piece(target_fn(b), bcopy, tier_key_of(li, e, b),
+                                      -1, 0, 0, scratch_bank, scratch_slot);
                         }
                         return;
                     }
@@ -5488,6 +5538,8 @@ struct ExpertDelivery::Impl {
                     w.li   = li;
                     w.exp  = e;
                     w.nb   = std::uint32_t(blobs.size());
+                    w.scratch_bank = scratch_bank;
+                    w.scratch_slot = scratch_slot;
                     for (std::size_t b = 0; b < blobs.size(); ++b) {
                         w.dst[b]   = target_fn(b);
                         w.bytes[b] = blobs[b].bytes;
@@ -5537,7 +5589,8 @@ struct ExpertDelivery::Impl {
                         }
                         for (std::size_t b = 0; b < blobs.size(); ++b) {
                             add_piece(target_fn(b), blobs[b], tier_key_of(li, e, b),
-                                      st, std::uint8_t(b), prefixes[b]);
+                                      st, std::uint8_t(b), prefixes[b],
+                                      scratch_bank, scratch_slot);
                         }
                         return;
                     }
@@ -5545,7 +5598,8 @@ struct ExpertDelivery::Impl {
             }
         }
         for (std::size_t b = 0; b < blobs.size(); ++b) {
-            add_piece(target_fn(b), blobs[b], tier_key_of(li, e, b));
+            add_piece(target_fn(b), blobs[b], tier_key_of(li, e, b),
+                      -1, 0, 0, scratch_bank, scratch_slot);
         }
     }
 
@@ -5620,8 +5674,11 @@ struct ExpertDelivery::Impl {
     // target continue it.
     void add_piece(std::byte* target, const ExpertBlob& blob,
                    std::uint64_t tier_key = ~0ULL, std::int32_t host_slot = -1,
-                   std::uint8_t host_blob = 0, std::uint32_t host_prefix = 0) {
-        if (host_slot < 0 && !pieces.empty() && pieces.back().host_slot < 0 &&
+                   std::uint8_t host_blob = 0, std::uint32_t host_prefix = 0,
+                   std::int16_t scratch_bank = -1, std::int32_t scratch_slot = -1) {
+        if (host_slot < 0 && scratch_bank < 0 && scratch_slot < 0 &&
+            !pieces.empty() && pieces.back().host_slot < 0 &&
+            pieces.back().scratch_bank < 0 && pieces.back().scratch_slot < 0 &&
             !blob.stored_bytes && !pieces.back().stored &&
             !blob.pal2_bytes && !pieces.back().pal2) {
             auto& last = pieces.back();
@@ -5662,6 +5719,8 @@ struct ExpertDelivery::Impl {
         piece.host_slot = host_slot;
         piece.host_blob = host_blob;
         piece.host_prefix = host_prefix;
+        piece.scratch_bank = scratch_bank;
+        piece.scratch_slot = scratch_slot;
         if (blob.stored_bytes && tier_key != ~0ULL && rans_tier.growable) {
             if (const auto it = tier_directory.find(tier_key);
                 it != tier_directory.end() && it->second.stored == blob.stored_bytes) {
@@ -6440,6 +6499,8 @@ struct ExpertDelivery::Impl {
                     probe.target = w.dst[b];
                     probe.bytes = blobs[b].bytes;
                     probe.tier_key = tier_key_of(w.li, w.exp, b);
+                    probe.scratch_bank = w.scratch_bank;
+                    probe.scratch_slot = w.scratch_slot;
                     XportReadId id;
                     if (!xport_decode_piece(probe, id)) { continue; }
                     expected[id.key] += probe.bytes;
@@ -6626,6 +6687,8 @@ struct ExpertDelivery::Impl {
                         probe.target = w.dst[b];
                         probe.bytes = blobs[b].bytes;
                         probe.tier_key = tier_key_of(w.li, w.exp, b);
+                        probe.scratch_bank = w.scratch_bank;
+                        probe.scratch_slot = w.scratch_slot;
                         XportReadId id;
                         if (!xport_decode_piece(probe, id)) { continue; }
                         // The joined bytes are already in host memory: declare them preloaded and
@@ -8356,10 +8419,13 @@ struct ExpertDelivery::Impl {
             if (decode_scratch_mode && !wide) {
                 const std::uint32_t scratch_lim = la_enabled ? (mini_bank_cap / 2U) : mini_bank_cap;
                 if (scratch_cur < scratch_lim) {
+                    const std::uint32_t sslot = scratch_cur++;
                     std::byte* sbase =
-                        static_cast<std::byte*>(banks[0].p) + std::size_t(scratch_cur++) * slot_bytes;
+                        static_cast<std::byte*>(banks[0].p) + std::size_t(sslot) * slot_bytes;
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
-                                      !call_prompt_transport);
+                                      !call_prompt_transport,
+                                      /*scratch_bank=*/std::int16_t(0),
+                                      /*scratch_slot=*/std::int32_t(sslot));
                     compact_tails(sbase, li, e);
                     point(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
                           [&](std::size_t b) {

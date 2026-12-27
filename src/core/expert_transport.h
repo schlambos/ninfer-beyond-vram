@@ -1555,9 +1555,14 @@ struct ZeroTailRange {
 using ZeroTailMap = std::map<TransferKey, std::vector<ZeroTailRange>>;
 
 // True when a destination carries a stable identity/generation eligible for split publication.
+// A decode mini-bank Scratch slot is single-writer per flush and retired before reuse; non-zero
+// generation (xport_request) distinguishes identified scratch slots from legacy untagged ones.
 [[nodiscard]] inline bool destination_split_eligible(const DestinationRef& destination) noexcept {
-    return destination.kind == DestinationKind::Slot ||
-           destination.kind == DestinationKind::Lent;
+    if (destination.kind == DestinationKind::Slot ||
+        destination.kind == DestinationKind::Lent) {
+        return true;
+    }
+    return destination.kind == DestinationKind::Scratch && destination.generation != 0;
 }
 
 // Pre-tail eligibility check for early sealing: declared, not failed/cancelled/sealed/unsealed/
