@@ -122,6 +122,8 @@ struct HostExpertCache::Pool {
     std::uint64_t pinned_bytes = 0;
     bool using_thp             = false;
     bool score_policy          = true;
+    bool demote_to_main        = true;
+    std::size_t ghost_div      = 1;
     float score_decay          = 0.996F;
     float hysteresis           = 1.10F;
     float min_admit_score      = 0.0F;
@@ -163,6 +165,15 @@ struct HostExpertCache::Pool {
         score_decay     = parse_env_float("NINFER_HOST_DECAY", 0.994F, 0.90F, 0.9999F);
         hysteresis      = parse_env_float("NINFER_HOST_HYSTERESIS", 1.05F, 0.50F, 5.00F);
         min_admit_score = parse_env_float("NINFER_HOST_MIN_SCORE", 0.0F, 0.0F, 100.0F);
+        // S3-FIFO demote_to_main adapted from chonk.cpp (donor-v242 5385768b,
+        // new/src/chonk/moe-cache-lru.h:345-354, MIT): VRAM-demoted victims enter Main rather
+        // than Small when enabled (default 1).
+        demote_to_main  = parse_env_bool("NINFER_HOST_DEMOTE_MAIN", true);
+        if (const char* gd = std::getenv("NINFER_HOST_GHOST_DIV"); gd && gd[0]) {
+            char* end = nullptr;
+            const long v = std::strtol(gd, &end, 10);
+            if (end != gd && v >= 1 && v <= 64) { ghost_div = std::size_t(v); }
+        }
         if (blob_count == 0 || blob_count > kMaxBlobs || num_layers == 0 || max_experts == 0) {
             return;
         }
@@ -238,13 +249,21 @@ struct HostExpertCache::Pool {
         const float small_pct = parse_env_float("NINFER_HOST_SMALL_PCT", 20.0F, 5.0F, 50.0F);
         small_target = std::max<std::size_t>(
             1, static_cast<std::size_t>(double(allocated_slots) * double(small_pct) / 100.0));
-        // Bounded ghost table (1/4 of pool slots, power of 2): prevents ghost saturation where
-        // ghost_size > uncached_universe turned S3-FIFO into pure FIFO thrashing!
+        // Configurable ghost table sizing adapted from chonk.cpp (donor-v242 5385768b,
+        // new/src/chonk/host-tier.cpp:270-308, MIT). Default ghost_div=1 (offline replay on
+        // Hy4.1 routes.bin showed -14.9 GB SSD vs ghost_div=4 with small_pct=30).
         std::size_t gsize = 64;
-        const std::size_t gtarget = std::max<std::size_t>(64, allocated_slots / 4);
+        const std::size_t gtarget = std::max<std::size_t>(64, allocated_slots / ghost_div);
         while (gsize < gtarget) { gsize <<= 1; }
         ghost.assign(gsize, GhostEntry{});
         clear();
+        if (!score_policy) {
+            std::fprintf(stderr,
+                         "expert delivery: HostTier S3-FIFO pool slots=%zu small=%zu (%.0f%%) "
+                         "ghost=%zu (div=%zu) demote_to_main=%d\n",
+                         allocated_slots, small_target, double(small_pct), gsize, ghost_div,
+                         int(demote_to_main));
+        }
     }
 
     ~Pool() {
@@ -804,10 +823,11 @@ void HostExpertCache::stage_commit(std::int32_t slot, bool force_main) noexcept 
         sl.freq = 1;
         p.q_push_tail(kQueueMain, ls);
     } else {
-        const bool in_ghost = !force_main && p.ghost_take(sl.key);
+        const bool to_main = force_main && p.demote_to_main;
+        const bool in_ghost = !to_main && p.ghost_take(sl.key);
         if (in_ghost) { ++p.ghost_hits; }
-        sl.freq = (force_main || in_ghost) ? 1 : 0;
-        p.q_push_tail((force_main || in_ghost) ? kQueueMain : kQueueSmall, ls);
+        sl.freq = (to_main || in_ghost) ? 1 : 0;
+        p.q_push_tail((to_main || in_ghost) ? kQueueMain : kQueueSmall, ls);
     }
     ++p.inserts;
 }

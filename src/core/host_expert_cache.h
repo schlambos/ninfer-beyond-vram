@@ -3,7 +3,8 @@
 // Dynamic pinned-RAM expert cache (HostTier) with multi-size-class pools,
 // THP-backed zero-copy 4 KiB-aligned O_DIRECT staging, strict VRAM exclusivity,
 // and score-gated decaying-LFU+recency or fixed S3-FIFO replacement.
-// S3-FIFO foundation adapted from chonk.cpp (donor-v242: new/src/chonk/host-tier.{h,cpp}, MIT);
+// S3-FIFO foundation adapted from chonk.cpp (donor-v242 5385768b:
+// new/src/chonk/host-tier.{h,cpp}:270-308 & new/src/chonk/moe-cache-lru.h:345-354, MIT);
 // score-gated admission & THP hugepage registration written for Hy4.1 Milestone 2.
 
 #include <array>
