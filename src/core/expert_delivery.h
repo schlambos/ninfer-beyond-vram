@@ -215,6 +215,29 @@ struct ExpertDeliveryOptions {
 [[nodiscard]] std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes = 0,
                                            std::uint64_t workspace_bytes = 0);
 
+// Narrow, allocation-on-call diagnostic snapshot for T3 fixtures and integration checks. It drains
+// the worker before reading call latches and is not used by the serving hot path. counts and host_scores are layer-major, with layer_offsets
+// giving each layer's first entry; host_scores is empty when no HostTier exists.
+struct ExpertPolicySnapshot {
+    ExpertTier::Stats tier{};
+    std::vector<float> counts;
+    std::vector<float> host_scores;
+    std::vector<std::size_t> layer_offsets;
+    std::size_t pair_capacity   = 0;
+    std::size_t mapped_id_bytes = 0;
+    std::uint64_t pinned_bytes  = 0;
+    bool mapped_ids_ready       = false;
+    bool last_call_wide         = false;
+    bool last_call_prefill      = false;
+    bool last_call_speculative  = false;
+    bool last_sweep_speculative = false;
+    bool last_sweep_decode      = false;
+    std::uint64_t prompt_owner  = 0;
+    std::uint64_t prompt_generation = 0;
+    bool prompt_active     = false;
+    bool speculative_open  = false;
+};
+
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
@@ -243,6 +266,11 @@ struct ExpertDeliveryStats {
     std::uint64_t ahead_needed = 0, ahead_issued = 0, ahead_landed = 0;
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
+    // T6: device-side wait_prepared wait stamps of graph replay (device waits ONLY; eager host
+    // waits never increment these). `device_ns` sums %globaltimer exit-enter over harvested device
+    // wait kernels; `samples` counts device waits measured and `lost` counts device stamps whose
+    // ring slot was overwritten by a newer sequence before harvest (never eager calls).
+    std::uint64_t bank_wait_graph_ns = 0, bank_wait_graph_samples = 0, bank_wait_graph_lost = 0;
     std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
     std::uint64_t fxs_swaps = 0, fxs_d2h_bytes = 0;
     float tier_cost_ratio = 1;
@@ -253,6 +281,18 @@ struct ExpertDeliveryStats {
     double eot_gap_us = 0;
     std::uint64_t la_nvme_issued = 0, la_nvme_hits = 0, la_nvme_inflight_hits = 0;
     std::uint64_t la_gpu_issued = 0, la_gpu_hits = 0;
+    // T6 lookahead byte counters (producer-owned integration patch):
+    // - la_gpu_copied_bytes: H2D payload bytes submitted by poll_gpu_lookahead() into lookahead
+    //   slots (sum of blob.bytes of each staged expert). Counted together with la_gpu_issued on
+    //   the worker thread and exchanged into delta at the same serve() boundary (submitted).
+    // - la_nvme_read_bytes: completed, validated logical payload bytes of lookahead drive reads
+    //   from pf_worker_loop's per-read result callback (res.error == 0, once per read). Counted
+    //   at completion time, so async reads crossing an interval boundary land in the interval
+    //   where their bytes completed, never split across submission and completion.
+    // Both are speculative prefetch traffic only, disjoint from demand counters. Neither is
+    // read by any scheduling decision.
+    std::uint64_t la_gpu_copied_bytes = 0;
+    std::uint64_t la_nvme_read_bytes = 0;
     double service_seconds = 0, serve_seconds = 0, post_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -308,11 +348,16 @@ struct ExpertDeliveryStats {
     now.ahead_issued -= start.ahead_issued;
     now.ahead_landed -= start.ahead_landed;
     now.bank_wait_ns -= start.bank_wait_ns;
+    now.bank_wait_graph_ns -= start.bank_wait_graph_ns;
+    now.bank_wait_graph_samples -= start.bank_wait_graph_samples;
+    now.bank_wait_graph_lost -= start.bank_wait_graph_lost;
     now.service_seconds -= start.service_seconds;
     now.la_nvme_issued -= start.la_nvme_issued;
     now.la_nvme_hits -= start.la_nvme_hits;
     now.la_nvme_inflight_hits -= start.la_nvme_inflight_hits;
     now.la_gpu_issued -= start.la_gpu_issued;
+    now.la_gpu_copied_bytes -= start.la_gpu_copied_bytes;
+    now.la_nvme_read_bytes -= start.la_nvme_read_bytes;
     now.la_gpu_hits -= start.la_gpu_hits;
     now.serve_seconds -= start.serve_seconds;
     now.post_seconds -= start.post_seconds;
@@ -383,16 +428,77 @@ struct ExpertDeliveryStats {
     a.ahead_issued += b.ahead_issued;
     a.ahead_landed += b.ahead_landed;
     a.bank_wait_ns += b.bank_wait_ns;
+    a.bank_wait_graph_ns += b.bank_wait_graph_ns;
+    a.bank_wait_graph_samples += b.bank_wait_graph_samples;
+    a.bank_wait_graph_lost += b.bank_wait_graph_lost;
     a.service_seconds += b.service_seconds;
     a.la_nvme_issued += b.la_nvme_issued;
     a.la_nvme_hits += b.la_nvme_hits;
     a.la_nvme_inflight_hits += b.la_nvme_inflight_hits;
     a.la_gpu_issued += b.la_gpu_issued;
     a.la_gpu_hits += b.la_gpu_hits;
+    a.la_gpu_copied_bytes += b.la_gpu_copied_bytes;
+    a.la_nvme_read_bytes += b.la_nvme_read_bytes;
     a.serve_seconds += b.serve_seconds;
     a.post_seconds += b.post_seconds;
     return a;
 }
+// Accumulation over ranks / deltas: delegates to operator+ so every counter (including new
+// lookahead byte counters and any T2 graph-wait counters added to operator+) stays in sync.
+inline ExpertDeliveryStats& operator+=(ExpertDeliveryStats& a,
+                                                    const ExpertDeliveryStats& b) noexcept {
+    a = a + b;
+    return a;
+}
+// T4.3 transport accounting (Hy4.1 M5). Requested, submitted, accepted, returned and validated
+// bytes are kept distinct and attributed at the queue boundary; a prefetch join is a candidate
+// until its bytes are consumed. Durations are sums over operations while observed_span_ns is a
+// min/max span over events, never a sum. GPU visibility is represented only by a fence signal.
+struct ExpertDeliveryTransportStats {
+    std::uint64_t prefetch_outstanding_bytes = 0;
+    std::uint64_t drive0_accepted_cover_bytes = 0;
+    std::uint64_t drive0_validated_bytes = 0;
+    std::uint64_t drive0_outstanding_bytes = 0;
+    std::uint64_t drive0_failed_bytes = 0;
+    std::uint64_t drive0_retried_bytes = 0;
+    std::uint64_t drive1_accepted_cover_bytes = 0;
+    std::uint64_t drive1_validated_bytes = 0;
+    std::uint64_t drive1_outstanding_bytes = 0;
+    std::uint64_t drive1_failed_bytes = 0;
+    std::uint64_t drive1_retried_bytes = 0;
+    std::uint64_t demand_requested_bytes = 0, demand_submitted_bytes = 0,
+                  demand_accepted_bytes = 0, demand_accepted_cover_bytes = 0,
+                  demand_returned_bytes = 0, demand_validated_bytes = 0,
+                  demand_cancelled_before_issue_bytes = 0,
+                  demand_cancelled_after_issue_bytes = 0, demand_outstanding_bytes = 0;
+    std::uint64_t prefetch_accepted_bytes = 0, prefetch_validated_bytes = 0;
+    std::uint64_t prefetch_join_candidate_bytes = 0, prefetch_consumed_bytes = 0,
+                  prefetch_join_failed_bytes = 0, prefetch_unused_bytes = 0,
+                  prefetch_duplicate_bytes = 0, prefetch_cancelled_bytes = 0,
+                  prefetch_failed_bytes = 0;
+    std::uint64_t h2d_demand_bytes = 0, h2d_prefetch_bytes = 0;
+    std::uint64_t d2h_bytes = 0, d2d_bytes = 0;
+    std::uint64_t projection_host_ready = 0, projection_device_ready = 0;
+    std::uint64_t queue_time_sum_ns = 0, service_time_sum_ns = 0, observed_span_ns = 0;
+    std::uint64_t exact_cover_reads = 0, padded_cover_reads = 0, tail_short_reads = 0;
+    bool conservation_ok = false;
+};
+
+// One readiness event from the production tracker. `projection` uses ninfer::transport::Projection
+// (0 whole, 1 gate_up, 2 down) and `destination_kind` uses ninfer::transport::DestinationKind.
+// `device_ready == false` means the host bytes are validated only.
+struct ExpertDeliveryReadyEvent {
+    std::uint64_t request = 0, generation = 0;
+    std::uint32_t layer = 0, expert = 0;
+    std::uint8_t projection = 0;
+    std::uint8_t destination_kind = 0;
+    std::uint32_t destination_index = 0;
+    std::uint64_t destination_generation = 0;
+    std::uint64_t bytes = 0, fence = 0;
+    std::uint64_t table_generation = 0, range_generation = 0;
+    std::uint64_t ready_ns = 0;
+    bool device_ready = false;
+};
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
     // The compressed tier's mapped bytes and how many blobs it holds, and the NMR1 decode
@@ -461,6 +567,11 @@ public:
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
     };
+    // What a call is, for the tier's policy. Auto leaves the classification to the delivery:
+    // the prompt session the engine bracketed with prompt_phase(), else M4's width heuristic.
+    // An explicit tag is authoritative and is what an integrated build passes at every site.
+    enum class Phase : std::uint8_t { Auto = 0, Prefill = 1, Decode = 2, Speculative = 3 };
+
     struct Input {
         const void* data = nullptr;
         std::size_t bytes = 0;
@@ -473,8 +584,28 @@ public:
     // (device ranges, ExpertCpuOptions::input_bytes in all) reach the CPU's products; a call
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
-                             cudaStream_t stream, std::span<const Input> inputs = {});
+                             cudaStream_t stream, std::span<const Input> inputs = {},
+                             Phase phase = Phase::Auto);
     void await(cudaStream_t stream);
+#ifdef NINFER_HY41_T2_READY_FIRST
+    // T2/T4 readiness binding. The sequence is the split_routes request
+    // sequence; stale producers are rejected without touching the new call.
+    [[nodiscard]] bool publish_ready_phase(std::uint32_t sequence, std::uint32_t phase) noexcept;
+    std::uint64_t await_ready_phase(cudaStream_t stream, std::uint32_t phase);
+    [[nodiscard]] bool abort_ready_phase(std::uint32_t sequence) noexcept;
+    // Device-visible phase status: writes 1 on device_status for phase prepared and 0 for abort.
+    void wait_ready_phase_status(cudaStream_t stream, std::uint32_t phase,
+                                 std::uint32_t* device_status);
+    // Mapped host observation for T2 producer/replay worker (no D2H copy or stream sync).
+    void ready_first_state(std::uint32_t* requested, std::uint32_t* prepared,
+                           std::uint32_t* aborted, std::uint32_t* tag) const noexcept;
+    [[nodiscard]] const std::uint32_t* ready_first_needed_host() const noexcept;
+    [[nodiscard]] std::uint32_t ready_first_max_experts() const noexcept;
+    // T4.3 binding patch: maps a T4.3 flush counter (`ExpertDeliveryReadyEvent.request`) to the
+    // demand `serve` handshake sequence that owned it (0 for lookahead/post/background flushes
+    // or expired entries). Never guesses from submission or RAM allocation.
+    [[nodiscard]] std::uint32_t ready_first_handshake_for_flush(std::uint64_t flush_request) const noexcept;
+#endif
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // Optional device bitmask [blob][ceil(experts/32)] marking VRAM-held experts stored as
@@ -491,13 +622,37 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
-    void prompt_phase(bool active);
+    // `replace` is set only by the engine after its participant reap has established that the
+    // previous bracket has no live owner; it authorizes retiring that stale bracket on a new open.
+    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false);
+    // A speculative verification round: open it before the round's first begin(), and report the
+    // columns each request row committed once the verifier has decided. Until spec_commit() the
+    // round's routes are journaled, not learned; a round that is never committed learns nothing.
+    [[nodiscard]] bool speculative_journal_enabled() const noexcept;
+    [[nodiscard]] bool spec_begin(std::span<const ExpertTier::SpecRow> rows,
+                                  std::uint32_t pairs_per_column);
+    void spec_commit(std::span<const std::uint32_t> committed);
+    [[nodiscard]] ExpertPolicySnapshot policy_snapshot();
     std::size_t idle_rebalance();
     void invalidate();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency
     [[nodiscard]] std::uint64_t state_backing_bytes() const noexcept;
     [[nodiscard]] ExpertDeliveryStats stats() const;
+    // T4.3 producer bindings for T2/T6. `take_transport_*_ready` drains the SAME production
+    // tracker the producer publishes into, so T2 consumes the real events rather than a parallel
+    // model; `poll_transport_fences` retires signalled fences under the producer's fence lock.
+    // A projection that cannot publish (tracking refusal, event-cap exhaustion, a CUDA error,
+    // missing visibility, an unsupported destination or a destination written by more than one
+    // piece of the flush) never produces an event: T2 must keep whole-expert wait semantics.
+    [[nodiscard]] ExpertDeliveryTransportStats transport_stats() const;
+    void poll_transport_fences();
+    std::size_t take_transport_host_ready(ExpertDeliveryReadyEvent* out, std::size_t capacity);
+    std::size_t take_transport_device_ready(ExpertDeliveryReadyEvent* out, std::size_t capacity);
+    // T3 binding: a destination generation that has been re-admitted withdraws every projection
+    // still bound to it.
+    void invalidate_transport_destination(int kind, std::uint32_t index,
+                                          std::uint64_t generation);
     [[nodiscard]] ExpertDeliveryMemory memory() const noexcept;
     // Once warm-up is done, before the first request: empties the cache, forgets the routes the
     // tier and the totals learned, and fills the slots with the most routed (layer, expert) pairs
@@ -529,7 +684,9 @@ public:
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
 
-    // Double-buffered mini-bank streaming API for wide/layer-major prefill sweeps.
+    // Double-buffered mini-bank streaming API for wide/layer-major prefill sweeps. The optional
+    // phase is semantic: Speculative journals the supplied host IDs, Decode retains the explicitly
+    // bounded physical-only sweep path, and Auto preserves the legacy bracket fallback.
     [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
     [[nodiscard]] bool lookahead_enabled() const noexcept;
     [[nodiscard]] bool lookahead_wants_pre2() const noexcept;
@@ -538,7 +695,8 @@ public:
     void sweep_prepare(cudaStream_t compute_stream, bool need_full_banks = true);
     void sweep_plan_layer(std::size_t layer, const std::int32_t* ids_host, std::size_t num_ids,
                           std::vector<std::int32_t>& out_resident_mask,
-                          std::vector<std::vector<std::int32_t>>& out_chunks);
+                          std::vector<std::vector<std::int32_t>>& out_chunks,
+                          Phase phase = Phase::Auto);
     [[nodiscard]] const void* const* sweep_load_chunk(std::size_t layer, int bank_idx,
                                                       std::span<const std::int32_t> chunk_experts,
                                                       cudaEvent_t prev_bank_compute_done,

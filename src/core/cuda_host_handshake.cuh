@@ -3,6 +3,7 @@
 // Device side of CudaHostHandshake, for a kernel that publishes its own request after writing the
 // worker's operands into mapped host memory: the stream then needs no publish() or D2H copy.
 
+#include "core/cuda_host_handshake.h"
 #include <cuda/atomic>
 
 #include <cstdint>
@@ -27,7 +28,12 @@ struct Mailbox {
     alignas(64) std::uint32_t released = 0;
     ReadyPhase ready[kMaxReadyPhases];
     alignas(64) std::uint32_t aborted = 0;
+    // T6: device-wait stamps ring appended after T2's fields (own cache line).
+    alignas(64) WaitStamp stamps[kWaitStamps]{};
 };
+static_assert(sizeof(Mailbox) == 9088 && sizeof(WaitStamp) == 32 && kWaitStamps == 256);
+static_assert(offsetof(Mailbox, ready) == 320 && offsetof(Mailbox, aborted) == 832 &&
+              offsetof(Mailbox, stamps) == 896);
 
 // Naturally aligned 32-bit loads/stores to mapped host memory are system-atomic even on PCIe
 // devices without hostNativeAtomicSupported. Do not replace these with RMW operations.

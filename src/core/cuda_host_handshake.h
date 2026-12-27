@@ -11,6 +11,31 @@
 namespace ninfer {
 namespace handshake {
 struct DeviceMailbox;
+
+// T6: one device-side wait_prepared wait measured with %globaltimer (ns).
+// Publication: seq_state -> odd (release) before payload, payload+tag relaxed, seq_state -> even (release) last.
+// Host reads seq_state acquire, skips odd, reads payload+tag, acquire-fences,
+// re-loads seq_state (must match, be even) and checks sequence tag.
+struct WaitStamp {
+    std::uint64_t enter = 0;
+    std::uint64_t exit = 0;
+    std::uint32_t sequence = 0;
+    std::uint32_t flags = 0;
+    std::uint32_t tag = 0;
+    std::uint32_t seq_state = 0; // seqlock: odd = writing, even = done
+};
+inline constexpr std::uint32_t kWaitStamps = 256;
+inline constexpr std::uint32_t kWaitStampAborted = 1u;
+inline constexpr std::uint32_t kWaitStampAlreadyReady = 2u;
+
+// T6: pure serial-number helper — a slot was overwritten by a newer sequence
+// only when it holds a sequence strictly newer than `expected` (mod 2^32 serial
+// arithmetic). An eager call's slot holds an OLDER sequence (or 0), never newer.
+constexpr bool t6_stamp_slot_overwritten(std::uint32_t slot_sequence,
+                                        std::uint32_t expected_sequence) noexcept {
+    return slot_sequence != expected_sequence &&
+           static_cast<std::int32_t>(slot_sequence - expected_sequence) > 0;
+}
 }
 
 // One in-flight exchange between a CUDA stream and a host worker. Every launch is capturable;
@@ -40,6 +65,13 @@ public:
     void resume();
     // Returns the host wait in ns after stream synchronization (zero during capture).
     std::uint64_t wait_prepared(cudaStream_t stream);
+    // T6: acquire/seqlock-style read of the device wait stamp for `sequence` (graph replay).
+    // Returns a complete matching stamp only; `*slot_sequence` (optional) always receives
+    // the slot's current tag so the caller can tell an unwritten/older slot from an
+    // overwritten one. Never blocks on the GPU.
+    [[nodiscard]] std::optional<handshake::WaitStamp>
+    wait_stamp(std::uint32_t sequence, std::uint32_t* slot_sequence = nullptr) const noexcept;
+
     void wait_completed(cudaStream_t stream);
     void retire(cudaStream_t stream);
 

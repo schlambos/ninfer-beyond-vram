@@ -495,6 +495,9 @@ struct ExpertDelivery::Impl {
     // products and flag, the corrected missing ids, and disk experts' bytes read for the CPU.
     std::unique_ptr<CpuSpinPool> pool;
     ExpertSplit split;
+    // host_ids is written by split_routes before the handshake publishes a request and read by
+    // the worker before prepared(). spec_begin/spec_commit drain around a round, so graph replay
+    // cannot reuse the mapped storage while the worker is consuming it.
     std::unique_ptr<PinnedHostBuffer> host_inputs, host_ids, host_products, host_flag, host_missing;
     void* host_inputs_mapped = nullptr;
     void* host_ids_mapped    = nullptr;
@@ -550,6 +553,14 @@ struct ExpertDelivery::Impl {
     bool xport_track_enabled = false;
     bool xport_split_ready = false;
     bool xport_fence_allowed = false;
+#ifdef NINFER_HY41_T2_READY_FIRST
+    // T4.3 <-> T2 attribution: handshake sequence of the active demand serve() (0 outside
+    // demand serve, so post()/lookahead flushes never publish demand early waves), and a
+    // bounded flush-counter -> handshake-sequence map for device_ready event lookup.
+    std::atomic<std::uint32_t> t2_active_serve_seq{0};
+    mutable std::mutex t2_flush_mu;
+    std::map<std::uint64_t, std::uint32_t> t2_flush_to_handshake;
+#endif
     bool xport_gate_up_first = true;
     std::uint32_t xport_gate_up_lead = 6;
     std::uint64_t xport_request = 0;
@@ -701,6 +712,8 @@ struct ExpertDelivery::Impl {
     std::vector<std::int16_t> pf_map; // [layers * max_experts] -> slot or -1
     std::size_t pf_cursor       = 0;
     std::atomic<std::uint64_t> pf_nvme_issued_ctr{0};
+    // T6: completed lookahead drive read bytes (completed payload, attributed at completion).
+    std::atomic<std::uint64_t> pf_nvme_read_bytes_ctr{0};
     struct ServePfWait {
         std::int16_t slot = -1;
         std::size_t li    = 0;
@@ -738,6 +751,7 @@ struct ExpertDelivery::Impl {
     GpuPrefBank gpu_pref[2];
     std::uint32_t last_gpu_la_seq = 0;
     std::atomic<std::uint64_t> la_gpu_issued_ctr{0};
+    std::atomic<std::uint64_t> la_gpu_copied_bytes_ctr{0}; // T6: H2D bytes of staged lookahead
     bool active_sweep_split_bank0 = false;
     std::uint32_t mini_bank_cap = 0;
     std::uint32_t active_sweep_cap = 0;
@@ -814,6 +828,11 @@ struct ExpertDelivery::Impl {
     mutable std::recursive_mutex mutex;
     std::exception_ptr failure;
     std::atomic<std::uint64_t> bank_wait_ns{0};
+    // T6: device graph-wait stamp counters (observational only; no scheduling reads them).
+    std::atomic<std::uint64_t> bank_wait_graph_ns{0}, bank_wait_graph_samples{0},
+        bank_wait_graph_lost{0};
+    mutable std::mutex harvest_mu;
+    std::uint32_t next_harvest_seq = 1; // next handshake sequence not yet harvested
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
     bool released = false;
@@ -1016,6 +1035,7 @@ struct ExpertDelivery::Impl {
     // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
     bool settle_pending         = false;
     std::atomic<bool> prompting{false};
+    std::atomic<std::uint64_t> prompt_owner_{0};
     std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
@@ -1027,6 +1047,8 @@ struct ExpertDelivery::Impl {
     // Transport/admission prompt state: Isolate uses the semantic call phase, Legacy retains M4's
     // global bracket behavior for unrelated families.
     bool call_prompt_transport  = false;
+    std::atomic<bool> last_sweep_speculative{false};
+    std::atomic<bool> last_sweep_decode{false};
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -1680,16 +1702,26 @@ struct ExpertDelivery::Impl {
                 std::size_t(std::max(kRoundFileBytes, largest_expert)));
             allocation.pinned_bytes += round_staging->size();
         }
+        const auto pinned = [&](std::size_t bytes) {
+            auto buffer = std::make_unique<PinnedHostBuffer>(std::max<std::size_t>(bytes, 64));
+            std::memset(buffer->data(), 0, buffer->size());
+            allocation.pinned_bytes += buffer->size();
+            return buffer;
+        };
+        const bool journal_ids =
+            tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+        const bool need_ids = options.cpu.products != nullptr || options.trace || journal_ids;
+        if (need_ids && (options.pair_capacity == 0 ||
+                         std::size_t(options.pair_capacity) >
+                             std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t))) {
+            throw std::invalid_argument("expert delivery: invalid pair capacity for mapped IDs");
+        }
+        const std::size_t id_bytes = std::size_t(options.pair_capacity) * sizeof(std::int32_t);
         if (options.cpu.products != nullptr) {
-            const auto pinned = [&](std::size_t bytes) {
-                auto buffer = std::make_unique<PinnedHostBuffer>(std::max<std::size_t>(bytes, 64));
-                std::memset(buffer->data(), 0, buffer->size());
-                allocation.pinned_bytes += buffer->size();
-                return buffer;
-            };
             host_inputs   = pinned(options.cpu.input_bytes);
-            host_ids      = pinned(std::size_t(options.pair_capacity) * 4);
-            // Mapped: the split writes them.
+            host_ids      = pinned(id_bytes);
+            // Mapped: the split writes them. The same storage serves CPU products, tracing and
+            // the acceptance journal; it is allocated and accounted exactly once.
             CUDA_CHECK(cudaHostGetDevicePointer(&host_inputs_mapped, host_inputs->data(), 0));
             CUDA_CHECK(cudaHostGetDevicePointer(&host_ids_mapped, host_ids->data(), 0));
             host_missing  = pinned(std::size_t(options.pair_capacity + 1 + max_experts) * 4);
@@ -1703,8 +1735,10 @@ struct ExpertDelivery::Impl {
             pool = std::make_unique<CpuSpinPool>(
                 options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true);
         }
-        if (options.trace && !host_ids) {
-            host_ids = std::make_unique<PinnedHostBuffer>(std::size_t(options.pair_capacity) * 4);
+        if (need_ids && !host_ids) {
+            // DMA-only delivery with tracing off still gets the journal's mapped IDs. No feature
+            // is enabled to obtain them, and the existing handshake/publication lifetime is kept.
+            host_ids = pinned(id_bytes);
             CUDA_CHECK(cudaHostGetDevicePointer(&host_ids_mapped, host_ids->data(), 0));
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -5073,6 +5107,8 @@ struct ExpertDelivery::Impl {
                                 slot_failed[p_idx] = true;
                             } else {
                                 slot_success[p_idx] += logical;
+                                // T6: completed validated lookahead read bytes (once per read).
+                                pf_nvme_read_bytes_ctr.fetch_add(logical, std::memory_order_relaxed);
                             }
                         },
                         [&](std::size_t local) {
@@ -5204,6 +5240,7 @@ struct ExpertDelivery::Impl {
                 if (existing.exp >= 0 && existing.exp < 512) { seen[existing.exp] = 1; }
             }
             std::uint32_t queued_now = 0;
+            std::uint64_t queued_bytes = 0; // T6: H2D payload bytes queued in this poll
             for (std::uint32_t i = 0; i < scan_n && bank.entries.size() < target_k; ++i) {
                 const int e = local_ids[i];
                 if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
@@ -5251,10 +5288,12 @@ struct ExpertDelivery::Impl {
                 }
                 bank.entries.push_back({e, pslot});
                 ++queued_now;
+                for (const auto& blob : blobs) { queued_bytes += blob.bytes; } // T6
             }
             if (queued_now > 0) {
                 launch(copies);
                 la_gpu_issued_ctr.fetch_add(queued_now, std::memory_order_relaxed);
+                la_gpu_copied_bytes_ctr.fetch_add(queued_bytes, std::memory_order_relaxed); // T6
             } else if (bank.entries.empty() && !is_post) {
                 bank.target_li = -1;
             }
@@ -6233,6 +6272,19 @@ struct ExpertDelivery::Impl {
                 tracking = false;
             } else {
                 ++xport_request;
+#ifdef NINFER_HY41_T2_READY_FIRST
+                {
+                    std::lock_guard t2lk(t2_flush_mu);
+                    t2_flush_to_handshake[xport_request] =
+                        t2_active_serve_seq.load(std::memory_order_acquire);
+                    const std::uint64_t floor =
+                        xport_request > 256 ? xport_request - 256 : 0;
+                    auto it = t2_flush_to_handshake.begin();
+                    while (it != t2_flush_to_handshake.end() && it->first < floor) {
+                        it = t2_flush_to_handshake.erase(it);
+                    }
+                }
+#endif
                 tracking = xport_tracker.begin_request(xport_request) != 0;
             }
         } else {
@@ -6713,6 +6765,16 @@ struct ExpertDelivery::Impl {
 
     void occupy(std::int32_t s, std::size_t li, std::int32_t e, bool pending) {
         auto& slot = slots[std::size_t(s)];
+#ifdef NINFER_HY41_T2_READY_FIRST
+        // Re-admission advances slot generation: withdraw still-tracked projections bound to
+        // the previous generation on the worker thread so no stale device_ready event can
+        // reach T2 for a slot T3/policy reuses (matches T3.2 reclamation rules).
+        if (xport_track_enabled && slot.generation != 0) {
+            transport::DestinationRef prev{transport::DestinationKind::Slot,
+                                           std::uint32_t(s), slot.generation};
+            (void)xport_tracker.invalidate_destination(prev);
+        }
+#endif
         ++slot.generation;
         slot.layer        = std::int32_t(li);
         slot.expert       = e;
@@ -8413,6 +8475,10 @@ struct ExpertDelivery::Impl {
             delta.la_nvme_inflight_hits += serve_la_nvme_inflight_hits;
             delta.la_nvme_issued        += pf_nvme_issued_ctr.exchange(0, std::memory_order_relaxed);
             delta.la_gpu_issued         += la_gpu_issued_ctr.exchange(0, std::memory_order_relaxed);
+            // T6: fold lookahead bytes into the call's delta next to their count counterparts;
+            // add(delta) accumulates via operator+ into cumulative ExpertDeliveryStats.
+            delta.la_gpu_copied_bytes  += la_gpu_copied_bytes_ctr.exchange(0, std::memory_order_relaxed);
+            delta.la_nvme_read_bytes   += pf_nvme_read_bytes_ctr.exchange(0, std::memory_order_relaxed);
         }
         if (host_cache && !serve_host_demotes.empty()) {
             for (const auto& dm : serve_host_demotes) {
@@ -8865,6 +8931,35 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    // T6: harvests stamps for sequences [next_harvest_seq .. safe_inclusive_last] under
+    // harvest_mu. Caller guarantees every sequence <= safe_inclusive_last has completed its
+    // device wait_phase on the compute stream (stream-ordered successors for run(), or after
+    // wait_for_stream / cudaStreamQuery idle). Pure mapped host reads otherwise: no GPU sync
+    // per layer, and eager calls whose slot holds an older/zero tag are never counted lost.
+    void harvest_device_waits(std::uint32_t safe_inclusive_last) {
+        std::lock_guard lock(harvest_mu);
+        while (static_cast<std::int32_t>(safe_inclusive_last - next_harvest_seq) >= 0) {
+            const std::uint32_t s = next_harvest_seq;
+            std::uint32_t slot_seq = 0;
+            const auto st = handshake->wait_stamp(s, &slot_seq);
+            if (st) {
+                bank_wait_graph_ns.fetch_add(st->exit - st->enter, std::memory_order_relaxed);
+                bank_wait_graph_samples.fetch_add(1, std::memory_order_relaxed);
+                // Also expose the device wait in V3 RouteTrace as a Domain::GpuGlobal Wait
+                // record joined by explicit sequence (raw domain kept separate in reader).
+                if (options.trace && options.trace->v3()) {
+                    options.trace->wait(route_trace_v3::Domain::GpuGlobal, s, st->tag,
+                                        st->enter, st->exit, 0);
+                }
+            } else if (handshake::t6_stamp_slot_overwritten(slot_seq, s)) {
+                // Slot holds a NEWER sequence: a device stamp for s was overwritten before
+                // harvest. Eager sequences have older/zero slot tags and never reach here.
+                bank_wait_graph_lost.fetch_add(1, std::memory_order_relaxed);
+            }
+            next_harvest_seq = s + 1;
+        }
+    }
+
     void run() {
         DeviceBinding bind(rank.device);
         std::uint32_t served = 0;
@@ -8890,6 +8985,9 @@ struct ExpertDelivery::Impl {
                 }
                 continue;
             }
+            // T6: sequence request->sequence was published on the compute stream AFTER every
+            // earlier layer's wait_phase completed on device -> earlier stamps are complete.
+            if (request->sequence > 0) { harvest_device_waits(request->sequence - 1); }
             if (pool && !spinning && now < cpu_until) {
                 pool->spin(true);
                 spinning = true;
@@ -8897,8 +8995,15 @@ struct ExpertDelivery::Impl {
             bool served_ok = false;
             handshake->phase(copy_kernel ? "serving the request, copies by kernel"
                                          : "serving the request, copies by the copy engine");
+#ifdef NINFER_HY41_T2_READY_FIRST
+            t2_active_serve_seq.store(request->sequence, std::memory_order_release);
+#endif
             try { check(); serve(*request); served_ok = true; }
             catch (...) { fail(&*request); }
+#ifdef NINFER_HY41_T2_READY_FIRST
+            // Reset BEFORE `prepared` and post() so lookahead/post flush work is tagged 0.
+            t2_active_serve_seq.store(0, std::memory_order_release);
+#endif
             handshake->prepared(request->sequence);
             if (served_ok && !call_wide && call_layer + 1 == layers.size()) {
                 eot_prepared_at  = std::chrono::steady_clock::now();
@@ -8928,6 +9033,9 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
+        // T6: stream is idle and worker finished every published request -> harvest the tail
+        // (last outstanding device wait included) so a run's final interval loses no samples.
+        harvest_device_waits(finished.load(std::memory_order_acquire));
         for (auto stream : {copies, rounds, ahead_copies, fxs_d2h}) {
             if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
@@ -9244,7 +9352,7 @@ ExpertDelivery::~ExpertDelivery() = default;
 
 ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t* ids,
                                            std::uint32_t pairs, cudaStream_t stream,
-                                           std::span<const Input> inputs) {
+                                           std::span<const Input> inputs, Phase phase) {
     auto& p = *impl_;
     p.check();
     if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
@@ -9258,6 +9366,15 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
               static_cast<const std::int32_t*>(p.missing_ids.p), p.cached_experts,
               p.missing_experts};
     const bool cpu = p.host_flag && layer.cpu && !inputs.empty();
+    // A speculative call under Isolate must reach its per-pair ids on the host whatever else the
+    // call carries. Legacy does not use the journal and keeps M4's scoring path.
+    const bool journal = phase == Phase::Speculative && p.tier &&
+                         p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+    const bool want_ids = cpu || p.options.trace || journal;
+    if (want_ids && (!p.host_ids || !p.host_ids_mapped ||
+                     p.host_ids->size() < std::size_t(pairs) * sizeof(std::int32_t))) {
+        throw std::logic_error("expert delivery: mapped route IDs are unavailable");
+    }
     HostCopies copies;
     if (cpu) {
         // The CPU's operands: the pairs' experts and the family's inputs.
@@ -9281,7 +9398,7 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         call.products = p.products.p;
         call.cpu = static_cast<const std::int32_t*>(p.cpu_flag.p);
     }
-    if (!cpu && p.options.trace) {
+    if (!cpu && want_ids) {
         copies.source[0] = reinterpret_cast<const std::byte*>(ids);
         copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);
         copies.bytes[0] = pairs * 4;
@@ -9292,7 +9409,12 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
         p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
-        p.handshake->device(), std::uint32_t(index), cpu ? kCpuCall : 0);
+        p.handshake->device(), std::uint32_t(index),
+        (cpu ? kCpuCall : 0u) |
+            (phase == Phase::Prefill ? kPhasePrefill
+             : phase == Phase::Decode ? kPhaseDecode
+             : phase == Phase::Speculative ? kPhaseSpeculative
+                                           : 0u));
     CUDA_CHECK(cudaGetLastError());
     return call;
 }
@@ -9348,6 +9470,14 @@ const std::uint32_t* ExpertDelivery::ready_first_needed_host() const noexcept {
 
 std::uint32_t ExpertDelivery::ready_first_max_experts() const noexcept {
     return static_cast<std::uint32_t>(impl_->max_experts);
+}
+
+std::uint32_t ExpertDelivery::ready_first_handshake_for_flush(std::uint64_t flush_request) const noexcept {
+    if (flush_request == 0) { return 0; }
+    auto& p = *impl_;
+    std::lock_guard lk(p.t2_flush_mu);
+    const auto it = p.t2_flush_to_handshake.find(flush_request);
+    return it == p.t2_flush_to_handshake.end() ? 0u : it->second;
 }
 #endif
 
@@ -9409,81 +9539,191 @@ void ExpertDelivery::drain() {
     impl_->quiesce();
     impl_->check();
 }
-void ExpertDelivery::prompt_phase(bool active) {
+void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace) {
     auto& p = *impl_;
-    const auto transition = [&]() {
     const bool isolate =
         p.tier && p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
     if (!isolate && !p.options.tier.cost_aware) { return; }
-    if (p.prompting == active && (!isolate || p.tier->prompt_active() == active)) { return; }
-    // Retiring must never leave the session open and must never throw: a guard's destructor or a
-    // catch block calls this, where a throw would terminate the process or replace the request's
-    // own error. So on the retire path quiescing the worker is best effort and the policy state is
-    // cleared under the lock regardless; a worker that could not be quiesced is quiesced by the
-    // next prompt_phase() or invalidate(). The engine owns bracket retirement before the next call;
-    // this worker path never ends another request's bracket. Opening a session still reports a
-    // failed drain.
-    if (active) {
-        drain();
-    } else {
-        try { drain(); } catch (...) {}
-    }
-    DeviceBinding bind(p.rank.device);
-    std::lock_guard lock(p.mutex);
-    p.prompting = active;
-    if (isolate) {
-        p.settle_pending = false;
-        if (active) { p.tier->begin_prompt(); }
-        else { p.tier->end_prompt(); }
-        for (std::size_t l = 0; l < p.layers.size(); ++l) {
-            if (active) {
-                std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
-            }
-            p.layers[l].last_prompt.clear();
-        }
-        if (!active && p.options.fxs) {
-            p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
-        }
-        return;
-    }
-    for (std::size_t l = 0; l < p.layers.size(); ++l) {
-        if (active) {
-            std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
-        }
-        auto& histogram = p.layers[l].last_prompt;
-        if (!active && !histogram.empty()) {
-            p.tier->prompt(l, histogram, float(p.options.top_k));
-            p.settle_pending = true;
-        }
-        histogram.clear();
-    }
-    if (!active && p.options.fxs) {
-        p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
-    }
+    const auto same_owner = [&]() {
+        return owner == 0 || p.prompt_owner_.load(std::memory_order_acquire) == owner;
     };
-    if (active) {
-        transition();
-        return;
-    }
-    try {
-        transition();
-    } catch (...) {
-        // Retirement is cleanup, not a second error path. Clear only noexcept policy state; the
-        // engine's owner-aware replacement performs the same fallback after a failed drain.
-        std::lock_guard lock(p.mutex);
-        p.prompting = false;
-        p.settle_pending = false;
-        p.tier->cancel_prompt();
+    const auto clear_last_prompt = [&]() {
+        for (auto& layer : p.layers) { layer.last_prompt.clear(); }
+    };
+    const auto clear_prompt_bookkeeping = [&]() {
         for (auto& layer : p.layers) {
             layer.last_prompt.clear();
             std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
         }
+    };
+    // Same-owner continuation is cheap. A different owner is never retired implicitly: it may be
+    // another request's active shared-prefill bracket.
+    if (active) {
+        if (p.prompting && (!isolate || p.tier->prompt_active()) && same_owner()) { return; }
+    } else {
+        if (owner != 0 && p.prompting && !same_owner()) { return; }
+        if (!p.prompting && (!isolate || !p.tier->prompt_active())) {
+            if (owner == 0 || p.prompt_owner_.load(std::memory_order_acquire) == owner) {
+                p.prompt_owner_.store(0, std::memory_order_release);
+            }
+            return;
+        }
     }
+
+    if (active) {
+        drain();
+        DeviceBinding bind(p.rank.device);
+        std::lock_guard lock(p.mutex);
+        if (p.prompting && owner != 0 &&
+            p.prompt_owner_.load(std::memory_order_acquire) != owner) {
+            if (!replace || !isolate) {
+                throw std::logic_error("expert delivery: concurrent prompt brackets");
+            }
+            // The engine reaped every participant of the old bracket before authorizing replacement.
+            p.prompting = false;
+            p.prompt_owner_.store(0, std::memory_order_release);
+            p.tier->end_prompt();
+            clear_prompt_bookkeeping();
+        }
+        if (p.prompting && same_owner() && (!isolate || p.tier->prompt_active())) {
+            p.prompt_owner_.store(owner, std::memory_order_release);
+            return;
+        }
+        p.prompting = true;
+        p.prompt_owner_.store(owner, std::memory_order_release);
+        if (isolate) {
+            p.settle_pending = false;
+            p.tier->begin_prompt();
+        }
+        for (auto& layer : p.layers) {
+            std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+            layer.last_prompt.clear();
+        }
+        return;
+    }
+
+    // Retirement is a cleanup path: no exception may escape to a guard destructor or replace the
+    // request's primary error. The fallback repeats only noexcept state clearing under the mutex.
+    try {
+        drain();
+        DeviceBinding bind(p.rank.device);
+        std::lock_guard lock(p.mutex);
+        if (owner != 0 && p.prompting &&
+            p.prompt_owner_.load(std::memory_order_acquire) != owner) {
+            return;
+        }
+        p.prompting = false;
+        p.prompt_owner_.store(0, std::memory_order_release);
+        if (isolate) {
+            p.settle_pending = false;
+            p.tier->end_prompt();
+            clear_last_prompt();
+        } else {
+            for (std::size_t l = 0; l < p.layers.size(); ++l) {
+                auto& histogram = p.layers[l].last_prompt;
+                if (!histogram.empty()) {
+                    p.tier->prompt(l, histogram, float(p.options.top_k));
+                    p.settle_pending = true;
+                }
+                histogram.clear();
+            }
+        }
+        if (p.options.fxs) {
+            p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+        }
+    } catch (...) {
+        std::lock_guard lock(p.mutex);
+        p.prompting = false;
+        p.prompt_owner_.store(0, std::memory_order_release);
+        p.settle_pending = false;
+        p.tier->cancel_prompt();
+        clear_prompt_bookkeeping();
+    }
+}
+
+bool ExpertDelivery::speculative_journal_enabled() const noexcept {
+    return impl_->tier &&
+           impl_->tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+}
+
+bool ExpertDelivery::spec_begin(std::span<const ExpertTier::SpecRow> rows,
+                                std::uint32_t pairs_per_column) {
+    auto& p = *impl_;
+    if (!p.tier) { return false; }
+    if (p.tier->options().prompt_policy != ExpertTierOptions::PromptPolicy::Isolate) {
+        // Under Legacy a speculative call learns every row, as M4 does; the journal is not used.
+        return false;
+    }
+    if (p.options.fxs || p.options.top_k == 0) {
+        // These modes have no audited acceptance-journal binding. Refuse explicitly rather than
+        // accepting a round that cannot record every route.
+        return false;
+    }
+    // Do not open a round beside a worker that is still consuming the preceding call. The engine
+    // retires its own prompt bracket before this entry point; this drain orders the journal itself.
+    drain();
+    std::lock_guard lock(p.mutex);
+    return p.tier->spec_begin(rows, pairs_per_column);
+}
+
+void ExpertDelivery::spec_commit(std::span<const std::uint32_t> committed) {
+    auto& p = *impl_;
+    if (!p.tier) { return; }
+    if (p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate) {
+        // Every layer's mapped IDs must have been consumed before multiplicities are applied.
+        drain();
+    }
+    // The HostTier's S3-FIFO scores follow the same acceptance: only committed rows are scored.
+    // They land after the round's own on_pass_end(), so the round's first layer's weights miss one
+    // decay step relative to scoring them during the call; that is the documented trade for not
+    // scoring rows the verifier rejected. Keep the tier and HostTier replay in one critical section.
+    std::lock_guard lock(p.mutex);
+    const auto span = p.tier->spec_commit(committed);
+    if (p.host_cache) {
+        for (const auto& a : span) { p.host_cache->on_route(a.layer, a.expert, float(a.pairs)); }
+    }
+}
+
+ExpertPolicySnapshot ExpertDelivery::policy_snapshot() {
+    auto& p = *impl_;
+    drain();
+    ExpertPolicySnapshot out;
+    std::lock_guard lock(p.mutex);
+    if (!p.tier) { return out; }
+    out.tier              = p.tier->stats();
+    out.pair_capacity     = p.options.pair_capacity;
+    out.mapped_id_bytes   = p.host_ids ? p.host_ids->size() : 0;
+    out.pinned_bytes      = p.allocation.pinned_bytes;
+    out.mapped_ids_ready  = p.host_ids && p.host_ids_mapped &&
+                            p.host_ids->size() >=
+                                std::size_t(p.options.pair_capacity) * sizeof(std::int32_t);
+    out.last_call_wide         = p.call_wide;
+    out.last_call_prefill      = p.call_phase == CallPhase::Prefill;
+    out.last_call_speculative  = p.call_phase == CallPhase::Speculative;
+    out.last_sweep_speculative = p.last_sweep_speculative.load(std::memory_order_acquire);
+    out.last_sweep_decode      = p.last_sweep_decode.load(std::memory_order_acquire);
+    out.prompt_owner       = p.prompt_owner_.load(std::memory_order_acquire);
+    out.prompt_generation  = p.tier->prompt_generation();
+    out.prompt_active     = p.tier->prompt_active();
+    out.speculative_open  = p.tier->spec_open();
+    out.layer_offsets.reserve(p.layers.size() + 1);
+    out.layer_offsets.push_back(0);
+    for (std::size_t li = 0; li < p.layers.size(); ++li) {
+        const std::size_t n = p.layers[li].source.experts.size();
+        for (std::size_t e = 0; e < n; ++e) {
+            out.counts.push_back(p.tier->count(li, std::int32_t(e)));
+            if (p.host_cache) {
+                out.host_scores.push_back(p.host_cache->route_score(li, std::int32_t(e)));
+            }
+        }
+        out.layer_offsets.push_back(out.counts.size());
+    }
+    return out;
 }
 
 std::size_t ExpertDelivery::idle_rebalance() {
     auto& p = *impl_;
-    prompt_phase(false);
+    prompt_phase(false, p.prompt_owner_.load(std::memory_order_acquire));
     if (p.options.fxs) {
         if (!p.files || p.released || p.all_resident) { return 0; }
         drain();
@@ -9782,6 +10022,7 @@ void ExpertDelivery::invalidate() {
     p.last_narrow = -1;
     p.settle_pending = false;
     p.prompting      = false;
+    p.prompt_owner_.store(0, std::memory_order_release);
     p.tier->cancel_prompt();
     p.tier->spec_discard();
     for (auto& layer : p.layers) {
@@ -9842,9 +10083,109 @@ std::uint64_t ExpertDelivery::state_backing_bytes() const noexcept {
 }
 ExpertDeliveryStats ExpertDelivery::stats() const {
     std::lock_guard lock(impl_->mutex);
+    // T6: non-blocking tail harvest if the compute stream is already idle (never syncs GPU).
+    if (cudaStreamQuery(impl_->rank.stream) == cudaSuccess) {
+        impl_->harvest_device_waits(impl_->finished.load(std::memory_order_acquire));
+    }
     auto out = impl_->counters;
     out.bank_wait_ns = impl_->bank_wait_ns.load(std::memory_order_relaxed);
+    out.bank_wait_graph_ns = impl_->bank_wait_graph_ns.load(std::memory_order_relaxed);
+    out.bank_wait_graph_samples = impl_->bank_wait_graph_samples.load(std::memory_order_relaxed);
+    out.bank_wait_graph_lost = impl_->bank_wait_graph_lost.load(std::memory_order_relaxed);
     return out;
+}
+ExpertDeliveryTransportStats ExpertDelivery::transport_stats() const {
+    const auto s = impl_->xport_snapshot();
+    ExpertDeliveryTransportStats out;
+    out.prefetch_outstanding_bytes = s.prefetch_reads.outstanding_bytes;
+    out.drive0_accepted_cover_bytes = s.by_drive.size() > 0 ? s.by_drive[0].accepted_cover_bytes : 0;
+    out.drive0_validated_bytes = s.by_drive.size() > 0 ? s.by_drive[0].validated_bytes : 0;
+    out.drive0_outstanding_bytes = s.by_drive.size() > 0 ? s.by_drive[0].outstanding_bytes : 0;
+    out.drive0_failed_bytes = s.by_drive.size() > 0 ? s.by_drive[0].failed_bytes : 0;
+    out.drive0_retried_bytes = s.by_drive.size() > 0 ? s.by_drive[0].retried_bytes : 0;
+    out.drive1_accepted_cover_bytes = s.by_drive.size() > 1 ? s.by_drive[1].accepted_cover_bytes : 0;
+    out.drive1_validated_bytes = s.by_drive.size() > 1 ? s.by_drive[1].validated_bytes : 0;
+    out.drive1_outstanding_bytes = s.by_drive.size() > 1 ? s.by_drive[1].outstanding_bytes : 0;
+    out.drive1_failed_bytes = s.by_drive.size() > 1 ? s.by_drive[1].failed_bytes : 0;
+    out.drive1_retried_bytes = s.by_drive.size() > 1 ? s.by_drive[1].retried_bytes : 0;
+    out.demand_requested_bytes = s.demand_reads.requested_bytes;
+    out.demand_submitted_bytes = s.demand_reads.submitted_bytes;
+    out.demand_accepted_bytes = s.demand_reads.accepted_bytes;
+    out.demand_accepted_cover_bytes = s.demand_reads.accepted_cover_bytes;
+    out.demand_returned_bytes = s.demand_reads.returned_bytes;
+    out.demand_validated_bytes = s.demand_reads.validated_bytes;
+    out.demand_cancelled_before_issue_bytes = s.demand_reads.cancelled_before_issue_bytes;
+    out.demand_cancelled_after_issue_bytes = s.demand_reads.cancelled_after_issue_bytes;
+    out.demand_outstanding_bytes = s.demand_reads.outstanding_bytes;
+    out.prefetch_accepted_bytes = s.prefetch_reads.accepted_bytes;
+    out.prefetch_validated_bytes = s.prefetch_reads.validated_bytes;
+    out.prefetch_join_candidate_bytes = s.prefetch.join_candidate_bytes;
+    out.prefetch_consumed_bytes = s.prefetch.consumed_bytes;
+    out.prefetch_join_failed_bytes = s.prefetch.join_failed_bytes;
+    out.prefetch_unused_bytes = s.prefetch.unused_bytes;
+    out.prefetch_duplicate_bytes = s.prefetch.duplicate_bytes;
+    out.prefetch_cancelled_bytes = s.prefetch.cancelled_bytes;
+    out.prefetch_failed_bytes = s.prefetch.failed_bytes;
+    out.h2d_demand_bytes = s.copies.demand_h2d_bytes;
+    out.h2d_prefetch_bytes = s.copies.prefetch_h2d_bytes;
+    out.d2h_bytes = s.copies.demand_d2h_bytes + s.copies.prefetch_d2h_bytes +
+                    s.copies.background_d2h_bytes + s.copies.internal_d2h_bytes;
+    out.d2d_bytes = s.copies.demand_d2d_bytes + s.copies.prefetch_d2d_bytes +
+                    s.copies.background_d2d_bytes + s.copies.internal_d2d_bytes;
+    out.projection_host_ready = s.projection_host_ready;
+    out.projection_device_ready = s.projection_device_ready;
+    out.queue_time_sum_ns = s.queue_time_sum_ns;
+    out.service_time_sum_ns = s.service_time_sum_ns;
+    out.observed_span_ns = s.observed_span_ns;
+    out.exact_cover_reads = s.demand_reads.exact_cover_reads + s.prefetch_reads.exact_cover_reads;
+    out.padded_cover_reads =
+        s.demand_reads.padded_cover_reads + s.prefetch_reads.padded_cover_reads;
+    out.tail_short_reads = s.demand_reads.tail_short_reads + s.prefetch_reads.tail_short_reads;
+    out.conservation_ok = transport::check_conservation(s).ok;
+    return out;
+}
+void ExpertDelivery::poll_transport_fences() { impl_->xport_poll_fences(); }
+namespace {
+std::size_t copy_events(const std::vector<transport::ProjectionReadyEvent>& events,
+                        ExpertDeliveryReadyEvent* out, std::size_t capacity) {
+    const std::size_t n = std::min(events.size(), capacity);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& ev = events[i];
+        out[i].request = ev.key.request;
+        out[i].generation = ev.key.generation;
+        out[i].layer = ev.key.layer;
+        out[i].expert = ev.key.expert;
+        out[i].projection = static_cast<std::uint8_t>(ev.key.projection);
+        out[i].destination_kind = static_cast<std::uint8_t>(ev.destination.kind);
+        out[i].destination_index = ev.destination.index;
+        out[i].destination_generation = ev.destination.generation;
+        out[i].bytes = ev.bytes;
+        out[i].fence = ev.fence;
+        out[i].table_generation = ev.table_generation;
+        out[i].range_generation = ev.range_generation;
+        out[i].ready_ns = ev.ready_ns;
+        out[i].device_ready = ev.device_ready;
+    }
+    return n;
+}
+} // namespace
+std::size_t ExpertDelivery::take_transport_host_ready(ExpertDeliveryReadyEvent* out,
+                                                      std::size_t capacity) {
+    if (out == nullptr || capacity == 0) { return 0; }
+    return copy_events(impl_->xport_tracker.take_host_ready(), out, capacity);
+}
+std::size_t ExpertDelivery::take_transport_device_ready(ExpertDeliveryReadyEvent* out,
+                                                        std::size_t capacity) {
+    if (out == nullptr || capacity == 0) { return 0; }
+    return copy_events(impl_->xport_tracker.take_device_ready(), out, capacity);
+}
+void ExpertDelivery::invalidate_transport_destination(int kind, std::uint32_t index,
+                                                      std::uint64_t generation) {
+    transport::DestinationRef ref;
+    ref.kind = static_cast<transport::DestinationKind>(kind);
+    ref.index = index;
+    ref.generation = generation;
+    impl_->xport_tracker.invalidate_destination(ref);
 }
 ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
     std::lock_guard lock(impl_->mutex);
@@ -9865,6 +10206,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     p.tier->reset();
     p.settle_pending = false;
     p.prompting      = false;
+    p.prompt_owner_.store(0, std::memory_order_release);
     for (auto& layer : p.layers) {
         layer.last_prompt.clear();
         std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
@@ -10468,8 +10810,11 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
 void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_host,
                                       std::size_t num_ids,
                                       std::vector<std::int32_t>& out_resident_mask,
-                                      std::vector<std::vector<std::int32_t>>& out_chunks) {
+                                      std::vector<std::vector<std::int32_t>>& out_chunks,
+                                      Phase phase) {
     auto& p = *impl_;
+    p.last_sweep_speculative.store(phase == Phase::Speculative, std::memory_order_release);
+    p.last_sweep_decode.store(phase == Phase::Decode, std::memory_order_release);
     const auto& layer = p.layers.at(li);
     const std::size_t E = layer.source.experts.size();
     std::vector<std::uint32_t> pcounts(E, 0);
@@ -10481,12 +10826,29 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
             ++pcounts[std::size_t(e)];
         }
     }
-    // Under Isolate a sweep's histogram is transient prompt state, and only inside a session the
-    // engine opened: an untagged sweep outside any bracket records nothing, which is PR #1453's
-    // own behaviour (a prompt neither counts nor evicts). Under Legacy, M4's behaviour is kept.
-    if (!p.options.fxs && p.options.top_k != 0 && p.tier && p.pool_of(li).count != 0 &&
-        (p.tier->options().prompt_policy != ExpertTierOptions::PromptPolicy::Isolate ||
-         p.prompting)) {
+    const bool isolate = p.tier &&
+        p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
+    if (phase == Phase::Speculative && isolate) {
+        // The mini-bank path bypasses begin(), but its host IDs are already available here. Journal
+        // them directly; a valid verification sweep must report every layer and every pair.
+        std::lock_guard lock(p.mutex);
+        if (!p.tier->spec_open()) {
+            p.tier->spec_unjournaled();
+            throw std::logic_error("expert delivery: speculative sweep without an open journal");
+        }
+        p.tier->spec_route_layer(li, std::span<const std::int32_t>(ids_host, num_ids));
+        if (!p.tier->spec_open()) {
+            throw std::logic_error("expert delivery: malformed speculative sweep record");
+        }
+    } else if (phase == Phase::Decode && isolate) {
+        // Sweep API is the wide/layer-major path. Tagged wide Decode remains M4's physical-only
+        // behavior and is counted explicitly; it is never reclassified as a prompt observation.
+        std::lock_guard lock(p.mutex);
+        p.tier->note_wide_decode_skipped();
+    } else if (!p.options.fxs && p.options.top_k != 0 && p.tier && p.pool_of(li).count != 0 &&
+               (p.tier->options().prompt_policy != ExpertTierOptions::PromptPolicy::Isolate ||
+                p.prompting)) {
+        // Auto and explicit Prefill retain the existing bracketed transient-prompt behavior.
         std::lock_guard lock(p.mutex);
         p.tier->prompt(li, pcounts, float(p.options.top_k));
     }

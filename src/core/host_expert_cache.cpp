@@ -625,6 +625,14 @@ void HostExpertCache::seed_scores(const std::vector<std::vector<std::uint64_t>>&
     }
 }
 
+float HostExpertCache::route_score(std::size_t layer, std::int32_t expert) const noexcept {
+    if (layer >= layer_pool_.size() || expert < 0) { return 0.0F; }
+    const auto& p = *pools_[layer_pool_[layer]];
+    if (static_cast<std::size_t>(expert) >= p.max_experts) { return 0.0F; }
+    const auto key = static_cast<std::size_t>(p.make_key(layer, expert));
+    return key < p.scores.size() ? p.scores[key] : 0.0F;
+}
+
 void HostExpertCache::on_route(std::size_t layer, std::int32_t expert, float weight) noexcept {
     if (layer >= layer_pool_.size() || expert < 0) { return; }
     auto& p = *pools_[layer_pool_[layer]];

@@ -49,9 +49,40 @@ __global__ void publish_request(DeviceMailbox mailbox, std::uint32_t tag, std::u
 __global__ void wait_phase(DeviceMailbox mailbox, bool complete) {
     const auto sequence = *mailbox.sequence;
     auto& phase         = complete ? mailbox.box->completed : mailbox.box->prepared;
+    // T6: only the final prepared wait (`!complete`, launched by wait_prepared while
+    // capturing) writes a stamp; completed-waits share this kernel and never touch it.
+    std::uint64_t enter = 0;
+    bool already_ready  = false;
+    std::uint32_t tag_now = 0;
+    if (!complete) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(enter));
+        already_ready = Atomic(phase).load(cuda::memory_order_acquire) == sequence;
+        tag_now = Atomic(mailbox.box->tag).load(cuda::memory_order_acquire);
+    }
+    // Original T2 polling loop preserved verbatim (abort word and #1440 loop compose).
     while (Atomic(phase).load(cuda::memory_order_acquire) != sequence &&
            Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) != sequence) {
         core::device_poll_pause(256);
+    }
+    if (!complete) {
+        std::uint64_t now = 0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        using U64Atomic = cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>;
+        auto& stamp = mailbox.box->stamps[sequence % handshake::kWaitStamps];
+        const bool aborted_now =
+            Atomic(mailbox.box->aborted).load(cuda::memory_order_acquire) == sequence;
+        std::uint32_t flags = (aborted_now ? handshake::kWaitStampAborted : 0u) |
+                              (already_ready ? handshake::kWaitStampAlreadyReady : 0u);
+        const auto prev_state = Atomic(stamp.seq_state).load(cuda::memory_order_relaxed);
+        // Odd seq_state marks write-in-progress (slot's sole writer on compute stream).
+        Atomic(stamp.seq_state).store(prev_state + 1u, cuda::memory_order_release);
+        U64Atomic(stamp.enter).store(enter, cuda::memory_order_relaxed);
+        U64Atomic(stamp.exit).store(now, cuda::memory_order_relaxed);
+        Atomic(stamp.tag).store(tag_now, cuda::memory_order_relaxed);
+        Atomic(stamp.flags).store(flags, cuda::memory_order_relaxed);
+        Atomic(stamp.sequence).store(sequence, cuda::memory_order_relaxed);
+        // Release-store even seq_state LAST; host verifies sequence tag inside too.
+        Atomic(stamp.seq_state).store(prev_state + 2u, cuda::memory_order_release);
     }
 }
 
@@ -190,6 +221,31 @@ void CudaHostHandshake::wait_phase_status(cudaStream_t stream, std::uint32_t pha
     wait_phase_status_kernel<<<1, 1, 0, stream>>>(device(), phase, device_status);
     CUDA_CHECK(cudaGetLastError());
 }
+std::optional<handshake::WaitStamp>
+CudaHostHandshake::wait_stamp(std::uint32_t sequence,
+                              std::uint32_t* slot_sequence) const noexcept {
+    if (sequence == 0) { return std::nullopt; }
+    auto& stamp =
+        static_cast<handshake::Mailbox*>(host_)->stamps[sequence % handshake::kWaitStamps];
+    using U64Atomic = cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>;
+    const auto s1 = Atomic(stamp.seq_state).load(cuda::memory_order_acquire);
+    const auto tag_now = Atomic(stamp.sequence).load(cuda::memory_order_acquire);
+    if (slot_sequence != nullptr) { *slot_sequence = tag_now; }
+    if ((s1 & 1u) != 0 || s1 == 0 || tag_now != sequence) { return std::nullopt; }
+    handshake::WaitStamp out{};
+    out.enter    = U64Atomic(stamp.enter).load(cuda::memory_order_relaxed);
+    out.exit     = U64Atomic(stamp.exit).load(cuda::memory_order_relaxed);
+    out.tag      = Atomic(stamp.tag).load(cuda::memory_order_relaxed);
+    out.flags    = Atomic(stamp.flags).load(cuda::memory_order_relaxed);
+    out.sequence = tag_now;
+    // Acquire fence orders payload loads BEFORE the closing seq_state load (weak memory).
+    cuda::atomic_thread_fence(cuda::memory_order_acquire);
+    const auto s2 = Atomic(stamp.seq_state).load(cuda::memory_order_acquire);
+    // s1 == s2 and even proves no writer began/finished overwriting this slot in between.
+    if (s1 != s2 || (s2 & 1u) != 0 || out.enter == 0 || out.exit < out.enter) { return std::nullopt; }
+    return out;
+}
+
 void CudaHostHandshake::wait_completed(cudaStream_t stream) {
     if (!capturing(stream)) {
         wait_host(*static_cast<Mailbox*>(host_), true);

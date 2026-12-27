@@ -19,6 +19,7 @@
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/dfly21.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/hy4_flash/t6_layer_dump.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -412,13 +413,15 @@ struct Executor::Impl {
     // synchronized).
     std::unique_ptr<CudaCompletionEvent> staged;
 
-    // CUDA graphs for single-GPU device-resident decode (keyed by T in 1..8)
+    // CUDA graphs for single-GPU device-resident decode. The phase is part of the key because
+    // capture bakes the delivery flags and mapped-ID copy behavior into the graph.
     struct GraphEntry {
         DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
     };
-    std::map<int, GraphEntry> decode_graphs;
-    std::map<int, bool> graph_oom_t;
+    std::map<ExecutorGraphKey, GraphEntry> decode_graphs;
+    std::map<ExecutorGraphKey, bool> graph_oom_t;
+    std::uint64_t graph_replays = 0; // diagnostic: actual replay launches, not captures
 
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
@@ -967,6 +970,13 @@ struct Executor::Impl {
                 dopts.tier.seed_scale     = 0.05F;
                 dopts.tier.prompt_scale   = 0.35F;
                 dopts.tier.lru_ties       = true;
+                // T3: a prompt neither counts nor evicts (iamwavecut/ninfer-all PR #1453), and a
+                // victim routed in the last eight decode passes keeps a small lead (jesdga95/basalt
+                // PR #4823). ExpertDelivery applies the same defaults; stating them here makes the
+                // choice visible at the integration site.
+                dopts.tier.prompt_policy         = ExpertTierOptions::PromptPolicy::Isolate;
+                dopts.tier.recent_protect_passes = 8U;
+                dopts.tier.recent_protect_bonus  = 1.0F;
             }
             auto env_f = [](const char* k, float def, float lo, float hi) {
                 const char* e = std::getenv(k);
@@ -988,6 +998,10 @@ struct Executor::Impl {
             dopts.tier.min_gain     = env_f("NINFER_TIER_MIN_GAIN", dopts.tier.min_gain, 0.0F, 16.0F);
             dopts.tier.seed_scale   = env_f("NINFER_TIER_SEED_SCALE", dopts.tier.seed_scale, 0.0F, 2.0F);
             dopts.tier.prompt_scale = env_f("NINFER_TIER_PROMPT_SCALE", dopts.tier.prompt_scale, 0.0F, 2.0F);
+            dopts.tier.recent_protect_passes =
+                env_u("NINFER_TIER_RECENT_PROTECT", dopts.tier.recent_protect_passes, 0U, 64U);
+            dopts.tier.recent_protect_bonus =
+                env_f("NINFER_TIER_RECENT_BONUS", dopts.tier.recent_protect_bonus, 0.0F, 8.0F);
             dopts.demote_reserve    = env_u("NINFER_DEMOTE_RESERVE", dopts.demote_reserve, 0U, 128U);
             if (const char* env = std::getenv("NINFER_DECODE_SCRATCH"); env && env[0]) {
                 dopts.decode_scratch_bank = (env[0] != '0');
@@ -1807,7 +1821,8 @@ struct Executor::Impl {
     void run_experts_mini_bank(const PreparedLayer& pl, const std::int32_t* ids_dev,
                                const float* wt_dev, const __nv_bfloat16* x_dev,
                                const float* guard_dev, unsigned long long* fixed_dev,
-                               int N_total, int tile_size, bool admit_host) {
+                               int N_total, int tile_size, bool admit_host,
+                               Phase phase = Phase::Prefill) {
         const int E   = int(cfg.num_experts);
         const int K   = int(cfg.top_k_experts);
         const int lat = int(cfg.expert_latent_size);
@@ -1822,7 +1837,12 @@ struct Executor::Impl {
         std::vector<std::int32_t> resident_mask;
         std::vector<std::vector<std::int32_t>> chunks;
         delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids.data(), total_pairs,
-                                   resident_mask, chunks);
+                                   resident_mask, chunks,
+                                   phase == Phase::Speculative
+                                       ? ExpertDelivery::Phase::Speculative
+                                       : phase == Phase::Decode
+                                             ? ExpertDelivery::Phase::Decode
+                                             : ExpertDelivery::Phase::Prefill);
 
         const auto run_subset_all_tiles = [&](const void* const* tables, const std::int32_t* d_mask) {
             for (int t0 = 0; t0 < N_total; t0 += tile_size) {
@@ -1889,7 +1909,7 @@ struct Executor::Impl {
     void run_experts_compacted(const PreparedLayer& pl, const std::int32_t* ids_dev,
                                const float* wt_dev, const __nv_bfloat16* x_dev,
                                const float* guard_dev, unsigned long long* fixed_dev,
-                               int N_tok, int tok_offset, bool admit_host,
+                               int N_tok, int tok_offset, bool admit_host, Phase phase,
                                DeviceBuffer& d_layer_pairs, PinnedHostBuffer& h_layer_pairs,
                                DeviceBuffer& d_comp_ids, DeviceBuffer& d_comp_wt,
                                DeviceBuffer& d_comp_x, DeviceBuffer& d_comp_guard,
@@ -1912,7 +1932,12 @@ struct Executor::Impl {
         std::vector<std::int32_t> resident_mask;
         std::vector<std::vector<std::int32_t>> chunks;
         delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids.data(), total_pairs,
-                                   resident_mask, chunks);
+                                   resident_mask, chunks,
+                                   phase == Phase::Speculative
+                                       ? ExpertDelivery::Phase::Speculative
+                                       : phase == Phase::Decode
+                                             ? ExpertDelivery::Phase::Decode
+                                             : ExpertDelivery::Phase::Prefill);
 
         // Map each expert e -> bucket (0 = resident, 1..chunks.size() = chunk c, -1 = unused).
         const std::size_t n_buckets = 1 + chunks.size();
@@ -2288,7 +2313,7 @@ struct Executor::Impl {
     // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
                       const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
-                      int prefill_pos0 = -1) {
+                      int prefill_pos0 = -1, Phase phase = Phase::Prefill) {
         const int H       = int(cfg.hidden_size);
         const int S       = int(cfg.hc_mult);
         const int kv_l    = int(cfg.kv_lora_rank);
@@ -2574,6 +2599,11 @@ struct Executor::Impl {
                     int(cfg.num_experts), top_k, cfg.routed_scaling_factor,
                     static_cast<std::int32_t*>(d_exp_ids.p), static_cast<float*>(d_exp_wt.p),
                     stream, held_bias);
+                // T6: the routed ids and their weights, before any expert runs.
+                t6::dump("exp_ids", std::uint32_t(pl.moe_idx), d_exp_ids.p, std::uint32_t(T),
+                         std::uint32_t(top_k), 1, stream);
+                t6::dump("exp_wt", std::uint32_t(pl.moe_idx), d_exp_wt.p, std::uint32_t(T),
+                         std::uint32_t(top_k), 0, stream);
 
                 const bool wide  = T > 8;
                 const int pairs  = T * top_k;
@@ -2587,7 +2617,12 @@ struct Executor::Impl {
                     // overlapping routed_down GEMM, BF16 cast, guard, and memset with NVMe dispatch!
                     early_call = delivery->begin(std::size_t(pl.moe_idx),
                                                  static_cast<const std::int32_t*>(d_exp_ids.p),
-                                                 std::uint32_t(pairs), stream, {});
+                                                 std::uint32_t(pairs), stream, {},
+                                                 phase == Phase::Speculative
+                                                     ? ExpertDelivery::Phase::Speculative
+                                                     : phase == Phase::Decode
+                                                           ? ExpertDelivery::Phase::Decode
+                                                           : ExpertDelivery::Phase::Prefill);
                 }
 
                 // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
@@ -2613,7 +2648,8 @@ struct Executor::Impl {
                     run_experts_mini_bank(pl, static_cast<const std::int32_t*>(d_exp_ids.p),
                                           static_cast<const float*>(d_exp_wt.p),
                                           static_cast<const __nv_bfloat16*>(d_routed_bf16.p),
-                                          exp_guard, fixed_sums, T, T, /*admit_host=*/T <= 256);
+                                          exp_guard, fixed_sums, T, T, /*admit_host=*/T <= 256,
+                                          phase);
                 } else if (offload) {
                     std::vector<ExpertDelivery::Input> cpu_in;
                     if (!early_delivery) {
@@ -2630,7 +2666,12 @@ struct Executor::Impl {
                                     ? *early_call
                                     : delivery->begin(std::size_t(pl.moe_idx),
                                                       static_cast<const std::int32_t*>(d_exp_ids.p),
-                                                      std::uint32_t(pairs), stream, cpu_in);
+                                                      std::uint32_t(pairs), stream, cpu_in,
+                                                      phase == Phase::Speculative
+                                                          ? ExpertDelivery::Phase::Speculative
+                                                          : phase == Phase::Decode
+                                                                ? ExpertDelivery::Phase::Decode
+                                                                : ExpertDelivery::Phase::Prefill);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
                     const bool overlap_shared = (!wide && T <= kMaxDecodeGraphT);
                     std::function<void()> run_shared_overlapped;
@@ -2740,6 +2781,9 @@ struct Executor::Impl {
                 // Convert fixed sums -> FP32 -> BF16 -> routed_up
                 kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
                                              nullptr, top_k, fixed_sums, stream);
+                // T6: the MoE latent this layer's fixed sums produced.
+                t6::dump("moe_lat", std::uint32_t(pl.moe_idx), d_moe_lat_f32.p, std::uint32_t(T),
+                         std::uint32_t(lat), 0, stream);
                 kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
                                      static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
                                      std::int64_t(T) * lat, stream);
@@ -2761,6 +2805,9 @@ struct Executor::Impl {
                                             static_cast<const float*>(d_shared_f32.p),
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
                                             T, S, H, cfg.rms_norm_eps, stream);
+                // T6: the layer's hidden state after its MoE block.
+                t6::dump("hidden", std::uint32_t(il), h_ptr, std::uint32_t(T),
+                         std::uint32_t(S * H), 0, stream);
                 if (la_active && il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
                     emit_lookahead(layers[il + 1], kLookaheadPostL1);
                 }
@@ -2939,7 +2986,8 @@ struct Executor::Impl {
     // prompt call is cut into sweeps, what each may borrow and who gives it back are forward_wide's
     // (core/prompt_span_budget.h), so this never plans, splits or recurses.
     void prefill_sweep(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, int logit_dst_row) {
+                       std::uint32_t logit_rows, int logit_dst_row,
+                       Phase phase = Phase::Prefill) {
         device.activate_rank(0);
         const bool prof = std::getenv("NINFER_HY4_SWEEP_PROFILE") != nullptr;
         const auto t_all0 = std::chrono::steady_clock::now();
@@ -3321,7 +3369,7 @@ struct Executor::Impl {
                 static_cast<const __nv_bfloat16*>(d_sweep_x.p),
                 need_guard ? static_cast<const float*>(d_sweep_guard.p) : nullptr,
                 static_cast<unsigned long long*>(d_sweep_fixed.p), b_tok_cnt, b_tok_off, admit_host,
-                d_layer_pairs, h_layer_pairs, d_comp_ids, d_comp_wt, d_comp_x, d_comp_guard,
+                phase, d_layer_pairs, h_layer_pairs, d_comp_ids, d_comp_wt, d_comp_x, d_comp_guard,
                 d_comp_tok, prof ? &t_b_io : nullptr, prof ? &t_b_gpu : nullptr);
             prev_was_moe = true;
             prev_moe_il  = il;
@@ -3389,7 +3437,7 @@ struct Executor::Impl {
     // order, as pieces of whole chunks (the last piece is what is left); each piece writes the logit
     // rows that fall inside it.
     void forward_wide(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, int logit_dst_row) {
+                      std::uint32_t logit_rows, int logit_dst_row, Phase phase) {
         device.activate_rank(0);
         const std::uint32_t pos0 = positions.at(sequence);
         if (pos0 + tokens.size() > options.max_context) {
@@ -3416,6 +3464,7 @@ struct Executor::Impl {
             Impl& impl;
             std::uint32_t sequence;
             std::span<const std::int32_t> tokens;
+            Phase phase;
             std::uint64_t free_bytes() { return impl.free_device_bytes("sweep meminfo"); }
             // What shrink_cache() may give: the compressed tier (dropped whole first) and the
             // cache's unlocked slots (trimmed in whole granules, the least routed first). Primed
@@ -3429,12 +3478,12 @@ struct Executor::Impl {
             }
             std::uint64_t reclaim(std::uint64_t bytes) { return impl.lend_from_cache(bytes); }
             void sweep(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
-                impl.prefill_sweep(sequence, tokens.subspan(off, n), rows, dst);
+                impl.prefill_sweep(sequence, tokens.subspan(off, n), rows, dst, phase);
             }
             void chunk(std::size_t off, std::size_t n, std::uint32_t rows, int dst) {
-                impl.forward_chunk(sequence, tokens.subspan(off, n), rows, dst);
+                impl.forward_chunk(sequence, tokens.subspan(off, n), rows, dst, phase);
             }
-        } env{*this, sequence, tokens};
+        } env{*this, sequence, tokens, phase};
         const hy4_span::SweepShape shape{.latent    = std::size_t(cfg.expert_latent_size),
                                          .top_k     = std::size_t(cfg.top_k_experts),
                                          .batch_cap = std::size_t(max_t) * cfg.top_k_experts,
@@ -3453,7 +3502,8 @@ struct Executor::Impl {
     }
 
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, int logit_dst_row) {
+                      std::uint32_t logit_rows, int logit_dst_row,
+                      Phase phase = Phase::Prefill) {
         if (tokens.empty()) { return; }
         const std::uint32_t max_step =
             sweep_max_tokens > 0 ? sweep_max_tokens : options.prefill_chunk;
@@ -3462,15 +3512,15 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
         }
         if (delivery && delivery->mini_bank_slots() > 0 && tokens.size() >= sweep_min_tokens) {
-            forward_wide(sequence, tokens, logit_rows, logit_dst_row);
+            forward_wide(sequence, tokens, logit_rows, logit_dst_row, phase);
             return;
         }
-        forward_chunk(sequence, tokens, logit_rows, logit_dst_row);
+        forward_chunk(sequence, tokens, logit_rows, logit_dst_row, phase);
     }
 
     // The ordinary path: one call of at most prefill_chunk tokens through execute_body.
     void forward_chunk(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, int logit_dst_row) {
+                       std::uint32_t logit_rows, int logit_dst_row, Phase phase) {
         if (tokens.empty()) { return; }
         WideScratchGuard wsg(*this, int(tokens.size()) > kMaxDecodeGraphT);
         device.activate_rank(0);
@@ -3497,7 +3547,7 @@ struct Executor::Impl {
         std::uint32_t seq_arr[1] = {sequence};
         prepare_engram(seq_arr, tokens, true, /*async_submit=*/true);
         execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
-                     int(pos0));
+                     int(pos0), phase);
         staged->record(stream);
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
@@ -3673,8 +3723,28 @@ void Executor::warm_up() {
     }
 }
 
+void Executor::drain_decode_graphs() noexcept {
+    const auto status = cudaStreamSynchronize(impl_->stream);
+    if (status != cudaSuccess) {
+        std::fprintf(stderr, "Hy4 graph drain: %s\n", cudaGetErrorString(status));
+    }
+    impl_->decode_graphs.clear();
+}
+
 void Executor::check_experts() const {
     if (impl_->delivery) { impl_->delivery->check(); }
+#ifdef NINFER_HY41_T2_READY_FIRST
+    // T2 wave failure/abort latch (one-shot, consumed on throw) so aborted/failed ready-first
+    // rounds never commit sampled tokens on any engine path that calls check_experts().
+    if (::ninfer::hy41_t2::consume_controller_error_token() != 0) {
+        throw std::runtime_error(
+            "Hy4-Flash ready-first: wave failure or cancellation before output commit");
+    }
+#endif
+}
+
+ExpertDeliveryTransportStats Executor::transport_stats() const {
+    return impl_->delivery ? impl_->delivery->transport_stats() : ExpertDeliveryTransportStats{};
 }
 
 ExpertDeliveryStats Executor::expert_stats() const {
@@ -3700,6 +3770,27 @@ std::string Executor::expert_cpu_description() const {
     return impl_->delivery ? impl_->delivery->cpu_description() : std::string{};
 }
 
+void Executor::prompt_phase(bool active, std::uint64_t owner, bool replace) {
+    if (impl_->delivery) { impl_->delivery->prompt_phase(active, owner, replace); }
+}
+
+void Executor::spec_commit(std::span<const std::uint32_t> committed) {
+    if (impl_->delivery) { impl_->delivery->spec_commit(committed); }
+}
+
+ExpertPolicySnapshot Executor::policy_snapshot() const {
+    return impl_->delivery ? impl_->delivery->policy_snapshot() : ExpertPolicySnapshot{};
+}
+
+std::size_t Executor::graph_cache_size() const noexcept { return impl_->decode_graphs.size(); }
+
+std::uint64_t Executor::graph_replay_count() const noexcept { return impl_->graph_replays; }
+
+bool Executor::graph_cached(int width, Phase phase) const noexcept {
+    return impl_->decode_graphs.find(make_executor_graph_key(width, phase)) !=
+           impl_->decode_graphs.end();
+}
+
 std::uint32_t Executor::prompt_step() const noexcept {
     return impl_->sweep_max_tokens > 0 ? impl_->sweep_max_tokens : impl_->options.prefill_chunk;
 }
@@ -3715,12 +3806,12 @@ void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> token
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows) {
-    impl_->forward_into(sequence, tokens, logit_rows, 0);
+                       std::uint32_t logit_rows, Phase phase) {
+    impl_->forward_into(sequence, tokens, logit_rows, 0, phase);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                                std::span<const std::uint32_t> lengths) {
+                                std::span<const std::uint32_t> lengths, Phase phase) {
     if (lengths.empty() || lengths.size() > kMaxLogitRows) {
         throw std::invalid_argument("Hy4-Flash forward_branches: invalid branch count");
     }
@@ -3728,7 +3819,7 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
     std::size_t off = 0;
     for (std::size_t b = 0; b < lengths.size(); ++b) {
         restore(sequence, snap);
-        impl_->forward_into(sequence, tokens.subspan(off, lengths[b]), 1, int(b));
+        impl_->forward_into(sequence, tokens.subspan(off, lengths[b]), 1, int(b), phase);
         off += lengths[b];
     }
     restore(sequence, snap);
@@ -3738,8 +3829,8 @@ void Executor::forward_prompt_branches(std::uint32_t sequence,
                                        std::span<const std::int32_t> prompt,
                                        std::span<const std::int32_t> tokens,
                                        std::span<const std::uint32_t> lengths) {
-    if (!prompt.empty()) { forward(sequence, prompt, 0); }
-    forward_branches(sequence, tokens, lengths);
+    if (!prompt.empty()) { forward(sequence, prompt, 0, Phase::Prefill); }
+    forward_branches(sequence, tokens, lengths, Phase::Prefill);
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
@@ -3788,23 +3879,26 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     impl_->prepare_engram(sequences, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
 
+    const auto graph_key = make_executor_graph_key(T, Phase::Decode);
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
-                           !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT;
+                           !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT &&
+                           !impl_->graph_oom_t[graph_key];
     if (can_graph) {
-        auto it = impl_->decode_graphs.find(T);
+        auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
-            auto& entry = impl_->decode_graphs[T];
+            auto& entry = impl_->decode_graphs[graph_key];
             entry.def.capture(impl_->stream, [&]() {
-                impl_->execute_body(T, 0, true, T, nullptr, false);
+                impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Decode);
             });
             entry.exec.instantiate(entry.def);
             std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d\n", T, int(bool(impl_->delivery)));
             entry.exec.launch(impl_->stream);
         } else {
             it->second.exec.launch(impl_->stream);
+            ++impl_->graph_replays;
         }
     } else {
-        impl_->execute_body(T, 0, true, T, nullptr, false);
+        impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Decode);
     }
     for (int i = 0; i < T; ++i) {
         const std::uint32_t s = sequences[i];
@@ -3923,8 +4017,35 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     } else {
         w.assign(widths.begin(), widths.end());
     }
+    std::uint64_t verified_columns = 0;
+    for (const std::uint32_t width : w) {
+        if (width == 0) { throw std::invalid_argument("Hy4-Flash verify: zero-width row"); }
+        verified_columns += width;
+    }
+    if (w.size() != sequences.size() || verified_columns != std::uint64_t(T)) {
+        throw std::invalid_argument("Hy4-Flash verify: widths do not tile the input tokens");
+    }
     impl_->verify_seqs.assign(sequences.begin(), sequences.end());
     impl_->verify_widths = w;
+    // The round's routes are journaled, not learned, until spec_commit() reports the columns each
+    // row committed. w[j] is row j's width, so the rows tile the round's columns in order.
+    if (impl_->delivery) {
+        const bool journal = impl_->delivery->speculative_journal_enabled();
+        if (journal && (impl_->model.expert_parallel() || impl_->options.expert_fxs ||
+                        impl_->cfg.top_k_experts == 0)) {
+            throw std::logic_error(
+                "Hy4-Flash speculative journal requires single-rank, non-FXS, nonzero top_k");
+        }
+        std::vector<ExpertTier::SpecRow> rows;
+        std::uint32_t at = 0;
+        for (const std::uint32_t width : w) {
+            rows.push_back({at, width});
+            at += width;
+        }
+        if (journal && !impl_->delivery->spec_begin(rows, impl_->cfg.top_k_experts)) {
+            throw std::runtime_error("Hy4-Flash speculative route journal rejected the round");
+        }
+    }
     impl_->verify_tokens.assign(tokens.begin(), tokens.end());
     impl_->verify_histories.clear();
     for (std::uint32_t s : sequences) { impl_->verify_histories.push_back(impl_->histories.at(s)); }
@@ -3966,18 +4087,19 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     }
     impl_->prepare_engram(seqs_u32, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
+    const auto graph_key = make_executor_graph_key(T, Phase::Speculative);
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
                            !std::getenv("NINFER_NO_VERIFY_GRAPH") &&
                            !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT &&
-                           !impl_->graph_oom_t[T];
+                           !impl_->graph_oom_t[graph_key];
     if (can_graph) {
-        auto it = impl_->decode_graphs.find(T);
+        auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
             bool ok = false;
             try {
-                auto& entry = impl_->decode_graphs[T];
+                auto& entry = impl_->decode_graphs[graph_key];
                 entry.def.capture(impl_->stream, [&]() {
-                    impl_->execute_body(T, 0, true, T, nullptr, false);
+                    impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative);
                 });
                 entry.exec.instantiate(entry.def);
                 std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d (verify)\n", T,
@@ -3985,18 +4107,19 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
                 entry.exec.launch(impl_->stream);
                 ok = true;
             } catch (const std::exception& e) {
-                impl_->decode_graphs.erase(T);
-                impl_->graph_oom_t[T] = true;
+                impl_->decode_graphs.erase(graph_key);
+                impl_->graph_oom_t[graph_key] = true;
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "Hy4 graph capture T=%d skipped (%s); falling back to eager\n",
                              T, e.what());
             }
-            if (!ok) { impl_->execute_body(T, 0, true, T, nullptr, false); }
+            if (!ok) { impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative); }
         } else {
             it->second.exec.launch(impl_->stream);
+            ++impl_->graph_replays;
         }
     } else {
-        impl_->execute_body(T, 0, true, T, nullptr, false);
+        impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative);
     }
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {

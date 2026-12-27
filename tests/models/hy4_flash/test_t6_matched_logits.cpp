@@ -122,7 +122,9 @@ int main() {
                           .engram_table = table_path ? table_path : ""};
     auto model = hy4::load_model(reader, load, device);
     hy4::ExecutorOptions options;
-    options.max_context = options.prefill_chunk = 2048;
+    options.prefill_chunk = 2048;
+    options.max_context = std::max(2048U, steps + (std::getenv("NINFER_T6_PROMPT_LEN")
+        ? std::uint32_t(std::strtoul(std::getenv("NINFER_T6_PROMPT_LEN"), nullptr, 10)) : 9U));
     options.cuda_graphs = !(graphs && std::strcmp(graphs, "0") == 0);
     options.expert_dma_share = 1.0F;
     if (model->config().engram.enabled()) {
@@ -171,6 +173,7 @@ int main() {
                                    cudaMemcpyDeviceToHost, executor.head_stream()));
         CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
         executor.check_experts();
+        executor.check_experts();
         for (std::size_t i = 0; i < vocab; ++i) {
             const std::uint32_t bits = std::uint32_t(bf16_row[i]) << 16;
             std::memcpy(&logits[i], &bits, sizeof(float));
@@ -214,6 +217,7 @@ int main() {
                      done + j + 1 < steps ? ids[prompt_n + done + j + 1] : -1, histories[j], w);
             }
             executor.commit({&seq, 1}, {&w, 1});
+            executor.spec_commit({&w, 1});
             history = histories[w - 1];
             done += w;
         }

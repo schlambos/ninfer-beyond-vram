@@ -77,6 +77,8 @@ add_library(ninfer_core STATIC
   weight_view.cpp
   decode_graph.cpp
   cuda_host_handshake.cu
+  expert_ready_first.cpp
+  expert_ready_first_gpu.cu
   mapped_host_copy.cu
   expert_delivery.cu
   evictable_kv_pool.cu
@@ -85,6 +87,7 @@ add_library(ninfer_core STATIC
   growable_region.cu
   device_snapshot.cu
 )
+target_compile_definitions(ninfer_core PUBLIC NINFER_HY41_T2_READY_FIRST=1)
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
 # The virtual-memory and evictable pools call the driver API as well.

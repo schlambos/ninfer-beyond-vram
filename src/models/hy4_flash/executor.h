@@ -16,6 +16,7 @@
 #include "models/expert_profile.h"
 #include "models/hy4_flash/engram.h"
 #include "models/hy4_flash/model.h"
+#include "models/hy4_flash/executor_phase.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
@@ -98,11 +99,26 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // Reset one sequence's numerical state. The owner of any prompt bracket must retire that
+    // bracket with prompt_phase(false, owner) before reusing the sequence; reset never retires a
+    // different request's bracket implicitly.
     void reset(std::uint32_t sequence);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     void warm_up();
     void check_experts() const;
+    // Called only with no concurrent submissions, before binding or releasing wave storage.
+    void drain_decode_graphs() noexcept;
+    // Semantic phase for the expert tier and graph specialization. See executor_phase.h; this is
+    // intentionally independent of execute_body's numerical is_prefill flag.
+    using Phase = ExecutorPhase;
+
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
+    [[nodiscard]] ExpertDeliveryTransportStats transport_stats() const;
+    // Narrow T3 integration diagnostics; no serving-hot-path allocation.
+    [[nodiscard]] ExpertPolicySnapshot policy_snapshot() const;
+    [[nodiscard]] std::size_t graph_cache_size() const noexcept;
+    [[nodiscard]] std::uint64_t graph_replay_count() const noexcept;
+    [[nodiscard]] bool graph_cached(int width, Phase phase) const noexcept;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::optional<NgramTableStats> engram_stats() const;
     [[nodiscard]] std::string engram_description() const;
@@ -110,13 +126,14 @@ public:
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows);
+                 std::uint32_t logit_rows, Phase phase = Phase::Prefill);
     // Runs `tokens`, of any count the sequence has room for, at its next positions, in chunks of up
     // to kMaxLogitRows, and hands `take` the logits of the rows from `first_row` on, in order.
     void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
                const LogitRows& take);
     void forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                          std::span<const std::uint32_t> lengths);
+                          std::span<const std::uint32_t> lengths,
+                          Phase phase = Phase::Prefill);
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
@@ -134,6 +151,10 @@ public:
                               std::function<bool(const float*, int)> need = {});
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
+    // The columns each verification row committed. Until this is called the round's routes are
+    // journaled, not learned; a round that is never reported learns nothing.
+    void spec_commit(std::span<const std::uint32_t> committed);
+    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false);
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);
 
     [[nodiscard]] SequenceSnapshot snapshot(std::uint32_t sequence);

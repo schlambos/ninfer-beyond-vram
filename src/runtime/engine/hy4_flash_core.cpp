@@ -1,6 +1,7 @@
 #include "runtime/engine/hy4_flash_core.h"
 #include "models/hy4_flash/dfly21.h"
 #include "models/hy4_flash/dfly21_controller.h"
+#include "models/hy4_flash/ready_first_t4_binding.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -52,6 +53,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -581,6 +583,9 @@ struct Hy4FlashCore::Request {
     std::uint32_t message_checkpoint = 0, closed_at = 0;
 
     std::uint32_t slot         = 0;
+    // T3 integration: nonzero while this request participates in the engine's current prompt
+    // bracket. Shared prefill deliberately gives all participants the same bracket ID.
+    std::uint64_t prompt_bracket = 0;
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
@@ -674,6 +679,8 @@ struct Hy4FlashCore::Impl {
     };
 
     Hy4FlashInstance& instance;
+    std::unique_ptr<hy41_t2::GraphReadyFirstController> ready_first;
+    std::unique_ptr<hy41_t2::T43WaveProducerBinding> producer;
     DeviceContext& device;
     const std::uint32_t max_context;
     const KvCacheStorage kv_cache; // --kv-dtype: bf16 or fp16 name the F16 cache
@@ -719,6 +726,11 @@ struct Hy4FlashCore::Impl {
     bool stopping           = false;
     bool failed             = false;
     std::uint64_t next_id   = 1;
+    // One engine-owned prompt bracket at a time. Participants are request IDs, so a cancelled or
+    // failed request can be removed without ending another request's active shared bracket.
+    std::uint64_t next_prompt_bracket     = 1;
+    std::uint64_t active_prompt_bracket   = 0;
+    std::vector<std::uint64_t> prompt_bracket_requests;
 
     // T6: the route trace of a --route-trace run (null otherwise).
     RouteTrace* trace = nullptr;
@@ -924,6 +936,24 @@ struct Hy4FlashCore::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
+        // Adapted from test_ready_first_real.cpp: install after priming; graph keys must
+        // never cross the controller lifetime, even if warm-up starts capturing graphs.
+        const auto& model = *instance.model;
+        if (device.size() == 1 && model.expert_residency() == ExpertResidency::Disk &&
+            model.config().num_experts == 512 && model.config().top_k_experts == 16 &&
+            !instance.executor->options().expert_fxs &&
+            instance.executor->options().expert_dma_share == 1.0F) {
+            instance.executor->drain_decode_graphs();
+            hy41_t2::GraphReadyFirstController::Config cfg;
+            cfg.pairs = 8U * model.config().top_k_experts;
+            cfg.experts = model.config().num_experts;
+            cfg.moe_layers = static_cast<std::uint32_t>(model.expert_banks().size());
+            cfg.wave_slots = 4;
+            cfg.early_experts_per_wave = 8;
+            cfg.poll_interval_us = 50;
+            ready_first = std::make_unique<hy41_t2::GraphReadyFirstController>(cfg);
+            producer = std::make_unique<hy41_t2::T43WaveProducerBinding>(*ready_first);
+        }
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "Hy4-Flash worker");
             device.bind_to_current_thread();
@@ -938,6 +968,34 @@ struct Hy4FlashCore::Impl {
         }
         queue_cv.notify_all();
         if (worker.joinable()) { worker.join(); }
+        if (ready_first) {
+            instance.executor->drain_decode_graphs();
+            if (trace) {
+                try {
+                    const auto p = instance.executor->policy_snapshot();
+                    const auto& s = p.tier;
+                    std::fprintf(stderr, "Hy4 policy generation=%llu active=%d committed=%llu "
+                                 "rejected=%llu stale=%llu incomplete=%llu unjournaled=%llu "
+                                 "discarded=%llu\n", (unsigned long long)p.prompt_generation,
+                                 int(p.prompt_active), (unsigned long long)s.spec_committed_pairs,
+                                 (unsigned long long)s.spec_rejected_pairs,
+                                 (unsigned long long)s.spec_rounds_stale,
+                                 (unsigned long long)s.spec_rounds_incomplete,
+                                 (unsigned long long)s.spec_calls_unjournaled,
+                                 (unsigned long long)s.spec_rounds_discarded);
+                } catch (...) { std::fprintf(stderr, "Hy4 policy snapshot failed\n"); }
+            }
+            ready_first->set_enabled(false);
+            const bool idle = ready_first->wait_idle(10000);
+            std::fprintf(stderr, "Hy4 ready-first idle=%d replay=%llu eager=%llu early=%llu "
+                         "early_missing=%llu forwarded=%llu failures=%llu\n", int(idle),
+                         (unsigned long long)ready_first->graph_replay_executions(),
+                         (unsigned long long)ready_first->eager_executions(),
+                         (unsigned long long)ready_first->early_waves(),
+                         (unsigned long long)ready_first->early_missing_waves(),
+                         (unsigned long long)producer->forwarded_events(),
+                         (unsigned long long)ready_first->failures());
+        }
     }
 
     [[nodiscard]] std::size_t mask_words() const noexcept { return (std::size_t(domain) + 31) / 32; }
@@ -1081,6 +1139,7 @@ struct Hy4FlashCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        prompt_bracket_leave(request);
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1094,6 +1153,7 @@ struct Hy4FlashCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, GenerationResult result) {
+        prompt_bracket_leave(request);
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1291,7 +1351,119 @@ struct Hy4FlashCore::Impl {
                     numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
+    // Forget one participant and close the bracket only when it was the last one. All cleanup is
+    // idempotent and noexcept: request failure must not replace the primary error.
+    void prompt_bracket_forget_id(std::uint64_t id) noexcept {
+        for (Slot& slot : slots) {
+            if (slot.request && slot.request->id == id) { slot.request->prompt_bracket = 0; }
+        }
+        auto& ids = prompt_bracket_requests;
+        ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+        if (active_prompt_bracket != 0 && ids.empty()) {
+            const std::uint64_t owner = active_prompt_bracket;
+            active_prompt_bracket = 0;
+            try { instance.executor->prompt_phase(false, owner); } catch (...) {}
+        }
+    }
+
+    void prompt_bracket_leave(const std::shared_ptr<Request>& request) noexcept {
+        if (!request || request->prompt_bracket == 0) { return; }
+        request->prompt_bracket = 0;
+        prompt_bracket_forget_id(request->id);
+    }
+
+    // Reap participants whose slot disappeared, which were cancelled, or which already entered
+    // decode. This covers cancellation between chunks and prefix/slot reuse even if a caller's
+    // exception path did not get to its own cleanup.
+    void prompt_bracket_reap() noexcept {
+        if (active_prompt_bracket == 0) { return; }
+        // In-place reaping avoids allocation in this noexcept cleanup path. forget_id() erases the
+        // current ID, so a live entry is the only case that advances the cursor.
+        std::size_t at = 0;
+        while (at < prompt_bracket_requests.size()) {
+            const std::uint64_t id = prompt_bracket_requests[at];
+            bool live = false;
+            for (const Slot& slot : slots) {
+                const auto& request = slot.request;
+                if (request && request->id == id &&
+                    !request->cancelled.load(std::memory_order_acquire) && !request->decoding) {
+                    live = true;
+                    break;
+                }
+            }
+            if (live) {
+                ++at;
+            } else {
+                prompt_bracket_forget_id(id);
+            }
+        }
+    }
+
+    void prompt_bracket_join(const std::shared_ptr<Request>& request) {
+        prompt_bracket_reap();
+        Request& r = *request;
+        if (r.prompt_bracket != 0) { return; }
+        bool opened = false;
+        if (active_prompt_bracket == 0) {
+            opened = true;
+            std::uint64_t owner = next_prompt_bracket++;
+            if (owner == 0) { owner = next_prompt_bracket++; }
+            active_prompt_bracket = owner;
+            // prompt_bracket_reap() established that no live participant owns the previous
+            // bracket, so replacement is authorized; an unapproved owner change still throws.
+            try {
+                instance.executor->prompt_phase(true, owner, /*replace=*/true);
+            } catch (...) {
+                active_prompt_bracket = 0;
+                try { instance.executor->prompt_phase(false, owner); } catch (...) {}
+                throw;
+            }
+        }
+        // A live bracket is intentionally shared by the current prefill participants (including a
+        // partially completed shared batch). Reap has already removed dead owners; joining a live
+        // bracket must not retire it or reset another request's transient ordering.
+        r.prompt_bracket = active_prompt_bracket;
+        try {
+            prompt_bracket_requests.push_back(r.id);
+        } catch (...) {
+            r.prompt_bracket = 0;
+            if (opened) {
+                const std::uint64_t owner = active_prompt_bracket;
+                active_prompt_bracket = 0;
+                try { instance.executor->prompt_phase(false, owner); } catch (...) {}
+            }
+            throw;
+        }
+    }
+
+    void prompt_bracket_activate(const std::shared_ptr<Request>& request) {
+        prompt_bracket_join(request);
+        // Same-owner continuation is a no-op in ExpertDelivery; a new owner starts a fresh
+        // transient generation instead of inheriting an abandoned bracket.
+        try {
+            instance.executor->prompt_phase(true, request->prompt_bracket);
+        } catch (...) {
+            prompt_bracket_leave(request);
+            throw;
+        }
+    }
+
+    struct PromptBracketGuard {
+        Impl& engine;
+        std::shared_ptr<Request> request;
+        bool leave = true;
+        int uncaught = std::uncaught_exceptions();
+        ~PromptBracketGuard() noexcept {
+            // An exceptional exit always releases, even when this chunk would normally retain the
+            // bracket for the next one. Normal intermediate chunks set leave=false.
+            if (leave || std::uncaught_exceptions() > uncaught) {
+                engine.prompt_bracket_leave(request);
+            }
+        }
+    };
+
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        prompt_bracket_leave(request);
         if (!request_error(error)) { std::rethrow_exception(error); }
         if (trace) {
             trace->request(route_trace_v3::RequestEvent::Fail, request->id,
@@ -1953,6 +2125,7 @@ struct Hy4FlashCore::Impl {
     }
 
     void finish(const std::shared_ptr<Request>& request, FinishReason reason) {
+        prompt_bracket_leave(request);
         save_expert_profile();
         Request& r = *request;
         GenerationResult result;
@@ -2027,6 +2200,7 @@ struct Hy4FlashCore::Impl {
     // Before the first step, take a longer match a peer published since admission.
     // Return no step if the request has ended or has run its branch step.
     std::optional<std::uint32_t> begin_prefill(const std::shared_ptr<Request>& request) {
+        prompt_bracket_reap();
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -2081,6 +2255,8 @@ struct Hy4FlashCore::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        prompt_bracket_activate(request);
+        PromptBracketGuard bracket{*this, request, true};
         // Instrument every forward_into pass of the call: prompt chunk (n tokens) and each
         // branch (lengths[b] tokens); forward_prompt_branches runs 1 + lengths.size() passes.
         trace_ctl.forward_prompt(r.prefilled, n, prompt_n, lengths);
@@ -2091,6 +2267,9 @@ struct Hy4FlashCore::Impl {
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
+        // Intermediate chunks retain the shared bracket. The destructor also covers exceptions;
+        // finish_prompt() and fail() are idempotent backstops for every other exit.
+        bracket.leave = (r.prefilled + n >= prompt_n);
         end_prefill(request, n, 0, 1, lengths);
     }
 
@@ -2183,6 +2362,7 @@ struct Hy4FlashCore::Impl {
             columns.push_back(ends ? rows++ : 0);
         }
         try {
+            for (const auto& p : packed) { prompt_bracket_activate(p.request); }
             // Executor::forward_pieces loops forward_into per piece: each piece is one pass
             // of piece.tokens.size() rows, not one pass of `total` rows.
             bool all_tail = true;
@@ -2200,6 +2380,7 @@ struct Hy4FlashCore::Impl {
             }
             executor.forward_pieces(pieces);
         } catch (...) {
+            for (const auto& p : packed) { prompt_bracket_leave(p.request); }
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
             throw;
@@ -2210,6 +2391,10 @@ struct Hy4FlashCore::Impl {
             stats.shared_prefill_requests += packed.size();
         }
         for (std::size_t i = 0; i < packed.size(); ++i) {
+            const Request& r = *packed[i].request;
+            if (r.prefilled + packed[i].tokens == r.prompt_tokens.size()) {
+                prompt_bracket_leave(packed[i].request);
+            }
             try {
                 end_prefill(packed[i].request, packed[i].tokens, columns[i], std::max(rows, 1U));
             } catch (...) { fail(packed[i].request, std::current_exception()); }
@@ -2310,10 +2495,13 @@ struct Hy4FlashCore::Impl {
         }
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
+        prompt_bracket_activate(request);
+        PromptBracketGuard bracket{*this, request, true};
         trace_ctl.forward_branch_chunk(n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
+        bracket.leave = (r.branch_fed >= branch.tokens.size());
         r.progress = Clock::now();
         if (r.branch_fed < branch.tokens.size()) { return; }
         SampleRow row = sample_row(r);
@@ -2359,6 +2547,10 @@ struct Hy4FlashCore::Impl {
         std::vector<TokenId> tokens;
         std::vector<std::uint32_t> lengths;
         next_branches(r, executor.options().prefill_chunk, tokens, lengths);
+        prompt_bracket_activate(request);
+        PromptBracketGuard bracket{*this, request, true};
+        const bool last = r.branch_results.size() + lengths.size() >= r.branches->size();
+        bracket.leave = last;
         // Executor::forward_branches runs one forward_into pass per branch length.
         trace_ctl.forward_branch_lengths(lengths);
         executor.forward_branches(r.slot, tokens, lengths);
@@ -2422,6 +2614,7 @@ struct Hy4FlashCore::Impl {
     // decodes from there.
     void finish_prompt(const std::shared_ptr<Request>& request, std::uint32_t column = 0,
                        std::uint32_t rows = 1) {
+        prompt_bracket_leave(request);
         Request& r          = *request;
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -2709,6 +2902,11 @@ struct Hy4FlashCore::Impl {
     // One step of every decoding request. Those whose context lookup proposes a continuation
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
+        hy41_t2::ControllerScope scope(ready_first.get());
+        prompt_bracket_reap();
+        for (const Slot& slot : slots) {
+            if (slot.request && slot.request->decoding) { prompt_bracket_leave(slot.request); }
+        }
         std::vector<std::shared_ptr<Request>> alone, batch, speculative;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
@@ -2911,7 +3109,11 @@ struct Hy4FlashCore::Impl {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
             trace_ctl.forward_control(std::uint32_t(r.feed.size()));
-            instance.executor->forward(r.slot, r.feed, 1);
+            // A decode step, though it goes through Executor::forward (whose execute_body is
+            // is_prefill=true): tagging it from is_prefill would make the tier treat the decode
+            // control span as a prompt chunk and stop learning from it.
+            instance.executor->forward(r.slot, r.feed, 1,
+                                       models::hy4_flash::Executor::Phase::Decode);
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -3076,6 +3278,9 @@ struct Hy4FlashCore::Impl {
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
                            const std::vector<char>& looked_up) {
+        // Immediate verification after a cancelled/finished prompt must not open its journal
+        // before the old bracket has been retired. Other participants keep their shared bracket.
+        for (const auto& request : batch) { prompt_bracket_leave(request); }
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -3364,7 +3569,15 @@ struct Hy4FlashCore::Impl {
                 }
             }
         }
+        // Physical commit keeps M4's behavior. Learning is narrower: a row that failed verification,
+        // its grammar mask, or acceptance contributes no committed columns, while other rows in the
+        // same round still commit and learn their own accepted prefixes.
+        std::vector<std::uint32_t> learned(b, 0);
+        for (std::size_t j = 0; j < b; ++j) {
+            if (!failed[j]) { learned[j] = kept[j]; }
+        }
         executor.commit(sequences, kept);
+        executor.spec_commit(learned);
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }
@@ -3390,6 +3603,7 @@ struct Hy4FlashCore::Impl {
     }
 
     std::vector<float> score(const std::vector<TokenId>& window, std::uint32_t window_target) {
+        prompt_bracket_reap();
         auto& executor = *instance.executor;
         if (window.size() < 2 || window_target == 0 || window_target >= window.size() ||
             window.size() > max_context) {
@@ -3880,6 +4094,59 @@ RuntimeStats Hy4FlashCore::runtime_stats() const {
     stats.experts.promoted_bytes          = experts.promoted_bytes;
     // T6: the counters the delivery publishes once its owners' integration patches are in.
     publish_t6_counters(experts, stats.experts);
+    if (impl_->ready_first) {
+        // Copy the producer's synchronized accounting snapshot only on stats requests.
+        const auto transport = impl_->instance.executor->transport_stats();
+        stats.experts.transport_measured = true;
+        stats.experts.m5_demand_requested_bytes = transport.demand_requested_bytes;
+        stats.experts.m5_demand_submitted_bytes = transport.demand_submitted_bytes;
+        stats.experts.m5_demand_accepted_bytes = transport.demand_accepted_bytes;
+        stats.experts.m5_demand_accepted_cover_bytes = transport.demand_accepted_cover_bytes;
+        stats.experts.m5_demand_returned_bytes = transport.demand_returned_bytes;
+        stats.experts.m5_demand_validated_bytes = transport.demand_validated_bytes;
+        stats.experts.m5_demand_cancelled_before_issue_bytes = transport.demand_cancelled_before_issue_bytes;
+        stats.experts.m5_demand_cancelled_after_issue_bytes = transport.demand_cancelled_after_issue_bytes;
+        stats.experts.m5_demand_outstanding_bytes = transport.demand_outstanding_bytes;
+        stats.experts.m5_prefetch_accepted_bytes = transport.prefetch_accepted_bytes;
+        stats.experts.m5_prefetch_validated_bytes = transport.prefetch_validated_bytes;
+        stats.experts.m5_prefetch_join_candidate_bytes = transport.prefetch_join_candidate_bytes;
+        stats.experts.m5_prefetch_consumed_bytes = transport.prefetch_consumed_bytes;
+        stats.experts.m5_prefetch_join_failed_bytes = transport.prefetch_join_failed_bytes;
+        stats.experts.m5_prefetch_unused_bytes = transport.prefetch_unused_bytes;
+        stats.experts.m5_prefetch_duplicate_bytes = transport.prefetch_duplicate_bytes;
+        stats.experts.m5_prefetch_cancelled_bytes = transport.prefetch_cancelled_bytes;
+        stats.experts.m5_prefetch_failed_bytes = transport.prefetch_failed_bytes;
+        stats.experts.m5_h2d_demand_bytes = transport.h2d_demand_bytes;
+        stats.experts.m5_h2d_prefetch_bytes = transport.h2d_prefetch_bytes;
+        stats.experts.m5_d2h_bytes = transport.d2h_bytes;
+        stats.experts.m5_d2d_bytes = transport.d2d_bytes;
+        stats.experts.m5_projection_host_ready = transport.projection_host_ready;
+        stats.experts.m5_projection_device_ready = transport.projection_device_ready;
+        stats.experts.m5_queue_time_sum_ns = transport.queue_time_sum_ns;
+        stats.experts.m5_service_time_sum_ns = transport.service_time_sum_ns;
+        stats.experts.m5_observed_span_ns = transport.observed_span_ns;
+        stats.experts.m5_exact_cover_reads = transport.exact_cover_reads;
+        stats.experts.m5_padded_cover_reads = transport.padded_cover_reads;
+        stats.experts.m5_tail_short_reads = transport.tail_short_reads;
+        stats.experts.m5_prefetch_outstanding_bytes = transport.prefetch_outstanding_bytes;
+        stats.experts.m5_drive0_accepted_cover_bytes = transport.drive0_accepted_cover_bytes;
+        stats.experts.m5_drive0_validated_bytes = transport.drive0_validated_bytes;
+        stats.experts.m5_drive0_outstanding_bytes = transport.drive0_outstanding_bytes;
+        stats.experts.m5_drive0_failed_bytes = transport.drive0_failed_bytes;
+        stats.experts.m5_drive0_retried_bytes = transport.drive0_retried_bytes;
+        stats.experts.m5_drive1_accepted_cover_bytes = transport.drive1_accepted_cover_bytes;
+        stats.experts.m5_drive1_validated_bytes = transport.drive1_validated_bytes;
+        stats.experts.m5_drive1_outstanding_bytes = transport.drive1_outstanding_bytes;
+        stats.experts.m5_drive1_failed_bytes = transport.drive1_failed_bytes;
+        stats.experts.m5_drive1_retried_bytes = transport.drive1_retried_bytes;
+        stats.experts.m5_conservation_ok = transport.conservation_ok;
+        stats.experts.m5_early_waves = impl_->ready_first->early_waves();
+        stats.experts.m5_early_missing_waves = impl_->ready_first->early_missing_waves();
+        stats.experts.m5_graph_replay_executions = impl_->ready_first->graph_replay_executions();
+        stats.experts.m5_eager_executions = impl_->ready_first->eager_executions();
+        stats.experts.m5_t43_forwarded_events = impl_->producer->forwarded_events();
+        stats.experts.m5_wave_failures = impl_->ready_first->failures();
+    }
     const auto engram = impl_->instance.executor->engram_stats();
     if (engram) { stats.ngram_table = *engram; }
     return stats;

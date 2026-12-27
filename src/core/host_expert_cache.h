@@ -84,6 +84,9 @@ public:
     void release_to_vram(std::size_t layer, std::int32_t expert) noexcept;
     void clear() noexcept;
     [[nodiscard]] HostExpertCacheStats stats() const noexcept;
+    // Read-only raw route score for narrow T3 acceptance fixtures. This does not include the
+    // recency tie-breaker used by victim selection and does not mutate statistics.
+    [[nodiscard]] float route_score(std::size_t layer, std::int32_t expert) const noexcept;
 
 private:
     struct Pool;

@@ -42,6 +42,10 @@ ninfer_add_test(ninfer_expert_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_tier.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_t3_graph_key_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_t3_graph_key.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_cold_read_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cold_read.cpp"
   LIBRARIES ninfer_core)
@@ -49,6 +53,20 @@ set_tests_properties(ninfer_cold_read_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_expert_delivery_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_delivery.cu"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_t3_cache_delivery_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_t3_cache_delivery.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_t3_cache_delivery_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_t3_cache_delivery_phase_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_t3_cache_delivery_phase.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_t3_cache_delivery_phase_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_expert_ready_first_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_ready_first.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_mxfp4_rans_test STANDALONE
@@ -97,6 +115,37 @@ ninfer_add_test(ninfer_file_read_pool_test
 ninfer_add_test(ninfer_file_read_queue_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue.cpp"
   LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_expert_transport_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_transport.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_file_read_queue_priority_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue_priority.cpp"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_file_read_queue_priority_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Deterministic fault injection around the real FileReadQueue driver, and the incremental
+# readiness fixture that drives the production seal decision from the real per-read callbacks.
+# Both compile the real queue source against the test ring backend.
+ninfer_add_test(ninfer_file_read_queue_faults_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue_faults.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../../src/core/file_read_queue.cpp"
+  LIBRARIES ninfer_core)
+target_compile_definitions(ninfer_file_read_queue_faults_test
+  PRIVATE NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+
+ninfer_add_test(ninfer_incremental_readiness_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_incremental_readiness.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../../src/core/file_read_queue.cpp"
+  LIBRARIES ninfer_core)
+target_compile_definitions(ninfer_incremental_readiness_test
+  PRIVATE NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+
+ninfer_add_test(ninfer_expert_transport_device_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_transport_device.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_expert_transport_device_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_expert_direct_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_direct.cpp"
@@ -191,6 +240,17 @@ set_tests_properties(
   ninfer_device_readback_test
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
+
+# T6: the RouteTrace V3 (schema revision 4) writer and the producer/engine step controller
+# emission paths (link ninfer_core's RouteTrace; host-driven captures also checked by
+# tools/hy4_t6/routetrace.py). Source files are added by branch exp/hy41-m5-t6, never here.
+ninfer_add_test(ninfer_route_trace_v3_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_route_trace_v3.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_route_trace_calls_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_route_trace_calls.cpp"
+  LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_host_timing_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"

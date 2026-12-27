@@ -222,6 +222,15 @@ int main() {
         }
         expect_equal(graph_reference, eager_reference, "M4 graph/eager reference parity");
 
+        struct Drain {
+            hy4::Executor& executor;
+            GraphReadyFirstController& controller;
+            ~Drain() {
+                executor.drain_decode_graphs();
+                controller.set_enabled(false);
+                (void)controller.wait_idle(10000);
+            }
+        };
         const auto make_cfg = [&] {
             GraphReadyFirstController::Config cfg;
             cfg.pairs = 64U * top_k;
@@ -259,6 +268,7 @@ int main() {
             hy4::Executor executor(*model, device, options);
             executor.warm_up();
             GraphReadyFirstController controller(make_cfg());
+            Drain drain{executor, controller};
             Outputs early_out;
             {
                 ControllerScope scope(&controller);
@@ -338,6 +348,7 @@ int main() {
             hy4::Executor executor(*model, device, graph_options);
             executor.warm_up();
             GraphReadyFirstController controller(make_cfg());
+            Drain drain{executor, controller};
             Outputs graph_out;
             {
                 ControllerScope scope(&controller);
@@ -415,6 +426,7 @@ int main() {
                 executor.warm_up();
                 GraphReadyFirstController controller(make_cfg());
                 T43WaveProducerBinding binding(controller);
+                Drain drain{executor, controller};
                 Outputs out;
                 {
                     ControllerScope scope(&controller);
