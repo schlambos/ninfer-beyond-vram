@@ -703,7 +703,9 @@ struct Hy4FlashCore::Impl {
     // NINFER_HY4_T5_WIDTH=0, which restores M4's selection exactly. It decides only for a lone
     // decoding request, the case its per-round cost attribution measures.
     models::hy4_flash::T5WidthController t5_width;
-    bool use_t5_width = true;
+    bool use_t5_width       = true;
+    bool use_t5_lookup_trim = false;
+    bool use_t3_spec_commit = true;
     models::hy4_flash::T5DemandCounters t5_demand_before;
     std::uint32_t t5_last_rows = 1;
 
@@ -825,9 +827,21 @@ struct Hy4FlashCore::Impl {
               const char* e = std::getenv("NINFER_DFLY_RULE");
               return !(e && (std::strcmp(e, "legacy") == 0 || std::strcmp(e, "0") == 0));
           }()),
+          t5_width(models::hy4_flash::t5_controller_config_from_env()),
           use_t5_width([] {
               const char* e = std::getenv("NINFER_HY4_T5_WIDTH");
               return !(e && e[0] == '0');
+          }()),
+          use_t5_lookup_trim([] {
+              const char* e = std::getenv("NINFER_HY4_T5_LOOKUP_TRIM");
+              return e && e[0] &&
+                     (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                      std::strcmp(e, "on") == 0);
+          }()),
+          use_t3_spec_commit([] {
+              const char* e = std::getenv("NINFER_T3_SPEC_COMMIT");
+              return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                             std::strcmp(e, "off") == 0));
           }()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -939,21 +953,44 @@ struct Hy4FlashCore::Impl {
         // Adapted from test_ready_first_real.cpp: install after priming; graph keys must
         // never cross the controller lifetime, even if warm-up starts capturing graphs.
         const auto& model = *instance.model;
-        if (device.size() == 1 && model.expert_residency() == ExpertResidency::Disk &&
+        const bool enable_t2_rf = [] {
+            const char* e = std::getenv("NINFER_T2_READY_FIRST");
+            return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                           std::strcmp(e, "off") == 0));
+        }();
+        auto parse_t2_u32 = [](const char* name, std::uint32_t def, std::uint32_t lo,
+                               std::uint32_t hi) {
+            const char* e = std::getenv(name);
+            if (!e || !e[0]) { return def; }
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(e, &end, 10);
+            if (end == e) { return def; }
+            return std::uint32_t(std::clamp<unsigned long>(v, lo, hi));
+        };
+        if (enable_t2_rf && device.size() == 1 && model.expert_residency() == ExpertResidency::Disk &&
             model.config().num_experts == 512 && model.config().top_k_experts == 16 &&
             !instance.executor->options().expert_fxs &&
             instance.executor->options().expert_dma_share == 1.0F) {
             instance.executor->drain_decode_graphs();
             hy41_t2::GraphReadyFirstController::Config cfg;
-            cfg.pairs = 8U * model.config().top_k_experts;
-            cfg.experts = model.config().num_experts;
-            cfg.moe_layers = static_cast<std::uint32_t>(model.expert_banks().size());
-            cfg.wave_slots = 4;
-            cfg.early_experts_per_wave = 8;
-            cfg.poll_interval_us = 50;
+            cfg.pairs                  = 8U * model.config().top_k_experts;
+            cfg.experts                = model.config().num_experts;
+            cfg.moe_layers             = static_cast<std::uint32_t>(model.expert_banks().size());
+            cfg.wave_slots             = parse_t2_u32("NINFER_T2_WAVE_SLOTS", 4, 2, 64);
+            cfg.early_experts_per_wave = parse_t2_u32("NINFER_T2_EARLY_EXPERTS", 8, 1, 64);
+            cfg.poll_interval_us       = parse_t2_u32("NINFER_T2_POLL_US", 50, 1, 10000);
             ready_first = std::make_unique<hy41_t2::GraphReadyFirstController>(cfg);
             producer = std::make_unique<hy41_t2::T43WaveProducerBinding>(*ready_first);
+            std::fprintf(stderr,
+                         "Hy4 ready-first enabled (wave_slots=%u early_experts=%u poll_us=%u)\n",
+                         cfg.wave_slots, cfg.early_experts_per_wave, cfg.poll_interval_us);
+        } else if (!enable_t2_rf) {
+            std::fprintf(stderr, "Hy4 ready-first disabled (NINFER_T2_READY_FIRST=0)\n");
         }
+        std::fprintf(stderr,
+                     "Hy4 runtime gates (t2_rf=%d t3_spec_commit=%d t5_width=%d t5_lookup_trim=%d)\n",
+                     int(ready_first != nullptr), int(use_t3_spec_commit), int(use_t5_width),
+                     int(use_t5_lookup_trim));
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "Hy4-Flash worker");
             device.bind_to_current_thread();
@@ -2954,16 +2991,16 @@ struct Hy4FlashCore::Impl {
                 const std::uint32_t lsteps = std::min(steps, lookup_max_draft);
                 std::uint32_t found =
                     (lookup_ngram != 0 && lsteps != 0) ? lookup(*request, lsteps, proposal.data()) : 0;
-                if (found != 0 && t5_active) {
-                    // A lookup is verified to the width its measured survival pays for; one it
-                    // trims to nothing leaves the round to DFly2.1.
+                if (found != 0 && t5_active && use_t5_lookup_trim) {
+                    // Diagnostic opt-in only (NINFER_HY4_T5_LOOKUP_TRIM=1). Default bypasses
+                    // choose_lookup() so zero-cost lookup matches always keep all found drafts
+                    // (up to --lookup-draft-tokens), fixing edit_t0's 493->381 collapse.
                     if (has_dfly21) {
                         models::hy4_flash::Dfly21DraftRule rule{};
                         dfly_cost_rule.fill(request->dfly_survival, rule);
                         t5_width.begin_round(t5_fallback(rule));
                     }
                     found = std::uint32_t(t5_width.choose_lookup(int(found), request->t5_lookup));
-                    if (greedy) { found = std::max(1U, found); }
                     if (found == 0) { request->t5_lookup.observe(0, 0); }
                 }
                 if (found != 0) {
@@ -3004,8 +3041,7 @@ struct Hy4FlashCore::Impl {
                                 const double ms = seconds(dt0, Clock::now()) * 1e3;
                                 dfly_draft_ms += ms;
                                 t5_drafts_made = std::max(0, int(made));
-                                const int chosen = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
-                                const int take = greedy && made > 0 ? std::max(1, chosen) : chosen;
+                                const int take = t5_width.choose(conf, t5_drafts_made, rule.hist, ms);
                                 if (take > 0) {
                                     dfly_step_kind = 1 + take;
                                     proposal.resize(std::size_t(take));
@@ -3589,7 +3625,7 @@ struct Hy4FlashCore::Impl {
             if (!failed[j]) { learned[j] = kept[j]; }
         }
         executor.commit(sequences, kept);
-        executor.spec_commit(learned);
+        if (use_t3_spec_commit) { executor.spec_commit(learned); }
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }
