@@ -141,7 +141,10 @@ public:
     [[nodiscard]] const MmapEmbedding& mmap_embedding() const noexcept { return mmap_embedding_; }
     [[nodiscard]] const Bf16E4HeadSource& bf16e4_head_source() const noexcept { return bf16e4_head_source_; }
     [[nodiscard]] const __nv_bfloat16* router_bf16(std::size_t moe_idx) const noexcept {
-        if (!bf16_routers_.p || moe_idx >= bf16_router_layers_) { return nullptr; }
+        if (!bf16_routers_.p || moe_idx >= bf16_router_present_.size() ||
+            !bf16_router_present_[moe_idx]) {
+            return nullptr;
+        }
         return static_cast<const __nv_bfloat16*>(bf16_routers_.p) + moe_idx * bf16_router_stride_;
     }
     [[nodiscard]] const std::optional<EngramTableSource>& engram_table() const noexcept {
@@ -177,7 +180,7 @@ private:
     MmapEmbedding mmap_embedding_;
     Bf16E4HeadSource bf16e4_head_source_;
     DeviceBuffer bf16_routers_;
-    std::size_t bf16_router_layers_ = 0;
+    std::vector<std::uint8_t> bf16_router_present_;
     std::size_t bf16_router_stride_ = 0;
 };
 

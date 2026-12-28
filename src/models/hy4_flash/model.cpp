@@ -194,6 +194,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
 
     struct Bf16RouterSource {
+        std::size_t moe_idx = 0;
         std::filesystem::path file_path;
         std::uint64_t file_offset = 0;
         std::uint64_t total_bytes = 0;
@@ -394,7 +395,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         if (segs.size() == 1 && segs[0].bytes == total_b) {
                             const auto& fe = reader.directory().files.at(segs[0].file_index);
                             bf16_router_sources.push_back(
-                                {fe.path ? options.artifact.parent_path() / *fe.path : options.artifact,
+                                {std::size_t(i - config.dense_layers),
+                                 fe.path ? options.artifact.parent_path() / *fe.path : options.artifact,
                                  segs[0].file_offset, total_b});
                             router_queued_bf16 = true;
                         }
@@ -490,19 +492,24 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->engram_table_     = std::move(engram_src);
     if (use_bf16e4_head) { model->bf16e4_head_source_ = std::move(head_src); }
     if (!bf16_router_sources.empty()) {
-        const std::size_t n_moe = bf16_router_sources.size();
-        const std::size_t elems = std::size_t(config.num_experts) * std::size_t(config.hidden_size);
+        const auto& mcfg = model->config();
+        const std::size_t n_total_moe =
+            (mcfg.num_hidden_layers > mcfg.dense_layers)
+                ? std::size_t(mcfg.num_hidden_layers - mcfg.dense_layers)
+                : 0;
+        const std::size_t elems = std::size_t(mcfg.num_experts) * std::size_t(mcfg.hidden_size);
         const std::size_t f32_b = elems * sizeof(float);
-        const std::size_t bf16_tot = n_moe * elems * sizeof(__nv_bfloat16);
+        const std::size_t bf16_tot = n_total_moe * elems * sizeof(__nv_bfloat16);
         device.activate_rank(0);
         cudaStream_t st = device.rank(0).stream;
         DeviceBuffer bf16_buf(bf16_tot);
         DeviceBuffer tmp_f32(f32_b);
         std::vector<char> host_f32(f32_b);
+        std::vector<std::uint8_t> present(n_total_moe, 0);
         std::filesystem::path cur_path;
         std::ifstream ifs;
-        for (std::size_t li = 0; li < n_moe; ++li) {
-            const auto& src = bf16_router_sources[li];
+        for (const auto& src : bf16_router_sources) {
+            if (src.moe_idx >= n_total_moe) { continue; }
             if (src.file_path != cur_path || !ifs.is_open()) {
                 ifs.close();
                 ifs.open(src.file_path, std::ios::binary);
@@ -516,25 +523,29 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             ifs.read(host_f32.data(), static_cast<std::streamsize>(f32_b));
             if (!ifs) {
                 throw std::runtime_error("hy4_flash: failed reading router weights for layer " +
-                                         std::to_string(li));
+                                         std::to_string(src.moe_idx));
             }
             if (cudaMemcpyAsync(tmp_f32.p, host_f32.data(), f32_b, cudaMemcpyHostToDevice, st) !=
                 cudaSuccess) {
                 throw std::runtime_error("hy4_flash: router H2D failed");
             }
-            auto* dst = static_cast<__nv_bfloat16*>(bf16_buf.p) + li * elems;
+            auto* dst = static_cast<__nv_bfloat16*>(bf16_buf.p) + src.moe_idx * elems;
             kernels::f32_to_bf16(static_cast<const float*>(tmp_f32.p), dst,
                                  static_cast<std::int64_t>(elems), st);
             if (ninfer::wait_for_stream(st) != cudaSuccess) {
                 throw std::runtime_error("hy4_flash: router f32_to_bf16 sync failed");
             }
+            present[src.moe_idx] = 1;
         }
-        model->bf16_routers_       = std::move(bf16_buf);
-        model->bf16_router_layers_ = n_moe;
-        model->bf16_router_stride_ = elems;
+        model->bf16_routers_        = std::move(bf16_buf);
+        model->bf16_router_present_ = std::move(present);
+        model->bf16_router_stride_  = elems;
+        const std::size_t packed_n  = bf16_router_sources.size();
+        const double saved_mib =
+            (double(packed_n) * double(f32_b) - double(bf16_tot)) / 1048576.0;
         std::fprintf(stderr,
-                     "hy4_flash: packed %zu MoE routers FP32->BF16 (%.1f MiB VRAM, saved %.1f MiB)\n",
-                     n_moe, double(bf16_tot) / 1048576.0, double(bf16_tot) / 1048576.0);
+                     "hy4_flash: packed %zu/%zu MoE routers FP32->BF16 (%.1f MiB VRAM, saved %.1f MiB)\n",
+                     packed_n, n_total_moe, double(bf16_tot) / 1048576.0, saved_mib);
     }
 #if defined(__linux__)
     if (use_mmap_embed && mmap_emb_ref) {

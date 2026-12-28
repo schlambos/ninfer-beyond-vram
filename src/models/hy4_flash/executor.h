@@ -109,6 +109,9 @@ public:
     void reset(std::uint32_t sequence);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     void warm_up();
+    // Pre-capture decode T=1 and bucketed verify graphs (also invoked by warm_up() when T2
+    // ready-first will not immediately drain them; call after T2 controller binding).
+    void precapture_graphs();
     void check_experts() const;
     // Called only with no concurrent submissions, before binding or releasing wave storage.
     void drain_decode_graphs() noexcept;

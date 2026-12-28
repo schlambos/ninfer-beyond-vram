@@ -2857,15 +2857,21 @@ struct Executor::Impl {
                                                cudaMemcpyDeviceToDevice, stream),
                                "la h copy");
                 }
+                if (add_shared_res) {
+                    check_cuda(cudaMemcpyAsync(d_la_post.p, d_post.p, std::size_t(T) * S * 4,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "la post copy");
+                }
                 check_cuda(cudaEventRecord(la_fork, stream), "la fork");
                 check_cuda(cudaStreamWaitEvent(la_stream, la_fork, 0), "la wait fork");
                 if (add_shared_res) {
                     // Shared-expert residual lookahead (ported from basalt @ 1c08137f5):
-                    // apply current layer's shared expert delta into d_la_h before routing L+1/L+2.
+                    // apply current layer's shared expert delta into d_la_h using snapshotted
+                    // d_la_post (zero cross-stream race with next layer's d_post write).
                     kernels::moe_post_ihc_fused(static_cast<float*>(d_la_h.p),
                                                 static_cast<const float*>(d_shared_f32.p), nullptr,
                                                 res_layer->post_ffw_norm,
-                                                static_cast<const float*>(d_post.p), T, S, H,
+                                                static_cast<const float*>(d_la_post.p), T, S, H,
                                                 cfg.rms_norm_eps, la_stream,
                                                 static_cast<float*>(d_la_scr.p));
                 }
@@ -4409,9 +4415,7 @@ struct Executor::Impl {
         }
         if (targets.empty()) { return; }
         ensure_logits_cap(max_w);
-        if (delivery && !options.lock_primed) {
-            (void)delivery->shrink_cache(192ULL << 20);
-        }
+        if (delivery) { (void)delivery->shrink_cache(192ULL << 20); }
         std::size_t captured = 0;
         for (const auto& [w, ph] : targets) {
             const auto key = make_executor_graph_key(w, ph);
@@ -4485,8 +4489,25 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
     return impl_->positions.at(sequence);
 }
 
+void Executor::precapture_graphs() { impl_->precapture_graphs(); }
+
 void Executor::warm_up() {
-    impl_->precapture_graphs();
+    bool t2_will_drain = false;
+#ifdef NINFER_HY41_T2_READY_FIRST
+    {
+        const char* e = std::getenv("NINFER_T2_READY_FIRST");
+        const bool enable_t2_rf =
+            !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                    std::strcmp(e, "off") == 0));
+        t2_will_drain = enable_t2_rf && impl_->device.size() == 1 &&
+                        impl_->model.expert_residency() == ExpertResidency::Disk &&
+                        impl_->cfg.num_experts == 512 && impl_->cfg.top_k_experts == 16 &&
+                        !impl_->options.expert_fxs &&
+                        impl_->options.expert_dma_share == 1.0F &&
+                        ::ninfer::hy41_t2::current_controller() == nullptr;
+    }
+#endif
+    if (!t2_will_drain) { impl_->precapture_graphs(); }
     if (impl_->delivery) {
         impl_->delivery->prime(impl_->options.expert_profile ? &(*impl_->options.expert_profile)
                                                              : nullptr);
@@ -4503,6 +4524,7 @@ void Executor::drain_decode_graphs() noexcept {
         std::fprintf(stderr, "Hy4 graph drain: %s\n", cudaGetErrorString(status));
     }
     impl_->decode_graphs.clear();
+    impl_->graph_oom_t.clear();
 }
 
 void Executor::check_experts() const {
@@ -4806,10 +4828,11 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         impl_->submit_early_engram_row(sequence, pos, anchor_token, early_hist);
         early_hist.push(impl_->hasher->compressed(anchor_token), early_keep);
         [&](auto& r) {
-            if constexpr (requires { r.on_batch; }) {
-                r.on_batch = [&](int start_j, std::span<const std::int32_t> batch_toks) {
-                    impl_->submit_early_engram_batch(sequence, pos + std::uint32_t(start_j),
-                                                     batch_toks, early_hist);
+            if constexpr (requires {
+                              r.on_batch = std::function<void(std::span<const std::int32_t>)>{};
+                          }) {
+                r.on_batch = [&](std::span<const std::int32_t> batch_toks) {
+                    impl_->submit_early_engram_batch(sequence, pos + 1U, batch_toks, early_hist);
                     for (std::int32_t dt : batch_toks) {
                         early_hist.push(impl_->hasher->compressed(dt), early_keep);
                     }
@@ -4936,15 +4959,21 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
             pre_dfly_la_pending = true;
         }
     }
-    std::int32_t drafted = -1;
+    std::int32_t drafted = 0;
     [&](auto& drafter, auto& r) {
-        if constexpr (requires { drafter.try_consume_speculative(r, impl_->spec_dfly_ready); }) {
-            if (impl_->spec_dfly_l41_enabled && impl_->spec_dfly_ready != nullptr) {
-                drafted = drafter.try_consume_speculative(r, impl_->spec_dfly_ready);
+        if constexpr (requires {
+                          drafter.try_consume_speculative(r.anchor_pos, r.anchor_token,
+                                                          r.max_draft, r.out_tokens, r.out_conf,
+                                                          r.need, r.stream);
+                      }) {
+            if (impl_->spec_dfly_l41_enabled) {
+                drafted = drafter.try_consume_speculative(r.anchor_pos, r.anchor_token,
+                                                          r.max_draft, r.out_tokens, r.out_conf,
+                                                          r.need, r.stream);
             }
         }
     }(*impl_->dfly21, req);
-    if (drafted < 0) { drafted = impl_->dfly21->draft(req); }
+    if (drafted <= 0) { drafted = impl_->dfly21->draft(req); }
     if (pre_dfly_la_pending) {
         check_cuda(cudaStreamWaitEvent(impl_->stream, impl_->la_done, 0), "pre-dfly la join");
         pre_dfly_la_pending = false;
