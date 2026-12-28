@@ -131,6 +131,16 @@ target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 
+# The scheduled dense Q6_K vector kernels (staged weights, one block a group, static K, grouped
+# q/k/v/g launches) and the routed single-product Q8_0 groups against the legacy kernels, bit for bit.
+ninfer_add_op_test(ninfer_linear_gguf_q6k_staged_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_q6k_staged.cu"
+  LIBRARIES ninfer_ops)
+
+target_include_directories(ninfer_linear_gguf_q6k_staged_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
 # STQ products (the sushi DSpark drafter's matrices) against an FP64 oracle over an independent
 # decode of the trellis.
 ninfer_add_op_test(ninfer_linear_stq_test

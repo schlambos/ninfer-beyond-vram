@@ -19,7 +19,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <string_view>
 #include <type_traits>
 
@@ -1118,6 +1122,60 @@ struct Decoder<GGML_TYPE_IQ1_M> {
     }
 };
 
+// ---- Staged weights (Q6_K) -----------------------------------------------------------------------
+// The plain vector kernel reads each lane's slice words straight from global memory: 18 four-byte
+// loads a slice and row whose 32 lanes touch about a dozen sectors each, so on a Turing part (no
+// cp.async, small L1) the L1's load pipeline, not DRAM, bounds a 10 MiB product (ncu, RTX 2060: L1/TEX
+// 77% of peak with DRAM at 73%, 11.6 sectors a load request, LG throttle 41% of the stall cycles).
+// The staged form copies each row's next 32-slice step (4 Q6_K blocks, 840 bytes) with coalesced
+// 16-byte loads into a per-warp shared buffer, one step ahead of the decode, and decodes from there.
+// The words of a slice are the same bytes at the same alignment and every slice, lane and row keeps
+// the summation order of vec_rows, so each output is bit for bit the plain kernel's.
+// The staging pattern (rows copied through 16-byte granules into a shared ring while the warp decodes
+// what it holds) is adapted from iamwavecut/ninfer-all@0d2e3badd "perf(gguf): stage NVFP4 expert rows
+// through shared memory" (moe_shares_kernel, Apache-2.0), which stages with cp.async on sm_80+; here the
+// same copies are plain register-staged loads one segment ahead (sm_75 has no cp.async), 16-byte
+// granules floored to the segment's start so every access stays inside the matrix.
+// Requires: a 16-byte aligned weight whose rows * row_bytes is a multiple of 16 (every granule of a
+// staged run then lies inside the weight), unfused, ungathered, at most eight columns.
+template <class D>
+struct Staged {
+    static constexpr int kPerBlock = D::kBlockElems / 32;           // slices a block holds
+    static constexpr int kSegBlocks = 32 / kPerBlock;               // blocks of one 32-slice step
+    static constexpr int kSegBytes = kSegBlocks * D::kBlockBytes;   // 840 for Q6_K
+    // Bytes of the buffer a row's step needs: its granules from the 16-byte floor of the start to
+    // the ceiling of the end (head <= 15 bytes).
+    static constexpr int kBuf = ((kSegBytes + 15) / 16 + 1) * 16;
+};
+
+// Q6_K block `b` of a staged buffer (`sw`: the buffer as words, `off`: the block's byte offset in it),
+// slice u: Decoder<Q6_K>::decode's non-cooperative form on shared memory.
+__device__ __forceinline__ void decode_q6k_staged(const std::uint32_t* sw, int off, int u, Slice& s) {
+    const int h = u / 4, q = u % 4;
+    const auto* s16 = reinterpret_cast<const std::uint16_t*>(sw);
+    const auto* s8  = reinterpret_cast<const std::int8_t*>(sw);
+    const float d   = __half2float(__ushort_as_half(s16[(off + 208) >> 1]));
+    s.f[0]          = d * float(s8[off + 192 + 8 * h + 2 * q]);
+    s.f[1]          = d * float(s8[off + 192 + 8 * h + 2 * q + 1]);
+    const int wl         = (off + 64 * h + 32 * (q & 1)) >> 2;
+    const int wh         = (off + 128 + 32 * h) >> 2;
+    const unsigned shift = unsigned(off & 3) * 8; // ql and qh are 32-byte multiples from the block
+    std::uint32_t rl[9], rh[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        rl[i] = sw[wl + i];
+        rh[i] = sw[wh + i];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const std::uint32_t l = __funnelshift_r(rl[i], rl[i + 1], shift);
+        const std::uint32_t r = __funnelshift_r(rh[i], rh[i + 1], shift);
+        const std::uint32_t v = ((l >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
+                                (((r >> (2 * q)) << 4) & 0x30303030u);
+        s.w[i] = int(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
+    }
+}
+
 // Q2_K and IQ2_XS keep every slice of a lane in one loop, the form the device profiles calibrate
 // (no `spread` route keys); the others' kernels spread a row's last slices over the lanes
 // (vec_rows, moe_rows_kernel).
@@ -1141,10 +1199,15 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // IQ3_S kernel at K = 17408 and eight columns went from 183 to 250 a thread and ran 65% longer on
 // an RTX 3090).
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false,
+          bool StagedRows = false>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
-                                         const std::uint32_t* table) {
+                                         const std::uint32_t* table,
+                                         std::uint32_t* stage = nullptr) {
     static_assert(!(Gather && Fused), "a fused product takes no row map");
+    static_assert(!StagedRows || (!Fused && !Wide && !Gather && kSpreadForm<type> &&
+                                  std::is_same_v<D, Decoder<GGML_TYPE_Q6_K>>),
+                  "staged rows: unfused, narrow, ungathered Q6_K");
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = Fused ? 2 : Rows;
     const int warp   = threadIdx.x >> 5;
@@ -1218,8 +1281,107 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 }
             }
         };
-        if constexpr (KS != 0) {
-            static_assert(KS % 1024 == 0);
+        if constexpr (StagedRows) {
+            using St = Staged<D>;
+            constexpr int kBuf = St::kBuf;
+            const int full = slices / 32, rem = slices % 32, items = kRows * rem;
+            const int rm = rem > 0 ? rem : 1; // (the tail below runs only when rem > 0)
+            const int nseg = full + (rem > 0 ? 1 : 0);
+            // This warp's buffers: kRows rows of kBuf bytes.
+            std::uint32_t* const mine = stage + (warp * kRows) * (kBuf / 4);
+            uint4 pre[kRows][2];
+            int head[kRows]; // of the segment in `pre`
+            int cur[kRows];  // of the segment in the buffer
+            // Segment `sg` of every row (a 32-slice step, or the rem-slice tail) into registers.
+            const auto load_seg = [&](int sg) {
+                const int blocks_in = sg < full ? St::kSegBlocks : rem / St::kPerBlock;
+                const int bytes     = blocks_in * D::kBlockBytes;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    const auto at = reinterpret_cast<std::uintptr_t>(
+                        rowb[r] + std::int64_t(sg) * St::kSegBytes);
+                    const auto* granule = reinterpret_cast<const uint4*>(at & ~std::uintptr_t(15));
+                    head[r]             = int(at & 15);
+                    const int n16       = (head[r] + bytes + 15) >> 4;
+#pragma unroll
+                    for (int m = 0; m < 2; ++m) {
+                        const int g = lane + 32 * m;
+                        pre[r][m]   = g < n16 ? __ldcs(granule + g) : make_uint4(0, 0, 0, 0);
+                    }
+                }
+            };
+            const auto store_seg = [&]() {
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    cur[r]    = head[r];
+                    auto* dst = reinterpret_cast<uint4*>(mine + r * (kBuf / 4));
+#pragma unroll
+                    for (int m = 0; m < 2; ++m) {
+                        const int g = lane + 32 * m;
+                        if (g < kBuf / 16) { dst[g] = pre[r][m]; }
+                    }
+                }
+            };
+            load_seg(0);
+#pragma unroll 1
+            for (int sg = 0; sg < nseg; ++sg) {
+                __syncwarp();
+                store_seg();
+                __syncwarp();
+                if (sg + 1 < nseg) { load_seg(sg + 1); }
+                if (sg < full) {
+                    int a[T][8];
+                    float d[T], sum[T];
+                    activations(lane + 32 * sg, a, d, sum);
+#pragma unroll
+                    for (int r = 0; r < kRows; ++r) {
+                        Slice sl;
+                        decode_q6k_staged(mine, r * kBuf + cur[r] + (lane / kPerBlock) * D::kBlockBytes,
+                                          sub, sl);
+#pragma unroll
+                        for (int j = 0; j < T; ++j) { acc[r][j] += D::dot(sl, a[j], d[j], sum[j]); }
+                    }
+                } else {
+                    // The rem tail slices, spread over the lanes as the plain kernel does.
+                    for (int round = 0; 32 * round < items; ++round) {
+                        const int item = lane + 32 * round;
+                        float tail[T];
+#pragma unroll
+                        for (int j = 0; j < T; ++j) { tail[j] = 0.0f; }
+                        if (item < items) {
+                            const int s = 32 * full + item % rm;
+                            int a[T][8];
+                            float d[T], sum[T];
+                            activations(s, a, d, sum);
+                            int tr = 0;
+#pragma unroll
+                            for (int r = 1; r < kRows; ++r) {
+                                if (item >= r * rm) { tr = r; }
+                            }
+                            int hd = cur[0];
+#pragma unroll
+                            for (int r = 1; r < kRows; ++r) {
+                                if (tr == r) { hd = cur[r]; }
+                            }
+                            Slice sl;
+                            decode_q6k_staged(mine, tr * kBuf + hd + ((item % rm) / kPerBlock) * D::kBlockBytes,
+                                              (item % rm) % kPerBlock, sl);
+#pragma unroll
+                            for (int j = 0; j < T; ++j) { tail[j] = D::dot(sl, a[j], d[j], sum[j]); }
+                        }
+#pragma unroll
+                        for (int r = 0; r < kRows; ++r) {
+                            const int wanted = r * rem + lane;
+#pragma unroll
+                            for (int j = 0; j < T; ++j) {
+                                const float v = __shfl_sync(0xFFFFFFFFu, tail[j], wanted & 31);
+                                if (lane < rem && (wanted >> 5) == round) { acc[r][j] += v; }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if constexpr (KS != 0 && KS % 1024 == 0) {
 #pragma unroll
             for (int it = 0; it < KS / 1024; ++it) { slice(it); }
         } else if constexpr (kSpreadForm<type>) {
@@ -1349,6 +1511,44 @@ __launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
                                                                             gridDim.x, table);
 }
 
+// The staged-weights form of kernel() (Q6_K, see Staged): the same rows, lanes and sums, the weight read
+// through a per-warp shared buffer.
+template <ggml_type type, int T, int KS, int Rows = 2, int Warps = kVecWarps>
+__launch_bounds__(Warps * 32) __global__ void staged_kernel(VecArgs p) {
+    ninfer::pdl::arch_enter();
+    using D = Decoder<type>;
+    __shared__ __align__(16) std::uint32_t stage[Warps * Rows * (Staged<D>::kBuf / 4)];
+    vec_rows<type, T, false, KS, false, Rows, D, false, Warps, false, true>(p, blockIdx.x, gridDim.x,
+                                                                            nullptr, stage);
+}
+
+// Products of one K and row size (up to kMaxVecJobs, a layer's q/k/v/g) in one staged launch: block b
+// takes the one group of rows of product j with p.first[j] <= b < p.first[j + 1], as staged_kernel does.
+template <ggml_type type, int T, int KS, int Rows = 2, int Warps = kVecWarps>
+__launch_bounds__(Warps * 32) __global__ void staged_jobs_kernel(VecJobs p) {
+    using D = Decoder<type>;
+    __shared__ __align__(16) std::uint32_t stage[Warps * Rows * (Staged<D>::kBuf / 4)];
+    const int b = blockIdx.x;
+    int j       = 0;
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i < p.count && b >= p.first[i]) { j = i; }
+    }
+    VecArgs job = p.job[0];
+    int first = p.first[0], last = p.first[1];
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i == j) {
+            job   = p.job[i];
+            first = p.first[i];
+            last  = p.first[i + 1];
+        }
+    }
+    ninfer::pdl::arch_enter();
+    vec_rows<type, T, false, KS, false, Rows, D, false, Warps, false, true>(job, b - first, last - first,
+                                                                            nullptr, stage);
+}
+
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
 // [p.first[j], p.first[j + 1]) take product j's rows as kernel() takes a product's.
 template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
@@ -1452,6 +1652,217 @@ inline bool static_k(int k) {
     }
 }
 
+// ---- Dense Q6_K schedule (NINFER_Q6K_VEC) ---------------------------------------------------------
+// Unfused, ungathered Q6_K vector products of up to eight columns (every Raon-1 projection and head).
+// The legacy kernel runs a fixed grid of resident blocks that loop over the rows at the runtime K:
+// on an RTX 2060 (sm_75) a 5120 x 2560 product took 55.7 us against 43.4 us for a plain streaming
+// read of the same bytes, 3.05 waves of 840 warps leaving the last wave 5% full, and every slice
+// reading its words through ~18 narrow loads (see Staged). The scheduled forms launch one block a
+// group of rows, so the block scheduler balances the tail, and at the static K of the model's
+// matrices (2560, 5120) the slice loop unrolls. Every form keeps each row's lane-wise sums and
+// butterfly, so the outputs are bit for bit the legacy kernel's (tests/ops/linear/test_gguf_q6k_staged.cu).
+//   NINFER_Q6K_VEC = legacy | static | staged [: <rows>x<warps>]      (default staged below sm_80, by width)
+//     legacy  the unscheduled kernel (launch<...>), as before
+//     static  the plain kernel, one block a group, static K            (shape 4x4)
+//     staged  weights through per-warp shared memory (Staged)          (shapes 2x1, 2x4, 4x4)
+//   Unshaped staged takes 2x1 up to three columns and 4x4 from four (RTX 2060, real Raon-1 weights,
+//   5120 x 2560 at T = 1/2/3/4/8: 2x1 50.3/55.8/64.4/72.0/104.6 us, 4x4 53.2/58.7/66.0/72.2/101.2 us).
+enum class Q6kMode { Legacy, Static, Staged };
+struct Q6kSchedule {
+    Q6kMode mode    = Q6kMode::Staged;
+    bool automatic  = true; // no NINFER_Q6K_VEC: staged below sm_80 (measured there), legacy above
+    int rows        = 0;    // rows a warp; 0: by width
+    int warps       = 0;    // warps a block
+};
+
+// The schedule's mode on this device.
+inline Q6kMode q6k_mode(const Q6kSchedule& sc) {
+    if (!sc.automatic) { return sc.mode; }
+    return device_facts().cc < 800 ? Q6kMode::Staged : Q6kMode::Legacy;
+}
+
+inline Q6kSchedule parse_q6k_schedule(const char* text) {
+    Q6kSchedule s;
+    if (text == nullptr || *text == '\0') { return s; }
+    const std::string_view v(text);
+    const auto colon = v.find(':');
+    const std::string_view mode = v.substr(0, colon);
+    if (mode == "legacy") {
+        s.mode      = Q6kMode::Legacy;
+        s.automatic = false;
+        return s;
+    }
+    if (mode == "static") {
+        s.mode      = Q6kMode::Static;
+        s.automatic = false;
+        s.rows      = 4;
+        s.warps     = 4;
+    } else if (mode == "staged") {
+        s.automatic = false;
+    } else {
+        return s;
+    }
+    if (colon != std::string_view::npos) {
+        const std::string_view shape = v.substr(colon + 1);
+        const auto x = shape.find('x');
+        if (x != std::string_view::npos) {
+            const int r = std::atoi(std::string(shape.substr(0, x)).c_str());
+            const int w = std::atoi(std::string(shape.substr(x + 1)).c_str());
+            const bool ok = s.mode == Q6kMode::Staged
+                                ? ((r == 2 && (w == 1 || w == 4)) || (r == 4 && w == 4))
+                                : (r == 4 && w == 4);
+            if (ok) {
+                s.rows  = r;
+                s.warps = w;
+            }
+        }
+    }
+    return s;
+}
+
+inline Q6kSchedule& q6k_schedule_storage() {
+    static Q6kSchedule schedule = parse_q6k_schedule(std::getenv("NINFER_Q6K_VEC"));
+    return schedule;
+}
+inline const Q6kSchedule& q6k_schedule() { return q6k_schedule_storage(); }
+
+// Forces a schedule while alive (tests).
+class Q6kScheduleForce {
+public:
+    explicit Q6kScheduleForce(const char* text) : saved_(q6k_schedule_storage()) {
+        q6k_schedule_storage() = parse_q6k_schedule(text);
+    }
+    ~Q6kScheduleForce() { q6k_schedule_storage() = saved_; }
+    Q6kScheduleForce(const Q6kScheduleForce&) = delete;
+    Q6kScheduleForce& operator=(const Q6kScheduleForce&) = delete;
+
+private:
+    Q6kSchedule saved_;
+};
+
+// The staged shape of a call of `columns` columns: {rows a warp, warps a block}.
+inline std::pair<int, int> q6k_staged_shape(const Q6kSchedule& sc, int columns) {
+    if (sc.rows != 0) { return {sc.rows, sc.warps}; }
+    return columns >= 4 ? std::pair<int, int>{4, 4} : std::pair<int, int>{2, 1};
+}
+
+// Whether a product left alone in a grouped launch (jobs_launch) takes the calibrated route of a
+// single product (NINFER_VEC_SINGLE_ROUTE, default on): bit-exact either way.
+inline bool single_product_routed() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_VEC_SINGLE_ROUTE");
+        return v == nullptr || *v == '\0' || std::string_view(v) != "0";
+    }();
+    return on;
+}
+
+// Whether a Q6_K product's weight can go through the staged kernel's 16-byte granules: the matrix
+// starts and ends on 16 bytes, so no granule of a row's segment leaves it.
+inline bool q6k_stageable(const VecArgs& a) {
+    return (reinterpret_cast<std::uintptr_t>(a.weight) & 15) == 0 && a.row_bytes % 2 == 0 &&
+           (std::int64_t(a.rows) * a.row_bytes) % 16 == 0 &&
+           a.row_bytes >= std::int64_t(a.k / 256) * 210;
+}
+
+template <int T, int KS, int Rows, int Warps, bool IsStaged>
+void launch_q6k_scheduled(const VecArgs& args, cudaStream_t stream) {
+    constexpr ggml_type type = GGML_TYPE_Q6_K;
+    const int per_block      = Warps * Rows;
+    const int blocks         = (args.rows + per_block - 1) / per_block;
+    VecArgs a                = args;
+    a.prefetch               = prefetch_dependent(stream);
+    if constexpr (IsStaged) {
+        ninfer::pdl::launch_arch(blocks, Warps * 32, 0, stream,
+                                 staged_kernel<type, T, KS, Rows, Warps>, a);
+    } else {
+        ninfer::pdl::launch_arch(
+            blocks, Warps * 32, 0, stream,
+            kernel<type, T, false, KS, false, Rows, Decoder<type>, false, Warps, false>, a);
+    }
+    check(cudaGetLastError(), "vector product launch");
+}
+
+// The scheduled launch of a dense Q6_K product, or false for the legacy kernel.
+template <int T>
+bool launch_q6k_dense(const VecArgs& args, cudaStream_t stream) {
+    const Q6kSchedule& sc = q6k_schedule();
+    const Q6kMode mode    = q6k_mode(sc);
+    if (mode == Q6kMode::Legacy || args.row_map != nullptr || args.k % 256 != 0 ||
+        args.rows <= 0) {
+        return false;
+    }
+    const int ks = args.k == 2560 ? 2560 : args.k == 5120 ? 5120 : 0;
+    const auto staged = [&]<int KS>() {
+        const auto [r, w] = q6k_staged_shape(sc, T);
+        if (r == 4) { return launch_q6k_scheduled<T, KS, 4, 4, true>(args, stream); }
+        if (w == 1) { return launch_q6k_scheduled<T, KS, 2, 1, true>(args, stream); }
+        return launch_q6k_scheduled<T, KS, 2, 4, true>(args, stream);
+    };
+    const auto plain = [&]<int KS>() { return launch_q6k_scheduled<T, KS, 4, 4, false>(args, stream); };
+    if (mode == Q6kMode::Staged) {
+        if (!q6k_stageable(args)) {
+            // A weight that is not 16-byte aligned (or whose size is not) keeps the legacy kernel; say so once.
+            static std::once_flag once;
+            std::call_once(once, [&] {
+                std::fprintf(stderr,
+                             "gguf: Q6_K product %dx%d not stageable (weight %p, row %lld bytes): legacy kernel\n",
+                             args.rows, args.k, static_cast<const void*>(args.weight),
+                             static_cast<long long>(args.row_bytes));
+            });
+            return false;
+        }
+        if (ks == 2560) { staged.template operator()<2560>(); }
+        else if (ks == 5120) { staged.template operator()<5120>(); }
+        else { staged.template operator()<0>(); }
+        return true;
+    }
+    if (ks == 2560) { plain.template operator()<2560>(); }
+    else if (ks == 5120) { plain.template operator()<5120>(); }
+    else { plain.template operator()<0>(); }
+    return true;
+}
+
+// Several dense Q6_K products of one K in one staged launch (a layer's q/k/v/g on one activation): the
+// products' groups of rows are the grid, so one tail serves them all. False: not staged (the caller
+// launches them apart, or in the legacy groups).
+template <int T>
+bool launch_q6k_jobs(const VecJobs& args, cudaStream_t stream) {
+    const Q6kSchedule& sc = q6k_schedule();
+    if (q6k_mode(sc) != Q6kMode::Staged || args.count < 2) { return false; }
+    for (int i = 0; i < args.count; ++i) {
+        const VecArgs& j = args.job[i];
+        if (j.row_map != nullptr || j.k % 256 != 0 || j.rows <= 0 || !q6k_stageable(j)) { return false; }
+    }
+    const auto [shape_rows, shape_warps] = q6k_staged_shape(sc, T);
+    const int rows_a_block = shape_warps * shape_rows;
+    VecJobs part{};
+    part.count = args.count;
+    const bool prefetch = prefetch_dependent(stream);
+    part.first[0]       = 0;
+    for (int i = 0; i < part.count; ++i) {
+        part.job[i]          = args.job[i];
+        part.job[i].prefetch = prefetch;
+        part.first[i + 1]    = part.first[i] + (part.job[i].rows + rows_a_block - 1) / rows_a_block;
+    }
+    const int ks = args.job[0].k == 2560 ? 2560 : args.job[0].k == 5120 ? 5120 : 0;
+    const auto run = [&]<int KS>() {
+        constexpr ggml_type type = GGML_TYPE_Q6_K;
+        const int blocks         = part.first[part.count];
+        if (shape_rows == 4) {
+            ninfer::pdl::launch_arch(blocks, 128, 0, stream, staged_jobs_kernel<type, T, KS, 4, 4>, part);
+        } else if (shape_warps == 1) {
+            ninfer::pdl::launch_arch(blocks, 32, 0, stream, staged_jobs_kernel<type, T, KS, 2, 1>, part);
+        } else {
+            ninfer::pdl::launch_arch(blocks, 128, 0, stream, staged_jobs_kernel<type, T, KS, 2, 4>, part);
+        }
+    };
+    if (ks == 2560) { run.template operator()<2560>(); }
+    else if (ks == 5120) { run.template operator()<5120>(); }
+    else { run.template operator()<0>(); }
+    check(cudaGetLastError(), "vector products launch");
+    return true;
+}
+
 template <int T, int K, bool Wide = false>
 bool launch_q8_projection(const VecArgs& args, std::string_view schedule, cudaStream_t stream) {
     if (schedule == "static_k") {
@@ -1469,6 +1880,9 @@ bool launch_q8_projection(const VecArgs& args, std::string_view schedule, cudaSt
 template <ggml_type type, int T, bool Fused, bool Cooperative = false, bool Wide = false>
 void launch_k(const VecArgs& args, cudaStream_t stream) {
     using D = Decoder<type>;
+    if constexpr (type == GGML_TYPE_Q6_K && !Fused && !Wide && !Cooperative) {
+        if (launch_q6k_dense<T>(args, stream)) { return; }
+    }
     if constexpr (!Fused && T >= 3 && type == GGML_TYPE_Q5_K) {
         if (args.k == 2048 && args.rows == 12288 &&
             device_route_schedule("gguf_projection/q5_k/12288x2048", T) == "static_k") {
@@ -1815,7 +2229,20 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
             }
         }
         if (end - begin == 1) {
-            launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+            if constexpr (type == GGML_TYPE_Q8_0 && KS == 0) {
+                // A Q8_0 product left alone takes the device's calibrated route like any other one
+                // (launch_k: aligned, single-warp blocks at the widths the profile names). The
+                // drafter's 8192 x 2560 gate and up products took the plain four-warp kernel here:
+                // 150 us each at eight columns on an RTX 2060 against ~104 us routed.
+                // NINFER_VEC_SINGLE_ROUTE=0 restores the plain kernel.
+                if (single_product_routed()) {
+                    launch_k<type, T, false, Cooperative, Wide>(args.job[begin], stream);
+                } else {
+                    launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+                }
+            } else {
+                launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+            }
         } else {
             jobs_launch_range<type, T, KS, Cooperative, 2, Wide>(args, begin, end, stream);
         }
@@ -1827,6 +2254,9 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
 // several products of a layer, share launches as a runtime K does; the others launch per product.
 template <ggml_type type, int T, bool Cooperative, bool Wide = false>
 void jobs_k(const VecJobs& args, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q6_K && !Cooperative && !Wide) {
+        if (launch_q6k_jobs<T>(args, stream)) { return; }
+    }
     if constexpr (kVecStaticK<type>) {
         switch (static_k(args.job[0].k) ? args.job[0].k : 0) {
         case 5120: return jobs_launch<type, T, 5120, Cooperative, Wide>(args, stream);
