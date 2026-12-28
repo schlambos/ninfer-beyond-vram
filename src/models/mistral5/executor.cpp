@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "core/prompt_steps.h"
 #include "models/mistral5/engram_graft.h"
 
 #include "core/decode_graph.h"
@@ -1781,8 +1782,16 @@ struct Executor::Impl {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
+    [[nodiscard]] int balanced_span_chunk(int n, int rows) const noexcept {
+        const int max_c = int(options.prefill_chunk);
+        if (n <= max_c) { return n; }
+        const int c    = int(balanced_prompt_step(std::uint32_t(n), options.prefill_chunk, true, 128U));
+        const int last = n - ((n - 1) / c) * c;
+        return rows > last ? max_c : c;
+    }
+
     void run(Parts parts, int n, int limit, int rows, int first, int staged = 0) {
-        const int chunk = std::min(n, int(options.prefill_chunk));
+        const int chunk = balanced_span_chunk(n, rows);
         auto* residual  = static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
@@ -2013,11 +2022,13 @@ struct Executor::Impl {
         } else {
             CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                        cudaMemcpyHostToDevice, stream));
+            const std::uint32_t step_chunk =
+                std::uint32_t(std::max(1, balanced_span_chunk(n, int(rows))));
             const std::uint32_t step_chunks = std::max<std::uint32_t>(
-                kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
+                kSpanChunks, (std::uint32_t(n) + step_chunk - 1u) / step_chunk);
             std::array<int, prompt_span_max_chunks_cap> at{};
             for (std::uint32_t i = 0; i < step_chunks; ++i) {
-                at[i] = int(seq.position + i * options.prefill_chunk);
+                at[i] = int(seq.position + i * step_chunk);
             }
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
@@ -2244,12 +2255,13 @@ void Executor::check_experts() const {
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) { impl_->peers[r].delivery->check(); }
 }
 
-void Executor::prompt_phase(bool active) {
+void Executor::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
     const bool hold = active && options().sequences == 1 && impl_->ranges.empty();
     impl_->prompt_active = hold;
     if (!hold) { impl_->release_held_span(); }
-    if (impl_->delivery && options().sequences == 1)
-        impl_->delivery->prompt_phase(active);
+    if (impl_->delivery && options().sequences == 1) {
+        impl_->delivery->prompt_phase(active, reused, total);
+    }
 }
 void Executor::idle_rebalance() {
     if (impl_->delivery && options().sequences == 1 && impl_->ranges.empty())

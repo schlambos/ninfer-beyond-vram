@@ -468,7 +468,7 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
-    void prompt_phase(bool active);
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
     std::size_t idle_rebalance();
     void invalidate();
     void release_device_backing(); // drain first, then release every transport device allocation

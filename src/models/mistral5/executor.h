@@ -81,7 +81,7 @@ public:
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
-    void prompt_phase(bool active);
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
     void idle_rebalance();
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;

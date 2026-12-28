@@ -6,10 +6,19 @@ namespace {
 // For one input, decode both signs with a byte shuffle before widening. Each E2M1 value
 // fits in the high byte of an IEEE half. F16C converts the codes only: the E8M0 scale
 // still multiplies in FP32, even when the weight is outside the half range.
+inline __m256 decode_mxfp4_8(const __m128i raw8, const __m256 mag_lut, const __m256i mask7,
+                             const __m256i sign_bit, const __m256 scale) {
+    const __m256i idx = _mm256_cvtepu8_epi32(raw8);
+    const __m256 mag  = _mm256_permutevar8x32_ps(mag_lut, _mm256_and_si256(idx, mask7));
+    const __m256 sgn  = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(idx, sign_bit), 28));
+    return _mm256_mul_ps(_mm256_xor_ps(mag, sgn), scale);
+}
+
 void single(const CpuRowsCall& call) {
-    const __m128i values = _mm_setr_epi8(0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46, -128, -72,
-                                         -68, -66, -64, -62, -60, -58);
-    const __m128i mask   = _mm_set1_epi8(15);
+    const __m256 mag_lut  = _mm256_setr_ps(0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f);
+    const __m128i nmask   = _mm_set1_epi8(0x0F);
+    const __m256i mask7   = _mm256_set1_epi32(7);
+    const __m256i signbit = _mm256_set1_epi32(8);
     const std::int64_t stride         = std::int64_t(call.k / 32) * kMxfp4Block;
     const std::uint8_t* const end_ptr = call.weights + std::int64_t(call.end) * stride;
     rows<1>(call, [&](const std::uint8_t* w, float* sums) {
@@ -25,31 +34,31 @@ void single(const CpuRowsCall& call) {
             }
             const __m256 scale  = _mm256_set1_ps(block_scale(w[0]));
             const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1));
-            const __m128i lo    = _mm_shuffle_epi8(values, _mm_and_si128(codes, mask));
-            const __m128i hi =
-                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
-            for (int h = 0; h < 2; ++h) {
-                const auto expand = [&](const __m128i bytes) {
-                    const __m128i zero = _mm_setzero_si128();
-                    const __m128i halves =
-                        h ? _mm_unpackhi_epi8(zero, bytes) : _mm_unpacklo_epi8(zero, bytes);
-                    return _mm256_mul_ps(_mm256_cvtph_ps(halves), scale);
-                };
-                const float* x = call.x[0] + at + 8 * h;
-                acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
-                acc[2 + h]     = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
-            }
+            const __m128i lo    = _mm_and_si128(codes, nmask);
+            const __m128i hi    = _mm_and_si128(_mm_srli_epi16(codes, 4), nmask);
+            const float* x      = call.x[0] + at;
+            acc[0] = _mm256_fmadd_ps(decode_mxfp4_8(lo, mag_lut, mask7, signbit, scale),
+                                     _mm256_loadu_ps(x), acc[0]);
+            acc[1] = _mm256_fmadd_ps(
+                decode_mxfp4_8(_mm_srli_si128(lo, 8), mag_lut, mask7, signbit, scale),
+                _mm256_loadu_ps(x + 8), acc[1]);
+            acc[2] = _mm256_fmadd_ps(decode_mxfp4_8(hi, mag_lut, mask7, signbit, scale),
+                                     _mm256_loadu_ps(x + 16), acc[2]);
+            acc[3] = _mm256_fmadd_ps(
+                decode_mxfp4_8(_mm_srli_si128(hi, 8), mag_lut, mask7, signbit, scale),
+                _mm256_loadu_ps(x + 24), acc[3]);
         }
         sums[0] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
     });
 }
 
 void single_pal2(const CpuRowsCall& call) {
-    Pal2View pal         = Pal2View::open(call);
-    const __m128i values = _mm_setr_epi8(0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46, -128, -72,
-                                         -68, -66, -64, -62, -60, -58);
-    const __m128i mask   = _mm_set1_epi8(15);
-    std::uint32_t pal32  = 0;
+    Pal2View pal          = Pal2View::open(call);
+    const __m256 mag_lut  = _mm256_setr_ps(0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f);
+    const __m128i nmask   = _mm_set1_epi8(0x0F);
+    const __m256i mask7   = _mm256_set1_epi32(7);
+    const __m256i signbit = _mm256_set1_epi32(8);
+    std::uint32_t pal32   = 0;
     std::memcpy(&pal32, pal.header.palette, 4);
     const __m128i pal_vec  = _mm_cvtsi32_si128(int(pal32));
     const __m128i idx_dup  = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -76,20 +85,19 @@ void single_pal2(const CpuRowsCall& call) {
             for (int i = 0; i < 8; ++i, w += kMxfp4Pal2NibbleBytes) {
                 const __m256 scale  = _mm256_set1_ps(block_scale(sc8[i]));
                 const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
-                const __m128i lo    = _mm_shuffle_epi8(values, _mm_and_si128(codes, mask));
-                const __m128i hi =
-                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
-                for (int h = 0; h < 2; ++h) {
-                    const auto expand = [&](const __m128i bytes) {
-                        const __m128i zero = _mm_setzero_si128();
-                        const __m128i halves =
-                            h ? _mm_unpackhi_epi8(zero, bytes) : _mm_unpacklo_epi8(zero, bytes);
-                        return _mm256_mul_ps(_mm256_cvtph_ps(halves), scale);
-                    };
-                    const float* x = call.x[0] + at + 32 * i + 8 * h;
-                    acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
-                    acc[2 + h]     = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
-                }
+                const __m128i lo    = _mm_and_si128(codes, nmask);
+                const __m128i hi    = _mm_and_si128(_mm_srli_epi16(codes, 4), nmask);
+                const float* x      = call.x[0] + at + 32 * i;
+                acc[0] = _mm256_fmadd_ps(decode_mxfp4_8(lo, mag_lut, mask7, signbit, scale),
+                                         _mm256_loadu_ps(x), acc[0]);
+                acc[1] = _mm256_fmadd_ps(
+                    decode_mxfp4_8(_mm_srli_si128(lo, 8), mag_lut, mask7, signbit, scale),
+                    _mm256_loadu_ps(x + 8), acc[1]);
+                acc[2] = _mm256_fmadd_ps(decode_mxfp4_8(hi, mag_lut, mask7, signbit, scale),
+                                         _mm256_loadu_ps(x + 16), acc[2]);
+                acc[3] = _mm256_fmadd_ps(
+                    decode_mxfp4_8(_mm_srli_si128(hi, 8), mag_lut, mask7, signbit, scale),
+                    _mm256_loadu_ps(x + 24), acc[3]);
             }
         }
         sums[0] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
