@@ -263,16 +263,18 @@ private:
 // copy source first in O(1) so multi-version files stay locked to the right source.
 inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
                         std::vector<TokenId>& proposal, std::uint32_t ngram, std::uint32_t limit,
-                        std::size_t min_match = 12, LookupCursor* cursor = nullptr) {
-    const auto model    = static_cast<std::uint32_t>(proposal.size());
-    const std::size_t n = std::max<std::size_t>(std::max<std::size_t>(1, min_match), ngram);
-    if (model == 0 || model >= limit || history.size() <= n) { return; }
+                        std::size_t min_match = 12, LookupCursor* cursor = nullptr,
+                        std::size_t max_source_end = ~std::size_t(0)) {
+    const auto model         = static_cast<std::uint32_t>(proposal.size());
+    const std::size_t n      = std::max<std::size_t>(std::max<std::size_t>(1, min_match), ngram);
+    const std::size_t src_sz = std::min(history.size(), max_source_end);
+    if (model == 0 || model >= limit || history.size() < n || src_sz <= n) { return; }
     // Match the end of [history, anchor, proposal]. At most n tokens are needed.
     const std::size_t prefix = n > model ? n - model - 1 : 0;
     const auto tail          = history.last(prefix);
     const auto suffix = std::span<const TokenId>(proposal).last(std::min<std::size_t>(n, model));
     const auto matches_end = [&](std::size_t end) {
-        if (end < n || end >= history.size()) { return false; }
+        if (end < n || end >= src_sz) { return false; }
         if (history[end - 1] != proposal.back()) { return false; }
         const auto candidate = history.subspan(end - n, n);
         if (n > model && (candidate[prefix] != anchor ||
@@ -284,7 +286,7 @@ inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
     const std::size_t vlen = history.size() + 1 + std::size_t(model);
     const auto append_from = [&](std::size_t end) {
         const auto copy = history.subspan(
-            end, std::min<std::size_t>(history.size() - end, limit - model));
+            end, std::min<std::size_t>(src_sz - end, limit - model));
         proposal.insert(proposal.end(), copy.begin(), copy.end());
         if (cursor != nullptr) {
             cursor->lag     = vlen - end;
@@ -298,7 +300,7 @@ inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
             return;
         }
     }
-    for (std::size_t end = history.size(); end-- > n;) {
+    for (std::size_t end = src_sz; end-- > n;) {
         if (matches_end(end)) {
             append_from(end);
             break;

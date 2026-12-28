@@ -436,7 +436,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             MoeWeights moe;
             const bool want_bf16_router = []() {
                 const char* env = std::getenv("NINFER_HY4_BF16_ROUTER");
-                return !(env && env[0] == '0');
+                return env && env[0] == '1';
             }();
             bool router_queued_bf16 = false;
             if (want_bf16_router && !options.artifact.empty()) {

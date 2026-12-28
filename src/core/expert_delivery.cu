@@ -722,6 +722,8 @@ struct ExpertDelivery::Impl {
     std::unique_ptr<std::atomic<std::uint8_t>[]> vram_present;
     std::atomic<std::int32_t> serve_cur_li{-1};
     bool mirror_is_full = false;
+    std::uint32_t full_mirror_split_max_n = 8U;
+    bool io_fixed_bufs = false;
     std::atomic<std::uint64_t> drive_inflight_bytes[2]{{0}, {0}};
     std::atomic<std::uint64_t> demand_inflight_bytes{0};
     std::atomic<double> drive_bw_ewma[2]{{6.4e9}, {4.3e9}};
@@ -1414,10 +1416,14 @@ struct ExpertDelivery::Impl {
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
             mirror_is_full    = expert_mirror_is_full(paths, mirror);
+            if (const char* sn = std::getenv("NINFER_FULL_MIRROR_SPLIT_MAX_N"); sn && sn[0]) {
+                const long v = std::strtol(sn, nullptr, 10);
+                if (v >= 0 && v <= 64) { full_mirror_split_max_n = std::uint32_t(v); }
+            }
             if (artifact_files != 0) {
-                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s)\n",
-                             mirror_is_full ? "full-dynamic-unsplit" : "sparse-striped-62.5/37.5",
-                             options.disk.mirror.string().c_str());
+                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s, split_max_n=%u)\n",
+                             mirror_is_full ? "full-hybrid" : "sparse-striped-62.5/37.5",
+                             options.disk.mirror.string().c_str(), full_mirror_split_max_n);
             }
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
@@ -1561,10 +1567,11 @@ struct ExpertDelivery::Impl {
                 half_bytes = direct_half;
                 allocation.metadata_bytes += direct->bytes();
             } else {
-                // With HostTier zero-copy O_DIRECT active, staging is only a fallback for
-                // prefill_bypass / rejected admissions: cap 128 MiB -> 32 MiB (+96 MiB RAM saved!).
+                // Keep 128 MiB staging default (64 MiB half_bytes) so prefill_bypass short
+                // prompts batch ~15 experts per flush_reads() without QD=0 pipeline drains;
+                // tunable down via NINFER_STAGING_MIB (8..256).
                 if (host_cache) {
-                    std::uint64_t cap_mib = 32ULL;
+                    std::uint64_t cap_mib = 128ULL;
                     if (const char* sm = std::getenv("NINFER_STAGING_MIB"); sm && sm[0]) {
                         const long v = std::strtol(sm, nullptr, 10);
                         if (v >= 8 && v <= 256) { cap_mib = std::uint64_t(v); }
@@ -1577,18 +1584,24 @@ struct ExpertDelivery::Impl {
                 allocation.pinned_bytes += staging->size();
             }
 #if defined(__linux__)
+            if (const char* fb = std::getenv("NINFER_IO_FIXED_BUFS"); fb && fb[0] == '1' && fb[1] == '\0') {
+                io_fixed_bufs = true;
+            }
             if (cold_queue) {
-                std::vector<std::pair<void*, std::size_t>> io_regs;
-                if (host_cache) { io_regs = host_cache->registered_regions(); }
-                if (staging && staging->data() && staging->size() > 0) {
-                    io_regs.emplace_back(staging->data(), staging->size());
+                bool ok_reg = false;
+                std::size_t reg_n = 0;
+                if (io_fixed_bufs) {
+                    std::vector<std::pair<void*, std::size_t>> io_regs;
+                    if (host_cache) { io_regs = host_cache->registered_regions(); }
+                    if (staging && staging->data() && staging->size() > 0) {
+                        io_regs.emplace_back(staging->data(), staging->size());
+                    }
+                    reg_n = io_regs.size();
+                    if (!io_regs.empty()) { ok_reg = cold_queue->register_buffers(io_regs); }
                 }
-                if (!io_regs.empty()) {
-                    const bool ok_reg = cold_queue->register_buffers(io_regs);
-                    std::fprintf(stderr,
-                                 "expert delivery: cold_queue io_uring fixed_bufs=%d (%zu regions) sqpoll=%d\n",
-                                 int(ok_reg), io_regs.size(), int(cold_queue->using_sqpoll()));
-                }
+                std::fprintf(stderr,
+                             "expert delivery: cold_queue io_uring fixed_bufs=%d (%zu regions) sqpoll=%d\n",
+                             int(ok_reg), reg_n, int(cold_queue->using_sqpoll()));
             }
 #endif
         }
@@ -1787,14 +1800,12 @@ struct ExpertDelivery::Impl {
             if (vp && vp[0]) {
                 vram_2hit_lru = (std::strcmp(vp, "2hit_lru") == 0 || std::strcmp(vp, "lru") == 0);
             } else {
-                vram_2hit_lru = (host_cache->pinned_bytes() >= (std::uint64_t(1) << 30));
+                vram_2hit_lru = false;
             }
-            if (vram_2hit_lru) {
-                std::fprintf(stderr,
-                             "expert delivery: VRAM policy=2hit_lru (pool0_pct=%.0f%%, cnt2_prot=%d, bank0=%u [scratch=%u + 2x%u gpu_pref])\n",
-                             double(vram_pool0_pct), int(host_promote_cnt2), mini_bank_cap,
-                             gpu_pref_base, gpu_pref_per_bank);
-            }
+            std::fprintf(stderr,
+                         "expert delivery: VRAM policy=%s (pool0_pct=%.0f%%, cnt2_prot=%d, bank0=%u [scratch=%u + 2x%u gpu_pref])\n",
+                         vram_2hit_lru ? "2hit_lru" : "score", double(vram_pool0_pct),
+                         int(host_promote_cnt2), mini_bank_cap, gpu_pref_base, gpu_pref_per_bank);
         }
         const auto budget = options.cache_bytes.value_or(
             (remaining - tier_hold) / cache_granule * cache_granule);
@@ -2164,8 +2175,10 @@ struct ExpertDelivery::Impl {
                                 if (pf_direct_host) {
                                     // Zero-copy NVMe LA directly into HostTier THP slabs: frees
                                     // 54 MiB pf_mem_base AND eliminates ~51 GB post_pf CPU memcpy!
-                                    const auto hregs = host_cache->registered_regions();
-                                    if (!hregs.empty()) { (void)pf_queue->register_buffers(hregs); }
+                                    if (io_fixed_bufs) {
+                                        const auto hregs = host_cache->registered_regions();
+                                        if (!hregs.empty()) { (void)pf_queue->register_buffers(hregs); }
+                                    }
                                 } else {
                                     auto r4k = [](std::size_t x) { return (x + 4095ULL) & ~4095ULL; };
                                     const std::size_t cap0 = r4k(std::size_t(largest[0]) + 4096ULL);
@@ -2199,8 +2212,10 @@ struct ExpertDelivery::Impl {
                                     CUDA_CHECK(cudaHostGetDevicePointer(&pdev, pf_mem_base, 0));
                                     pf_mem_dev = static_cast<const std::byte*>(pdev);
                                     allocation.pinned_bytes += pf_mem_bytes;
-                                    const std::pair<void*, std::size_t> reg{pf_mem_base, pf_mem_bytes};
-                                    (void)pf_queue->register_buffers(std::span(&reg, 1));
+                                    if (io_fixed_bufs) {
+                                        const std::pair<void*, std::size_t> reg{pf_mem_base, pf_mem_bytes};
+                                        (void)pf_queue->register_buffers(std::span(&reg, 1));
+                                    }
                                     for (std::size_t s = 0; s < kPfRingSlots; ++s) {
                                         pf_slots[s].base   = pf_mem_base + s * sstr;
                                         pf_slots[s].dev    = pf_mem_dev + s * sstr;
@@ -5238,25 +5253,16 @@ struct ExpertDelivery::Impl {
                 last_seq = lat;
                 continue;
             }
-            // Congestion-aware non-blocking throttling: instead of hard-locking out prefetch
-            // whenever demand_io_active is set, issue prefetch during non_s (demand_inflight==0)
-            // OR during demand tail drain when either NVMe drive has idle headroom!
-            const bool demand_busy = demand_io_active.load(std::memory_order_acquire);
-            if (demand_busy) {
-                const std::uint64_t di0 = drive_inflight_bytes[0].load(std::memory_order_relaxed);
-                const std::uint64_t di1 = drive_inflight_bytes[1].load(std::memory_order_relaxed);
-                const std::uint64_t dem = demand_inflight_bytes.load(std::memory_order_relaxed);
-                const bool both_busy = mirror_is_full
-                    ? (di0 >= (4ULL << 20) && di1 >= (4ULL << 20))
-                    : (dem >= (8ULL << 20));
-                if (both_busy) {
-                    spin_hint();
-                    continue;
-                }
+            // Demand-priority yield: never compete head-of-line against active demand reads
+            // on DRAM-less BG6 / SN850. Issue NVMe prefetch cleanly during idle non_s windows.
+            if (demand_io_active.load(std::memory_order_acquire)) {
+                spin_hint();
+                continue;
             }
             if (lat - last_seq > 8U) { last_seq = lat - 4U; }
             cand_near.clear();
             cand_far.clear();
+            bool has_dfly_non_s_burst = false;
             const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
             for (std::uint32_t seq = lat; seq != last_seq; --seq) {
                 const auto& sl = la_ring_host->slots[seq & (kExpertLookaheadRingSize - 1U)];
@@ -5275,14 +5281,18 @@ struct ExpertDelivery::Impl {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (sl.seq != seq || tli >= layers.size()) { continue; }
                 if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
-                // Accept pre-verify multi-layer lookahead (L+2/L+3) during idle non_s windows even
-                // when per-layer PRE2 is 0 so pre_verify_lookahead() saturates both NVMe drives.
+                // Accept multi-token pre-verify lookahead (L+2/L+3, toks>=4) during DFly non_s
+                // windows while honoring explicit NINFER_LA_NVME_PRE2=0 on per-layer single-token LA.
+                const bool wide_pre_dfly = (toks >= 4U);
                 std::uint32_t cap = (kind == kLookaheadPostL1) ? la_nvme_k_post1
                                   : (kind == kLookaheadPreL1)  ? la_nvme_k_pre1
-                                  : (kind == kLookaheadPreL2)  ? (la_nvme_k_pre2 > 0 ? la_nvme_k_pre2 : (!demand_busy ? la_nvme_k_pre1 : 0U))
-                                                               : (la_nvme_k_pre3 > 0 ? la_nvme_k_pre3 : (!demand_busy ? la_nvme_k_pre1 : 0U));
-                if (!demand_busy && toks >= 4U && cap > 0U) {
-                    cap = std::min<std::uint32_t>(cap * 2U, 12U);
+                                  : (kind == kLookaheadPreL2)  ? (la_nvme_k_pre2 > 0 ? la_nvme_k_pre2 : (wide_pre_dfly ? la_nvme_k_pre1 : 0U))
+                                                               : (la_nvme_k_pre3 > 0 ? la_nvme_k_pre3 : (wide_pre_dfly ? la_nvme_k_pre1 : 0U));
+                if (wide_pre_dfly && (kind == kLookaheadPreL2 || kind == kLookaheadPreL3) && cap > 0U) {
+                    has_dfly_non_s_burst = true;
+                    cap = std::min<std::uint32_t>(cap * 2U, 4U);
+                } else if (kind == kLookaheadPreL2 && la_nvme_k_pre2 > 0U) {
+                    has_dfly_non_s_burst = true;
                 }
                 if (cap == 0) { continue; }
                 // Rank-major cutoffs across tokens (supports multi-token PRE_DFLY_LA up to T=24..32):
@@ -5330,10 +5340,8 @@ struct ExpertDelivery::Impl {
             // Prioritize immediate L+1 candidates first, then fill with L+2.
             // When weight-gated (NINFER_LA_NVME_MIN_W > 0) or NINFER_LA_NVME_MAX_BATCH is set,
             // allow >=2 high-confidence candidates so both NVMe drives stay fed without flooding.
-            const std::size_t default_batch = demand_busy
-                ? (mirror_is_full ? 2U : 1U)
-                : std::max<std::size_t>(mirror_is_full ? 6U : 2U,
-                                        std::max<std::size_t>(la_nvme_k_pre1, la_nvme_k_post1));
+            const std::size_t default_batch =
+                (mirror_is_full && has_dfly_non_s_burst) ? 4U : 2U;
             const std::size_t kMaxPfBatch =
                 la_nvme_max_batch > 0U ? std::size_t(la_nvme_max_batch) : default_batch;
             for (const auto& kv : cand_near) {
@@ -6269,6 +6277,7 @@ struct ExpertDelivery::Impl {
         cfg.gate_up_first = xport_enabled && xport_gate_up_first;
         cfg.max_gate_up_lead = cfg.gate_up_first ? xport_gate_up_lead : 0;
         cfg.full_mirror = mirror_is_full;
+        cfg.full_mirror_split_max_n = full_mirror_split_max_n;
         cfg.drive_bw[0] = drive_bw_ewma[0].load(std::memory_order_relaxed);
         cfg.drive_bw[1] = drive_bw_ewma[1].load(std::memory_order_relaxed);
         cfg.drive_inflight[0] = drive_inflight_bytes[0].load(std::memory_order_relaxed);

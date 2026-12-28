@@ -342,7 +342,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 1 && v <= 31) { return std::uint32_t(v); }
         }
-        return 23U; // Q <= 24 matching exp/v2-kernels decode graph buckets {1..8, 10, 12, 16, 24}
+        return 15U; // Q <= 16 (buckets T=12, T=16; avoids T=24 29 MiB graph & early-reject waste)
     }();
     executor.draft_tokens              = std::max({lookup_drafts, dfly_drafts, max_verify_cap});
     executor.expert_cache_bytes        = options.expert_cache_bytes;
@@ -769,9 +769,10 @@ struct Hy4FlashCore::Impl {
     float lookup_min_surv          = 0.0F;
     bool lookup_disable            = false;
     bool post_dfly_lookup          = true;
-    std::uint32_t post_dfly_init_w = 11; // Q=12 pre-captured graph bucket, grows -> 23 (Q=24)
-    std::uint32_t post_dfly_min_match = 8;
-    std::uint32_t post_dfly_min_take  = 4;
+    bool post_dfly_prompt_only     = true;
+    std::uint32_t post_dfly_init_w = 11; // Q=12 bucket, grows -> 15 (Q=16) after >=2 hits
+    std::uint32_t post_dfly_min_match = 10;
+    std::uint32_t post_dfly_min_take  = 7;
     bool snap_verify_buckets       = true;
     bool dfly_chain_enabled        = false;
     float t5_last_probs[models::hy4_flash::kT5MaxDrafts]{};
@@ -951,6 +952,12 @@ struct Hy4FlashCore::Impl {
               return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
                        std::strcmp(e, "off") == 0);
           }()),
+          post_dfly_prompt_only([] {
+              const char* e = std::getenv("NINFER_HY4_POST_DFLY_PROMPT_ONLY");
+              if (!e || !e[0]) { return true; }
+              return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                       std::strcmp(e, "off") == 0);
+          }()),
           post_dfly_init_w([] {
               const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_INIT");
               if (!e || !e[0]) { return 11U; }
@@ -958,12 +965,12 @@ struct Hy4FlashCore::Impl {
           }()),
           post_dfly_min_match([] {
               const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_MIN");
-              if (!e || !e[0]) { return 8U; }
+              if (!e || !e[0]) { return 10U; }
               return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 4, 32));
           }()),
           post_dfly_min_take([] {
               const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_MIN_TAKE");
-              if (!e || !e[0]) { return 4U; }
+              if (!e || !e[0]) { return 7U; }
               return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 1, 14));
           }()),
           snap_verify_buckets([] {
@@ -3216,7 +3223,7 @@ struct Hy4FlashCore::Impl {
                     // graph buckets {10, 12, 16, 24} (k in {9, 11, 15, 23}), never below floor_k.
                     const auto snap_bucket = [&](int k, int floor_k) {
                         if (!snap_verify_buckets || k <= 7) { return k; }
-                        static constexpr int kBuckets[] = {23, 15, 11, 9, 7};
+                        static constexpr int kBuckets[] = {23, 15, 11, 7};
                         for (const int b : kBuckets) {
                             if (b <= k && b >= floor_k) { return b; }
                         }
@@ -3275,28 +3282,43 @@ struct Hy4FlashCore::Impl {
                                     // Extend high-confidence full DFly proposals via exact suffix
                                     // match over committed history up to growing copy_width (K<=23)
                                     // at 0 ms GPU cost, with zero false fires on edits!
-                                    if (post_dfly_lookup && dfly_take == t5_drafts_made &&
+                                    // Require full DFly window (dfly_take == cap, so DFly did NOT
+                                    // stop early on a low-confidence branch/digit/JSON value) AND
+                                    // high tip confidence before extending via verbatim copy.
+                                    if (post_dfly_lookup && dfly_take == int(cap) &&
                                         std::uint32_t(dfly_take) >= post_dfly_min_take &&
                                         room > std::uint32_t(dfly_take) &&
-                                        conf[dfly_take - 1] >= 0.80F) {
+                                        conf[dfly_take - 1] >= 0.85F) {
                                         const std::uint32_t eff_ngram =
                                             lookup_ngram != 0 ? lookup_ngram : 8U;
-                                        const std::uint32_t cw_cap = std::min<std::uint32_t>(
-                                            room, std::max(post_dfly_init_w, request->copy_width));
+                                        const std::uint32_t max_cw =
+                                            request->speculative.ngram_accepted_tokens >= 8
+                                                ? std::max(post_dfly_init_w, request->copy_width)
+                                                : post_dfly_init_w;
+                                        const std::uint32_t cw_cap =
+                                            std::min<std::uint32_t>(room, max_cw);
+                                        const std::size_t src_limit =
+                                            post_dfly_prompt_only
+                                                ? request->prompt_tokens.size()
+                                                : ~std::size_t(0);
                                         if (cw_cap > std::uint32_t(dfly_take)) {
                                             runtime::extend_copy(
                                                 slots[request->slot].fed, request->feed.front(),
                                                 proposal, eff_ngram, cw_cap, post_dfly_min_match,
-                                                &slots[request->slot].lookup_cursor);
+                                                &slots[request->slot].lookup_cursor, src_limit);
                                             if (proposal.size() > std::size_t(dfly_take)) {
-                                                float copy_p = 0.992F;
-                                                if (request->t5_lookup.observed_first >= 4) {
-                                                    float lhist[models::hy4_flash::kT5HistSlots]{};
-                                                    request->t5_lookup.hist(lhist);
-                                                    copy_p = std::clamp(
-                                                        0.5F * lhist[0] + 0.5F * 0.992F, 0.70F,
-                                                        0.995F);
-                                                }
+                                                // Fast empirical Beta posterior starting on round 1:
+                                                // starts at 0.990 (meets gamma_cold=0.95 threshold);
+                                                // one 0/4 miss drops copy_p -> 0.55 so choose_extended
+                                                // immediately vetoes non-copy requests.
+                                                const float copy_p = std::clamp(
+                                                    (4.95F +
+                                                     float(request->speculative
+                                                               .ngram_accepted_tokens)) /
+                                                        (5.0F +
+                                                         float(request->speculative
+                                                                   .ngram_drafted_tokens)),
+                                                    0.10F, 0.995F);
                                                 const int ext_take = t5_width.choose_extended(
                                                     conf, dfly_take, int(proposal.size()), copy_p,
                                                     rule.hist, sunk_ms, nullptr, greedy,

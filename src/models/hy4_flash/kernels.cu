@@ -64,32 +64,9 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-// Branchless FTZ exp/reciprocal/sigmoid ported from iamwavecut/ninfer-all @ af035dfd8
-// (src/ops/common/math.cuh, Apache-2.0): removes denormal & division range-check branches.
-constexpr float kLog2eApprox = 1.4426950408889634F;
+__device__ __forceinline__ float sigmoid_f(float x) { return 1.0F / (1.0F + expf(-x)); }
 
-__device__ __forceinline__ float exp2_approx_ftz(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-[[maybe_unused]] __device__ __forceinline__ float exp_approx_ftz(float x) {
-    return exp2_approx_ftz(x * kLog2eApprox);
-}
-
-__device__ __forceinline__ float reciprocal_from_one(float y) {
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
-    return fmaf(r, fmaf(-r, y, 1.0F), r);
-}
-
-__device__ __forceinline__ float sigmoid_f(float x) {
-    const float power = -x * kLog2eApprox;
-    return reciprocal_from_one(1.0F + exp2_approx_ftz(power > 126.0F ? 126.0F : power));
-}
-
-__device__ __forceinline__ float silu_f(float x) { return x * sigmoid_f(x); }
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0F + expf(-x)); }
 
 __device__ __forceinline__ float block_sum(float v, float* smem) {
     const int lane = threadIdx.x & 31;

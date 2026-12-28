@@ -168,6 +168,11 @@ struct ColdReadPlanConfig {
     // overhead on DRAM-less BG6) and dynamically assign each blob to the drive minimizing
     // (drive_inflight + assigned + bytes) / drive_bw via LPT scheduling.
     bool full_mirror = false;
+    // Hybrid full-mirror threshold: for batches with <= full_mirror_split_max_n logical blobs
+    // (default 8 = 1..4 decode experts), split each >=1 MiB blob into 2 contiguous 4K-aligned
+    // unsplit pieces (~60% drive 0 + ~40% drive 1, 1 SQE/drive/blob, zero 512K subchunking);
+    // for larger batches (prefill / wide verify), keep whole-blob LPT. 0 = pure whole-blob LPT.
+    std::uint32_t full_mirror_split_max_n = 8U;
     double drive_bw[2] = {6.4e9, 4.3e9};
     std::uint64_t drive_inflight[2] = {0, 0};
 };
@@ -212,43 +217,58 @@ struct ColdReadPlanConfig {
             p.destination_offset = dst_off;
             physical.push_back(p);
         };
-        if (active.size() == 1 && reads[active[0]].bytes >= (2ULL << 20) &&
-            load[0] == 0 && load[1] == 0) {
-            // Single large blob with both drives idle: split once (4 KiB-aligned) by bw ratio
-            // instead of 512 KiB subchunks so both SN850 and BG6 run at full contiguous speed.
-            const std::size_t i = active[0];
-            const auto& r = reads[i];
+        std::vector<std::size_t> remaining_lpt;
+        if (cfg.full_mirror_split_max_n > 0U && active.size() <= cfg.full_mirror_split_max_n) {
+            // Hybrid decode path (N <= 8 blobs = 1..4 cold experts): split each >=1 MiB blob
+            // into 2 contiguous 4 KiB-aligned pieces (~60% drive 0 + ~40% drive 1) so both
+            // SN850 and BG6 run in parallel at 1 SQE/drive/blob with zero 512 KiB subchunking
+            // and zero tail-imbalance across small N.
             const double frac0 = bw0 / (bw0 + bw1);
-            std::uint64_t split = align_down(static_cast<std::uint64_t>(double(r.bytes) * frac0),
-                                             kDirectAlign);
-            const std::uint64_t off_rem = r.offset % kDirectAlign;
-            if (off_rem != 0 && split > off_rem) { split -= off_rem; }
-            if (split >= (512ULL << 10) && r.bytes - split >= (512ULL << 10)) {
-                emit_piece(i, r.offset, split, r.destination_offset, 0U);
-                emit_piece(i, r.offset + split, r.bytes - split, r.destination_offset + split, 1U);
-                active.clear();
-            }
-        }
-        if (!active.empty()) {
-            // Longest Processing Time (LPT) first across unsplit blobs: balances Hy4 gate_up
-            // (2.53 MiB) and down (1.27-1.85 MiB) across SN850/BG6 at ~59/41% with zero 512 KiB
-            // subchunk penalty on DRAM-less BG6.
-            std::stable_sort(active.begin(), active.end(), [&](std::size_t a, std::size_t b) {
-                return reads[a].bytes > reads[b].bytes;
-            });
-            std::vector<std::uint8_t> assigned(reads.size(), 0U);
             for (const std::size_t i : active) {
+                const auto& r = reads[i];
+                if (r.bytes >= (1ULL << 20)) {
+                    const std::uint64_t target_end = align_down(
+                        r.offset + static_cast<std::uint64_t>(double(r.bytes) * frac0),
+                        kDirectAlign);
+                    const std::uint64_t split =
+                        (target_end > r.offset) ? (target_end - r.offset) : 0ULL;
+                    if (split >= (384ULL << 10) && r.bytes - split >= (384ULL << 10)) {
+                        emit_piece(i, r.offset, split, r.destination_offset, 0U);
+                        emit_piece(i, r.offset + split, r.bytes - split,
+                                   r.destination_offset + split, 1U);
+                        load[0] += split;
+                        load[1] += (r.bytes - split);
+                        continue;
+                    }
+                }
+                remaining_lpt.push_back(i);
+            }
+        } else {
+            remaining_lpt = std::move(active);
+        }
+        if (!remaining_lpt.empty()) {
+            // Longest Processing Time (LPT) first across unsplit blobs (N >= 9 blobs: prefill &
+            // wide verify, plus any <1 MiB residual blobs): balances Hy4 gate_up (2.53 MiB) and
+            // down (1.27-1.85 MiB) across SN850/BG6 at ~59/41% with zero 512 KiB subchunk penalty.
+            std::stable_sort(remaining_lpt.begin(), remaining_lpt.end(),
+                             [&](std::size_t a, std::size_t b) {
+                                 return reads[a].bytes > reads[b].bytes;
+                             });
+            std::vector<std::uint8_t> assigned(reads.size(), 0U);
+            std::vector<std::uint8_t> in_lpt(reads.size(), 0U);
+            for (const std::size_t i : remaining_lpt) {
                 const auto bytes = reads[i].bytes;
                 const double t0 = double(load[0] + bytes) / bw0;
                 const double t1 = double(load[1] + bytes) / bw1;
                 const std::uint8_t drive = (t1 < t0) ? 1U : 0U;
                 assigned[i] = drive;
+                in_lpt[i] = 1U;
                 load[drive] += bytes;
             }
             for (std::size_t i = 0; i < reads.size(); ++i) {
+                if (!in_lpt[i]) { continue; }
                 const auto& r = reads[i];
                 if (r.bytes == 0) { continue; }
-                // Keep blobs unsplit up to 4 MiB (every Hy4 expert blob is 1.27-2.53 MiB).
                 constexpr std::uint64_t kFullMaxChunk = 4ULL << 20;
                 std::uint64_t done = 0;
                 while (done < r.bytes) {

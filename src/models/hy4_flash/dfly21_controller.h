@@ -722,7 +722,7 @@ public:
                                       const T5RequestCal* req_cal = nullptr) const noexcept {
         dfly_made  = std::clamp(dfly_made, 0, kT5MaxDrafts);
         total_made = std::clamp(total_made, dfly_made, kT5MaxDrafts);
-        const double cp = double(std::isfinite(copy_prob) ? std::clamp(copy_prob, 0.50F, 0.999F)
+        const double cp = double(std::isfinite(copy_prob) ? std::clamp(copy_prob, 0.05F, 0.999F)
                                                           : 0.99F);
         const double sunk = std::max(0.0, drafted_ms);
         double c = 1.0, e = 1.0;

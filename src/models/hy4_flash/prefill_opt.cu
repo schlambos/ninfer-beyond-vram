@@ -1023,7 +1023,7 @@ SweepTilePipe::SweepTilePipe(int total_tokens, int tile_tokens, int row_floats, 
         std::size_t free_b = 0, total_b = 0;
         const std::size_t need_vram = aligned_tile_bytes * 4;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b >= need_vram + (32ULL << 20)) {
+            free_b >= need_vram + (64ULL << 20)) {
             try {
                 for (int s = 0; s < 2; ++s) {
                     d_in_stage_[s]  = DeviceBuffer(aligned_tile_bytes);

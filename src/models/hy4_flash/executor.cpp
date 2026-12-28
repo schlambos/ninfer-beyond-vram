@@ -1209,11 +1209,9 @@ struct Executor::Impl {
             }
             if (const char* env = std::getenv("NINFER_HY4_KEEP_FREE_MIB"); env && env[0]) {
                 const unsigned long long mib = std::strtoull(env, nullptr, 10);
-                if (mib >= 32 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
+                if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
             } else {
-                // Pre-capture shrinks/grows cache around instantiation and destroys GraphDef
-                // immediately, so 80 MiB reserve suffices while reclaiming +20 GPU expert slots.
-                dopts.keep_free_bytes = 80ULL << 20;
+                dopts.keep_free_bytes = 160ULL << 20;
             }
             delivery_keep_free = dopts.keep_free_bytes;
             if (options.expert_fxs) {
@@ -3886,6 +3884,13 @@ struct Executor::Impl {
         DeviceBuffer d_comp_guard(round_up(std::size_t(batch_cap) * 4, kAlign));
         DeviceBuffer d_comp_tok(round_up(std::size_t(batch_cap) * 4, kAlign));
 
+        // Map the second mini-bank FIRST (before SweepTilePipe & hoisted layer weights) so
+        // temporary sweep allocations never dip below keep_free_bytes and cause BankOutcome::Short.
+        // From here a failure must still unmap the second bank and regrow the cache: sweep_finish
+        // is safe after a sweep_prepare that failed part way, and with nothing mapped.
+        SweepScope sweep_scope(*this);
+        delivery->sweep_prepare(stream, /*need_full_banks=*/N > 256);
+
         // Double-buffered async BF16/FP32 hidden tile pipe (eliminates 1,512 GPU drains + saves
         // 240 MiB host RAM at N=10K in BF16 mode; falls back to sync if VRAM is tight).
         prefill_opt::SweepTilePipe tile_pipe(N, tile, S * H, sweep_bf16_enabled,
@@ -3932,7 +3937,7 @@ struct Executor::Impl {
                                            round_up(max_kva_b, kAlign) +
                                            round_up(cur_mat_b, kAlign);
             if (hoist_need > 0 &&
-                free_device_bytes("sweep hoist meminfo") >= hoist_need + (48ULL << 20)) {
+                free_device_bytes("sweep hoist meminfo") >= hoist_need + (64ULL << 20)) {
                 try {
                     if (max_kb_b > 0) { d_sweep_kb = DeviceBuffer(round_up(max_kb_b, kAlign)); }
                     if (max_vb_b > 0) { d_sweep_vb = DeviceBuffer(round_up(max_vb_b, kAlign)); }
@@ -4043,11 +4048,6 @@ struct Executor::Impl {
         auto* h_ptr = static_cast<float*>(d_h.p);
         const auto* d_pos_all = static_cast<const std::int32_t*>(d_sweep_pos.p);
         const bool admit_host = (N <= 256);
-
-        // From here a failure must still unmap the second bank and regrow the cache: sweep_finish
-        // is safe after a sweep_prepare that failed part way, and with nothing mapped.
-        SweepScope sweep_scope(*this);
-        delivery->sweep_prepare(stream, /*need_full_banks=*/N > 256);
 
         // Step 1: Fused Embeddings + Dense Layer 0 in ONE tile pass (zero extra h_H_all roundtrip!).
         // Overlap Layer 1's whole-layer Engram NVMe lookup with Dense L0's zero-NVMe compute!
@@ -4702,14 +4702,33 @@ struct Executor::Impl {
         }
     }
 
-    // Pre-capture decode T=1 and bucketed verify graphs in warm_up() while temporarily
-    // shrinking the elastic cache, destroying GraphDef immediately after instantiation,
-    // then growing the cache back into all remaining VRAM before prime().
+    // Check (and for hot T<=8, reclaim from unlocked cache) VRAM headroom before lazy capture
+    // so T2 ready-first graphs (~29 MiB each) never starve cuBLAS or prefill_long's banks[1].
+    bool ensure_lazy_graph_room(int T) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
+        if (T > 8) {
+            return free_b >= (192ULL << 20);
+        }
+        const std::size_t guard =
+            std::max<std::size_t>(std::size_t(delivery_keep_free), 144ULL << 20);
+        if (free_b < guard && delivery && growing_kv) {
+            const std::size_t need = (guard + (36ULL << 20)) - free_b;
+            (void)delivery->shrink_cache(need);
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
+        }
+        return free_b >= (96ULL << 20);
+    }
+
+    // Opt-in pre-capture (NINFER_HY4_PRECAPTURE=1) for decode T=1 and bucketed verify graphs.
+    // Enforces free_b >= delivery_keep_free before every capture and after completion so
+    // cuBLAS / mini-bank allocations never OOM.
     void precapture_graphs() {
         const char* no_pre = std::getenv("NINFER_NO_PRECAPTURE");
         const char* pre_ev = std::getenv("NINFER_HY4_PRECAPTURE");
-        if (!options.cuda_graphs || std::getenv("NINFER_NO_GRAPH") || model.expert_parallel() ||
-            (no_pre && no_pre[0] && no_pre[0] != '0') || (pre_ev && pre_ev[0] == '0')) {
+        const bool want_pre = (pre_ev && pre_ev[0] == '1');
+        if (!want_pre || !options.cuda_graphs || std::getenv("NINFER_NO_GRAPH") ||
+            model.expert_parallel() || (no_pre && no_pre[0] && no_pre[0] != '0')) {
             return;
         }
         device.activate_rank(0);
@@ -4722,7 +4741,7 @@ struct Executor::Impl {
                 const int vmax = (dfly21 != nullptr || options.draft_tokens >= 8)
                                      ? max_w
                                      : std::min(max_w, int(options.draft_tokens) + 1);
-                constexpr int kBuckets[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24};
+                constexpr int kBuckets[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
                 for (int w : kBuckets) {
                     if (w <= vmax) { targets.emplace_back(w, Executor::Phase::Speculative); }
                 }
@@ -4732,11 +4751,19 @@ struct Executor::Impl {
         }
         if (targets.empty()) { return; }
         ensure_logits_cap(max_w);
-        if (delivery && growing_kv) { (void)delivery->shrink_cache(192ULL << 20); }
-        std::size_t captured = 0;
+        const std::uint64_t shrink_b =
+            std::min<std::uint64_t>(std::uint64_t(targets.size()) * (34ULL << 20), 400ULL << 20);
+        if (delivery && growing_kv) { (void)delivery->shrink_cache(shrink_b); }
+        const std::size_t keep_b = std::size_t(delivery_keep_free);
+        std::size_t captured     = 0;
         for (const auto& [w, ph] : targets) {
             const auto key = make_executor_graph_key(w, ph);
             if (decode_graphs.find(key) != decode_graphs.end() || graph_oom_t[key]) { continue; }
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+                free_b < keep_b + (48ULL << 20)) {
+                break;
+            }
             try {
                 DecodeGraphDefinition def;
                 def.capture(stream, [&]() {
@@ -4751,9 +4778,19 @@ struct Executor::Impl {
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "Hy4 precapture T=%d phase=%d skipped (%s)\n", w, int(ph),
                              e.what());
+                break;
             }
         }
-        if (delivery && growing_kv) { (void)delivery->grow_cache(); }
+        if (delivery && growing_kv) {
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                if (free_b < keep_b) {
+                    (void)delivery->shrink_cache(keep_b - free_b);
+                } else {
+                    (void)delivery->grow_cache();
+                }
+            }
+        }
         if (captured > 0) {
             std::fprintf(stderr, "Hy4 precaptured %zu graphs (kMaxDecodeGraphT=%d)\n", captured,
                          kMaxDecodeGraphT);
@@ -5000,10 +5037,8 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     if (can_graph) {
         auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
-            std::size_t free_b = 0, total_b = 0;
-            const bool room = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
-                              free_b >= (48ULL << 20);
-            bool ok = false;
+            const bool room = impl_->ensure_lazy_graph_room(T);
+            bool ok         = false;
             if (room) {
                 try {
                     DecodeGraphDefinition def;
@@ -5492,10 +5527,8 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     if (can_graph) {
         auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
-            std::size_t free_b = 0, total_b = 0;
-            const bool room = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
-                              free_b >= (48ULL << 20);
-            bool ok = false;
+            const bool room = impl_->ensure_lazy_graph_room(T);
+            bool ok         = false;
             if (room) {
                 try {
                     DecodeGraphDefinition def;
