@@ -137,6 +137,7 @@ struct DecodeAttentionArgs {
     int gate_stride   = 0;
     float* partial = nullptr;     // workspace: decode_attention_workspace_floats
     bool pair_rows = false;       // share identical INT8 splits across adjacent verification rows
+    bool grouped = false;         // decode_attention_group_kernel takes the shared splits first
     __nv_bfloat16* out = nullptr; // [B][Hq * D]
 };
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,

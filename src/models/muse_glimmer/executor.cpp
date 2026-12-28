@@ -2686,6 +2686,17 @@ struct Executor::Impl {
                !m1_prompt_order && !options.fast_prefill && !options.fast_prefill_int8_cores;
     }
 
+    // capy-flash v0.15.0 src/models/context/planning/prompt_steps.h (Apache-2.0): the width of
+    // each chunk of a segment, segment / chunks rounded up to whole 128-column tiles (the uniform
+    // Q4_K product's tile, gguf::uniform_q4k_fits) instead of full chunks and a short last one.
+    // NINFER_NO_BALANCED_TAIL=1 keeps full chunks.
+    [[nodiscard]] static int balanced_width(int segment, int chunk) noexcept {
+        static const bool off = std::getenv("NINFER_NO_BALANCED_TAIL") != nullptr;
+        if (off || segment <= chunk) { return chunk; }
+        const int chunks = (segment - 1) / chunk + 1;
+        return std::min(chunk, ((segment - 1) / chunks + 1 + 127) / 128 * 128);
+    }
+
     [[nodiscard]] std::size_t span_bytes(std::size_t rows, std::size_t tapped) const noexcept {
         return round_up(rows * hidden * 4, kAlign) + round_up(rows * width * 2, kAlign) +
                round_up(rows * 4, kAlign) +
@@ -2757,13 +2768,19 @@ struct Executor::Impl {
         workspace->reset();
         piped = {};
         const StreamPass streamed(*this, c);
+        int even = c;
         for (int row = 0; row < n;) {
             auto& call = calls.emplace_back();
             auto& pc = call.piece;
             pc.sequence = sequence;
             pc.first = start + std::uint32_t(row);
             const auto stop = pc.first < checkpoint ? checkpoint : end;
-            pc.t = std::min(c, int(stop - pc.first));
+            // capy-flash v0.15 prompt_step_tokens (PR #174): a segment of several chunks runs
+            // at equal widths instead of full chunks and a short tail. Every chunk of a span
+            // already shares one weight pass; a narrow tail falls off the uniform 128-column
+            // product onto the slower matrix route.
+            if (row == 0 || pc.first == checkpoint) { even = balanced_width(int(stop - pc.first), c); }
+            pc.t = std::min(even, int(stop - pc.first));
             pc.logit_rows = row + pc.t == n ? int(logit_rows) : 0;
             pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
             call.h = h + std::size_t(row) * hidden;
@@ -3591,6 +3608,11 @@ struct Executor::Impl {
         da.splits      = splits;
         da.paths       = tree ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
         da.pair_rows   = p.full && pair_rows;
+        // One sequence's verification rows over a full-attention F16 cache share key tiles
+        // (kernels.cu decode_attention_group_kernel); NINFER_NO_GROUPED_ATTENTION=1 turns it off.
+        static const bool no_grouped = std::getenv("NINFER_NO_GROUPED_ATTENTION") != nullptr;
+        da.grouped = !no_grouped && p.full && b >= 2 && options.sequences == 1 && p.ring == 0 &&
+                     p.k_plane.coding == KvCoding::F16 && p.v_plane.coding == KvCoding::F16;
         da.scale       = 1.0f / std::sqrt(float(head_dim));
         da.gate        = qkvg + (query_heads + 2 * kv_heads) * head_dim;
         da.gate_stride = qkvg_rows;

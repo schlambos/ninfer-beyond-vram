@@ -474,6 +474,25 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
            std::int64_t(slot) * p.scale_row;
 }
 
+constexpr int kGroupRows = 8;
+
+__device__ __forceinline__ bool group_shares(const DecodeAttentionArgs& a, int group, int split) {
+    const int first = group * kGroupRows;
+    const int last  = min(a.batch, first + kGroupRows);
+    if (last - first < 2 || a.ring != 0) { return false; }
+    const int keys0  = a.positions[first] + 1;
+    const int active = decode_active_splits(keys0, a.splits);
+    const int chunk  = ((keys0 + active - 1) / active + kTile - 1) / kTile * kTile;
+    if (split >= active || (split + 1) * chunk > a.positions[0] + 1) { return false; }
+    for (int r = first + 1; r < last; ++r) {
+        const int keys = a.positions[r] + 1;
+        const int n    = decode_active_splits(keys, a.splits);
+        const int span = ((keys + n - 1) / n + kTile - 1) / kTile * kTile;
+        if (split >= n || span != chunk) { return false; }
+    }
+    return true;
+}
+
 // The paired grid owns exactly those splits with the same keys in both rows. A second
 // grid handles the two causal tails and pairs that straddle a change of split size.
 enum class SplitRows { Single, Pair, Remainder };
@@ -493,6 +512,9 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     const int n_all    = position + 1 - lo_all;
     const int active   = decode_active_splits(n_all, a.splits);
     if (split >= active) { return; }
+    if constexpr (Mode == SplitRows::Single && KC == KvCoding::F16 && VC == KvCoding::F16) {
+        if (a.grouped && group_shares(a, b / kGroupRows, split)) { return; }
+    }
     const int chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
     const int lo    = lo_all + split * chunk;
     const int hi    = min(position + 1, lo + chunk);
@@ -662,6 +684,119 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     };
     store(first, b);
     if constexpr (kRows == 2) { store(second, b + 1); }
+}
+
+// ---- Shared key tiles for one sequence's verification rows -------------------------------------
+// capy-flash v0.21.0 src/ops/glimmer/attention/attention.cu shared_split_kernel (Apache-2.0)
+// "reads each key tile once for four columns and writes the same partials". Adapted to this
+// kernel's arithmetic: a group of up to kGroupRows rows of one sequence over a full-attention
+// cache takes a split together when every row of the group has that split with the same keys,
+// all positions before the call (or committed before the tree's anchor). The block loads each
+// tile once and runs every row's own online softmax over it in the single-row order, so each
+// row's partials are the single-row kernel's bits. The other (row, split) pairs go to the
+// single-row kernel, which skips the shared ones.
+__launch_bounds__(kDecodeThreads) __global__ void decode_attention_group_kernel(DecodeAttentionArgs a) {
+    ninfer::pdl::arch_enter();
+    const int group   = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int split   = blockIdx.z;
+    if (!group_shares(a, group, split)) { return; }
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int first = group * kGroupRows;
+    const int rows  = min(a.batch, first + kGroupRows) - first;
+    const int keys0  = a.positions[first] + 1;
+    const int active = decode_active_splits(keys0, a.splits);
+    const int chunk  = ((keys0 + active - 1) / active + kTile - 1) / kTile * kTile;
+    const int lo = split * chunk, hi = lo + chunk;
+    const int sequence = a.sequences[first];
+    const int head     = kv_head * kGroup + warp;
+
+    __shared__ __align__(16) __half k_s[kTile][kD];
+    __shared__ __align__(16) __half v_s[kTile][kD];
+    float acc[kGroupRows][4] = {}, m[kGroupRows], l[kGroupRows];
+#pragma unroll
+    for (int r = 0; r < kGroupRows; ++r) { m[r] = -INFINITY; l[r] = 0.0f; }
+    const auto query = [&](int r, float (&q)[4]) {
+        const float4 v = *reinterpret_cast<const float4*>(
+            a.q + (std::int64_t(first + r) * a.query_heads + head) * kD + 4 * lane);
+        q[0] = v.x * a.scale;
+        q[1] = v.y * a.scale;
+        q[2] = v.z * a.scale;
+        q[3] = v.w * a.scale;
+    };
+    const std::int64_t base =
+        std::int64_t(sequence) * a.seq_stride + std::int64_t(kv_head) * a.head_stride;
+    constexpr int kWords = kD / 8;
+    const bool values = threadIdx.x >= kTile * kWords;
+    const int w = threadIdx.x % (kTile * kWords);
+    const int rr = w / kWords, c = w % kWords;
+    const __half* plane = values ? a.v_cache : a.k_cache;
+    uint4 next = *reinterpret_cast<const uint4*>(plane + base + std::int64_t(lo + rr) * kD + c * 8);
+    const int lane_key = ((lane & 16) ? 8 : 0) + ((lane & 8) ? 4 : 0) + ((lane & 4) ? 2 : 0) +
+                         ((lane & 2) ? 1 : 0);
+    for (int tile = lo; tile < hi; tile += kTile) {
+        // Whole tiles: chunk is a multiple of kTile and every key lies before hi.
+        *reinterpret_cast<uint4*>(values ? &v_s[rr][c * 8] : &k_s[rr][c * 8]) = next;
+        __syncthreads();
+        if (tile + kTile < hi) {
+            next = *reinterpret_cast<const uint4*>(plane + base +
+                                                   std::int64_t(tile + kTile + rr) * kD + c * 8);
+        }
+#pragma unroll
+        for (int r = 0; r < kGroupRows; ++r) {
+            if (r >= rows) { break; }
+            float q[4];
+            query(r, q);
+            float part[kTile];
+#pragma unroll
+            for (int kk = 0; kk < kTile; ++kk) {
+                const uint2 word = *reinterpret_cast<const uint2*>(&k_s[kk][4 * lane]);
+                const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
+                const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
+                part[kk] = q[0] * f0.x + q[1] * f0.y + q[2] * f1.x + q[3] * f1.y;
+            }
+            const float sc = key_reduce16(part, lane);
+            float m_tile   = sc;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, o));
+            }
+            const float m_new = fmaxf(m[r], m_tile);
+            const float scale = expf(m[r] - m_new);
+            const float p     = expf(sc - m_new);
+            l[r] = l[r] * scale + 0.5f * warp_sum(p);
+            m[r] = m_new;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[r][j] *= scale; }
+#pragma unroll
+            for (int kk = 0; kk < kTile; ++kk) {
+                const int src = ((kk & 8) ? 16 : 0) | ((kk & 4) ? 8 : 0) | ((kk & 2) ? 4 : 0) |
+                                ((kk & 1) ? 2 : 0);
+                const float pk   = __shfl_sync(0xFFFFFFFFu, p, src);
+                const uint2 word = *reinterpret_cast<const uint2*>(&v_s[kk][4 * lane]);
+                const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
+                const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
+                acc[r][0] += pk * f0.x;
+                acc[r][1] += pk * f0.y;
+                acc[r][2] += pk * f1.x;
+                acc[r][3] += pk * f1.y;
+            }
+        }
+        __syncthreads();
+    }
+    const std::int64_t all = std::int64_t(a.batch) * a.query_heads * a.splits;
+#pragma unroll
+    for (int r = 0; r < kGroupRows; ++r) {
+        if (r >= rows) { break; }
+        const auto row = (std::int64_t(first + r) * a.query_heads + head) * a.splits + split;
+        *reinterpret_cast<float4*>(a.partial + row * kD + 4 * lane) =
+            make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+        if (lane == 0) {
+            a.partial[all * kD + 2 * row]     = m[r];
+            a.partial[all * kD + 2 * row + 1] = l[r];
+        }
+    }
 }
 
 // Block (head, row): merges one query head's splits, thread d the output's dimension d, and gates
@@ -892,6 +1027,15 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
+    if (args.grouped) {
+        if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.ring != 0) {
+            throw std::invalid_argument("grouped decode attention needs a linear F16 cache");
+        }
+        const dim3 groups((args.batch + kGroupRows - 1) / kGroupRows, args.kv_heads, args.splits);
+        ninfer::pdl::launch_arch(groups, kDecodeThreads, 0, stream, decode_attention_group_kernel,
+                                 args);
+        check_launch("decode_attention_group");
+    }
     if (args.paths) {
         if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.batch > 32) {
             throw std::invalid_argument("tree attention needs F16 and at most 32 rows");
