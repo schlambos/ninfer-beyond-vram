@@ -127,7 +127,8 @@ EngineOptions with_family_embedding(EngineOptions options) {
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer and Hy4-Flash");
     }
-    const bool host = ((mistral5 || hy4) && options.expert_residency != ExpertResidency::Device) ||
+    const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
+                      ((mistral5 || hy4) && options.expert_residency != ExpertResidency::Device) ||
                       (hy4 && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;

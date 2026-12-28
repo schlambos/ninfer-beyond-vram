@@ -11,6 +11,9 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#    include <x86intrin.h>
+#endif
 
 #ifdef _WIN32
 #    ifndef NOMINMAX
