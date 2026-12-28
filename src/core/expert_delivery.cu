@@ -7771,7 +7771,7 @@ struct ExpertDelivery::Impl {
         std::vector<FileRead> reads;
         std::vector<DirectRead> window_reads;
         std::vector<StagedCopy> staged_copies;
-        if (!direct && !round_staging && !rounds_ram_only) {
+        if (files && !direct && !round_staging && !rounds_ram_only) {
             round_staging = std::make_unique<PinnedHostBuffer>(
                 std::size_t(std::max<std::uint64_t>(kRoundFileBytes, slot_bytes)));
             allocation.pinned_bytes += round_staging->size();
