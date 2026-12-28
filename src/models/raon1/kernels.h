@@ -219,9 +219,23 @@ void gather_rows_bf16(const __nv_bfloat16* src, const std::int32_t* tok_idx, int
 void scatter_add_weighted_f32(float* dst, const float* src, const std::int32_t* tok_idx,
                               const float* wt, int n, int hidden, cudaStream_t stream);
 
+// WP4 per-layer latency kernels. NINFER_RAON_WP4 is a bit mask read once (default: all on):
+//   1 warp-per-token router, 2 fused hc_post/tail + multi-CTA hc_pre_norm (+Q8 epilogue),
+//   4 cross-layer deferred tail/hc_post, 8 pre-publish reorder (memset after publish, missing-route
+//   sort before the wait). 0 restores the one-thread router and the separate tail/hc kernels.
+enum Wp4Bits : unsigned { kWp4Route = 1U, kWp4HcFuse = 2U, kWp4Defer = 4U, kWp4Reorder = 8U };
+bool wp4_enabled(unsigned bit);
+
+// Sigmoid+bias top-k route. Dispatches to the warp-per-token kernel (bit-identical outputs) unless
+// the mask above disables it or the shape is outside its range.
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held = {});
+
+// The original one-thread-per-token router (the reference the warp kernel is tested against).
+void route_sigmoid_bias_reference(const float* logits, const float* bias, int tokens, int experts,
+                                  int top_k, float scale, std::int32_t* ids, float* weights,
+                                  cudaStream_t stream, const ExpertRouteBias& held = {});
 
 void moe_combine_replace(float* y, int tokens, int width, const unsigned long long* fixed,
                          cudaStream_t stream);

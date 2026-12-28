@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -3016,6 +3017,102 @@ __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
     }
 }
 
+// --- WP4: warp-per-token router -------------------------------------------------------------------
+// Same selection and weights as route_sigmoid_bias_kernel above, bit for bit, by one warp per token
+// instead of one thread: lane l scores experts l, l + 32, ... (sigmoid_f, the bias and the held-expert
+// bonus added in the same order), then top_k rounds of "the lanes' best heads" pick the winner by
+// (score descending, expert index ascending) with NaN scores never a candidate, exactly the total
+// order the sequential insertion list realises. The weights are the winners' unbiased scores summed
+// in rank order from 0.0f (same additions), divided by max(sum, 1e-20f) and multiplied by `scale`.
+// Fewer than top_k candidates leave the id at its rank and the weight at (0 / denom) * scale as before.
+// Pattern and key mapping adapted from iamwavecut/ninfer-all@60c6a287b:src/ops/moe_route/moe_route.cu
+// (select_token / order_key / warp_best, Apache-2.0); the scoring is Raon's.
+__device__ __forceinline__ unsigned int route_order_key(float value) {
+    // A score as an unsigned key in score order, both zeros one key (they tie in the float compare
+    // of the reference kernel). Never 0 for a number: -inf maps to 0x007fffff.
+    const unsigned int u = __float_as_uint(value == 0.0F ? 0.0F : value);
+    return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+}
+
+template <int PerLane>
+__global__ void __launch_bounds__(128)
+    route_sigmoid_bias_warp_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                   int tokens, int experts, int top_k, float scale,
+                                   std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                   ExpertRouteBias held) {
+    const int lane = threadIdx.x & 31;
+    const int t    = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (t >= tokens) { return; } // whole warps only
+    const float* row = logits + std::int64_t(t) * experts;
+    unsigned int key[PerLane]; // 0 = no candidate
+    float sc[PerLane];
+#pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        const int e = lane + 32 * i;
+        key[i]      = 0u;
+        sc[i]       = 0.0F;
+        if (e < experts) {
+            const float s   = sigmoid_f(row[e]);
+            const float b   = bias ? bias[e] : 0.0F;
+            const float hb  = expert_route_bonus(held, e);
+            const float sel = s + b + hb;
+            sc[i]           = s;
+            if (sel == sel) { key[i] = route_order_key(sel); } // NaN-safe
+        }
+    }
+    int my_id    = -1; // lane r keeps rank r
+    float my_sc  = 0.0F;
+#pragma unroll 1
+    for (int r = 0; r < top_k; ++r) {
+        // The lane's best head: the largest key, the lowest expert (= lowest i) among equals.
+        unsigned int top = key[0];
+        int li           = 0;
+#pragma unroll
+        for (int i = 1; i < PerLane; ++i) {
+            if (key[i] > top) {
+                top = key[i];
+                li  = i;
+            }
+        }
+        int win = lane + 32 * li;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const unsigned int other = __shfl_xor_sync(0xffffffffu, top, offset);
+            const int other_win      = __shfl_xor_sync(0xffffffffu, win, offset);
+            if (other > top || (other == top && other_win < win)) {
+                top = other;
+                win = other_win;
+            }
+        }
+        const int owner = win & 31, slot = win >> 5;
+        float w_sc      = 0.0F;
+#pragma unroll
+        for (int i = 0; i < PerLane; ++i) {
+            if (i == slot) { w_sc = sc[i]; }
+        }
+        w_sc = __shfl_sync(0xffffffffu, w_sc, owner);
+        if (top != 0u) {
+            if (lane == owner) {
+#pragma unroll
+                for (int i = 0; i < PerLane; ++i) {
+                    if (i == slot) { key[i] = 0u; }
+                }
+            }
+            if (lane == r) {
+                my_id = win;
+                my_sc = w_sc;
+            }
+        }
+    }
+    float sum = 0.0F;
+    for (int r = 0; r < top_k; ++r) { sum += __shfl_sync(0xffffffffu, my_sc, r); }
+    const float denom = fmaxf(sum, 1e-20F);
+    if (lane < top_k) {
+        ids[t * top_k + lane]     = my_id >= 0 ? my_id : lane;
+        weights[t * top_k + lane] = (my_sc / denom) * scale;
+    }
+}
+
 __global__ void moe_combine_replace_kernel(float* __restrict__ y,
                                            const unsigned long long* __restrict__ fixed,
                                            std::int64_t n) {
@@ -3550,13 +3647,46 @@ void situ_matrix(const float* gu, int pairs, int width, float gate_cap, float up
                                            SituMiddle{gu, width, gate_cap, up_cap}, out, stream);
 }
 
-void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
-                        float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
-                        const ExpertRouteBias& held) {
+bool wp4_enabled(unsigned bit) {
+    static const unsigned mask = [] {
+        const char* v = std::getenv("NINFER_RAON_WP4");
+        return v != nullptr && v[0] != '\0' ? unsigned(std::strtoul(v, nullptr, 0)) : 0xFFFFFFFFu;
+    }();
+    return (mask & bit) != 0;
+}
+
+void route_sigmoid_bias_reference(const float* logits, const float* bias, int tokens, int experts,
+                                  int top_k, float scale, std::int32_t* ids, float* weights,
+                                  cudaStream_t stream, const ExpertRouteBias& held) {
     if (tokens <= 0) { return; }
     route_sigmoid_bias_kernel<<<tokens, 32, 0, stream>>>(logits, bias, experts, top_k, scale, ids,
                                                          weights, held);
     RAON_CUDA_CHECK(cudaGetLastError());
+}
+
+void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
+                        float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
+                        const ExpertRouteBias& held) {
+    if (tokens <= 0) { return; }
+    if (wp4_enabled(kWp4Route) && top_k >= 1 && top_k <= 16 && experts >= 1 && experts <= 512) {
+        // Up to eight tokens (a decode or verify step): one warp a CTA so the tokens spread over SMs.
+        const int warps = tokens <= 8 ? 1 : 4;
+        const int grid  = (tokens + warps - 1) / warps;
+        if (experts <= 128) {
+            route_sigmoid_bias_warp_kernel<4><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        } else if (experts <= 256) {
+            route_sigmoid_bias_warp_kernel<8><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        } else {
+            route_sigmoid_bias_warp_kernel<16><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        }
+        RAON_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    route_sigmoid_bias_reference(logits, bias, tokens, experts, top_k, scale, ids, weights, stream,
+                                 held);
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const unsigned long long* fixed,
