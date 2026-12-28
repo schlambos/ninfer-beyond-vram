@@ -1,0 +1,12 @@
+918f11c628ea40f3d64619c438ae2f779dddc5279406e4f1ad8a0dfe3724f327  bin-qwen4-g7-opt/ninfer
+b09f59a179b27ea5976218d0a337d1b5780e81e50089dd5569c6d2ee6d3393cc  bin-qwen4-g7-opt/ninfer-perplexity
+f28fcd6d0a3c434f4ff03c93cef809eeac07b6efbe68600e3d142b6d38ff4b85  bin-qwen4-g7-opt/ninfer-serve
+1dad40e31ded6bf9b91d246961d9f8af967e110a29ff2c4ea6d12d6f5e1df464  bin-qwen4-ud35/ninfer
+a9ca901797c26aaef92fd3069af3e826386de9f05ef4e085ec99b708fa374f63  bin-qwen4-ud35/ninfer-perplexity
+f906d9157dba8a33c4c8d38ca3fa2b4605bd8a5f173303b4f3e12ecca93c51c0  bin-qwen4-ud35/ninfer-serve
+3fe9532a2ece15d27ede07df6c2bfce5f8c126297b737a9552f5b80c7027acf1  config/qwen4/device-profiles.json
+47d16dae5f09678c79b4814b25f2ce2a4f750e7b47143861b62597a0f916cab4  config/qwen4/ninfer-qwen4.service
+fd4d94c5b89c785e673dd68cf9b53bedbcd6a110fb5713d3556133e5e820f3a9  config/qwen4/run-qwen4.sh
+3c29d4ef154a7ede4df3d5a3c894f3e7097a6cddfa6ba76bd1b1f96b024581c6  models/qwen4-ud35/Qwen4-35B-A3B-UD3.5-IQ2_S-ninfer-v4.ninfer
+bbcb5eb33261278e528545b193057efe8d8e542eda5c921015bea70895c9176a  models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-ninfer-v3.ninfer
+2dae82829102881527d4f8401146638d121c784cdbd622dd7661d9a6ae3d5c7b  models/qwen4/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer

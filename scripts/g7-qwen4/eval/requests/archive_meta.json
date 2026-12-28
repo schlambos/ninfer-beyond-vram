@@ -1,0 +1,1 @@
+{"arch_32k_512": {"prompt_tokens_estimate": 31875, "chars": 158834, "max_tokens": 512}, "arch_65k_512": {"prompt_tokens_estimate": 64923, "chars": 319604, "max_tokens": 512}, "arch_131k_1024": {"prompt_tokens_estimate": 129436, "chars": 633409, "max_tokens": 1024}}
