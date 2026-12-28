@@ -541,11 +541,13 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     auto* operands = static_cast<std::uint8_t*>(operands_.p);
     CUDA_CHECK(cudaMemcpyAsync(operands + o.inputs, host, 4 * kMaxRows * 4,
                                cudaMemcpyHostToDevice, stream));
-    // Coupled when a row draws by Gumbel at a positive temperature; the operands keep greedy
-    // configs otherwise. Every other row of a coupled call selects greedily.
+    // Coupled when a row draws by Gumbel or as a rejection-sampling proposal at a positive
+    // temperature; the operands keep greedy configs otherwise. Every other row of a coupled call
+    // selects greedily.
     const bool coupled =
         std::any_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
-            return c.draw == ops::kSampleDrawGumbel && c.temperature > 0.0F;
+            return (c.draw == ops::kSampleDrawGumbel || c.draw == ops::kSampleDrawProposal) &&
+                   c.temperature > 0.0F;
         });
     if (coupled || sampled_configs_) {
         auto* configs = reinterpret_cast<ops::SamplingConfig*>(
@@ -561,6 +563,10 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                 config.min_p       = samplers[j].min_p;
                 config.seed        = samplers[j].seed;
                 config.draw        = samplers[j].draw;
+                // A proposal row's penalties and the counts they read (a Gumbel row's are zero).
+                config.presence_penalty  = samplers[j].presence_penalty;
+                config.frequency_penalty = samplers[j].frequency_penalty;
+                config.token_counts      = samplers[j].token_counts;
             }
             configs[j] = config;
         }
@@ -609,6 +615,8 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
         }
         work_->reset();
     });
+    proposal_steps_ = k;
+    ++proposal_serial_;
     auto* back = host + 4 * kMaxRows;
     if (!drafts.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
@@ -628,6 +636,17 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     CUDA_CHECK(ninfer::wait_for_stream(stream));
     std::memcpy(drafts.data(), back, b * k * 4);
     std::memcpy(confidence.data(), back + b * k, b * k * 4);
+}
+
+Runtime::ProposalPlanes Runtime::proposal_planes(std::uint32_t row) const noexcept {
+    if (proposal_serial_ == 0 || row >= options_.draft_rows) { return {}; }
+    const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
+    const auto* operands  = static_cast<const std::uint8_t*>(operands_.p);
+    const std::size_t at  = std::size_t(row) * 16 * proposal_steps_;
+    return {.ids    = reinterpret_cast<const std::int32_t*>(operands + o.candidates) + at,
+            .q      = reinterpret_cast<const float*>(operands + o.q) + at,
+            .steps  = proposal_steps_,
+            .serial = proposal_serial_};
 }
 
 void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
