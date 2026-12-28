@@ -12,11 +12,14 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace ninfer::models::raon1::kernels {
@@ -590,6 +593,38 @@ __global__ void rda_conv_silu_kernel(const float* __restrict__ x_in,
                                      float* __restrict__ x_out, float* __restrict__ state_out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) { return; }
+    const float w0 = conv_w[std::int64_t(c) * 4 + 0];
+    const float w1 = conv_w[std::int64_t(c) * 4 + 1];
+    const float w2 = conv_w[std::int64_t(c) * 4 + 2];
+    const float w3 = conv_w[std::int64_t(c) * 4 + 3];
+    float s0 = state_in[0 * std::int64_t(dim) + c];
+    float s1 = state_in[1 * std::int64_t(dim) + c];
+    float s2 = state_in[2 * std::int64_t(dim) + c];
+    for (int t = 0; t < tokens; ++t) {
+        const float cur = x_in[std::int64_t(t) * dim + c];
+        const float val = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        x_out[std::int64_t(t) * dim + c] = silu_f(val);
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+    state_out[0 * std::int64_t(dim) + c] = s0;
+    state_out[1 * std::int64_t(dim) + c] = s1;
+    state_out[2 * std::int64_t(dim) + c] = s2;
+}
+
+// The three q/k/v causal convolutions of a layer in one launch (tokens <= 8): block b of
+// ceil(dim / 256) per stream takes stream b / blocks, each thread one channel exactly as
+// rda_conv_silu_kernel does, so every output and state is that kernel's bit for bit.
+__global__ void rda_conv_silu3_kernel(RdaConv3 a, int tokens, int dim, int blocks_per_stream) {
+    const int stream_id = int(blockIdx.x) / blocks_per_stream;
+    const int c         = (int(blockIdx.x) - stream_id * blocks_per_stream) * blockDim.x + threadIdx.x;
+    if (c >= dim) { return; }
+    const float* __restrict__ x_in     = a.x_in[stream_id];
+    const float* __restrict__ state_in = a.state_in[stream_id];
+    const float* __restrict__ conv_w   = a.conv_w[stream_id];
+    float* __restrict__ x_out          = a.x_out[stream_id];
+    float* __restrict__ state_out      = a.state_out[stream_id];
     const float w0 = conv_w[std::int64_t(c) * 4 + 0];
     const float w1 = conv_w[std::int64_t(c) * 4 + 1];
     const float w2 = conv_w[std::int64_t(c) * 4 + 2];
@@ -3225,6 +3260,20 @@ void rda_conv_silu(const float* x_in, const float* conv_state_in, const float* c
     RAON_CUDA_CHECK(cudaGetLastError());
 }
 
+void rda_conv_silu3(const RdaConv3& args, int tokens, int dim, cudaStream_t stream) {
+    if (tokens <= 0 || dim <= 0) { return; }
+    if (tokens > 8) {
+        for (int i = 0; i < 3; ++i) {
+            rda_conv_silu(args.x_in[i], args.state_in[i], args.conv_w[i], tokens, dim, args.x_out[i],
+                          args.state_out[i], stream);
+        }
+        return;
+    }
+    const int per_stream = (dim + 255) / 256;
+    rda_conv_silu3_kernel<<<3 * per_stream, 256, 0, stream>>>(args, tokens, dim, per_stream);
+    RAON_CUDA_CHECK(cudaGetLastError());
+}
+
 void rda_conv_commit(float* conv_state_live, const float* raw_x, int kept, int dim,
                      cudaStream_t stream) {
     if (kept <= 0 || dim <= 0) { return; }
@@ -3243,13 +3292,30 @@ void rda_prep_gates_and_norm(float* q, float* k, float* v, const float* fb_out,
     RAON_CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+std::atomic<int> g_rda_smem_small{-1}; // -1: from the environment
+bool rda_smem_small() {
+    const int v = g_rda_smem_small.load(std::memory_order_relaxed);
+    if (v >= 0) { return v != 0; }
+    static const bool env = [] {
+        const char* e = std::getenv("NINFER_RAON_RDA_SMEM_KDA");
+        if (e == nullptr || *e == '\0') { return true; }
+        const std::string_view s(e);
+        return !(s == "0" || s == "off" || s == "false" || s == "no");
+    }();
+    return env;
+}
+} // namespace
+
+void set_rda_recurrence_smem_small(int mode) { g_rda_smem_small.store(mode, std::memory_order_relaxed); }
+
 void rda_recurrence(const float* q, const float* k, const float* v, const float* g,
                     const float* beta, const float* curr_state, float* attn_out, float* next_state,
                     int tokens, int heads, cudaStream_t stream) {
     if (tokens <= 0 || heads <= 0) { return; }
     const dim3 grid(heads, 8); // 8 col-groups * 16 cols = 128
     const dim3 block(32, 4);   // 4 warps/CTA
-    if (tokens >= 16) {
+    if (tokens >= 16 || (tokens >= 2 && rda_smem_small())) {
         rda_recurrence_kda128_smem_kernel<16><<<grid, block, 0, stream>>>(
             q, k, v, g, beta, curr_state, attn_out, next_state, tokens, heads);
     } else {

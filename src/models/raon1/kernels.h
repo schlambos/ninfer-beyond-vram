@@ -89,6 +89,17 @@ void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const fl
 void rda_conv_silu(const float* x_in, const float* conv_state_in, const float* conv_w, int tokens,
                    int dim, float* x_out, float* conv_state_out, cudaStream_t stream);
 
+// The q, k and v causal convolutions of one layer in one launch (stream 0 = q, 1 = k, 2 = v): each is
+// rda_conv_silu on its own arguments, bit for bit (tokens <= 8; more tokens run the three launches).
+struct RdaConv3 {
+    const float* x_in[3];
+    const float* state_in[3];
+    const float* conv_w[3];
+    float* x_out[3];
+    float* state_out[3];
+};
+void rda_conv_silu3(const RdaConv3& args, int tokens, int dim, cudaStream_t stream);
+
 void rda_conv_commit(float* conv_state_live, const float* raw_x, int kept, int dim,
                      cudaStream_t stream);
 
@@ -100,6 +111,11 @@ void rda_prep_gates_and_norm(float* q, float* k, float* v, const float* fb_out,
 void rda_recurrence(const float* q, const float* k, const float* v, const float* g,
                     const float* beta, const float* curr_state, float* attn_out, float* next_state,
                     int tokens, int heads, cudaStream_t stream);
+// 2..15 tokens run the shared-memory kernel (rda_recurrence_kda128_smem_kernel: the same per-lane
+// arithmetic with q, k, exp(g) and v staged once a CTA) when on; from 16 tokens it always does, and
+// one token keeps the plain kernel. NINFER_RAON_RDA_SMEM_KDA (default on); mode -1 re-reads it,
+// 0 forces off, 1 on (tests).
+void set_rda_recurrence_smem_small(int mode);
 
 // Turing sm_75 chunked WY (BT=16, D=128) FP16-in/FP32-accum Tensor Core KDA prefill recurrence
 // with zero-sync device-side exact FP32 fallback on FP16 range overflow.

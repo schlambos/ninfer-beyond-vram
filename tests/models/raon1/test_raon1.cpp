@@ -853,6 +853,111 @@ void test_rda_recurrence_chunk16_tc_and_overflow(cudaStream_t stream) {
 
 } // namespace
 
+
+// WP3: the three q/k/v convolutions in one launch are rda_conv_silu on each stream, bit for bit (outputs
+// and carried states, tokens 1..8 and the 2D path above, state updated in place as the engine does).
+void test_rda_conv3_bit_exact(cudaStream_t stream) {
+    const int Dim = 5120;
+    std::mt19937 rng(7771);
+    std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13}) {
+        std::vector<float> hx[3], hs[3], hw[3];
+        DeviceBuffer dx[3] = {DeviceBuffer(std::size_t(T) * Dim * 4), DeviceBuffer(std::size_t(T) * Dim * 4),
+                              DeviceBuffer(std::size_t(T) * Dim * 4)};
+        DeviceBuffer ds_a[3] = {DeviceBuffer(3 * Dim * 4), DeviceBuffer(3 * Dim * 4), DeviceBuffer(3 * Dim * 4)};
+        DeviceBuffer ds_b[3] = {DeviceBuffer(3 * Dim * 4), DeviceBuffer(3 * Dim * 4), DeviceBuffer(3 * Dim * 4)};
+        DeviceBuffer dw[3] = {DeviceBuffer(4 * Dim * 4), DeviceBuffer(4 * Dim * 4), DeviceBuffer(4 * Dim * 4)};
+        DeviceBuffer do_a[3] = {DeviceBuffer(std::size_t(T) * Dim * 4), DeviceBuffer(std::size_t(T) * Dim * 4),
+                                DeviceBuffer(std::size_t(T) * Dim * 4)};
+        DeviceBuffer do_b[3] = {DeviceBuffer(std::size_t(T) * Dim * 4), DeviceBuffer(std::size_t(T) * Dim * 4),
+                                DeviceBuffer(std::size_t(T) * Dim * 4)};
+        rn::kernels::RdaConv3 args{};
+        for (int i = 0; i < 3; ++i) {
+            hx[i].resize(std::size_t(T) * Dim); hs[i].resize(3 * Dim); hw[i].resize(4 * Dim);
+            for (float& v : hx[i]) v = dist(rng);
+            for (float& v : hs[i]) v = dist(rng);
+            for (float& v : hw[i]) v = dist(rng) * 0.5F;
+            CUDA_OK(cudaMemcpy(dx[i].p, hx[i].data(), hx[i].size() * 4, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(ds_a[i].p, hs[i].data(), hs[i].size() * 4, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(ds_b[i].p, hs[i].data(), hs[i].size() * 4, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dw[i].p, hw[i].data(), hw[i].size() * 4, cudaMemcpyHostToDevice));
+            // one stream's state is updated in place (the live conv state), the others to a separate buffer
+            const bool in_place = (i == 0);
+            rn::kernels::rda_conv_silu(static_cast<const float*>(dx[i].p), static_cast<const float*>(ds_a[i].p),
+                                       static_cast<const float*>(dw[i].p), T, Dim, static_cast<float*>(do_a[i].p),
+                                       in_place ? static_cast<float*>(ds_a[i].p) : static_cast<float*>(ds_a[i].p),
+                                       stream);
+            args.x_in[i]      = static_cast<const float*>(dx[i].p);
+            args.state_in[i]  = static_cast<const float*>(ds_b[i].p);
+            args.conv_w[i]    = static_cast<const float*>(dw[i].p);
+            args.x_out[i]     = static_cast<float*>(do_b[i].p);
+            args.state_out[i] = static_cast<float*>(ds_b[i].p);
+        }
+        rn::kernels::rda_conv_silu3(args, T, Dim, stream);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < 3; ++i) {
+            std::vector<float> oa(std::size_t(T) * Dim), ob(oa.size()), sa(3 * Dim), sb(3 * Dim);
+            CUDA_OK(cudaMemcpy(oa.data(), do_a[i].p, oa.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(ob.data(), do_b[i].p, ob.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(sa.data(), ds_a[i].p, sa.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(sb.data(), ds_b[i].p, sb.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(oa.data(), ob.data(), oa.size() * 4) == 0);
+            CHECK(std::memcmp(sa.data(), sb.data(), sa.size() * 4) == 0);
+        }
+    }
+    std::printf("[PASS] test_rda_conv3_bit_exact (tokens 1..9,13: outputs and states memcmp-identical)\n");
+}
+
+// WP3: 2..15 tokens through the shared-memory KDA kernel against the plain kernel, bit for bit, at the
+// shapes the engine runs (40 heads, D = 128) with random gates in the range the model produces.
+void test_rda_recurrence_smem_small_bit_exact(cudaStream_t stream) {
+    const int H = 40, D = 128, Dim = H * D;
+    std::mt19937 rng(4404);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    std::uniform_real_distribution<float> gdist(-4.0F, 0.0F);
+    std::uniform_real_distribution<float> bdist(0.0F, 1.0F);
+    for (int T : {2, 3, 4, 5, 6, 7, 8, 9, 12, 15}) {
+        std::vector<float> hq(std::size_t(T) * Dim), hk(hq.size()), hv(hq.size()), hg(hq.size()),
+            hb(std::size_t(T) * H), hs(std::size_t(H) * D * D);
+        for (float& x : hq) x = dist(rng);
+        for (float& x : hk) x = dist(rng) * 0.2F;
+        for (float& x : hv) x = dist(rng);
+        for (float& x : hg) x = gdist(rng);
+        for (float& x : hb) x = bdist(rng);
+        for (float& x : hs) x = dist(rng) * 0.1F;
+        DeviceBuffer dq(hq.size() * 4), dk(hq.size() * 4), dv(hq.size() * 4), dg(hq.size() * 4),
+            db(hb.size() * 4), ds(hs.size() * 4), oa(hq.size() * 4), ob(hq.size() * 4), na(hs.size() * 4),
+            nb(hs.size() * 4);
+        CUDA_OK(cudaMemcpy(dq.p, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(dk.p, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(dv.p, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(dg.p, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(db.p, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(ds.p, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
+        const auto run = [&](int mode, DeviceBuffer& out, DeviceBuffer& next) {
+            rn::kernels::set_rda_recurrence_smem_small(mode);
+            rn::kernels::rda_recurrence(static_cast<const float*>(dq.p), static_cast<const float*>(dk.p),
+                                        static_cast<const float*>(dv.p), static_cast<const float*>(dg.p),
+                                        static_cast<const float*>(db.p), static_cast<const float*>(ds.p),
+                                        static_cast<float*>(out.p), static_cast<float*>(next.p), T, H,
+                                        stream);
+        };
+        run(0, oa, na);
+        run(1, ob, nb);
+        rn::kernels::set_rda_recurrence_smem_small(-1);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        std::vector<float> a(hq.size()), b(hq.size()), sa(hs.size()), sb(hs.size());
+        CUDA_OK(cudaMemcpy(a.data(), oa.p, a.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(b.data(), ob.p, b.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(sa.data(), na.p, sa.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(sb.data(), nb.p, sb.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0);
+        CHECK(std::memcmp(sa.data(), sb.data(), sa.size() * 4) == 0);
+    }
+    std::printf("[PASS] test_rda_recurrence_smem_small_bit_exact (2..15 tokens: outputs and states memcmp-identical)\n");
+}
+
+
 int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
@@ -875,6 +980,8 @@ int main() {
     test_stream_moe_helpers(stream);
     test_hc_pre_norm_wide_and_rda_conv_2d(stream);
     test_rda_recurrence_chunk16_tc_and_overflow(stream);
+    test_rda_conv3_bit_exact(stream);
+    test_rda_recurrence_smem_small_bit_exact(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");
