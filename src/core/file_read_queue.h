@@ -108,6 +108,34 @@ public:
     [[nodiscard]] bool using_fixed_buffers() const noexcept;
     [[nodiscard]] bool using_sqpoll() const noexcept;
 
+    // Persistent multi-group async io_uring API (Wave 3 unified demand + lookahead pipeline).
+    // Keeps background prefetch SQEs (e.g. group 1) live in hardware while waiting ONLY for the
+    // active demand group (group 0), eliminating per-layer QD=0 NVMe pipeline drains.
+    // All async calls must be serialized by the single owning worker thread.
+    struct AsyncReadOp {
+        QueuedFileRead read;
+        std::uint32_t group = 0;
+        std::uint64_t user_tag = 0;
+    };
+    using AsyncCompleteFn = std::function<void(std::uint64_t user_tag, const QueuedReadResult&)>;
+
+    [[nodiscard]] bool async_supported() const noexcept;
+    [[nodiscard]] std::size_t async_inflight() const noexcept;
+    [[nodiscard]] std::size_t async_group_inflight(std::uint32_t group) const noexcept;
+    [[nodiscard]] std::size_t async_capacity() const noexcept;
+    // Submit up to remaining free slots non-blockingly into the persistent io_uring; returns
+    // number of ops accepted. Buffers must remain alive until on_done fires for each user_tag.
+    std::size_t submit_async(std::span<const AsyncReadOp> ops, const AsyncCompleteFn& on_done = {});
+    // Non-blocking CQE reap; returns number of completed ops delivered to on_done.
+    std::size_t poll_async(const AsyncCompleteFn& on_done);
+    // Block until `done()` returns true (or async_inflight()==0), invoking on_done for every
+    // completed op across all groups as it lands.
+    void wait_async_until(const std::function<bool()>& done, const AsyncCompleteFn& on_done);
+    // Wait until all in-flight ops belonging to `group` finish, leaving other groups in flight.
+    void wait_async_group(std::uint32_t group, const AsyncCompleteFn& on_done);
+    // Drain every in-flight async op across all groups cleanly.
+    void drain_async(const AsyncCompleteFn& on_done);
+
 private:
     struct Impl;
     explicit FileReadQueue(std::unique_ptr<Impl> impl);

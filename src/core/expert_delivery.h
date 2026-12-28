@@ -690,6 +690,7 @@ public:
     [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
     [[nodiscard]] bool lookahead_enabled() const noexcept;
     [[nodiscard]] bool lookahead_wants_pre2() const noexcept;
+    void kick_lookahead() noexcept;
     [[nodiscard]] ExpertLookaheadRing* lookahead_ring_device() const noexcept;
     [[nodiscard]] std::uint32_t* lookahead_seq_device() const noexcept;
     void sweep_prepare(cudaStream_t compute_stream, bool need_full_banks = true);
