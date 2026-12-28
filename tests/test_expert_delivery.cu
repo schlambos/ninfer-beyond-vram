@@ -2662,6 +2662,138 @@ int eot_only_rounds(DeviceContext& device, const std::filesystem::path& path) {
     return all_ok ? 0 : 1;
 }
 
+// The balanced split under ExpertSplitOptions, and the service thread's idle poll, through a whole
+// delivery. Every pair is cached, missing or computed on the CPU exactly once whatever the split
+// prices (partition) and the CPU reads each expert's bytes exactly (echo): for single-token calls
+// (top_k pairs), calls of three tokens and calls from a delivery whose poll has backed off to 2 ms.
+// A single-token call under the "width" policy copies far less than under the legacy split (whose
+// copy probe fires every eighth call: the width reaches the split), samples taken with copies in
+// flight reach the CPU fit, and the first call after a pause longer than the 500 ms window, when
+// the thread sleeps 2 ms between looks, is still served.
+int split_policy(DeviceContext& device, const std::filesystem::path& path) {
+    bool all_ok = true;
+    const auto check = [&](bool condition, const char* sub, const std::string& what) {
+        if (!condition) {
+            std::printf("split policy [%s]: %s\n", sub, what.c_str());
+            all_ok = false;
+        }
+    };
+    struct Run {
+        std::uint64_t bad = 0, copied_bytes = 0, cpu_experts = 0, calls = 0;
+        double after_pause_ms = 0;
+    };
+    const auto scenario = [&](const ExpertSplitPolicy& policy, int pairs, int routed, int passes,
+                              bool pause) {
+        Fixture fixture(false, path);
+        PairEcho echo;
+        ExpertDeliveryOptions options;
+        options.copy_kernel           = copy_kernel;
+        options.pair_capacity         = kPairs;
+        options.top_k                 = 4;
+        options.cache_bytes           = 2ULL << 20; // nine slots: most of a call misses
+        options.cpu.products          = &echo;
+        options.cpu.input_bytes       = kPairs * 4;
+        options.cpu.product_bytes     = kPairs * 4;
+        options.cpu.balance           = true;
+        options.cpu.threads           = 2;
+        options.cpu.split             = policy.split;
+        options.idle                  = policy.idle;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+        failures.fill();
+        visited.fill();
+        cpu_pairs.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        const auto one_pass = [&](int pass) {
+            for (int p = 0; p < pairs; ++p) { routes[std::size_t(p)] = (pass + p % routed) % kExperts; }
+            ids.copy_from_host(routes.data(), std::size_t(pairs) * 4);
+            for (int l = 0; l < kLayers; ++l) {
+                const auto* id = static_cast<const std::int32_t*>(ids.p);
+                const ExpertDelivery::Input input{id, std::size_t(pairs) * 4};
+                const auto call = delivery.begin(l, id, std::uint32_t(pairs), device.stream,
+                                                 std::span<const ExpertDelivery::Input>{&input, 1});
+                inspect<<<pairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, pairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<pairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, pairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                partition<<<(pairs + 255) / 256, 256, 0, device.stream>>>(
+                    id, call.cached_ids, call.missing_ids,
+                    static_cast<const std::int32_t*>(call.products), call.cpu, pairs,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(cpu_pairs.p));
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                delivery.drain();
+            }
+        };
+        Run run;
+        const auto start = delivery.stats();
+        for (int pass = 0; pass < passes; ++pass) { one_pass(pass); }
+        if (pause) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700)); // past the 500 ms window
+            const auto t0 = std::chrono::steady_clock::now();
+            one_pass(passes);
+            run.after_pause_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        const auto total = delivery.stats() - start;
+        unsigned long long bad = 0;
+        failures.copy_to_host(&bad, 8);
+        run.bad          = bad + echo.bad;
+        run.copied_bytes = total.copied_bytes;
+        run.cpu_experts  = total.cpu_experts;
+        run.calls        = total.requests;
+        return run;
+    };
+    const auto text = [](const Run& r) {
+        return "calls " + std::to_string(r.calls) + ", copied " + std::to_string(r.copied_bytes) +
+               " B, cpu experts " + std::to_string(r.cpu_experts) + ", bad " + std::to_string(r.bad);
+    };
+
+    const auto legacy = expert_split_policy_preset("legacy", 4);
+    const auto width  = expert_split_policy_preset("width", 4);
+    // Single-token calls: four pairs, four experts.
+    const Run narrow_old = scenario(legacy, 4, 4, 400, false);
+    const Run narrow_new = scenario(width, 4, 4, 400, false);
+    check(narrow_old.bad == 0 && narrow_new.bad == 0, "narrow", "exact partition and bytes");
+    check(narrow_old.copied_bytes > 0 && narrow_old.cpu_experts > 0, "narrow",
+          "legacy mixes copies and CPU: " + text(narrow_old));
+    check(narrow_new.cpu_experts > 0 && narrow_new.copied_bytes * 2 < narrow_old.copied_bytes,
+          "narrow", "width copies far less than legacy: " + text(narrow_new) + " vs " + text(narrow_old));
+    // Three-token calls (twelve pairs of six experts) keep the eight-call probe under both.
+    const Run wide_old = scenario(legacy, 12, 6, 100, false);
+    const Run wide_new = scenario(width, 12, 6, 100, false);
+    check(wide_old.bad == 0 && wide_new.bad == 0, "wide", "exact partition and bytes");
+    check(wide_new.copied_bytes > 0 && wide_new.cpu_experts > 0, "wide",
+          "a wider call still mixes copies and CPU: " + text(wide_new));
+    // The CPU's samples that carried copies had the DMA's contention taken off before they were
+    // fitted (the run completes and stays exact with the contention on and with it off).
+    auto no_contention = width;
+    no_contention.split.cpu_dma_us_per_mb = 0.0;
+    const Run wide_plain = scenario(no_contention, 12, 6, 100, false);
+    check(wide_plain.bad == 0 && wide_plain.cpu_experts > 0, "contention off", text(wide_plain));
+    // The idle poll: 2 ms sleeps after 1 ms of idle; a call after a 700 ms pause is served and the
+    // partition still exact.
+    auto backed_off            = width;
+    backed_off.idle.poll_us    = 50;
+    backed_off.idle.deep_after_ms = 1;
+    backed_off.idle.deep_poll_us  = 2000;
+    const Run paused = scenario(backed_off, 12, 6, 6, true);
+    check(paused.bad == 0, "idle", "exact partition and bytes after the pause: " + text(paused));
+    check(paused.after_pause_ms < 2000.0, "idle",
+          "the call after a pause is served promptly: " + std::to_string(paused.after_pause_ms) + " ms");
+    std::printf("split policy: narrow legacy [%s] width [%s]; wide legacy [%s] width [%s]; after a "
+                "700 ms pause with a 2 ms poll the first pass took %.1f ms %s\n",
+                text(narrow_old).c_str(), text(narrow_new).c_str(), text(wide_old).c_str(),
+                text(wide_new).c_str(), paused.after_pause_ms, all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2703,6 +2835,14 @@ int main(int argc, char** argv) {
         DeviceContext device(0);
         if (argc == 2 && std::string(argv[1]) == "--admission-only") {
             return admission_boundaries(device);
+        }
+        if (argc == 2 && std::string(argv[1]) == "--split-only") {
+            const auto dir = std::filesystem::temp_directory_path() /
+                ("ninfer-expert-delivery-split-" + std::to_string(
+                    std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(dir);
+            struct Remove { std::filesystem::path path; ~Remove() { std::filesystem::remove_all(path); } } remove{dir};
+            return split_policy(device, dir);
         }
         if (argc == 2 && std::string(argv[1]) == "--eot-only") {
             const auto dir = std::filesystem::temp_directory_path() /
@@ -2751,6 +2891,7 @@ int main(int argc, char** argv) {
             failures += tier_policy(device);
             failures += cpu_miss_promotion(device, path);
             failures += eot_only_rounds(device, path);
+            failures += split_policy(device, path);
             failures += slot_pools(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {

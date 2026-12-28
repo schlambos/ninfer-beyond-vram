@@ -863,6 +863,7 @@ struct ExpertDelivery::Impl {
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
         : rank(r), options(o) {
         DeviceBinding bind(rank.device);
+        split.configure(options.cpu.split);
         if (specs.empty() || options.pair_capacity == 0) {
             throw std::invalid_argument("expert delivery: layers and pair capacity are required");
         }
@@ -5051,6 +5052,7 @@ struct ExpertDelivery::Impl {
     // recent hits or by tier count, without imposing a gpu_least floor or redirecting CPU misses.
     const std::vector<std::int32_t>& cpu_share(std::size_t li, const std::uint32_t* needed,
                                                int held, bool hottest_first, bool wide,
+                                               std::uint32_t call_pairs,
                                                ExpertDeliveryStats& delta) {
         const auto& layer = layers[li];
         ExpertOrder& order = share_order;
@@ -5085,7 +5087,7 @@ struct ExpertDelivery::Impl {
         if (options.cpu.balance) {
             share_pairs.clear();
             for (const auto& [n, e] : order) { share_pairs.push_back(int(n)); }
-            count = split.cpu_count(share_pairs, megabytes(li), gpu_least);
+            count = split.cpu_count(share_pairs, megabytes(li), gpu_least, call_pairs);
         } else {
             const std::size_t eligible = order.size() - gpu_least;
             count = std::min(eligible,
@@ -5112,7 +5114,8 @@ struct ExpertDelivery::Impl {
     // missing ids without the CPU's pairs, its products and flag for the device.
     void compute_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                      const std::uint32_t* needed, ExpertDeliveryStats& delta,
-                     const std::function<void()>& issue, bool timed) {
+                     const std::function<void()>& issue, bool timed,
+                     std::uint64_t copied_before) {
         auto* flag = static_cast<std::int32_t*>(host_flag->data());
         if (cpu.empty()) {
             issue();
@@ -5320,12 +5323,17 @@ struct ExpertDelivery::Impl {
         for (const auto e : cpu) {
             const int n = int(needed[e] & kCountMask);
             delta.cpu_pairs += std::uint64_t(n);
-            work_done += ExpertSplit::cpu_work(megabytes(li), n);
+            work_done += split.work(megabytes(li), n);
         }
         tier->observe(ExpertTier::Service::Cpu, microseconds / double(cpu.size()));
         delta.cpu_experts += cpu.size();
         delta.read_bytes += file_bytes;
-        if (options.cpu.balance) { split.computed(work_done, microseconds + read_us); }
+        if (options.cpu.balance) {
+            // Copies were in flight when `timed`: the DMA's contention comes off the sample, by the
+            // megabytes the call copied (issue() has queued them all by now).
+            split.computed(work_done, microseconds + read_us,
+                           timed ? double(delta.copied_bytes - copied_before) / 1e6 : 0.0);
+        }
     }
 
     // The step of a request a stall message names (CudaHostHandshake::phase), with how this
@@ -5565,7 +5573,8 @@ struct ExpertDelivery::Impl {
         const std::vector<std::int32_t> no_cpu;
         const auto& cpu = cpu_operands
                               ? cpu_share(li, needed, held,
-                                          (options.fxs && !wide) || promoting, wide, delta)
+                                          (options.fxs && !wide) || promoting, wide,
+                                          request.width, delta)
                               : no_cpu;
         call_cpu_active = !cpu.empty();
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
@@ -5971,7 +5980,7 @@ struct ExpertDelivery::Impl {
         cold_demand = !wide && !prompting;
         share_read_us = -1;
         if (layer.cpu && host_flag) {
-            compute_cpu(li, cpu, request.width, needed, delta, issue, timed);
+            compute_cpu(li, cpu, request.width, needed, delta, issue, timed, copied_before);
         } else {
             issue();
         }
@@ -6333,7 +6342,16 @@ struct ExpertDelivery::Impl {
                         std::this_thread::yield();
                     }
                 } else {
-                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    // Past the active window: look again every options.idle.poll_us (20 us unless
+                    // the owner chose otherwise), and every deep_poll_us once nothing has called
+                    // for deep_after_ms more. A longer sleep lets the package reach its deep
+                    // C-states between requests (a 20 us poll is 14.5k wakeups a second and keeps
+                    // a Dell G7 at 15.8 W idle against 2.3 W with 250 us); the first call after a
+                    // pause waits at most that long for this thread to see it.
+                    const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             now - active_until).count();
+                    std::this_thread::sleep_for(
+                        std::chrono::microseconds(options.idle.sleep_us(idle_ms)));
                 }
                 continue;
             }
