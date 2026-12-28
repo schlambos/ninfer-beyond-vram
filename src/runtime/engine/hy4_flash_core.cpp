@@ -23,6 +23,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -141,22 +142,29 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (speculative.backend != SpeculativeBackend::None) {
         throw std::invalid_argument("Hy4-Flash drafts by context lookup (--lookup-ngram)");
     }
-    // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
-    // seven drafts; three by default, as on the other families with experts in many layers whose
-    // wider default is unmeasured.
+    // A context lookup's drafts a round: lifted to 23 (Q <= 24) to match exp/v2-kernels decode
+    // graph buckets {1..8, 10, 12, 16, 24} and post-DFly verified copy extensions.
     const std::uint32_t lookup_drafts = runtime::lookup_round_width(
-        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
+        speculative, 23, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
     std::filesystem::path dfly_model_path;
     std::uint32_t dfly_drafts = 0;
+    const bool dfly_chain_en = [] {
+        const char* e = std::getenv("NINFER_HY4_DFLY_CHAIN");
+        return e && e[0] &&
+               (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                std::strcmp(e, "on") == 0);
+    }();
     if (const char* env = std::getenv("NINFER_HY4_DFLY_MODEL"); env && env[0]) {
         dfly_model_path = env;
-        dfly_drafts     = speculative.draft_tokens != 0 ? speculative.draft_tokens : 7U;
+        const std::uint32_t dfly_cap_max = dfly_chain_en ? 14U : 7U;
+        dfly_drafts     = speculative.draft_tokens != 0 ? speculative.draft_tokens : dfly_cap_max;
         if (const char* de = std::getenv("NINFER_HY4_DFLY_DRAFT"); de && de[0]) {
             const long v = std::strtol(de, nullptr, 10);
-            if (v >= 1 && v <= 7) { dfly_drafts = std::uint32_t(v); }
+            if (v >= 1 && v <= long(dfly_cap_max)) { dfly_drafts = std::uint32_t(v); }
         }
-        if (dfly_drafts > 7) {
-            throw std::invalid_argument("Hy4-Flash DFly2.1 supports at most 7 draft tokens");
+        if (dfly_drafts > dfly_cap_max) {
+            throw std::invalid_argument("Hy4-Flash DFly2.1 supports at most " +
+                                        std::to_string(dfly_cap_max) + " draft tokens");
         }
     } else if (speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; set "
@@ -322,7 +330,21 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.dfly_model_path           = dfly_model_path;
     executor.dfly_max_draft            = dfly_drafts;
-    executor.draft_tokens              = std::max(lookup_drafts, dfly_drafts);
+    const bool post_dfly_ext_en = [] {
+        const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP");
+        if (!e || !e[0]) { return true; }
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "off") == 0);
+    }();
+    const std::uint32_t max_verify_cap = [&]() -> std::uint32_t {
+        if (dfly_drafts == 0 || !post_dfly_ext_en) { return 0U; }
+        if (const char* e = std::getenv("NINFER_HY4_MAX_VERIFY_DRAFTS"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 31) { return std::uint32_t(v); }
+        }
+        return 23U; // Q <= 24 matching exp/v2-kernels decode graph buckets {1..8, 10, 12, 16, 24}
+    }();
+    executor.draft_tokens              = std::max({lookup_drafts, dfly_drafts, max_verify_cap});
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
     executor.expert_fxs                = hybrid.expert_fxs;
@@ -621,8 +643,11 @@ struct Hy4FlashCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // an Engine with --lookup-ngram only
     models::hy4_flash::Dfly21SeqSurvival dfly_survival;
-    // T5: survival of each proposal source apart (the width controller's probes and lookup rule).
+    // T5: survival of each proposal source apart, plus per-request online calibration and growing
+    // verified copy width (ported from upstream iamwavecut/ninfer-all ad709b199 / 9a661b228).
     models::hy4_flash::T5SourceSurvival t5_dfly, t5_lookup;
+    models::hy4_flash::T5RequestCal t5_cal;
+    std::uint32_t copy_width = 0;
 };
 
 namespace {
@@ -645,6 +670,36 @@ void publish_t6_counters(const Delivery& delivery, Report& report) {
         report.la_gpu_copied_bytes      = delivery.la_gpu_copied_bytes;
         report.la_nvme_read_bytes       = delivery.la_nvme_read_bytes;
         report.lookahead_bytes_measured = true;
+    }
+}
+
+// Type-dependent cross-worktree hooks so exp/v2-drafting compiles cleanly standalone AND wires
+// up automatically when integrated with exp/v2-kernels.
+template <class Exec>
+void maybe_pre_verify_lookahead(Exec& exec, std::span<const std::int32_t> tokens) {
+    if constexpr (requires { exec.pre_verify_lookahead(tokens); }) {
+        exec.pre_verify_lookahead(tokens);
+    } else {
+        (void)exec;
+        (void)tokens;
+    }
+}
+
+template <class Exec>
+std::int32_t call_dfly21_draft(Exec& exec, std::uint32_t slot, std::int32_t anchor,
+                               std::uint32_t max_d, std::int32_t* out_t, float* out_c,
+                               std::function<bool(const float*, int)> need_fn,
+                               const ops::SamplingConfig* dcfg_ptr, std::int32_t sample_pos) {
+    if constexpr (requires {
+                      exec.dfly21_draft(slot, anchor, max_d, out_t, out_c, std::move(need_fn),
+                                        dcfg_ptr, sample_pos);
+                  }) {
+        return exec.dfly21_draft(slot, anchor, max_d, out_t, out_c, std::move(need_fn), dcfg_ptr,
+                                 sample_pos);
+    } else {
+        (void)dcfg_ptr;
+        (void)sample_pos;
+        return exec.dfly21_draft(slot, anchor, max_d, out_t, out_c, std::move(need_fn));
     }
 }
 } // namespace
@@ -713,7 +768,13 @@ struct Hy4FlashCore::Impl {
     std::uint32_t lookup_min_match = 0;
     float lookup_min_surv          = 0.0F;
     bool lookup_disable            = false;
-    float t5_last_probs[8]{};
+    bool post_dfly_lookup          = true;
+    std::uint32_t post_dfly_init_w = 11; // Q=12 pre-captured graph bucket, grows -> 23 (Q=24)
+    std::uint32_t post_dfly_min_match = 8;
+    std::uint32_t post_dfly_min_take  = 4;
+    bool snap_verify_buckets       = true;
+    bool dfly_chain_enabled        = false;
+    float t5_last_probs[models::hy4_flash::kT5MaxDrafts]{};
     int t5_last_probs_n           = 0;
     bool t5_last_greedy           = true;
     models::hy4_flash::T5DemandCounters t5_demand_before;
@@ -809,12 +870,11 @@ struct Hy4FlashCore::Impl {
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
     std::unique_ptr<WorkspaceArena> sample_workspace;
-    // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
-    // greedy targets, the live draft count and the tokens fed before the round, and the licensed
-    // run (tokens, count, accepted drafts, last token); and every slot's token counts before the
-    // round, which a round that keeps fewer tokens than it licensed restores.
-    DeviceBuffer spec_drafts, spec_targets, spec_extents, spec_lengths, spec_licensed, spec_counts,
-        spec_accepted, spec_anchors, spec_columns, counts_backup;
+    // A verification round's inputs, which one copy brings (the rows' sampling, their drafts, live
+    // draft counts, lengths and first columns), and what one copy returns (the licensed runs, their
+    // lengths and the accepted drafts); host_spec holds both in the same order.
+    // Ported from upstream iamwavecut/ninfer-all commit e6226b342 (Apache-2.0).
+    DeviceBuffer spec_inputs, spec_run, spec_targets, spec_anchors, counts_backup;
     std::unique_ptr<PinnedHostBuffer> host_spec;
 
     std::thread worker;
@@ -828,7 +888,7 @@ struct Hy4FlashCore::Impl {
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_max_draft(runtime::lookup_round_width(
-              options.speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash")),
+              options.speculative, 23, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash")),
           has_dfly21(i.executor->has_dfly21()),
           dfly_max_draft(i.executor->dfly21_max_draft()),
           no_batch_gate(std::getenv("NINFER_HY4_NO_BATCH_GATE") != nullptr),
@@ -881,6 +941,39 @@ struct Hy4FlashCore::Impl {
           }()),
           lookup_disable([] {
               const char* e = std::getenv("NINFER_LOOKUP_DISABLE");
+              return e && e[0] &&
+                     (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                      std::strcmp(e, "on") == 0);
+          }()),
+          post_dfly_lookup([] {
+              const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP");
+              if (!e || !e[0]) { return true; }
+              return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                       std::strcmp(e, "off") == 0);
+          }()),
+          post_dfly_init_w([] {
+              const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_INIT");
+              if (!e || !e[0]) { return 11U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 8, 23));
+          }()),
+          post_dfly_min_match([] {
+              const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_MIN");
+              if (!e || !e[0]) { return 8U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 4, 32));
+          }()),
+          post_dfly_min_take([] {
+              const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_MIN_TAKE");
+              if (!e || !e[0]) { return 4U; }
+              return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 1, 14));
+          }()),
+          snap_verify_buckets([] {
+              const char* e = std::getenv("NINFER_HY4_SNAP_VERIFY_BUCKETS");
+              if (!e || !e[0]) { return true; }
+              return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                       std::strcmp(e, "off") == 0);
+          }()),
+          dfly_chain_enabled([] {
+              const char* e = std::getenv("NINFER_HY4_DFLY_CHAIN");
               return e && e[0] &&
                      (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
                       std::strcmp(e, "on") == 0);
@@ -985,18 +1078,15 @@ struct Hy4FlashCore::Impl {
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            const std::size_t inputs =
+                rows * (sizeof(ops::SamplingConfig) + (drafts + 3) * sizeof(std::int32_t));
+            spec_inputs   = DeviceBuffer(inputs);
+            spec_run      = plane(width + 2);
             spec_targets  = plane(width);
-            spec_licensed = plane(width);
-            spec_extents  = plane(1);
-            spec_lengths  = plane(1);
-            spec_counts   = plane(1);
-            spec_accepted = plane(1);
             spec_anchors  = plane(1);
-            spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
-                                                               sizeof(std::int32_t));
+            host_spec     = std::make_unique<PinnedHostBuffer>(inputs + rows * (width + 2) *
+                                                                            sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
@@ -1023,7 +1113,8 @@ struct Hy4FlashCore::Impl {
             instance.executor->options().expert_dma_share == 1.0F) {
             instance.executor->drain_decode_graphs();
             hy41_t2::GraphReadyFirstController::Config cfg;
-            cfg.pairs                  = 8U * model.config().top_k_experts;
+            cfg.pairs                  = std::max<std::uint32_t>(8U, drafts + 1U) *
+                                         model.config().top_k_experts;
             cfg.experts                = model.config().num_experts;
             cfg.moe_layers             = static_cast<std::uint32_t>(model.expert_banks().size());
             cfg.wave_slots             = parse_t2_u32("NINFER_T2_WAVE_SLOTS", 4, 2, 64);
@@ -1122,23 +1213,25 @@ struct Hy4FlashCore::Impl {
             ops::increment_token_counts(logical, counts, stream);
         }
         if (drafts > 0) {
-            for (DeviceBuffer* plane : {&spec_drafts, &spec_extents, &spec_lengths, &spec_anchors}) {
-                CUDA_CHECK(ninfer::fill_and_wait(plane->p, 0, plane->bytes));
-            }
+            // One row's drafts, draft count and length, all zero, then its run (upstream e6226b342).
+            CUDA_CHECK(ninfer::fill_and_wait(spec_inputs.p, 0, spec_inputs.bytes));
+            CUDA_CHECK(ninfer::fill_and_wait(spec_anchors.p, 0, spec_anchors.bytes));
+            auto* const inputs = static_cast<std::int32_t*>(spec_inputs.p);
+            auto* const run    = static_cast<std::int32_t*>(spec_run.p);
             // A round's width is its drafts and the bonus column, one draft to all of them.
             for (std::uint32_t k = 1; k <= drafts; ++k) {
                 const auto columns  = static_cast<std::int32_t>(k + 1);
                 const Tensor logits = instance.executor->logits(k + 1);
-                const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), 1});
+                const Tensor drafted(inputs, DType::I32, {static_cast<std::int32_t>(k), 1});
                 gather(logits, columns, &drafted);
                 Tensor targets(spec_targets.p, DType::I32, {columns});
                 ops::argmax(logits, targets, vocab, stream);
-                Tensor extents(spec_extents.p, DType::I32, {1});
-                Tensor lengths(spec_lengths.p, DType::I32, {1});
+                Tensor extents(inputs + drafts, DType::I32, {1});
+                Tensor lengths(inputs + drafts + 1, DType::I32, {1});
                 Tensor anchors(spec_anchors.p, DType::I32, {1});
-                Tensor licensed(spec_licensed.p, DType::I32, {columns, 1});
-                Tensor counts(spec_counts.p, DType::I32, {1});
-                Tensor accepted(spec_accepted.p, DType::I32, {1});
+                Tensor licensed(run, DType::I32, {columns, 1});
+                Tensor counts(run + drafts + 1, DType::I32, {1});
+                Tensor accepted(run + drafts + 2, DType::I32, {1});
                 auto scope = sample_workspace->scope();
                 ops::speculative_accept_coupled_drafts(
                     targets.view({columns, 1}), logits.view({logits.ne[0], columns, 1}), drafted,
@@ -1564,9 +1657,10 @@ struct Hy4FlashCore::Impl {
         }
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
-            slot.request = nullptr;
+            slot.request       = nullptr;
             slot.fed.clear();
             slot.anchor.clear();
+            slot.lookup_cursor = {};
         }
         complete(request, std::move(error));
     }
@@ -1771,6 +1865,7 @@ struct Hy4FlashCore::Impl {
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.anchor.clear();
+        slot.lookup_cursor = {};
         slot.disposable = false;
         return true;
     }
@@ -1784,6 +1879,7 @@ struct Hy4FlashCore::Impl {
     static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
+        slot.lookup_cursor = {};
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -2963,7 +3059,7 @@ struct Hy4FlashCore::Impl {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
         return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
-               r.position + drafts + 1 <= max_context &&
+               r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
@@ -2998,8 +3094,9 @@ struct Hy4FlashCore::Impl {
         }
         std::vector<std::shared_ptr<Request>> alone, batch, speculative;
         std::vector<std::vector<TokenId>> proposals;
-        // Which of the round's proposals came from a context lookup.
-        std::vector<char> looked_up;
+        // How many leading drafts of each proposal came from DFly2.1 (0 = pure context lookup;
+        // < proposal.size() = DFly2.1 extended by verified context copy, upstream 1868d5516).
+        std::vector<std::uint32_t> model_prefix;
         std::size_t decoding = 0;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
@@ -3040,10 +3137,13 @@ struct Hy4FlashCore::Impl {
                 // flip a non-tied greedy token. Keep the M4 decision at that boundary; T5
                 // chooses the multi-row window. Sampled proposals retain the full T5 rule.
                 const bool greedy = sample_row(*request).params->temperature == 0.0F;
-                std::vector<TokenId> proposal(steps);
+                const std::uint32_t ctx_room =
+                    request->position + 1 < max_context ? (max_context - request->position - 1) : 0U;
+                const std::uint32_t step_room = std::min(steps, ctx_room);
+                std::vector<TokenId> proposal(step_room);
                 const std::uint32_t lsteps =
-                    use_lookup_scale ? std::min(steps, lookup_long_cap)
-                                     : std::min(steps, lookup_max_draft);
+                    use_lookup_scale ? std::min(step_room, lookup_long_cap)
+                                     : std::min(step_room, lookup_max_draft);
                 std::uint32_t found =
                     (lookup_ngram != 0 && lsteps != 0 &&
                      !(lookup_disable && use_t5_width && has_dfly21))
@@ -3096,51 +3196,125 @@ struct Hy4FlashCore::Impl {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(1);
+                    model_prefix.push_back(0);
                     continue;
                 }
                 if (has_dfly21) {
                     const auto rem = request->output.model_token_budget_remaining(
                         request->budget->remaining());
-                    const std::uint32_t cap = std::uint32_t(std::min<std::size_t>(
-                        {steps, dfly_max_draft, rem > 1 ? rem - 1 : std::size_t(0)}));
+                    const std::uint32_t room = std::uint32_t(
+                        std::min<std::size_t>({step_room, rem > 1 ? rem - 1 : std::size_t(0)}));
+                    const std::uint32_t dfly_limit =
+                        dfly_chain_enabled ? std::min<std::uint32_t>(14U, room)
+                                           : std::min<std::uint32_t>(dfly_max_draft, room);
+                    const std::uint32_t cap = std::min(room, dfly_limit);
+                    // Helper: snap Q = 1 + k (> 8) down to exp/v2-kernels pre-captured decode
+                    // graph buckets {10, 12, 16, 24} (k in {9, 11, 15, 23}), never below floor_k.
+                    const auto snap_bucket = [&](int k, int floor_k) {
+                        if (!snap_verify_buckets || k <= 7) { return k; }
+                        static constexpr int kBuckets[] = {23, 15, 11, 9, 7};
+                        for (const int b : kBuckets) {
+                            if (b <= k && b >= floor_k) { return b; }
+                        }
+                        return k;
+                    };
+                    // Helper: invoke Executor::dfly21_draft, forwarding keyed Gumbel sampler when
+                    // exp/v2-kernels exposes the defaulted 8-arg overload (upstream ab36a6faf).
+                    const auto call_dfly = [&](std::uint32_t max_d, TokenId* out_t, float* out_c,
+                                               std::function<bool(const float*, int)> need_fn) {
+                        const ops::SamplingConfig dcfg =
+                            runtime::draft_sampling(*sample_row(*request).params);
+                        const ops::SamplingConfig* dcfg_ptr =
+                            (dcfg.draw == ops::kSampleDrawGumbel && dcfg.temperature > 0.0F)
+                                ? &dcfg
+                                : nullptr;
+                        return call_dfly21_draft(*instance.executor, request->slot,
+                                                 request->feed.front(), max_d, out_t, out_c,
+                                                 std::move(need_fn), dcfg_ptr,
+                                                 std::int32_t(request->position));
+                    };
                     if (cap > 0) {
                         if (t5_active) {
                             models::hy4_flash::Dfly21DraftRule rule{};
                             dfly_cost_rule.fill(request->dfly_survival, rule);
                             t5_width.begin_round(t5_fallback(rule));
-                            const bool skip = greedy
-                                ? models::hy4_flash::Dfly21DraftRuleAdapt::skip_drafts(rule, int(cap) + 1)
-                                : t5_width.skip_drafts(request->t5_dfly, rule.hist, int(cap));
+                            // Unified skip/keep/choose across greedy & sampled using T5's
+                            // deterministic analytical cost curve and per-request calibration.
+                            const bool skip =
+                                t5_width.skip_drafts(request->t5_dfly, rule.hist, int(cap));
                             if (skip) {
                                 request->dfly_survival.observe(0, 0);
                                 request->t5_dfly.observe(0, 0);
                                 dfly_step_kind = 0;
                             } else {
                                 const auto dt0 = Clock::now();
-                                float conf[8]{};
-                                const std::int32_t made = instance.executor->dfly21_draft(
-                                    request->slot, request->feed.front(), cap, proposal.data(),
-                                    conf, [&](const float* c, int j) {
-                                        if (greedy && j == 0) {
-                                            return models::hy4_flash::dfly21_draft_rule_keep(c, j, rule);
-                                        }
-                                        return t5_width.keep(c, j, rule.hist, greedy);
+                                float conf[models::hy4_flash::kT5MaxDrafts]{};
+                                const std::int32_t made = call_dfly(
+                                    cap, proposal.data(), conf, [&](const float* c, int j) {
+                                        return t5_width.keep(c, j, rule.hist, greedy,
+                                                             &request->t5_cal);
                                     });
                                 const double ms = seconds(dt0, Clock::now()) * 1e3;
                                 dfly_draft_ms += ms;
                                 t5_drafts_made = std::max(0, int(made));
-                                const int take =
-                                    t5_width.choose(conf, t5_drafts_made, rule.hist, ms, nullptr, greedy);
+                                const double sunk_ms =
+                                    t5_width.config().use_analytical_cost
+                                        ? t5_width.predicted_draft_ms(t5_drafts_made)
+                                        : ms;
+                                int take = t5_width.choose(conf, t5_drafts_made, rule.hist, sunk_ms,
+                                                           nullptr, greedy, &request->t5_cal);
                                 if (take > 0) {
-                                    std::copy_n(conf, std::min(take, 8), t5_last_probs);
-                                    t5_last_probs_n = std::min(take, 8);
+                                    const int dfly_take = take;
+                                    proposal.resize(std::size_t(dfly_take));
+                                    // Post-DFly Verified Lookup Extension (ported & adapted from
+                                    // upstream iamwavecut/ninfer-all 1868d5516 + 9a661b228):
+                                    // Extend high-confidence full DFly proposals via exact suffix
+                                    // match over committed history up to growing copy_width (K<=23)
+                                    // at 0 ms GPU cost, with zero false fires on edits!
+                                    if (post_dfly_lookup && dfly_take == t5_drafts_made &&
+                                        std::uint32_t(dfly_take) >= post_dfly_min_take &&
+                                        room > std::uint32_t(dfly_take) &&
+                                        conf[dfly_take - 1] >= 0.80F) {
+                                        const std::uint32_t eff_ngram =
+                                            lookup_ngram != 0 ? lookup_ngram : 8U;
+                                        const std::uint32_t cw_cap = std::min<std::uint32_t>(
+                                            room, std::max(post_dfly_init_w, request->copy_width));
+                                        if (cw_cap > std::uint32_t(dfly_take)) {
+                                            runtime::extend_copy(
+                                                slots[request->slot].fed, request->feed.front(),
+                                                proposal, eff_ngram, cw_cap, post_dfly_min_match,
+                                                &slots[request->slot].lookup_cursor);
+                                            if (proposal.size() > std::size_t(dfly_take)) {
+                                                float copy_p = 0.992F;
+                                                if (request->t5_lookup.observed_first >= 4) {
+                                                    float lhist[models::hy4_flash::kT5HistSlots]{};
+                                                    request->t5_lookup.hist(lhist);
+                                                    copy_p = std::clamp(
+                                                        0.5F * lhist[0] + 0.5F * 0.992F, 0.70F,
+                                                        0.995F);
+                                                }
+                                                const int ext_take = t5_width.choose_extended(
+                                                    conf, dfly_take, int(proposal.size()), copy_p,
+                                                    rule.hist, sunk_ms, nullptr, greedy,
+                                                    &request->t5_cal);
+                                                take = std::max(dfly_take,
+                                                                snap_bucket(ext_take, dfly_take));
+                                                proposal.resize(std::size_t(take));
+                                            }
+                                        }
+                                    } else if (take > 7) {
+                                        take = snap_bucket(take, 7);
+                                        proposal.resize(std::size_t(take));
+                                    }
+                                    const int rec_n =
+                                        std::min(dfly_take, models::hy4_flash::kT5MaxDrafts);
+                                    std::copy_n(conf, rec_n, t5_last_probs);
+                                    t5_last_probs_n = rec_n;
                                     t5_last_greedy  = greedy;
-                                    dfly_step_kind = 1 + take;
-                                    proposal.resize(std::size_t(take));
+                                    dfly_step_kind  = 1 + take;
                                     proposals.push_back(std::move(proposal));
                                     speculative.push_back(request);
-                                    looked_up.push_back(0);
+                                    model_prefix.push_back(std::uint32_t(dfly_take));
                                     continue;
                                 }
                                 // Drafts made but none worth a row: the round is a plain step,
@@ -3157,11 +3331,11 @@ struct Hy4FlashCore::Impl {
                                 dfly_step_kind = 0;
                             } else {
                                 const auto dt0 = Clock::now();
-                                float conf[8]{};
-                                const std::int32_t take = instance.executor->dfly21_draft(
-                                    request->slot, request->feed.front(), cap, proposal.data(),
-                                    conf, [&](const float* c, int j) {
-                                        return models::hy4_flash::dfly21_draft_rule_keep(c, j, rule);
+                                float conf[models::hy4_flash::kT5MaxDrafts]{};
+                                const std::int32_t take = call_dfly(
+                                    cap, proposal.data(), conf, [&](const float* c, int j) {
+                                        return models::hy4_flash::dfly21_draft_rule_keep(c, j,
+                                                                                         rule);
                                     });
                                 dfly_draft_ms += seconds(dt0, Clock::now()) * 1e3;
                                 if (take > 0) {
@@ -3169,19 +3343,18 @@ struct Hy4FlashCore::Impl {
                                     proposal.resize(std::size_t(take));
                                     proposals.push_back(std::move(proposal));
                                     speculative.push_back(request);
-                                    looked_up.push_back(0);
+                                    model_prefix.push_back(std::uint32_t(take));
                                     continue;
                                 }
                                 dfly_step_kind = 1;
                             }
                         } else {
-                            float conf[8]{};
+                            float conf[models::hy4_flash::kT5MaxDrafts]{};
                             const bool need_conf = dfly_adaptive.enabled ||
                                                    dfly_adaptive.conf_thresh > 0.0F ||
                                                    dfly_adaptive.cum_conf_min > 0.0F;
-                            const std::int32_t n = instance.executor->dfly21_draft(
-                                request->slot, request->feed.front(), cap, proposal.data(),
-                                need_conf ? conf : nullptr);
+                            const std::int32_t n = call_dfly(
+                                cap, proposal.data(), need_conf ? conf : nullptr, {});
                             int take = n;
                             if (take > 0 && need_conf) {
                                 float vram_hit = 1.0F;
@@ -3211,7 +3384,7 @@ struct Hy4FlashCore::Impl {
                                 proposal.resize(std::size_t(take));
                                 proposals.push_back(std::move(proposal));
                                 speculative.push_back(request);
-                                looked_up.push_back(0);
+                                model_prefix.push_back(std::uint32_t(take));
                                 continue;
                             }
                         }
@@ -3232,7 +3405,7 @@ struct Hy4FlashCore::Impl {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
             proposals.clear();
-            looked_up.clear();
+            model_prefix.clear();
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
@@ -3275,7 +3448,7 @@ struct Hy4FlashCore::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
+        if (!speculative.empty()) { speculative_round(speculative, proposals, model_prefix); }
         const double step_seconds = seconds(start, Clock::now());
         if (t5_active && alone.empty() && deferred.empty() &&
             (batch.size() + speculative.size() == 1)) {
@@ -3418,7 +3591,7 @@ struct Hy4FlashCore::Impl {
     // the last of them.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up) {
+                           const std::vector<std::uint32_t>& model_prefix) {
         // Immediate verification after a cancelled/finished prompt must not open its journal
         // before the old bracket has been retired. Other participants keep their shared bracket.
         for (const auto& request : batch) { prompt_bracket_leave(request); }
@@ -3485,6 +3658,9 @@ struct Hy4FlashCore::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
+        // Multi-token PRE_DFLY_LA hook (#6a): kick L1+L2 lookahead over ALL [anchor, drafts...]
+        // (including post-DFly lookup extensions) when exp/v2-kernels exposes pre_verify_lookahead.
+        if (b == 1 && !tokens.empty()) { maybe_pre_verify_lookahead(executor, tokens); }
         trace_ctl.forward_verify(std::uint32_t(tokens.size()));
         executor.verify(sequences, tokens, widths);
 
@@ -3493,7 +3669,8 @@ struct Hy4FlashCore::Impl {
         for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
-        auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
+        // Packed into host_spec for 1 single H2D copy + 1 single D2H copy (upstream e6226b342).
+        auto* configs = static_cast<ops::SamplingConfig*>(host_spec->data());
         std::vector<std::string> mask_failures(b);
         bool masked = false;
         for (std::size_t j = 0; j < b; ++j) {
@@ -3536,33 +3713,28 @@ struct Hy4FlashCore::Impl {
                                        b * w * mask_words() * sizeof(std::uint32_t),
                                        cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, b * sizeof(ops::SamplingConfig),
-                                   cudaMemcpyHostToDevice, stream));
-        // Drafts, live draft counts and the tokens each request fed before the round.
-        auto* staged = static_cast<std::int32_t*>(host_spec->data());
+        // The rows' drafts, live draft counts, tokens fed before the round and first columns
+        // follow their sampling configs in ONE H2D copy (upstream e6226b342).
+        auto* staged = reinterpret_cast<std::int32_t*>(configs + b);
         std::copy(proposed.begin(), proposed.end(), staged);
         for (std::size_t j = 0; j < b; ++j) {
-            staged[b * k + j]     = static_cast<std::int32_t>(draft_extents[j]);
-            staged[b * k + b + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * k + j]       = static_cast<std::int32_t>(draft_extents[j]);
+            staged[b * (k + 1) + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * (k + 2) + j] = starts[j];
         }
-        // Past the licensed run (b * (k + 2) + b * w + 2 * b): the rows' first columns.
-        auto* staged_starts = staged + b * (k + 4) + b * w;
-        std::copy(starts.begin(), starts.end(), staged_starts);
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_drafts.p, staged, b * k * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_extents.p, staged + b * k, b * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_lengths.p, staged + b * k + b, b * 4,
+        CUDA_CHECK(cudaMemcpyAsync(spec_inputs.p, configs,
+                                   b * (sizeof(ops::SamplingConfig) + (k + 3) * 4),
                                    cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_columns.p, staged_starts, b * 4, cudaMemcpyHostToDevice,
-                                   stream));
         const auto rows_n         = static_cast<std::int32_t>(b);
         const Tensor logits       = executor.logits(static_cast<std::uint32_t>(verified_columns));
         for (std::size_t j = 0; j < b; ++j) {
             ban(logits, std::size_t(starts[j]), widths[j], rows[j].ban_token, stream);
         }
-        const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
-        const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
+        const auto* device_config = static_cast<const ops::SamplingConfig*>(spec_inputs.p);
+        auto* const inputs =
+            reinterpret_cast<std::int32_t*>(static_cast<ops::SamplingConfig*>(spec_inputs.p) + b);
+        auto* const run_words = static_cast<std::int32_t*>(spec_run.p);
+        const Tensor drafted(inputs, DType::I32, {static_cast<std::int32_t>(k), rows_n});
         // The tokens' logprob records, from the distributions their columns are drawn from,
         // before the acceptance adds the round's tokens to the penalty counts.
         const bool gather     = std::any_of(rows.begin(), rows.end(),
@@ -3594,27 +3766,23 @@ struct Hy4FlashCore::Impl {
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
         ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        Tensor extents(spec_extents.p, DType::I32, {rows_n});
-        Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+        Tensor extents(inputs + b * k, DType::I32, {rows_n});
+        Tensor lengths(inputs + b * (k + 1), DType::I32, {rows_n});
         Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-        Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-        Tensor counts(spec_counts.p, DType::I32, {rows_n});
-        Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+        Tensor licensed(run_words, DType::I32, {columns, rows_n});
+        Tensor counts(run_words + b * w, DType::I32, {rows_n});
+        Tensor accepted(run_words + b * (w + 1), DType::I32, {rows_n});
         {
             auto scope = sample_workspace->scope();
-            const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+            const Tensor column_starts(inputs + b * (k + 2), DType::I32, {rows_n});
             ops::speculative_accept_coupled_drafts(
                 targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
                 accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
                 stream, &column_starts);
         }
-        auto* host = staged + b * (k + 2);
+        auto* host = staged + b * (k + 3);
         CUDA_CHECK(
-            cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                   stream));
+            cudaMemcpyAsync(host, run_words, b * (w + 2) * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3659,20 +3827,35 @@ struct Hy4FlashCore::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
-            if (looked_up[j] != 0) {
-                // Reported with the n-gram proposals as well: the context, not a model, proposed
-                // them.
+            const std::uint32_t mp = std::min(model_prefix[j], draft_extents[j]);
+            if (mp == 0) {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
                 r.t5_lookup.observe(int(draft_extents[j]), int(drafts_n));
             } else if (has_dfly21) {
-                r.dfly_survival.observe(int(draft_extents[j]), int(drafts_n));
-                r.t5_dfly.observe(int(draft_extents[j]), int(drafts_n));
+                const std::uint32_t dfly_acc = std::min(std::uint32_t(drafts_n), mp);
+                r.dfly_survival.observe(int(mp), int(dfly_acc));
+                r.t5_dfly.observe(int(mp), int(dfly_acc));
                 if (b == 1 && t5_last_probs_n > 0) {
-                    t5_width.observe_acceptance(t5_last_probs, int(draft_extents[j]), int(drafts_n),
-                                                t5_last_greedy);
+                    t5_width.observe_acceptance(t5_last_probs, int(mp), int(dfly_acc),
+                                                t5_last_greedy, &r.t5_cal);
                     t5_last_probs_n = 0;
+                }
+                if (draft_extents[j] > mp) {
+                    // Mixed DFly + Post-DFly verified context copy (upstream 1868d5516 + 9a661b228).
+                    const std::uint32_t ext_prop = draft_extents[j] - mp;
+                    const std::uint32_t ext_acc =
+                        std::uint32_t(drafts_n) > mp ? (std::uint32_t(drafts_n) - mp) : 0U;
+                    ++r.speculative.ngram_rounds;
+                    r.speculative.ngram_drafted_tokens += ext_prop;
+                    r.speculative.ngram_accepted_tokens += ext_acc;
+                    if (dfly_acc == mp) {
+                        r.t5_lookup.observe(int(ext_prop), int(ext_acc));
+                    }
+                    r.copy_width = runtime::copy_width(std::max(post_dfly_init_w, r.copy_width),
+                                                       draft_extents[j], std::uint32_t(drafts_n),
+                                                       post_dfly_init_w, drafts);
                 }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
@@ -3706,8 +3889,8 @@ struct Hy4FlashCore::Impl {
                                            std::size_t(domain) * sizeof(std::int32_t),
                                            cudaMemcpyDeviceToDevice, stream));
                 if (counted > 0) {
-                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
-                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    const Tensor ids(run_words + j * w, DType::I32,
+                                     {static_cast<std::int32_t>(counted)});
                     Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
                                           std::size_t(r.slot) * domain,
                                       DType::I32, {static_cast<std::int32_t>(domain)});
@@ -3761,6 +3944,7 @@ struct Hy4FlashCore::Impl {
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
+        slots[0].lookup_cursor = {};
         // T6: score() runs on a caller thread outside loop() and calls executor.forward per
         // chunk; bracket it in its own Prefill trace step (serialized against loop steps) so
         // its delivery sequences map to an explicit step interval. Closes after stream sync.

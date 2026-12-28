@@ -34,10 +34,10 @@
 
 namespace ninfer::models::hy4_flash {
 
-inline constexpr int kT5MaxDrafts = 7;              // Hy4 DFly2.1 and lookup cap at 7 drafts
+inline constexpr int kT5MaxDrafts = 31;              // lifted from 7 -> 31 for K=12..24+ verify
 inline constexpr int kT5MaxRows   = kT5MaxDrafts + 1;
-inline constexpr int kT5CostSlots = 18;              // matches kDflyRuleMax + 2 in dfly21.h
-inline constexpr int kT5HistSlots = 16;              // matches kDflyRuleMax
+inline constexpr int kT5CostSlots = 34;              // matches kDflyRuleMax + 2 in dfly21_rule.h
+inline constexpr int kT5HistSlots = 32;              // matches kDflyRuleMax
 
 // Survival blend identical to dfly21_draft_rule_chance (M4, dfly21.h): 0.20 history, 0.80 draft.
 inline float t5_chance(float hist, float p_cal) noexcept {
@@ -76,51 +76,83 @@ inline T5RoundDemand t5_demand_delta(const T5DemandCounters& before, const T5Dem
 }
 
 // Misses a round of `rows` rows is expected to take: m_row * rows^gamma, RAM and file apart, from
-// the recent rounds. gamma < 1 when rows share experts; the M3 route trace replayed at 3,801 slots
-// gave gamma 0.99-1.04 for 2-4 rows (evidence-m5-t5/route_width_3801.txt), hence the 0.95 prior.
+// the recent rounds. RAM misses come from the hot/warm shared tier (sublinear gamma_ram ~ 0.78),
+// while cold SSD misses live in the 264-expert flat tail (near-linear gamma_file ~ 0.95, bounded
+// <= 0.98 — never super-linear > 1.0). Also maintains fixed-exponent normalized rates for the
+// deterministic hardware-calibrated analytical cost model.
 class T5ExpertDemand {
 public:
-    void observe(int rows, const T5RoundDemand& d) noexcept {
+    void observe(int rows, const T5RoundDemand& d, double fixed_gamma_ram = 0.78,
+                 double fixed_gamma_file = 0.95) noexcept {
         if (!d.valid || rows < 1 || rows > kT5MaxRows) { return; }
-        const double scale = std::pow(double(rows), gamma_);
-        const double ram   = d.ram_misses / scale;
-        const double file  = d.file_misses / scale;
+        const double scale_r = std::pow(double(rows), gamma_ram_);
+        const double scale_f = std::pow(double(rows), gamma_file_);
+        const double ram     = d.ram_misses / scale_r;
+        const double file    = d.file_misses / scale_f;
+        const double aram    = d.ram_misses / std::pow(double(rows), fixed_gamma_ram);
+        const double afile   = d.file_misses / std::pow(double(rows), fixed_gamma_file);
         if (n_ < 0.5) {
-            ram_row_  = ram;
-            file_row_ = file;
+            ram_row_       = ram;
+            file_row_      = file;
+            anal_ram_row_  = aram;
+            anal_file_row_ = afile;
         } else {
-            ram_row_ += kAlpha * (ram - ram_row_);
-            file_row_ += kAlpha * (file - file_row_);
+            ram_row_       += kAlpha * (ram - ram_row_);
+            file_row_      += kAlpha * (file - file_row_);
+            anal_ram_row_  += kAnalAlpha * (aram - anal_ram_row_);
+            anal_file_row_ += kAnalAlpha * (afile - anal_file_row_);
         }
         n_ = std::min(n_ + 1.0, 1e6);
-        // gamma: a decayed log-log slope of total misses on rows, shrunk toward the prior.
-        const double tot = d.ram_misses + d.file_misses;
-        if (tot >= 1.0) {
-            const double x = std::log(double(rows)), y = std::log(tot);
-            sw_ = kDecay * sw_ + 1.0;
-            sx_ = kDecay * sx_ + x;
-            sy_ = kDecay * sy_ + y;
-            sxx_ = kDecay * sxx_ + x * x;
-            sxy_ = kDecay * sxy_ + x * y;
-            const double mx = sx_ / sw_, my = sy_ / sw_, vx = sxx_ / sw_ - mx * mx;
-            if (vx > 0.02 && sw_ > 8.0) {
-                const double slope = (sxy_ / sw_ - mx * my) / vx;
-                const double w     = std::min(1.0, sw_ * vx / 4.0);
-                gamma_ = std::clamp((1.0 - w) * kGammaPrior + w * slope, kGammaMin, kGammaMax);
-            }
+        const double x = std::log(double(rows));
+        if (d.ram_misses >= 1.0) {
+            update_gamma(x, std::log(d.ram_misses), r_sw_, r_sx_, r_sy_, r_sxx_, r_sxy_,
+                         kGammaRamPrior, kGammaRamMin, kGammaRamMax, gamma_ram_);
+        }
+        if (d.file_misses >= 1.0) {
+            update_gamma(x, std::log(d.file_misses), f_sw_, f_sx_, f_sy_, f_sxx_, f_sxy_,
+                         kGammaFilePrior, kGammaFileMin, kGammaFileMax, gamma_file_);
         }
     }
-    [[nodiscard]] double ram(int rows) const noexcept { return ram_row_ * std::pow(double(rows), gamma_); }
-    [[nodiscard]] double file(int rows) const noexcept { return file_row_ * std::pow(double(rows), gamma_); }
-    [[nodiscard]] double gamma() const noexcept { return gamma_; }
+    [[nodiscard]] double ram(int rows) const noexcept {
+        return ram_row_ * std::pow(double(rows), gamma_ram_);
+    }
+    [[nodiscard]] double file(int rows) const noexcept {
+        return file_row_ * std::pow(double(rows), gamma_file_);
+    }
+    [[nodiscard]] double analytical_ram_row() const noexcept { return anal_ram_row_; }
+    [[nodiscard]] double analytical_file_row() const noexcept { return anal_file_row_; }
+    [[nodiscard]] double gamma_ram() const noexcept { return gamma_ram_; }
+    [[nodiscard]] double gamma_file() const noexcept { return gamma_file_; }
+    [[nodiscard]] double gamma() const noexcept {
+        return f_sw_ > 0.5 ? gamma_file_ : gamma_ram_;
+    }
     [[nodiscard]] bool warm() const noexcept { return n_ >= 3.0; }
     [[nodiscard]] double observations() const noexcept { return n_; }
 
 private:
-    static constexpr double kAlpha = 0.25, kDecay = 0.98;
-    static constexpr double kGammaPrior = 0.95, kGammaMin = 0.6, kGammaMax = 1.15;
-    double ram_row_ = 0.0, file_row_ = 0.0, n_ = 0.0, gamma_ = kGammaPrior;
-    double sw_ = 0.0, sx_ = 0.0, sy_ = 0.0, sxx_ = 0.0, sxy_ = 0.0;
+    static void update_gamma(double x, double y, double& sw, double& sx, double& sy,
+                             double& sxx, double& sxy, double prior, double lo, double hi,
+                             double& out) noexcept {
+        sw  = kDecay * sw + 1.0;
+        sx  = kDecay * sx + x;
+        sy  = kDecay * sy + y;
+        sxx = kDecay * sxx + x * x;
+        sxy = kDecay * sxy + x * y;
+        const double mx = sx / sw, my = sy / sw, vx = sxx / sw - mx * mx;
+        if (vx > 0.02 && sw > 8.0) {
+            const double slope = (sxy / sw - mx * my) / vx;
+            const double w     = std::min(1.0, sw * vx / 4.0);
+            out = std::clamp((1.0 - w) * prior + w * slope, lo, hi);
+        }
+    }
+
+    static constexpr double kAlpha = 0.08, kAnalAlpha = 0.05, kDecay = 0.99;
+    static constexpr double kGammaRamPrior = 0.78, kGammaRamMin = 0.65, kGammaRamMax = 0.95;
+    static constexpr double kGammaFilePrior = 0.95, kGammaFileMin = 0.75, kGammaFileMax = 0.98;
+    double ram_row_ = 0.0, file_row_ = 0.0, anal_ram_row_ = 0.0, anal_file_row_ = 0.0;
+    double n_ = 0.0, gamma_ram_ = kGammaRamPrior, gamma_file_ = kGammaFilePrior;
+    double r_sw_ = 0.0, r_sx_ = 0.0, r_sy_ = 0.0, r_sxx_ = 0.0, r_sxy_ = 0.0;
+    double f_sw_ = 0.0, f_sx_ = 0.0, f_sy_ = 0.0, f_sxx_ = 0.0, f_sxy_ = 0.0;
 };
 
 // Round time (ms) = b0 + b1 (rows - 1) + b2 ram_misses + b3 file_misses, a ridge regression with
@@ -262,6 +294,35 @@ struct T5SourceSurvival {
     }
 };
 
+// Per-request online acceptance calibration (replaces engine-global cal_pred_/cal_act_ so
+// low-acceptance requests never poison subsequent high-acceptance requests).
+struct T5RequestCal {
+    static constexpr double kDecay = 0.96;
+    double pred[2][3]{}; // [0]=greedy, [1]=sampled; depth buckets 0, 1, 2+
+    double act[2][3]{};
+
+    void reset() noexcept { *this = {}; }
+
+    void observe(const float* pred_probs, int verified_drafts, int accepted,
+                 bool greedy = true) noexcept {
+        if (!pred_probs || verified_drafts <= 0) { return; }
+        const int r      = greedy ? 0 : 1;
+        const int tested = std::min({verified_drafts, accepted + 1, kT5MaxDrafts});
+        for (int b = 0; b < 3; ++b) {
+            pred[r][b] *= kDecay;
+            act[r][b] *= kDecay;
+        }
+        for (int j = 0; j < tested; ++j) {
+            const int b   = std::min(j, 2);
+            const float p = std::isfinite(pred_probs[j])
+                                ? std::clamp(pred_probs[j], 0.01F, 0.99F)
+                                : 0.5F;
+            pred[r][b] += double(p);
+            act[r][b] += (j < accepted) ? 1.0 : 0.0;
+        }
+    }
+};
+
 // What the core passes in from M4's state, so that every signal the T5 model lacks falls back to
 // exactly what M4 would use.
 struct T5FallbackRule {
@@ -275,9 +336,8 @@ struct T5ControllerConfig {
     // selection request picked these same values (evidence-m5-t5/replay/floor_sweep.txt).
     float floor[3] = {0.55F, 0.60F, 0.65F};
     // Draft j continues while its window's tokens/ms does not drop below the best so far.
-    // Changed from 0.04F -> 0.0F: slack widened marginal prose/JSON/sampled rounds in M5.
     float continue_slack = 0.0F;
-    // Rounds of model evidence at which the T5 cost fully replaces M4's line.
+    // Rounds of model evidence at which the T5 cost fully replaces M4's line (OLS mode).
     double full_weight_rounds = 24.0;
     // When true, choose() enforces floor[min(k-1, 2)] strictly before accepting draft k-1.
     // Default false preserves synthetic unit tests (test_t5_controller.cpp); enabled in serving
@@ -288,49 +348,55 @@ struct T5ControllerConfig {
     // Default true preserves unit test test_probe_prevents_lockout(); disabled in serving via
     // t5_controller_config_from_env() (NINFER_DFLY_T5_PROBE, default 0).
     bool enable_periodic_probe = true;
-    // Empirical super-linear expert-miss cliff gate (routes.bin decode-only unique experts/layer:
-    // T=1->2 +8.96, T=2->3 +8.66, T=3->4 +9.37, T=4->5 +13.34 cliff requiring p_cum >= 0.73).
-    // For draft index j >= cliff_draft_idx (j=3 -> T=4->5), require cumulative survival >= eff_cliff_p.
-    // On hot streaks (per-sequence hist[0] > cliff_hot_hist), smoothly relax from cliff_cum_p
-    // toward cliff_hot_p so code_t0/edit_t0/think_math keep high-acceptance T=5..8 bursts while
-    // cold prose/JSON rounds stay tight at T<=4.
+    // Legacy T=4->5 cumulative cliff gate — REMOVED by default (cliff_cum_p = 0.0F): the
+    // apparent T=4->5 jump in route_width_3801.txt was Simpson's paradox across workloads
+    // (within-workload unique_experts(Q) is strictly concave). Kept as opt-in env override only.
     int cliff_draft_idx    = 3;
-    float cliff_cum_p      = 0.73F;
-    float cliff_hot_p      = 0.55F;
+    float cliff_cum_p      = 0.0F;
+    float cliff_hot_p      = 0.0F;
     float cliff_hot_hist   = 0.68F;
-    // Lightweight online acceptance calibration (per-depth EMA ratio actual / predicted,
-    // clamped [0.60, 1.30]). Struct default false keeps unit tests deterministic; enabled in
-    // serving via t5_controller_config_from_env() (NINFER_DFLY_T5_CAL, default 1).
+    // Per-request online acceptance calibration (EMA ratio actual / predicted per depth bucket).
+    // Struct default false keeps unit tests deterministic; enabled in serving via env.
     bool enable_online_cal = false;
-    // Separate greedy vs sampled online calibration prior/clamps (matches w4-t1/t2 champion
-    // greedy [4.0, 0.80..1.30] -> 18.99 code_t0 / 20.11 edit_t0 and w3-e sampled [12.0, 0.75..1.25]
-    // -> 21.52 prose_sampled).
     float cal_prior         = 4.0F;
     float cal_min           = 0.80F;
     float cal_max           = 1.30F;
     float cal_sampled_prior = 12.0F;
     float cal_sampled_min   = 0.75F;
     float cal_sampled_max   = 1.25F;
-    // When true (NINFER_DFLY_T5_CAL_FLOOR, default 0 for safe A/B), apply calibrated_p(j, probs[j])
-    // to floor[j] for j >= 1 (keeping j == 0 strictly on raw probs[0] for M4 greedy parity!).
-    bool cal_floor_j1      = false;
-    // When true (NINFER_DFLY_T5_CLIFF_ONCE, default 0), enforce the T=4->5 cumulative cliff gate
-    // strictly at i == cliff_draft_idx rather than re-gating T=6..8 against the T=4->5 threshold.
-    bool cliff_once        = false;
-    // Robust round-cost conditioning against single cold NVMe latency spikes (#174):
-    // winsorize observe() ms to [cost_winsor_lo, cost_winsor_hi] * ref once warmed, and bound
-    // cost_rows_[t] against both step ratio and linear slope from cost_rows_[1] (physical NVMe
-    // envelope derived from #21 routes.bin; preserves all hot/cold unit-test ratios <= 1.75x).
+    bool cal_floor_j1       = false;
+    bool cliff_once         = false;
+    // Robust round-cost conditioning (for legacy OLS fallback mode).
     double cost_winsor_lo      = 0.50;
     double cost_winsor_hi      = 1.60;
     double max_step_cost_ratio = 1.75;
     double max_row_cost_slope  = 0.75;
-    // Anti-collapse guard for proven high-survival streaks (enabled in serving via
-    // NINFER_DFLY_T5_COLLAPSE_H=0.70, NINFER_DFLY_T5_COLLAPSE_P=0.55; struct default 0.0 keeps
-    // synthetic unit tests exact). Prevents cal_ratio dip / noisy cost spike from collapsing a
-    // hist[0] >= 0.70 request whose draft 0 already passed greedy j==0 into plain T=1 steps.
+    // Anti-collapse guard for proven high-survival streaks (serving default 0.70 / 0.55).
     float collapse_guard_hist  = 0.0F;
     float collapse_guard_p     = 0.55F;
+    // Deterministic hardware-calibrated analytical marginal cost model (replaces collinear 4x4 OLS
+    // wall-clock regression on schllm). Models:
+    //   ram(Q)  = ram_row  * Q^gamma_ram   (hot/warm shared tier, concave ~0.78)
+    //   file(Q) = file_row * Q^gamma_cold  (264-expert flat cold tail, near-linear ~0.95)
+    //   BW(N)   = bw_base + (bw_sat - bw_base) * N / (N + bw_n_half), N = file(Q) / moe_layers
+    //   cost(Q) = base_ms + row_ms*(Q-1) + ram(Q)*ram_ms + file(Q)*(expert_mb / BW(N))
+    // Struct default false keeps legacy synthetic unit tests (test_t5_controller.cpp) exact;
+    // enabled by default in serving via t5_controller_config_from_env() (NINFER_DFLY_T5_ANALYTICAL=1).
+    bool use_analytical_cost     = false;
+    double analytical_base_ms    = 18.0;
+    double analytical_row_ms     = 0.70;
+    double analytical_ram_ms     = 0.14;
+    double analytical_gamma_ram  = 0.78;
+    double analytical_gamma_cold = 0.95;
+    double analytical_bw_base    = 5.5;
+    double analytical_bw_sat     = 10.0;
+    double analytical_bw_n_half  = 5.0;
+    double analytical_expert_mb  = 4.28;
+    int analytical_moe_layers    = 41;
+    double analytical_prior_ram  = 35.0;
+    double analytical_prior_file = 55.0;
+    double analytical_draft_base = 1.60;
+    double analytical_draft_step = 0.14;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -364,8 +430,9 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.enforce_choose_floor  = parse_bool("NINFER_DFLY_T5_CHOOSE_FLOOR", true);
     cfg.enable_periodic_probe = parse_bool("NINFER_DFLY_T5_PROBE", false);
     cfg.cliff_draft_idx       = parse_int("NINFER_DFLY_T5_CLIFF_J", 3, 0, kT5MaxDrafts - 1);
-    cfg.cliff_cum_p           = parse_float("NINFER_DFLY_T5_CLIFF_P", 0.73F, 0.0F, 1.0F);
-    cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.55F, 0.0F, 1.0F);
+    // Deleted Simpson's-paradox T=4->5 cliff by default (0.0F); env override retained.
+    cfg.cliff_cum_p           = parse_float("NINFER_DFLY_T5_CLIFF_P", 0.0F, 0.0F, 1.0F);
+    cfg.cliff_hot_p           = parse_float("NINFER_DFLY_T5_CLIFF_HOT_P", 0.0F, 0.0F, 1.0F);
     cfg.cliff_hot_hist        = parse_float("NINFER_DFLY_T5_CLIFF_HOT_H", 0.68F, 0.0F, 1.0F);
     cfg.enable_online_cal     = parse_bool("NINFER_DFLY_T5_CAL", true);
     cfg.cal_prior             = parse_float("NINFER_DFLY_T5_CAL_PRIOR", 4.0F, 0.5F, 64.0F);
@@ -382,6 +449,21 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.max_row_cost_slope    = double(parse_float("NINFER_DFLY_T5_MAX_ROW_SLOPE", 0.75F, 0.05F, 4.0F));
     cfg.collapse_guard_hist   = parse_float("NINFER_DFLY_T5_COLLAPSE_H", 0.70F, 0.0F, 1.0F);
     cfg.collapse_guard_p      = parse_float("NINFER_DFLY_T5_COLLAPSE_P", 0.55F, 0.0F, 1.0F);
+    cfg.use_analytical_cost   = parse_bool("NINFER_DFLY_T5_ANALYTICAL", true);
+    cfg.analytical_base_ms    = double(parse_float("NINFER_DFLY_T5_BASE_MS", 18.0F, 1.0F, 200.0F));
+    cfg.analytical_row_ms     = double(parse_float("NINFER_DFLY_T5_ROW_MS", 0.70F, 0.0F, 50.0F));
+    cfg.analytical_ram_ms     = double(parse_float("NINFER_DFLY_T5_RAM_MS", 0.14F, 0.0F, 2.0F));
+    cfg.analytical_gamma_ram  = double(parse_float("NINFER_DFLY_T5_GAMMA_RAM", 0.78F, 0.50F, 0.95F));
+    cfg.analytical_gamma_cold = double(parse_float("NINFER_DFLY_T5_GAMMA_COLD", 0.95F, 0.75F, 0.98F));
+    cfg.analytical_bw_base    = double(parse_float("NINFER_DFLY_T5_BW_BASE", 5.5F, 0.5F, 50.0F));
+    cfg.analytical_bw_sat     = double(parse_float("NINFER_DFLY_T5_BW_SAT", 10.0F, 0.5F, 50.0F));
+    cfg.analytical_bw_n_half  = double(parse_float("NINFER_DFLY_T5_BW_NHALF", 5.0F, 0.1F, 100.0F));
+    cfg.analytical_expert_mb  = double(parse_float("NINFER_DFLY_T5_EXP_MB", 4.28F, 0.5F, 32.0F));
+    cfg.analytical_moe_layers = parse_int("NINFER_DFLY_T5_MOE_LAYERS", 41, 1, 256);
+    cfg.analytical_prior_ram  = double(parse_float("NINFER_DFLY_T5_PRIOR_RAM", 35.0F, 0.0F, 2000.0F));
+    cfg.analytical_prior_file = double(parse_float("NINFER_DFLY_T5_PRIOR_FILE", 55.0F, 0.0F, 2000.0F));
+    cfg.analytical_draft_base = double(parse_float("NINFER_DFLY_T5_DRAFT_BASE_MS", 1.60F, 0.0F, 20.0F));
+    cfg.analytical_draft_step = double(parse_float("NINFER_DFLY_T5_DRAFT_STEP_MS", 0.14F, 0.0F, 5.0F));
     return cfg;
 }
 
@@ -391,12 +473,43 @@ class T5WidthController {
 public:
     explicit T5WidthController(T5ControllerConfig cfg = {}) : cfg_(cfg) {}
 
-    // Before a round: M4's rule values. M4's cost line measures a round with its drafting, so the
-    // drafter's own time is taken off it here; the T5 model measures verification alone.
+    // Before a round: M4's rule values. When use_analytical_cost is true, computes a strictly
+    // deterministic hardware-calibrated concave round-cost curve from deterministic expert-miss
+    // counters and the dual-NVMe QD bandwidth curve (zero live NVMe latency jitter).
     void begin_round(const T5FallbackRule& m4) noexcept {
         m4_ = m4;
-        // Only strip drafter ms when M4's cost array carries real millisecond timings (avoid
-        // subtracting 2.8 ms from M4's dimensionless cold-start prior cost[1] == 1.0).
+        if (cfg_.use_analytical_cost) {
+            const double w_d = std::min(1.0, demand_.observations() / 8.0);
+            const double ram_row =
+                w_d * demand_.analytical_ram_row() + (1.0 - w_d) * cfg_.analytical_prior_ram;
+            const double file_row =
+                w_d * demand_.analytical_file_row() + (1.0 - w_d) * cfg_.analytical_prior_file;
+            const double layers = double(std::max(1, cfg_.analytical_moe_layers));
+            const double bw_hi  = std::max(cfg_.analytical_bw_base, cfg_.analytical_bw_sat);
+            for (int rows = 1; rows <= kT5MaxRows; ++rows) {
+                const double r_miss =
+                    ram_row * std::pow(double(rows), cfg_.analytical_gamma_ram);
+                const double f_miss =
+                    file_row * std::pow(double(rows), cfg_.analytical_gamma_cold);
+                const double n_per_layer = f_miss / layers;
+                const double bw = cfg_.analytical_bw_base +
+                                  (bw_hi - cfg_.analytical_bw_base) *
+                                      (n_per_layer / (n_per_layer + cfg_.analytical_bw_n_half));
+                const double file_ms = cfg_.analytical_expert_mb / std::max(0.1, bw);
+                const double c = cfg_.analytical_base_ms +
+                                 cfg_.analytical_row_ms * double(rows - 1) +
+                                 r_miss * cfg_.analytical_ram_ms + f_miss * file_ms;
+                cost_rows_[rows] = (c > 0.0 && std::isfinite(c)) ? c : cfg_.analytical_base_ms;
+            }
+            for (int rows = 2; rows <= kT5MaxRows; ++rows) {
+                cost_rows_[rows] = std::max(cost_rows_[rows], cost_rows_[rows - 1]);
+            }
+            cost_plain_    = cost_rows_[1];
+            draft_base_ms_ = cfg_.analytical_draft_base;
+            draft_step_ms_ = cfg_.analytical_draft_step;
+            return;
+        }
+        // Legacy OLS + M4 blend mode (preserves synthetic unit tests and NINFER_DFLY_T5_ANALYTICAL=0).
         const bool m4_is_ms = m4.cost[1] > draft_base_ms_;
         const auto m4_verify = [&](int rows) {
             const double c = double(m4.cost[rows]);
@@ -422,8 +535,6 @@ public:
             if (!(c > 0.0) || !std::isfinite(c)) { c = m4c > 0.0 ? m4c : 1.0; }
             cost_rows_[rows] = c;
         }
-        // A wider round never costs less than a narrower one, and a noisy cold NVMe spike can
-        // never push marginal cost past the physical step/slope envelope from cost_rows_[1].
         for (int rows = 2; rows <= kT5MaxRows; ++rows) {
             double c = std::max(cost_rows_[rows], cost_rows_[rows - 1]);
             if (cfg_.max_step_cost_ratio > 1.0) {
@@ -438,7 +549,12 @@ public:
         cost_plain_ = w > 0.0 && cost_.solved() ? std::min(m40, cost_rows_[1]) : m40;
     }
 
-    // Predicted verification time of a round of `rows` rows (1..8), ms.
+    [[nodiscard]] const T5ControllerConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] double predicted_draft_ms(int drafts) const noexcept {
+        return drafts > 0 ? (draft_base_ms_ + draft_step_ms_ * double(drafts)) : 0.0;
+    }
+
+    // Predicted verification time of a round of `rows` rows (1..32), ms.
     [[nodiscard]] double round_cost(int rows) const noexcept {
         return cost_rows_[std::clamp(rows, 1, kT5MaxRows)];
     }
@@ -451,9 +567,6 @@ public:
     [[nodiscard]] bool skip_drafts(const T5SourceSurvival& seq, const float (&hist)[kT5HistSlots],
                                    int cap) const noexcept {
         if (cap <= 0) { return true; }
-        // Match M4 Dfly21DraftRuleAdapt::skip_drafts (dfly21_rule.h:301): never lock out a
-        // request whose survival >= 0.22 before conditional confidence filtering can pick
-        // high-certainty runs (fixes w2-a/w2-e prose_sampled lockout at draft_n=5!).
         if (hist[0] >= 0.22F) { return false; }
         const bool probe = cfg_.enable_periodic_probe
                                ? seq.needs_probe()
@@ -471,46 +584,37 @@ public:
         return true;
     }
 
-    // Lightweight online acceptance calibration: ratio of EMA actual accepted vs predicted p
-    // per depth bucket (0, 1, 2+), with separate greedy (w2-e: prior=4.0, [0.60, 1.30]) and
-    // sampled (w3-e: prior=12.0, [0.75, 1.25]) stats and clamps.
-    [[nodiscard]] float cal_ratio(int j, bool greedy = true) const noexcept {
+    // Per-request (when `req_cal != nullptr`) or fallback online acceptance calibration: ratio
+    // of EMA actual accepted vs predicted p per depth bucket (0, 1, 2+).
+    [[nodiscard]] float cal_ratio(int j, bool greedy = true,
+                                  const T5RequestCal* req_cal = nullptr) const noexcept {
         if (!cfg_.enable_online_cal) { return 1.0F; }
         const int b      = std::clamp(j, 0, 2);
         const int r      = greedy ? 0 : 1;
         const double pri = double(greedy ? cfg_.cal_prior : cfg_.cal_sampled_prior);
         const double lo  = double(greedy ? cfg_.cal_min : cfg_.cal_sampled_min);
         const double hi  = double(greedy ? cfg_.cal_max : cfg_.cal_sampled_max);
-        const double num = pri + cal_act_[r][b];
-        const double den = pri + cal_pred_[r][b];
+        const auto& src  = req_cal != nullptr ? *req_cal : fallback_cal_;
+        const double num = pri + src.act[r][b];
+        const double den = pri + src.pred[r][b];
         return float(std::clamp(num / std::max(1e-6, den), lo, hi));
     }
 
-    [[nodiscard]] float calibrated_p(int j, float p, bool greedy = true) const noexcept {
+    [[nodiscard]] float calibrated_p(int j, float p, bool greedy = true,
+                                     const T5RequestCal* req_cal = nullptr) const noexcept {
         if (!cfg_.enable_online_cal || !std::isfinite(p)) { return p; }
-        return std::clamp(p * cal_ratio(j, greedy), 0.01F, 0.99F);
+        return std::clamp(p * cal_ratio(j, greedy, req_cal), 0.01F, 0.99F);
     }
 
     void observe_acceptance(const float* pred_probs, int verified_drafts, int accepted,
-                            bool greedy = true) noexcept {
+                            bool greedy = true, T5RequestCal* req_cal = nullptr) noexcept {
         if (!cfg_.enable_online_cal || !pred_probs || verified_drafts <= 0) { return; }
-        const int r      = greedy ? 0 : 1;
-        const int tested = std::min({verified_drafts, accepted + 1, kT5MaxDrafts});
-        for (int b = 0; b < 3; ++b) {
-            cal_pred_[r][b] *= kCalDecay;
-            cal_act_[r][b] *= kCalDecay;
-        }
-        for (int j = 0; j < tested; ++j) {
-            const int b   = std::min(j, 2);
-            const float p = std::isfinite(pred_probs[j]) ? std::clamp(pred_probs[j], 0.01F, 0.99F) : 0.5F;
-            cal_pred_[r][b] += double(p);
-            cal_act_[r][b] += (j < accepted) ? 1.0 : 0.0;
-        }
+        auto& dst = req_cal != nullptr ? *req_cal : fallback_cal_;
+        dst.observe(pred_probs, verified_drafts, accepted, greedy);
     }
 
     // Effective cumulative-survival threshold at draft depth j >= cliff_draft_idx.
-    // Combines per-sequence acceptance hotness (hist[0]) with live T=4->5 marginal cost ratio
-    // once the round-cost model is warmed.
+    // Zero by default (Simpson's-paradox T=4->5 cliff removed).
     [[nodiscard]] float effective_cliff_p(const float (&hist)[kT5HistSlots]) const noexcept {
         if (!(cfg_.cliff_cum_p > 0.0F)) { return 0.0F; }
         if (cfg_.cliff_hot_p >= cfg_.cliff_cum_p) { return cfg_.cliff_cum_p; }
@@ -520,7 +624,8 @@ public:
             t_hot            = std::clamp((hist[0] - cfg_.cliff_hot_hist) / span, 0.0F, 1.0F);
         }
         float t_cost = 0.0F;
-        if (cost_.observations() >= cfg_.full_weight_rounds && cost_rows_[4] > 0.0) {
+        if (!cfg_.use_analytical_cost && cost_.observations() >= cfg_.full_weight_rounds &&
+            cost_rows_[4] > 0.0) {
             const float ratio = float(cost_rows_[5] / cost_rows_[4]);
             if (ratio < 1.24F) {
                 t_cost = std::clamp((1.24F - ratio) / 0.14F, 0.0F, 1.0F);
@@ -531,18 +636,19 @@ public:
     }
 
     // Streaming decision while drafting: keep draft j (probs[0..j] are calibrated probabilities).
-    // Removes draft_base_ms_ sunk bias from keep() comparison (only marginal per-draft step_ms
-    // applies when costs are in ms) and enforces adaptive T=4->5+ cumulative survival cliff.
+    // Uses the exact same cost curve and per-request calibration as choose().
     [[nodiscard]] bool keep(const float* probs, int j, const float (&hist)[kT5HistSlots],
-                            bool greedy = true) const noexcept {
+                            bool greedy = true,
+                            const T5RequestCal* req_cal = nullptr) const noexcept {
         if (j < 0 || j >= kT5MaxDrafts) { return false; }
-        const float fp = (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j], greedy) : probs[j];
+        const float fp =
+            (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j], greedy, req_cal) : probs[j];
         if (!(fp >= cfg_.floor[std::min(j, 2)])) { return false; }
         const float cliff_p  = effective_cliff_p(hist);
         const double step_ms = cost_rows_[1] > 2.0 ? draft_step_ms_ : 0.0;
         double c = 1.0, e = 1.0, best = 1.0 / round_cost(1);
         for (int i = 0; i <= j; ++i) {
-            c *= double(t5_chance(hist[i], calibrated_p(i, probs[i], greedy)));
+            c *= double(t5_chance(hist[i], calibrated_p(i, probs[i], greedy, req_cal)));
             const bool check_cliff =
                 cfg_.cliff_once ? (i == cfg_.cliff_draft_idx) : (i >= cfg_.cliff_draft_idx);
             if (check_cliff && cliff_p > 0.0F && c < double(cliff_p)) {
@@ -560,11 +666,11 @@ public:
     }
 
     // After drafting `made` drafts: the drafts to verify (0..made), the argmax of expected
-    // committed tokens (the target's own token included) over measured-and-predicted round time.
-    // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor and adaptive cliff gate.
+    // committed tokens (the target's own token included) over predicted round time.
+    // Basalt-Ada DraftRuleAdapt::window, with optional strict min_p floor.
     [[nodiscard]] int choose(const float* probs, int made, const float (&hist)[kT5HistSlots],
-                             double drafted_ms, double* expected = nullptr,
-                             bool greedy = true) const noexcept {
+                             double drafted_ms, double* expected = nullptr, bool greedy = true,
+                             const T5RequestCal* req_cal = nullptr) const noexcept {
         made = std::clamp(made, 0, kT5MaxDrafts);
         const float cliff_p = effective_cliff_p(hist);
         const double sunk   = std::max(0.0, drafted_ms);
@@ -575,11 +681,13 @@ public:
         for (int k = 1; k <= made; ++k) {
             const int j = k - 1;
             if (probs != nullptr && cfg_.enforce_choose_floor) {
-                const float fp =
-                    (cfg_.cal_floor_j1 && j >= 1) ? calibrated_p(j, probs[j], greedy) : probs[j];
+                const float fp = (cfg_.cal_floor_j1 && j >= 1)
+                                     ? calibrated_p(j, probs[j], greedy, req_cal)
+                                     : probs[j];
                 if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
             }
-            c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j], greedy)) : hist[j]);
+            c *= double(probs ? t5_chance(hist[j], calibrated_p(j, probs[j], greedy, req_cal))
+                              : hist[j]);
             const bool check_cliff =
                 cfg_.cliff_once ? (j == cfg_.cliff_draft_idx) : (j >= cfg_.cliff_draft_idx);
             if (probs != nullptr && check_cliff && cliff_p > 0.0F && c < double(cliff_p)) {
@@ -599,7 +707,50 @@ public:
             hist[0] >= cfg_.collapse_guard_hist && std::isfinite(probs[0]) &&
             probs[0] >= cfg_.collapse_guard_p) {
             best_k = 1;
-            best_e = 1.0 + double(t5_chance(hist[0], calibrated_p(0, probs[0], greedy)));
+            best_e = 1.0 + double(t5_chance(hist[0], calibrated_p(0, probs[0], greedy, req_cal)));
+        }
+        if (expected) { *expected = best_e; }
+        return best_k;
+    }
+
+    // Mixed [DFly prefix 0..dfly_made-1] + [Post-DFly verified lookup suffix dfly_made..total_made-1].
+    // Avoids diluting the verified exact-copy suffix with DFly's cold Beta prior at depths >= 7.
+    [[nodiscard]] int choose_extended(const float* dfly_probs, int dfly_made, int total_made,
+                                      float copy_prob, const float (&hist)[kT5HistSlots],
+                                      double drafted_ms, double* expected = nullptr,
+                                      bool greedy = true,
+                                      const T5RequestCal* req_cal = nullptr) const noexcept {
+        dfly_made  = std::clamp(dfly_made, 0, kT5MaxDrafts);
+        total_made = std::clamp(total_made, dfly_made, kT5MaxDrafts);
+        const double cp = double(std::isfinite(copy_prob) ? std::clamp(copy_prob, 0.50F, 0.999F)
+                                                          : 0.99F);
+        const double sunk = std::max(0.0, drafted_ms);
+        double c = 1.0, e = 1.0;
+        double best   = e / (sunk + round_cost(1));
+        int best_k    = 0;
+        double best_e = 1.0;
+        for (int k = 1; k <= total_made; ++k) {
+            const int j = k - 1;
+            if (j < dfly_made) {
+                if (dfly_probs != nullptr && cfg_.enforce_choose_floor) {
+                    const float fp = (cfg_.cal_floor_j1 && j >= 1)
+                                         ? calibrated_p(j, dfly_probs[j], greedy, req_cal)
+                                         : dfly_probs[j];
+                    if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
+                }
+                c *= double(dfly_probs
+                                ? t5_chance(hist[j], calibrated_p(j, dfly_probs[j], greedy, req_cal))
+                                : hist[j]);
+            } else {
+                c *= cp;
+            }
+            e += c;
+            const double r = e / (sunk + round_cost(k + 1));
+            if (r > best) {
+                best   = r;
+                best_k = k;
+                best_e = e;
+            }
         }
         if (expected) { *expected = best_e; }
         return best_k;
@@ -622,17 +773,17 @@ public:
     // After a round that verified `rows` rows (1 = a plain step): its verification ms, the
     // drafter's ms and drafts (0 when it did not run), and its demand counters.
     void observe(int rows, double verify_ms, double draft_ms, int drafts, const T5RoundDemand& d) noexcept {
+        demand_.observe(rows, d, cfg_.analytical_gamma_ram, cfg_.analytical_gamma_cold);
+        if (cfg_.use_analytical_cost) { return; }
         cost_.observe(rows, verify_ms, d, cfg_.cost_winsor_lo, cfg_.cost_winsor_hi);
-        demand_.observe(rows, d);
         if (drafts > 0 && std::isfinite(draft_ms) && draft_ms > 0.0 && draft_ms < 1e3) {
-            // draft_ms = base + step * drafts: decayed least squares against the M4 prior.
             const double x = double(drafts);
             dw_ = kDraftForget * dw_ + 1.0;
             dx_ = kDraftForget * dx_ + x;
             dy_ = kDraftForget * dy_ + draft_ms;
             dxx_ = kDraftForget * dxx_ + x * x;
             dxy_ = kDraftForget * dxy_ + x * draft_ms;
-            const double lam = 4.0; // prior weight in rounds
+            const double lam = 4.0;
             const double a00 = dw_ + lam, a01 = dx_, a11 = dxx_ + lam;
             const double r0 = dy_ + lam * kPriorDraftBase, r1 = dxy_ + lam * kPriorDraftStep;
             const double det = a00 * a11 - a01 * a01;
@@ -653,8 +804,6 @@ public:
 
 private:
     double ram_ms_prior_ = 0.18, file_ms_prior_ = 0.72;
-    // M4 dfly7.jsonl: 3.0 ms for one draft, 4.3 ms for seven (the 5-layer block runs once for the
-    // whole block, the head and logit correction once per draft).
     static constexpr double kPriorDraftBase = 2.8, kPriorDraftStep = 0.22, kDraftForget = 0.98;
     T5ControllerConfig cfg_;
     T5FallbackRule m4_{};
@@ -664,9 +813,7 @@ private:
     double cost_plain_ = 1.0;
     double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
     double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
-    static constexpr double kCalDecay = 0.96;
-    double cal_pred_[2][3]{}; // [0]=greedy, [1]=sampled
-    double cal_act_[2][3]{};
+    T5RequestCal fallback_cal_;
 };
 
 } // namespace ninfer::models::hy4_flash

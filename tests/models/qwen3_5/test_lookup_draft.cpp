@@ -290,6 +290,59 @@ void verification_fits_one_round() {
     }
 }
 
+void post_dfly_extend_copy_and_copy_width() {
+    // Growing copy width (ported from upstream 9a661b228 / ad709b199).
+    require(copy_width(7, 7, 7, 7, 23) == 15 && copy_width(15, 15, 15, 7, 23) == 23 &&
+                copy_width(23, 23, 23, 7, 23) == 23,
+            "a copy accepted whole widens up to most");
+    require(copy_width(23, 23, 22, 7, 23) == 7 && copy_width(11, 11, 0, 7, 23) == 7,
+            "a refuted copy resets to least");
+    require(copy_width(15, 5, 5, 7, 23) == 15, "a short full copy keeps its width");
+
+    // Verbatim span: history has 100..139; DFly predicts anchor=100 + 7 drafts 101..107.
+    std::vector<TokenId> history;
+    for (TokenId t = 100; t < 140; ++t) { history.push_back(t); }
+    history.insert(history.end(), {999, 998, 997});
+    std::vector<TokenId> proposal{101, 102, 103, 104, 105, 106, 107};
+    LookupCursor cursor;
+    extend_copy(history, 100, proposal, 8, 23, 8, &cursor);
+    require(proposal.size() == 23 && proposal[7] == 108 && proposal[22] == 123,
+            "extend_copy must extend verbatim DFly match up to limit");
+    require(cursor.lag == (history.size() + 1 + 7) - 8, "extend_copy must record copy cursor lag");
+
+    // Edit case: DFly predicts edited token 777 at slot 3 -> must NOT extend!
+    std::vector<TokenId> edited{101, 102, 777, 104, 105, 106, 107};
+    LookupCursor edit_cur;
+    extend_copy(history, 100, edited, 8, 23, 8, &edit_cur);
+    require(edited.size() == 7, "extend_copy must NOT false-fire when DFly predicts an edit");
+
+    // Two-version file: cursor stays locked to the older version even when newer matches suffix.
+    std::vector<TokenId> two_ver{
+        1, 10, 11, 12, 13, 14, 15, 16, 17, 50, 51, 52, // older version -> followed by 50, 51, 52
+        2, 10, 11, 12, 13, 14, 15, 16, 17, 90, 91, 92, // newer version -> followed by 90, 91, 92
+        9, 1, 10                                       // output started copying older version (1, 10)
+    };
+    LookupCursor vcur;
+    std::vector<TokenId> p_old{12, 13, 14, 15, 16, 17};
+    extend_copy(two_ver, 11, p_old, 8, 9, 9, &vcur);
+    require(p_old.size() == 9 && p_old[6] == 50 && p_old[7] == 51 && p_old[8] == 52,
+            "extend_copy must match full [history, anchor, proposal] and take older version");
+    // Subsequent round: cursor O(1) fast path stays locked to the older version.
+    two_ver = {1, 10, 11, 12, 13, 14, 15, 16, 17, 50, 51, 52, 53, 54,
+               2, 10, 11, 12, 13, 14, 15, 16, 17, 90, 91, 92, 93, 94,
+               9, 1, 10};
+    vcur = {};
+    std::vector<TokenId> p_r1{12, 13, 14, 15, 16, 17};
+    extend_copy(two_ver, 11, p_r1, 8, 8, 9, &vcur);
+    require(p_r1.size() == 8 && p_r1[6] == 50 && p_r1[7] == 51, "round 1 locks older version");
+    // Advance history by anchor + first 7 tokens (11..17, 50), next anchor=51, draft={52}:
+    two_ver.insert(two_ver.end(), {11, 12, 13, 14, 15, 16, 17, 50});
+    std::vector<TokenId> p_r2{52};
+    extend_copy(two_ver, 51, p_r2, 8, 3, 8, &vcur);
+    require(p_r2.size() == 3 && p_r2[1] == 53 && p_r2[2] == 54,
+            "cursor O(1) fast path continues older version");
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +361,7 @@ int main() {
         an_edit_resumes_the_copy();
         a_copy_is_as_long_as_it_agrees();
         a_lookup_round_has_its_own_width();
+        post_dfly_extend_copy_and_copy_width();
         std::printf("lookup draft checks passed\n");
         return 0;
     } catch (const std::exception& error) {

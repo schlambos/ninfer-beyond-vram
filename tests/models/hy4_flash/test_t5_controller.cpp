@@ -238,6 +238,88 @@ void test_m4_rule_reference() {
           "M4 joint calibration reference");
 }
 
+// Analytical hardware-calibrated cost model: deterministic (immune to live NVMe wall-clock spikes),
+// strictly concave via RAM sharing + dual-NVMe QD bandwidth saturation while respecting near-linear
+// cold SSD misses (gamma_cold ~ 0.95), no Simpson's-paradox T=4->5 cliff, and wide K=12..23 only
+// at high confidence / verified lookup extensions.
+void test_analytical_cost_and_wide_k() {
+    hy4::T5ControllerConfig cfg;
+    cfg.use_analytical_cost  = true;
+    cfg.enforce_choose_floor = true;
+    cfg.enable_online_cal    = true;
+    hy4::T5WidthController c1(cfg), c2(cfg);
+    hy4::Dfly21DraftRuleAdapt adapt;
+    hy4::Dfly21SeqSurvival seq;
+    const auto m4 = m4_rule(adapt, seq);
+
+    // Feed identical deterministic demand counters with wildly different noisy verify_ms:
+    // analytical cost must be 100% invariant to wall-clock NVMe latency jitter.
+    for (int i = 0; i < 40; ++i) {
+        const int rows = 1 + (i % 8);
+        const double ram  = 35.0 * std::pow(rows, 0.78);
+        const double file = 60.0 * std::pow(rows, 0.95);
+        c1.observe(rows, 40.0 + 30.0 * rows, 2.0, 7, hy4::T5RoundDemand{ram, file, true});
+        c2.observe(rows, (i % 2 == 0 ? 15.0 : 250.0) * rows, 9.5, 7,
+                   hy4::T5RoundDemand{ram, file, true});
+    }
+    c1.begin_round(m4);
+    c2.begin_round(m4);
+    for (int rows = 1; rows <= hy4::kT5MaxRows; ++rows) {
+        check(std::abs(c1.round_cost(rows) - c2.round_cost(rows)) < 1e-9,
+              "analytical cost invariant to NVMe wall-clock jitter at rows=" + std::to_string(rows));
+        if (rows >= 2) {
+            check(c1.round_cost(rows) >= c1.round_cost(rows - 1), "analytical cost monotone");
+            check(c1.round_cost(rows) / double(rows) < c1.round_cost(rows - 1) / double(rows - 1),
+                  "analytical average cost per row strictly decreases (concave)");
+        }
+    }
+    // No fake T=4->5 cliff: smooth high-p probabilities smoothly pass j=3 (T=5).
+    float hist[hy4::kT5HistSlots];
+    for (float& h : hist) { h = 0.95F; }
+    float probs_hi[hy4::kT5MaxDrafts];
+    for (float& p : probs_hi) { p = 0.96F; }
+    const int k_hi = c1.choose(probs_hi, 7, hist, c1.predicted_draft_ms(7), nullptr, true);
+    check(k_hi == 7, "no T=4->5 cliff at high p (got " + std::to_string(k_hi) + ")");
+
+    // Moderate p=0.75 stays tight (no over-drafting with gamma_cold=0.95).
+    float hist_mid[hy4::kT5HistSlots];
+    for (float& h : hist_mid) { h = 0.75F; }
+    float probs_mid[hy4::kT5MaxDrafts];
+    for (float& p : probs_mid) { p = 0.75F; }
+    const int k_mid = c1.choose(probs_mid, 7, hist_mid, c1.predicted_draft_ms(7), nullptr, true);
+    check(k_mid >= 1 && k_mid <= 3,
+          "mid p=0.75 stays tight without over-drafting (got " + std::to_string(k_mid) + ")");
+
+    // Post-DFly verified lookup extension (copy_prob=0.992) unlocks K=16..23 cleanly.
+    const int k_ext = c1.choose_extended(probs_hi, 7, 23, 0.992F, hist, c1.predicted_draft_ms(7),
+                                         nullptr, true);
+    check(k_ext >= 16 && k_ext <= 23,
+          "verified copy extension unlocks wide K=16..23 (got " + std::to_string(k_ext) + ")");
+}
+
+// Per-request online calibration isolation: a bad request dragging its own cal_ratio to cal_min
+// must never affect a fresh request's cal_ratio or chosen width.
+void test_per_request_calibration_isolation() {
+    hy4::T5ControllerConfig cfg;
+    cfg.use_analytical_cost  = true;
+    cfg.enable_online_cal    = true;
+    cfg.enforce_choose_floor = true;
+    hy4::T5WidthController c(cfg);
+    hy4::Dfly21DraftRuleAdapt adapt;
+    hy4::Dfly21SeqSurvival seq;
+    c.begin_round(m4_rule(adapt, seq));
+
+    hy4::T5RequestCal bad_req, fresh_req;
+    const float probs[7] = {0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.95F};
+    for (int i = 0; i < 30; ++i) {
+        c.observe_acceptance(probs, 7, 0, true, &bad_req);
+    }
+    check(c.cal_ratio(0, true, &bad_req) <= cfg.cal_min + 1e-4F,
+          "bad request cal_ratio clamped near cal_min");
+    check(std::abs(c.cal_ratio(0, true, &fresh_req) - 1.0F) < 1e-6F,
+          "fresh request cal_ratio unaffected by prior bad request");
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +331,8 @@ int main() {
     test_probe_prevents_lockout();
     test_lookup_source();
     test_m4_rule_reference();
+    test_analytical_cost_and_wide_k();
+    test_per_request_calibration_isolation();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
