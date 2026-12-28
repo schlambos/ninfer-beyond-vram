@@ -120,6 +120,12 @@ public:
     // column column + i. Only device work, so a CUDA graph may capture it.
     void commit_rows(const Tensor& lanes, const Tensor& positions, std::uint32_t column,
                      cudaStream_t stream);
+    // Copies `count` feature columns [from, from + count) (every tap of each) over [to, to +
+    // count); the ranges must not overlap. A family keeps the taps of a pass past the next pass's
+    // (which rewrites the columns it stores) to commit several passes' positions in one call
+    // later, each with the bits a commit of its column alone gives.
+    void move_features(std::uint32_t from, std::uint32_t to, std::uint32_t count,
+                       cudaStream_t stream);
     // One proposal per row (lanes.size() rows, 1..draft_rows): the greedy drafts of the k
     // (1..draft_tokens) positions after the row's anchor, the token at its position, against the
     // context its lane holds before that position, and each draft's probability under the
