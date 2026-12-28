@@ -1304,6 +1304,9 @@ struct Executor::Impl {
     static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
     static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
     [[nodiscard]] std::size_t launch_reserve() const {
+        if (const char* v = std::getenv("NINFER_LAUNCH_RESERVE_MIB")) {
+            return std::size_t(std::max(64, std::atoi(v))) << 20;
+        }
         return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }
     [[nodiscard]] std::size_t start_reserve() const {
@@ -1819,9 +1822,8 @@ struct Executor::Impl {
         const char* env_fill = std::getenv("NINFER_VRAM_FILL");
         if (env_fill && env_fill[0] == '0') { return; }
         const char* env_mib = std::getenv("NINFER_VRAM_FILL_MIB");
-        // Only auto-claim free VRAM when KV memory is already statically allocated (pages == nullptr),
-        // unless the user explicitly provides NINFER_VRAM_FILL_MIB.
-        if (pages != nullptr && env_mib == nullptr) { return; }
+        // Auto-claim remaining free VRAM above reserve_mib (works with both static KV and paged KV,
+        // because KvPagePool is already allocated before plan_free_vram_fill runs).
         std::size_t reserve_mib = 140;
         if (const char* v = std::getenv("NINFER_VRAM_FILL_RESERVE_MIB")) {
             reserve_mib = std::size_t(std::max(64, std::atoi(v)));
@@ -2018,9 +2020,11 @@ struct Executor::Impl {
         lend(workspace->base(), workspace_bytes, plan_workspace(narrow));
         host_rows->set_row_staging(spare);
         idle_dirty = !idle_matrices.empty();
+        std::size_t free_after = 0, total_after = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_after, &total_after));
         std::fprintf(stderr, "muse placement: %zu extra FFN matrices in idle prompt buffers, "
-                             "%zu MiB for GPU row staging\n",
-                     idle_matrices.size(), spare.bytes >> 20);
+                             "%zu MiB for GPU row staging, %zu MiB VRAM free after placement\n",
+                     idle_matrices.size(), spare.bytes >> 20, free_after >> 20);
     }
 
     void plan_head_alias() {
