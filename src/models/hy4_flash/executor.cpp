@@ -1686,7 +1686,7 @@ struct Executor::Impl {
 
     void project_bf16(const LinearMatrix& m, const __nv_bfloat16* x, int T, __nv_bfloat16* out) {
         if (m.is_bf16 && m.bf16 == nullptr && bf16e4_head.valid()) {
-            if (T <= kMaxDecodeGraphT) {
+            if (T <= 32) {
                 bf16e4_head.gemv_bf16(x, T, out, stream);
                 return;
             }
