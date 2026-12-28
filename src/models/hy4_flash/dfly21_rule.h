@@ -48,7 +48,7 @@ inline Dfly21AdaptiveConfig dfly21_adaptive_config_from_env() {
     cfg.enabled      = parse_bool("NINFER_DFLY_ADAPTIVE", false);
     cfg.alpha_miss   = parse_float("NINFER_DFLY_ALPHA_MISS", 0.45F, 0.0F, 100.0F);
     cfg.beta         = parse_float("NINFER_DFLY_BETA", 0.72F, 0.01F, 4.0F);
-    cfg.k_min        = parse_int("NINFER_DFLY_K_MIN", 1, 0, 7);
+    cfg.k_min        = parse_int("NINFER_DFLY_K_MIN", 1, 0, 31);
     cfg.cum_conf_min = parse_float("NINFER_DFLY_CUM_CONF_MIN", 0.0F, 0.0F, 1.0F);
     cfg.conf_thresh  = parse_float("NINFER_DFLY_CONF_THRESH", 0.0F, 0.0F, 1.0F);
     return cfg;
@@ -176,7 +176,7 @@ inline int dfly21_choose_verify_len(const float* conf, int n_draft,
 // Blends per-sequence measured survival hist[j] with DFly2.1 confidence conf[j] in log-odds
 // (0.35 / 0.65) and keeps draft j while it raises expected tokens/ms against a weighted
 // linear fit of measured round times cost(t).
-constexpr int kDflyRuleMax = 16;
+constexpr int kDflyRuleMax = 32;
 struct Dfly21DraftRule {
     float on = 0.0F;
     float cost[kDflyRuleMax + 2]{};
