@@ -136,10 +136,31 @@ public:
     // DSpine drafter's drafts stay greedy. For a single greedy DFlash2 tree, leave
     // confidence empty. Pass k draft slots for a copy lookup on the greedy chain,
     // or an empty span if only the tree is needed.
+    //
+    // A row whose sampler is kSampleDrawProposal (a positive temperature) draws its drafts from the
+    // proposal law candidate_selector_path writes (the candidates truncated by the target's
+    // filters, its penalties applied to their edges from the sampler's counts), at a key no
+    // target draw shares: a draw of the law proposal_planes() reports, which rejection-sampling
+    // verification takes as the proposal. Each call draws at a stream of its own (the sampler's
+    // seed mixed with the call's serial), and the confidence it returns for such a row is the
+    // probability of the row's most likely candidate at each step, not of the draft drawn there.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                std::span<const std::uint32_t> positions, std::uint32_t k,
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
                std::span<const ops::SamplingConfig> samplers = {}, ProposalTree* tree = nullptr);
+
+    // The proposal the last draft() call made, left on the device: row `row`'s sixteen candidate
+    // ids (I32) and their proposal probabilities (FP32) at each of the `steps` positions, step
+    // after step ([16, steps] a row; the drafts are one of each step's candidates). They stay valid
+    // until the next draft() call, which changes `serial` (nonzero from the first call on): a
+    // reader that kept an older serial finds its planes overwritten.
+    struct ProposalPlanes {
+        const std::int32_t* ids = nullptr;
+        const float* q          = nullptr;
+        std::uint32_t steps     = 0;
+        std::uint64_t serial    = 0;
+    };
+    [[nodiscard]] ProposalPlanes proposal_planes(std::uint32_t row = 0) const noexcept;
     void compact_features(std::span<const std::int32_t> path, cudaStream_t stream);
     // Copies one lane's whole ring into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
@@ -219,6 +240,9 @@ private:
     std::unordered_map<std::uint32_t, GraphSlot> draft_graphs_;
     // The operands hold a coupled call's sampling configs rather than greedy ones.
     bool sampled_configs_ = false;
+    // The last draft() call's step count, and a counter it advances (proposal_planes()).
+    std::uint32_t proposal_steps_ = 0;
+    std::uint64_t proposal_serial_ = 0;
     std::unordered_map<std::uint32_t, GraphSlot> commit_graphs_;
 };
 

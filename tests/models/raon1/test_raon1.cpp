@@ -1,3 +1,4 @@
+#include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/graph_branch.h"
@@ -5,15 +6,20 @@
 #include "models/inkling2/situ.h"
 #include "models/raon1/config.h"
 #include "models/raon1/kernels.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "runtime/contract/draft_carry.h"
 #include "runtime/contract/draft_policy.h"
+#include "runtime/contract/draft_sampling.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -24,6 +30,8 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1813,6 +1821,1294 @@ void test_q8_0_vector_columns_alone(cudaStream_t stream) {
     std::printf("[PASS] test_q8_0_vector_columns_alone (2, 5, 8 columns of four drafter shapes: every column memcmp-identical to its product alone)\n");
 }
 
+// ---------------------------------------------------------------------------------------------
+// WP11: rejection-sampling verification of sampled drafts (NINFER_RAON_REJECT).
+//
+// The acceptance op (ops::speculative_accept_sparse_drafts, ported from iamwavecut/ninfer-all) is
+// checked on its own terms by tests/ops/test_speculative_round.cpp; these tests check what this
+// package adds and relies on: the packed column layout the Raon-1 round passes it, the law the
+// committed tokens follow (a sampled-distribution check, not a token-id comparison: the draws are a
+// new random stream), and the drafter's proposal draw (candidate_selector_path with
+// kSampleDrawProposal) whose probabilities the acceptance takes as q.
+// ---------------------------------------------------------------------------------------------
+
+float bf16_round(float x) { return __bfloat162float(__float2bfloat16(x)); }
+
+std::uint16_t bf16_bits(float x) {
+    const __nv_bfloat16 h = __float2bfloat16(x);
+    std::uint16_t bits;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+// The target sampler's law over `logits` (BF16-representable floats): the penalties of `counts`
+// (empty: none) and of the tokens of `overlay` (the round's earlier drafts), the top_k best
+// candidates, their softmax at the temperature, min_p and top_p, renormalized (sampling_adjusted_logit
+// and sampling_normalize_support, in double).
+struct Law {
+    std::vector<int> id;
+    std::vector<double> p;
+    [[nodiscard]] double at(int token) const {
+        for (std::size_t i = 0; i < id.size(); ++i) {
+            if (id[i] == token) { return p[i]; }
+        }
+        return 0.0;
+    }
+};
+
+Law target_law(const std::vector<float>& logits, int domain, const ops::SamplingConfig& c,
+               const std::vector<int>& counts, const std::vector<int>& overlay) {
+    std::vector<std::pair<float, int>> v(static_cast<std::size_t>(domain));
+    for (int t = 0; t < domain; ++t) {
+        int count = counts.empty() ? 0 : counts[std::size_t(t)];
+        for (const int o : overlay) { count += o == t ? 1 : 0; }
+        float x = logits[std::size_t(t)];
+        if (c.presence_penalty != 0.0F || c.frequency_penalty != 0.0F) {
+            if (count > 0) { x -= c.presence_penalty; }
+            if (c.frequency_penalty != 0.0F) { x -= c.frequency_penalty * float(count); }
+        }
+        v[std::size_t(t)] = {x, t};
+    }
+    int cap = c.top_k > 0 && c.top_k < 64 ? c.top_k : 64;
+    cap     = std::min(cap, domain);
+    std::partial_sort(v.begin(), v.begin() + cap, v.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    const double inv_t = 1.0 / double(c.temperature);
+    const double top   = double(v[0].first) * inv_t;
+    std::vector<double> e(static_cast<std::size_t>(cap));
+    double sum = 0.0;
+    for (int j = 0; j < cap; ++j) {
+        e[std::size_t(j)] = std::exp(double(v[std::size_t(j)].first) * inv_t - top);
+        sum += e[std::size_t(j)];
+    }
+    const double min_p = c.min_p > 0.0F ? double(c.min_p) * e[0] : -1.0;
+    int support        = 0;
+    double cum         = 0.0;
+    for (int j = 0; j < cap; ++j) {
+        if (e[std::size_t(j)] == 0.0 || (min_p >= 0.0 && e[std::size_t(j)] < min_p)) { break; }
+        cum += e[std::size_t(j)];
+        support = j + 1;
+        if (c.top_p < 1.0F && cum >= double(c.top_p) * sum) { break; }
+    }
+    support = std::max(support, 1);
+    double kept = 0.0;
+    for (int j = 0; j < support; ++j) { kept += e[std::size_t(j)]; }
+    Law law;
+    for (int j = 0; j < support; ++j) {
+        law.id.push_back(v[std::size_t(j)].second);
+        law.p.push_back(e[std::size_t(j)] / kept);
+    }
+    return law;
+}
+
+// A law as the sixteen candidate ids and probabilities of one proposal step: the law's own tokens
+// first, then ids outside it with probability zero (distinct, as the op requires).
+void law_planes(const Law& law, int domain, std::int32_t* ids, float* q) {
+    CHECK(law.id.size() <= 16);
+    for (int c = 0; c < 16; ++c) {
+        if (c < int(law.id.size())) {
+            ids[c] = law.id[std::size_t(c)];
+            q[c]   = float(law.p[std::size_t(c)]);
+        } else {
+            int filler = (law.id.empty() ? 7 : law.id.front() + 101 + 37 * c) % domain;
+            for (;;) {
+                bool taken = false;
+                for (int j = 0; j < c; ++j) { taken = taken || ids[j] == filler; }
+                if (!taken) { break; }
+                filler = (filler + 1) % domain;
+            }
+            ids[c] = filler;
+            q[c]   = 0.0F;
+        }
+    }
+}
+
+
+// `n` distinct ids outside the law's support (the first in a fixed scan), for proposals that put
+// weight where the target puts none.
+std::vector<int> outside(const Law& law, int domain, int n) {
+    std::vector<int> out;
+    for (int t = 3; t < domain && int(out.size()) < n; t += 41) {
+        if (law.at(t) == 0.0) { out.push_back(t); }
+    }
+    CHECK(int(out.size()) == n);
+    return out;
+}
+
+// The law with equal ids merged, its probabilities added.
+Law merged(Law law) {
+    Law out;
+    for (std::size_t i = 0; i < law.id.size(); ++i) {
+        bool found = false;
+        for (std::size_t j = 0; j < out.id.size(); ++j) {
+            if (out.id[j] == law.id[i]) {
+                out.p[j] += law.p[i];
+                found = true;
+            }
+        }
+        if (!found) {
+            out.id.push_back(law.id[i]);
+            out.p.push_back(law.p[i]);
+        }
+    }
+    return out;
+}
+
+void normalize(Law& law) {
+    double total = 0.0;
+    for (const double x : law.p) { total += x; }
+    for (double& x : law.p) { x /= total; }
+}
+
+// Rows of rejection-sampling rounds over a small vocabulary: 8 independent trials a launch, K
+// drafts each, the logits uploaded by the caller (rows x columns x trials).
+struct SparseRig {
+    static constexpr int B = 8;
+    int domain, physical, K, columns;
+    DeviceBuffer logits, targets, drafts, ids, q, extents, lengths, anchors, licensed, counts,
+        accepted, configs, token_counts;
+    WorkspaceArena arena;
+
+    struct Result {
+        std::vector<std::int32_t> licensed; // [K + 1, B]
+        std::vector<std::int32_t> count, accepted;
+    };
+
+    SparseRig(int domain_, int physical_, int k)
+        : domain(domain_), physical(physical_), K(k), columns(k + 1),
+          logits(std::size_t(physical_) * std::size_t(k + 1) * B * 2),
+          targets(std::size_t(k + 1) * B * 4), drafts(std::size_t(k) * B * 4),
+          ids(std::size_t(16) * std::size_t(k) * B * 4), q(std::size_t(16) * std::size_t(k) * B * 4),
+          extents(B * 4), lengths(B * 4), anchors(B * 4), licensed(std::size_t(k + 1) * B * 4),
+          counts(B * 4), accepted(B * 4), configs(B * sizeof(ops::SamplingConfig)),
+          token_counts(std::size_t(domain_) * 4),
+          arena(std::max<std::size_t>(ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                                          domain_, {false}, k, k, B, B),
+                                      256)) {
+        CUDA_OK(cudaMemset(targets.p, 0, targets.bytes));
+    }
+
+    void set_logits(const std::vector<std::uint16_t>& bits) {
+        CHECK(bits.size() * 2 == logits.bytes);
+        CUDA_OK(cudaMemcpy(logits.p, bits.data(), logits.bytes, cudaMemcpyHostToDevice));
+    }
+    void set_planes(const std::vector<std::int32_t>& id_values, const std::vector<float>& q_values) {
+        CHECK(id_values.size() * 4 == ids.bytes && q_values.size() * 4 == q.bytes);
+        CUDA_OK(cudaMemcpy(ids.p, id_values.data(), ids.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(q.p, q_values.data(), q.bytes, cudaMemcpyHostToDevice));
+    }
+    void set_counts(const std::vector<int>& values) {
+        std::vector<std::int32_t> c(std::size_t(domain), 0);
+        for (std::size_t i = 0; i < values.size() && i < c.size(); ++i) { c[i] = values[i]; }
+        CUDA_OK(cudaMemcpy(token_counts.p, c.data(), c.size() * 4, cudaMemcpyHostToDevice));
+    }
+
+    // One launch: row r verifies drafts[r * K ...] at its config (token_counts is the rig's) and
+    // starts from sequence length `length[r]`.
+    Result launch(cudaStream_t stream, const std::vector<std::int32_t>& draft_values,
+                  std::vector<ops::SamplingConfig> config, const std::vector<std::int32_t>& length,
+                  bool counts_on) {
+        CHECK(int(draft_values.size()) == K * B && int(config.size()) == B && int(length.size()) == B);
+        for (auto& c : config) {
+            c.token_counts = counts_on ? static_cast<std::int32_t*>(token_counts.p) : nullptr;
+        }
+        const std::vector<std::int32_t> extent(B, K), zero(B, 0);
+        CUDA_OK(cudaMemcpy(drafts.p, draft_values.data(), drafts.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(extents.p, extent.data(), extents.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(lengths.p, length.data(), lengths.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(anchors.p, zero.data(), anchors.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(configs.p, config.data(), configs.bytes, cudaMemcpyHostToDevice));
+        Tensor t_targets(targets.p, DType::I32, {columns, B});
+        Tensor t_logits(logits.p, DType::BF16, {physical, columns, B});
+        Tensor t_drafts(drafts.p, DType::I32, {K, B});
+        Tensor t_ids(ids.p, DType::I32, {16, K, B});
+        Tensor t_q(q.p, DType::FP32, {16, K, B});
+        Tensor t_extents(extents.p, DType::I32, {B});
+        Tensor t_lengths(lengths.p, DType::I32, {B});
+        Tensor t_anchors(anchors.p, DType::I32, {B});
+        Tensor t_licensed(licensed.p, DType::I32, {columns, B});
+        Tensor t_counts(counts.p, DType::I32, {B});
+        Tensor t_accepted(accepted.p, DType::I32, {B});
+        ops::speculative_accept_sparse_drafts(
+            t_targets, t_logits, t_drafts, t_ids, t_q, t_extents, t_lengths, t_anchors, t_licensed,
+            t_counts, t_accepted, domain, static_cast<const ops::SamplingConfig*>(configs.p),
+            {false}, arena, stream);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        Result out;
+        out.licensed.resize(std::size_t(columns) * B);
+        out.count.resize(B);
+        out.accepted.resize(B);
+        CUDA_OK(cudaMemcpy(out.licensed.data(), licensed.p, licensed.bytes, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.count.data(), counts.p, counts.bytes, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.accepted.data(), accepted.p, accepted.bytes, cudaMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+// Logits with a few clearly ranked tokens, to a reproducible pattern: `n` hot tokens near the
+// top, the rest low; a different `salt` gives a different order.
+std::vector<float> hot_logits(int physical, int domain, int n, unsigned salt) {
+    std::mt19937 rng(salt);
+    std::vector<float> l(std::size_t(physical), -30.0F);
+    std::uniform_real_distribution<float> low(-6.0F, -1.0F), high(0.0F, 4.0F);
+    for (int t = 0; t < domain; ++t) { l[std::size_t(t)] = bf16_round(low(rng)); }
+    for (int j = 0; j < n; ++j) {
+        l[std::size_t(rng() % unsigned(domain))] = bf16_round(high(rng));
+    }
+    return l;
+}
+
+// |observed - expected| within five standard deviations of a binomial (and a little slack).
+bool binomial_ok(double observed, double trials, double p) {
+    const double sd = std::sqrt(trials * p * (1.0 - p));
+    return std::fabs(observed - trials * p) <= 5.0 * sd + 2.0;
+}
+
+// The first committed token of a round follows the target's law, and a draft is kept with the
+// probability sum_x min(p(x), q(x)), for a proposal q that is the law, flatter, sharper, greedy, or
+// wide of the target's support; under presence/frequency penalties, top_k, top_p and min_p.
+void test_rejection_first_token_law(cudaStream_t stream) {
+    constexpr int D = 1000, P = 1024, trials = 64000;
+    struct Case {
+        const char* name;
+        float temperature, top_p, min_p, presence, frequency;
+        int top_k;
+        int proposal; // 0: the target's own law, 1: flatter, 2: sharper, 3: greedy, 4: wide of the support
+    };
+    const Case cases[] = {
+        {"own law", 1.0F, 0.95F, 0.0F, 1.5F, 0.0F, 20, 0},
+        {"flatter", 1.0F, 0.95F, 0.0F, 1.5F, 0.0F, 20, 1},
+        {"sharper", 0.8F, 1.0F, 0.0F, 0.0F, 0.0F, 12, 2},
+        {"greedy", 1.0F, 0.9F, 0.0F, 1.5F, 0.25F, 20, 3},
+        {"wide", 0.7F, 0.95F, 0.05F, 1.0F, 0.0F, 20, 4},
+    };
+    for (const Case& cs : cases) {
+        SparseRig rig(D, P, 1);
+        std::vector<float> col0 = hot_logits(P, D, 14, 11), col1 = hot_logits(P, D, 14, 12);
+        std::vector<int> counts(std::size_t(D), 0);
+        for (int t = 0; t < D; t += 7) { counts[std::size_t(t)] = 1 + t % 3; }
+        ops::SamplingConfig c;
+        c.temperature       = cs.temperature;
+        c.top_k             = cs.top_k;
+        c.top_p             = cs.top_p;
+        c.min_p             = cs.min_p;
+        c.presence_penalty  = cs.presence;
+        c.frequency_penalty = cs.frequency;
+        const Law p         = target_law(col0, D, c, counts, {});
+        CHECK(p.id.size() >= 3);
+        // The proposal, by case: its candidate ids are distinct, with its tokens first.
+        Law q = p;
+        if (cs.proposal == 1) {
+            for (std::size_t j = 0; j < q.p.size(); ++j) { q.p[j] = std::pow(q.p[j], 0.35); }
+        } else if (cs.proposal == 2) {
+            for (std::size_t j = 0; j < q.p.size(); ++j) { q.p[j] = std::pow(q.p[j], 3.0); }
+        } else if (cs.proposal == 3) {
+            q.id.assign(1, p.id[0]);
+            q.p.assign(1, 1.0);
+        } else if (cs.proposal == 4) {
+            // Half its tokens are outside the target's support (probability zero there).
+            CHECK(p.id.size() >= 2);
+            const std::vector<int> wide = outside(p, D, 2);
+            q.id                        = {p.id[0], wide[0], p.id[1], wide[1]};
+            q.p                         = {0.4, 0.25, 0.2, 0.15};
+        }
+        q = merged(q);
+        normalize(q);
+        std::vector<std::int32_t> id_values(16 * SparseRig::B);
+        std::vector<float> q_values(16 * SparseRig::B);
+        for (int r = 0; r < SparseRig::B; ++r) {
+            law_planes(q, D, id_values.data() + 16 * r, q_values.data() + 16 * r);
+        }
+        rig.set_planes(id_values, q_values);
+        // Both columns of every trial row: column 0 is the target's law, column 1 the bonus's.
+        std::vector<std::uint16_t> bits(std::size_t(P) * 2 * SparseRig::B);
+        for (int r = 0; r < SparseRig::B; ++r) {
+            for (int col = 0; col < 2; ++col) {
+                const auto& source = col == 0 ? col0 : col1;
+                for (int t = 0; t < P; ++t) {
+                    bits[(std::size_t(r) * 2 + std::size_t(col)) * P + std::size_t(t)] =
+                        bf16_bits(source[std::size_t(t)]);
+                }
+            }
+        }
+        rig.set_logits(bits);
+        rig.set_counts(counts);
+        std::mt19937_64 host(0x5eedULL + std::uint64_t(&cs - cases));
+        std::vector<long> seen(std::size_t(D), 0);
+        long accepted = 0;
+        for (int call = 0; call < trials / SparseRig::B; ++call) {
+            std::vector<std::int32_t> d(SparseRig::B), length(SparseRig::B, 1000);
+            std::vector<ops::SamplingConfig> config(SparseRig::B, c);
+            for (int r = 0; r < SparseRig::B; ++r) {
+                const double u = std::uniform_real_distribution<double>(0.0, 1.0)(host);
+                double acc = 0.0;
+                int pick   = int(q.id.size()) - 1;
+                for (std::size_t j = 0; j < q.p.size(); ++j) {
+                    acc += q.p[j];
+                    if (u < acc) {
+                        pick = int(j);
+                        break;
+                    }
+                }
+                d[std::size_t(r)] = q.id[std::size_t(pick)];
+                config[std::size_t(r)].seed = std::uint64_t(call) * SparseRig::B + std::uint64_t(r) + 1;
+            }
+            const auto out = rig.launch(stream, d, config, length, true);
+            for (int r = 0; r < SparseRig::B; ++r) {
+                CHECK(out.count[std::size_t(r)] >= 1 && out.count[std::size_t(r)] <= 2);
+                const int t0 = out.licensed[std::size_t(r) * 2];
+                CHECK(t0 >= 0 && t0 < D);
+                ++seen[std::size_t(t0)];
+                accepted += out.accepted[std::size_t(r)];
+                // A kept draft is the first token, and the bonus follows it.
+                CHECK(out.accepted[std::size_t(r)] == (out.count[std::size_t(r)] == 2 ? 1 : 0));
+                if (out.accepted[std::size_t(r)] == 1) { CHECK(t0 == d[std::size_t(r)]); }
+            }
+        }
+        double keep = 0.0;
+        for (std::size_t j = 0; j < q.id.size(); ++j) { keep += std::min(p.at(q.id[j]), q.p[j]); }
+        for (int t = 0; t < D; ++t) {
+            const double expected = p.at(t);
+            if (expected == 0.0) {
+                if (seen[std::size_t(t)] != 0) {
+                    std::fprintf(stderr, "case %s: token %d is outside the target's support, seen %ld\n",
+                                 cs.name, t, seen[std::size_t(t)]);
+                    CHECK(false);
+                }
+            } else if (!binomial_ok(double(seen[std::size_t(t)]), trials, expected)) {
+                std::fprintf(stderr, "case %s: token %d seen %ld of %d, expected %.4f\n", cs.name, t,
+                             seen[std::size_t(t)], trials, expected);
+                CHECK(false);
+            }
+        }
+        if (!binomial_ok(double(accepted), trials, keep)) {
+            std::fprintf(stderr, "case %s: %ld of %d drafts kept, expected %.4f\n", cs.name, accepted,
+                         trials, keep);
+            CHECK(false);
+        }
+        std::printf("  rejection law [%s]: %d trials, kept %.4f (expected %.4f), top token %.4f\n",
+                    cs.name, trials, double(accepted) / trials, keep, p.p[0]);
+    }
+    std::printf("[PASS] test_rejection_first_token_law\n");
+}
+
+// Two tokens of a sequence, made by rounds as a request makes them (a draft that is rejected
+// leaves the next token to the next round), follow the chain p0(x) p1(y | x): the bonus token of a
+// round that keeps its draft, the first token of the round after one that does not.
+void test_rejection_chain_law(cudaStream_t stream) {
+    constexpr int D = 1000, P = 1024, trials = 48000;
+    ops::SamplingConfig c;
+    c.temperature = 1.0F;
+    c.top_k       = 5;
+    c.top_p       = 1.0F;
+    SparseRig rig(D, P, 1);
+    const std::vector<float> l0 = hot_logits(P, D, 12, 21);
+    const std::vector<int> none;
+    const Law p0 = target_law(l0, D, c, none, {});
+    CHECK(p0.id.size() == 5);
+    std::vector<std::vector<float>> l1;
+    std::vector<Law> p1;
+    for (std::size_t j = 0; j < p0.id.size(); ++j) {
+        l1.push_back(hot_logits(P, D, 12, 100 + unsigned(p0.id[j])));
+        p1.push_back(target_law(l1.back(), D, c, none, {}));
+    }
+    const auto index_of = [&](int token) {
+        for (std::size_t j = 0; j < p0.id.size(); ++j) {
+            if (p0.id[j] == token) { return int(j); }
+        }
+        return -1;
+    };
+    // The proposals: round one's is flatter than p0 and holds a token outside its support, round
+    // two's is a fixed guess at whatever follows.
+    Law q0 = p0;
+    for (std::size_t j = 0; j < q0.p.size(); ++j) { q0.p[j] = std::pow(q0.p[j], 0.5); }
+    q0.id.push_back(998);
+    q0.p.push_back(0.4);
+    Law q1;
+    q1.id = {p1[0].id[0], p1[1].id[0], p1[2].id[1], p1[3].id[0], 5};
+    q1.p  = {0.35, 0.25, 0.2, 0.1, 0.1};
+    for (Law* q : {&q0, &q1}) {
+        *q = merged(*q);
+        normalize(*q);
+    }
+    const auto draw = [](const Law& q, std::mt19937_64& host) {
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(host);
+        double acc     = 0.0;
+        for (std::size_t j = 0; j < q.p.size(); ++j) {
+            acc += q.p[j];
+            if (u < acc) { return q.id[j]; }
+        }
+        return q.id.back();
+    };
+    std::vector<std::int32_t> ids0(16 * SparseRig::B), ids1(16 * SparseRig::B);
+    std::vector<float> qv0(16 * SparseRig::B), qv1(16 * SparseRig::B);
+    for (int r = 0; r < SparseRig::B; ++r) {
+        law_planes(q0, D, ids0.data() + 16 * r, qv0.data() + 16 * r);
+        law_planes(q1, D, ids1.data() + 16 * r, qv1.data() + 16 * r);
+    }
+    std::mt19937_64 host(0xc0ffeeULL);
+    std::vector<long> joint(25, 0);
+    long drafts_kept = 0;
+    for (int call = 0; call < trials / SparseRig::B; ++call) {
+        std::vector<std::int32_t> d0(SparseRig::B), length(SparseRig::B, 5000);
+        std::vector<ops::SamplingConfig> config(SparseRig::B, c);
+        std::vector<std::uint16_t> bits(std::size_t(P) * 2 * SparseRig::B);
+        for (int r = 0; r < SparseRig::B; ++r) {
+            d0[std::size_t(r)]          = draw(q0, host);
+            config[std::size_t(r)].seed = std::uint64_t(call) * SparseRig::B + std::uint64_t(r) + 7;
+            // Column 1 is the context the draft would leave behind: the table of its token.
+            const int j = index_of(d0[std::size_t(r)]);
+            for (int t = 0; t < P; ++t) {
+                bits[(std::size_t(r) * 2 + 0) * P + std::size_t(t)] = bf16_bits(l0[std::size_t(t)]);
+                bits[(std::size_t(r) * 2 + 1) * P + std::size_t(t)] =
+                    bf16_bits(l1[std::size_t(j >= 0 ? j : 0)][std::size_t(t)]);
+            }
+        }
+        rig.set_planes(ids0, qv0);
+        rig.set_logits(bits);
+        const auto first = rig.launch(stream, d0, config, length, false);
+        std::vector<int> t0(SparseRig::B), t1(SparseRig::B, -1);
+        std::vector<std::int32_t> d1(SparseRig::B);
+        std::vector<std::int32_t> length2(SparseRig::B);
+        bool need_second = false;
+        for (int r = 0; r < SparseRig::B; ++r) {
+            const std::size_t i = std::size_t(r);
+            t0[i]               = first.licensed[i * 2];
+            drafts_kept += first.accepted[i];
+            if (first.count[i] == 2) {
+                t1[i] = first.licensed[i * 2 + 1];
+            } else {
+                need_second = true;
+            }
+            length2[i] = length[i] + first.count[i];
+            d1[i]      = draw(q1, host);
+        }
+        if (need_second) {
+            // The next round of a row that kept one token: its context is that token's.
+            std::vector<std::uint16_t> bits2(std::size_t(P) * 2 * SparseRig::B);
+            for (int r = 0; r < SparseRig::B; ++r) {
+                const int j = index_of(t0[std::size_t(r)]);
+                if (first.count[std::size_t(r)] == 1) { CHECK(j >= 0); }
+                for (int col = 0; col < 2; ++col) {
+                    for (int t = 0; t < P; ++t) {
+                        bits2[(std::size_t(r) * 2 + std::size_t(col)) * P + std::size_t(t)] =
+                            bf16_bits(l1[std::size_t(j >= 0 ? j : 0)][std::size_t(t)]);
+                    }
+                }
+            }
+            rig.set_planes(ids1, qv1);
+            rig.set_logits(bits2);
+            const auto second = rig.launch(stream, d1, config, length2, false);
+            for (int r = 0; r < SparseRig::B; ++r) {
+                if (first.count[std::size_t(r)] == 1) { t1[std::size_t(r)] = second.licensed[std::size_t(r) * 2]; }
+            }
+        }
+        for (int r = 0; r < SparseRig::B; ++r) {
+            const int x = index_of(t0[std::size_t(r)]);
+            CHECK(x >= 0);
+            const int y = [&] {
+                for (std::size_t j = 0; j < p1[std::size_t(x)].id.size(); ++j) {
+                    if (p1[std::size_t(x)].id[j] == t1[std::size_t(r)]) { return int(j); }
+                }
+                return -1;
+            }();
+            CHECK(y >= 0); // inside p1's support, as the correction and bonus draws are
+            ++joint[std::size_t(x) * 5 + std::size_t(y)];
+        }
+    }
+    for (std::size_t x = 0; x < 5; ++x) {
+        for (std::size_t y = 0; y < p1[x].id.size(); ++y) {
+            const double expected = p0.p[x] * p1[x].p[y];
+            if (!binomial_ok(double(joint[x * 5 + y]), trials, expected)) {
+                std::fprintf(stderr, "chain cell (%zu,%zu): seen %ld of %d, expected %.5f\n", x, y,
+                             joint[x * 5 + y], trials, expected);
+                CHECK(false);
+            }
+        }
+    }
+    std::printf("  rejection chain: %d sequences, drafts kept %.3f\n", trials,
+                double(drafts_kept) / trials);
+    std::printf("[PASS] test_rejection_chain_law\n");
+}
+
+// End to end: the drafter's own proposal draw (candidate_selector_path, kSampleDrawProposal) feeds
+// the acceptance (its drafts and proposal_q straight from the selector), with one seed for both and
+// the same logical position, as a request's rounds run them. The committed token follows the
+// target's law and a draft is kept with probability sum min(p, q): the proposal's keyed uniform and
+// the acceptance's do not correlate.
+void test_rejection_end_to_end_law(cudaStream_t stream) {
+    constexpr int D = 1000, P = 1024, B = SparseRig::B, rounds = 3000;
+    ops::SamplingConfig target;
+    target.temperature       = 1.0F;
+    target.top_k             = 12;
+    target.top_p             = 0.92F;
+    target.presence_penalty  = 1.0F;
+    target.frequency_penalty = 0.2F;
+    std::vector<int> counts(std::size_t(D), 0);
+    for (int t = 0; t < D; t += 5) { counts[std::size_t(t)] = t % 3; }
+    const std::vector<float> col0 = hot_logits(P, D, 16, 31), col1 = hot_logits(P, D, 16, 32);
+    const Law p = target_law(col0, D, target, counts, {});
+    CHECK(p.id.size() >= 4);
+    // The drafter's candidates: the target's own best tokens in another order, fillers, and a
+    // unary score that disagrees with the target on purpose.
+    std::vector<std::int32_t> cand(16);
+    std::vector<float> unary(16);
+    for (int c = 0; c < 16; ++c) {
+        cand[std::size_t(c)] = c < int(p.id.size()) ? p.id[p.id.size() - 1 - std::size_t(c) % p.id.size()] : 900 + c;
+        for (int j = 0; j < c; ++j) {
+            while (cand[std::size_t(c)] == cand[std::size_t(j)]) { cand[std::size_t(c)] += 1; }
+        }
+        unary[std::size_t(c)] = 3.0F - 0.4F * float(c) + (c % 3 == 0 ? 0.8F : 0.0F);
+    }
+    for (int c = 0; c < 16; ++c) {
+        for (int j = 0; j < c; ++j) { CHECK(cand[std::size_t(c)] != cand[std::size_t(j)]); }
+    }
+    SparseRig rig(D, P, 1);
+    std::vector<std::uint16_t> bits(std::size_t(P) * 2 * B);
+    for (int r = 0; r < B; ++r) {
+        for (int t = 0; t < P; ++t) {
+            bits[(std::size_t(r) * 2 + 0) * P + std::size_t(t)] = bf16_bits(col0[std::size_t(t)]);
+            bits[(std::size_t(r) * 2 + 1) * P + std::size_t(t)] = bf16_bits(col1[std::size_t(t)]);
+        }
+    }
+    rig.set_logits(bits);
+    rig.set_counts(counts);
+    // The selector's operands: B identical rows.
+    DeviceBuffer d_pred(std::size_t(256) * D * 2), d_succ(std::size_t(256) * D * 2), d_hidden(std::size_t(256) * B * 2),
+        d_anchors(B * 4), d_pos(B * 4), d_ids(std::size_t(16) * B * 4), d_unary(std::size_t(16) * B * 4),
+        d_drafts(B * 4), d_q(std::size_t(16) * B * 4), d_configs(B * sizeof(ops::SamplingConfig)),
+        d_counts(counts.size() * 4);
+    CUDA_OK(cudaMemset(d_pred.p, 0, d_pred.bytes));
+    CUDA_OK(cudaMemset(d_succ.p, 0, d_succ.bytes));
+    CUDA_OK(cudaMemset(d_hidden.p, 0, d_hidden.bytes));
+    CUDA_OK(cudaMemset(d_anchors.p, 0, d_anchors.bytes));
+    std::vector<std::int32_t> all_ids, positions(B, 600);
+    std::vector<float> all_unary;
+    for (int r = 0; r < B; ++r) {
+        all_ids.insert(all_ids.end(), cand.begin(), cand.end());
+        all_unary.insert(all_unary.end(), unary.begin(), unary.end());
+    }
+    CUDA_OK(cudaMemcpy(d_ids.p, all_ids.data(), d_ids.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_unary.p, all_unary.data(), d_unary.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_pos.p, positions.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_counts.p, counts.data(), d_counts.bytes, cudaMemcpyHostToDevice));
+    WorkspaceArena arena(256);
+    std::vector<long> seen(std::size_t(D), 0);
+    long kept = 0;
+    std::vector<float> q_first;
+    for (int round = 0; round < rounds; ++round) {
+        std::vector<ops::SamplingConfig> drafter(B, target), verify(B, target);
+        for (int r = 0; r < B; ++r) {
+            // The drafter's sampler: the target's filters and penalties, drawn as a proposal.
+            auto& d         = drafter[std::size_t(r)];
+            d.draw          = ops::kSampleDrawProposal;
+            d.token_counts  = static_cast<std::int32_t*>(d_counts.p);
+            d.seed          = 90001U + std::uint64_t(round) * B + std::uint64_t(r);
+            verify[std::size_t(r)].seed = d.seed;
+        }
+        CUDA_OK(cudaMemcpy(d_configs.p, drafter.data(), d_configs.bytes, cudaMemcpyHostToDevice));
+        const Tensor t_ids(d_ids.p, DType::I32, {16, 1, B});
+        const Tensor t_unary(d_unary.p, DType::FP32, {16, 1, B});
+        const Tensor t_hidden(d_hidden.p, DType::BF16, {256, 1, B});
+        const Tensor t_anchors(d_anchors.p, DType::I32, {B});
+        const Tensor t_pred(d_pred.p, DType::BF16, {256, D});
+        const Tensor t_succ(d_succ.p, DType::BF16, {256, D});
+        const Tensor t_pos(d_pos.p, DType::I32, {B});
+        Tensor t_drafts(d_drafts.p, DType::I32, {1, B});
+        Tensor t_q(d_q.p, DType::FP32, {16, 1, B});
+        ops::candidate_selector_path(t_ids, t_unary, t_hidden, t_anchors, t_pred, t_succ, t_pos,
+                                     static_cast<const ops::SamplingConfig*>(d_configs.p), t_drafts, t_q,
+                                     arena, stream, nullptr, 0.0F, true);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        std::vector<std::int32_t> drafts(B);
+        std::vector<float> q(std::size_t(16) * B);
+        CUDA_OK(cudaMemcpy(drafts.data(), d_drafts.p, B * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(q.data(), d_q.p, q.size() * 4, cudaMemcpyDeviceToHost));
+        if (round == 0) { q_first = std::vector<float>(q.begin(), q.begin() + 16); }
+        rig.set_planes(all_ids, q);
+        // The acceptance runs at the same logical position as the proposal's key (600 = 600).
+        const auto out = rig.launch(stream, drafts, verify, std::vector<std::int32_t>(B, 600), true);
+        for (int r = 0; r < B; ++r) {
+            ++seen[std::size_t(out.licensed[std::size_t(r) * 2])];
+            kept += out.accepted[std::size_t(r)];
+        }
+    }
+    const long trials = long(rounds) * B;
+    for (int t = 0; t < D; ++t) {
+        const double expected = p.at(t);
+        if (expected == 0.0) {
+            CHECK(seen[std::size_t(t)] == 0);
+        } else if (!binomial_ok(double(seen[std::size_t(t)]), double(trials), expected)) {
+            std::fprintf(stderr, "end to end: token %d seen %ld of %ld, expected %.4f\n", t,
+                         seen[std::size_t(t)], trials, expected);
+            CHECK(false);
+        }
+    }
+    double keep = 0.0;
+    for (int c = 0; c < 16; ++c) { keep += std::min(p.at(cand[std::size_t(c)]), double(q_first[std::size_t(c)])); }
+    if (!binomial_ok(double(kept), double(trials), keep)) {
+        std::fprintf(stderr, "end to end: %ld of %ld drafts kept, expected %.4f\n", kept, trials, keep);
+        CHECK(false);
+    }
+    std::printf("  rejection end to end: %ld trials, kept %.4f (expected %.4f; the greedy draft keeps %.4f)\n",
+                trials, double(kept) / double(trials), keep, p.at(cand[0]));
+    std::printf("[PASS] test_rejection_end_to_end_law\n");
+}
+
+// The packed layout of the Raon-1 round (rows at their own widths, column_starts) gives each row
+// the tokens, counts, anchors and lengths of the uniform layout, at the model's vocabulary
+// (259840 ids in 259840 rows, past the 248077 the op was registered for).
+void test_rejection_packed_layout(cudaStream_t stream) {
+    constexpr int D = 259840, K = 7, columns = K + 1, B = 3;
+    const int extent_values[B] = {7, 3, 5};
+    std::mt19937 rng(515);
+    // The uniform layout's logits [D, columns, B], and the packed copy of the live columns.
+    std::vector<std::uint16_t> uniform(std::size_t(D) * columns * B), packed;
+    // Each column's two best tokens: the proposals below put their weight there, as a drafter's
+    // would, so that drafts are kept and rejected alike.
+    std::vector<int> best(std::size_t(B) * columns * 2);
+    for (int r = 0; r < B; ++r) {
+        for (int col = 0; col < columns; ++col) {
+            const auto l = hot_logits(D, D, 24, 900U + unsigned(r * 16 + col));
+            int first = 0, second = 1;
+            for (int t = 0; t < D; ++t) {
+                uniform[(std::size_t(r) * columns + std::size_t(col)) * D + std::size_t(t)] =
+                    bf16_bits(l[std::size_t(t)]);
+                if (l[std::size_t(t)] > l[std::size_t(first)]) {
+                    second = first;
+                    first  = t;
+                } else if (t != first && l[std::size_t(t)] > l[std::size_t(second)]) {
+                    second = t;
+                }
+            }
+            best[(std::size_t(r) * columns + std::size_t(col)) * 2]     = first;
+            best[(std::size_t(r) * columns + std::size_t(col)) * 2 + 1] = second;
+        }
+    }
+    std::vector<std::int32_t> starts(B);
+    for (int r = 0; r < B; ++r) {
+        starts[std::size_t(r)] = int(packed.size() / std::size_t(D));
+        for (int col = 0; col <= extent_values[r]; ++col) {
+            const auto* from = uniform.data() + (std::size_t(r) * columns + std::size_t(col)) * D;
+            packed.insert(packed.end(), from, from + D);
+        }
+    }
+    const int packed_columns = int(packed.size() / std::size_t(D));
+    // Per row: drafts from its proposal's candidates (some of them tokens the target favors).
+    std::vector<std::int32_t> draft_values(std::size_t(K) * B, 0), ids(std::size_t(16) * K * B),
+        extents(extent_values, extent_values + B);
+    std::vector<float> qv(std::size_t(16) * K * B);
+    for (int r = 0; r < B; ++r) {
+        for (int i = 0; i < K; ++i) {
+            const std::size_t at = (std::size_t(r) * K + std::size_t(i)) * 16;
+            double total         = 0.0;
+            std::vector<double> w(16);
+            for (int c = 0; c < 16; ++c) {
+                ids[at + std::size_t(c)] = int((std::size_t(r) * 7919 + std::size_t(i) * 104729 +
+                                                std::size_t(c) * 1299709 + 11) % std::size_t(D));
+                w[std::size_t(c)]        = std::exp(-0.7 * c) * (0.5 + double(rng() % 100) / 100.0);
+            }
+            // The column's two best tokens lead the candidates (the fillers above are distinct and
+            // skip them).
+            const int first = best[(std::size_t(r) * columns + std::size_t(i)) * 2];
+            const int second = best[(std::size_t(r) * columns + std::size_t(i)) * 2 + 1];
+            ids[at] = first;
+            ids[at + 1] = second;
+            for (int c = 2; c < 16; ++c) {
+                while (ids[at + std::size_t(c)] == first || ids[at + std::size_t(c)] == second) {
+                    ids[at + std::size_t(c)] = (ids[at + std::size_t(c)] + 1) % D;
+                }
+            }
+            w[0] = 3.0;
+            w[1] = 1.5;
+            for (const double x : w) { total += x; }
+            for (int c = 0; c < 16; ++c) { qv[at + std::size_t(c)] = float(w[std::size_t(c)] / total); }
+            draft_values[std::size_t(r) * K + std::size_t(i)] = ids[at + std::size_t(rng() % 3 == 0 ? 1 : 0)];
+        }
+    }
+    std::vector<ops::SamplingConfig> config(B);
+    config[0].temperature = 1.0F;
+    config[0].top_k       = 20;
+    config[0].top_p       = 0.95F;
+    config[0].presence_penalty = 1.5F;
+    config[1].temperature = 0.7F;
+    config[1].top_k       = 8;
+    config[1].min_p       = 0.05F;
+    config[1].frequency_penalty = 0.5F;
+    config[2].temperature = 0.0F;      // a greedy row with a penalty takes the general route
+    config[2].presence_penalty = 1.0F;
+    for (int r = 0; r < B; ++r) { config[std::size_t(r)].seed = 77U + std::uint64_t(r); }
+    std::vector<std::int32_t> counts(D, 0);
+    for (int t = 0; t < D; t += 97) { counts[std::size_t(t)] = 1 + t % 4; }
+    DeviceBuffer d_counts(counts.size() * 4);
+    CUDA_OK(cudaMemcpy(d_counts.p, counts.data(), counts.size() * 4, cudaMemcpyHostToDevice));
+    for (auto& cfg : config) { cfg.token_counts = static_cast<std::int32_t*>(d_counts.p); }
+    DeviceBuffer d_configs(B * sizeof(ops::SamplingConfig)), d_ids(ids.size() * 4), d_q(qv.size() * 4),
+        d_drafts(draft_values.size() * 4), d_extents(B * 4), d_starts(B * 4);
+    CUDA_OK(cudaMemcpy(d_configs.p, config.data(), d_configs.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ids.p, ids.data(), d_ids.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_q.p, qv.data(), d_q.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_drafts.p, draft_values.data(), d_drafts.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_extents.p, extents.data(), d_extents.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_starts.p, starts.data(), d_starts.bytes, cudaMemcpyHostToDevice));
+    DeviceBuffer d_uniform(uniform.size() * 2), d_packed(packed.size() * 2);
+    CUDA_OK(cudaMemcpy(d_uniform.p, uniform.data(), d_uniform.bytes, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_packed.p, packed.data(), d_packed.bytes, cudaMemcpyHostToDevice));
+    WorkspaceArena arena(std::max<std::size_t>(
+        ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(D, {false}, K, K, B, B), 256));
+    struct Out {
+        std::vector<std::int32_t> licensed, count, accepted, lengths, anchors;
+    };
+    const auto run = [&](bool use_packed) {
+        DeviceBuffer d_targets(std::size_t(use_packed ? packed_columns : columns * B) * 4),
+            d_lengths(B * 4), d_anchors(B * 4), d_licensed(std::size_t(columns) * B * 4),
+            d_count(B * 4), d_accepted(B * 4);
+        CUDA_OK(cudaMemset(d_targets.p, 0, d_targets.bytes));
+        const std::vector<std::int32_t> length_values = {1000, 2000, 3000}, anchor_values = {5, 6, 7};
+        CUDA_OK(cudaMemcpy(d_lengths.p, length_values.data(), B * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_anchors.p, anchor_values.data(), B * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemset(d_licensed.p, 0xcd, d_licensed.bytes));
+        Tensor t_targets = use_packed ? Tensor(d_targets.p, DType::I32, {packed_columns})
+                                      : Tensor(d_targets.p, DType::I32, {columns, B});
+        Tensor t_logits  = use_packed ? Tensor(d_packed.p, DType::BF16, {D, packed_columns})
+                                      : Tensor(d_uniform.p, DType::BF16, {D, columns, B});
+        Tensor t_drafts(d_drafts.p, DType::I32, {K, B});
+        Tensor t_ids(d_ids.p, DType::I32, {16, K, B});
+        Tensor t_q(d_q.p, DType::FP32, {16, K, B});
+        Tensor t_extents(d_extents.p, DType::I32, {B});
+        Tensor t_lengths(d_lengths.p, DType::I32, {B});
+        Tensor t_anchors(d_anchors.p, DType::I32, {B});
+        Tensor t_licensed(d_licensed.p, DType::I32, {columns, B});
+        Tensor t_count(d_count.p, DType::I32, {B});
+        Tensor t_accepted(d_accepted.p, DType::I32, {B});
+        const Tensor t_starts(d_starts.p, DType::I32, {B});
+        ops::speculative_accept_sparse_drafts(
+            t_targets, t_logits, t_drafts, t_ids, t_q, t_extents, t_lengths, t_anchors, t_licensed,
+            t_count, t_accepted, D, static_cast<const ops::SamplingConfig*>(d_configs.p), {false},
+            arena, stream, use_packed ? &t_starts : nullptr);
+        CUDA_OK(cudaStreamSynchronize(stream));
+        Out out;
+        out.licensed.resize(std::size_t(columns) * B);
+        out.count.resize(B);
+        out.accepted.resize(B);
+        out.lengths.resize(B);
+        out.anchors.resize(B);
+        CUDA_OK(cudaMemcpy(out.licensed.data(), d_licensed.p, d_licensed.bytes, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.count.data(), d_count.p, B * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.accepted.data(), d_accepted.p, B * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.lengths.data(), d_lengths.p, B * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(out.anchors.data(), d_anchors.p, B * 4, cudaMemcpyDeviceToHost));
+        return out;
+    };
+    // Many seeds, so the rows reach accepts and rejections.
+    int rejected = 0, kept_any = 0;
+    for (int round = 0; round < 24; ++round) {
+        for (int r = 0; r < B; ++r) { config[std::size_t(r)].seed = 1000U + std::uint64_t(round * 8 + r); }
+        CUDA_OK(cudaMemcpy(d_configs.p, config.data(), d_configs.bytes, cudaMemcpyHostToDevice));
+        const Out a = run(false), b = run(true);
+        CHECK(a.licensed == b.licensed && a.count == b.count && a.accepted == b.accepted &&
+              a.lengths == b.lengths && a.anchors == b.anchors);
+        for (int r = 0; r < B; ++r) {
+            CHECK(a.count[std::size_t(r)] >= 1 && a.count[std::size_t(r)] <= extent_values[r] + 1);
+            CHECK(a.lengths[std::size_t(r)] == (r == 0 ? 1000 : r == 1 ? 2000 : 3000) + a.count[std::size_t(r)]);
+            rejected += a.accepted[std::size_t(r)] < extent_values[r] ? 1 : 0;
+            kept_any += a.accepted[std::size_t(r)] > 0 ? 1 : 0;
+        }
+    }
+    CHECK(rejected > 0 && kept_any > 0);
+    std::printf("[PASS] test_rejection_packed_layout (259840 ids, rows of 7/3/5 drafts: %d rejected, %d kept)\n",
+                rejected, kept_any);
+}
+
+// The drafter's proposal draw: the probabilities it writes are the target's filters and penalties
+// applied to the candidates (counts and the block's own earlier drafts), and the drafts follow them.
+// Zero projected hidden makes every edge the candidate's unary score, so the law is computable
+// here; steps 3 and 7 take the direct and the lattice route.
+void test_proposal_draw_law(cudaStream_t stream) {
+    constexpr int V = 1000, B = 8;
+    for (const int K : {3, 7}) {
+        std::mt19937 rng(4242U + unsigned(K));
+        // The tables: zero codebooks, hidden and anchors.
+        DeviceBuffer d_pred(std::size_t(256) * V * 2), d_succ(std::size_t(256) * V * 2),
+            d_hidden(std::size_t(256) * K * B * 2), d_anchors(B * 4), d_pos(B * 4);
+        CUDA_OK(cudaMemset(d_pred.p, 0, d_pred.bytes));
+        CUDA_OK(cudaMemset(d_succ.p, 0, d_succ.bytes));
+        CUDA_OK(cudaMemset(d_hidden.p, 0, d_hidden.bytes));
+        CUDA_OK(cudaMemset(d_anchors.p, 0, d_anchors.bytes));
+        std::vector<std::int32_t> pos(B, 600);
+        CUDA_OK(cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice));
+        // Candidates: step s holds 16 distinct ids; every step shares some ids with the others, so
+        // a draft drawn at one step is a candidate (to be penalized) at the next.
+        std::vector<std::int32_t> ids(std::size_t(16) * K * B);
+        std::vector<float> unary(std::size_t(16) * K * B);
+        for (int r = 0; r < B; ++r) {
+            for (int s = 0; s < K; ++s) {
+                for (int c = 0; c < 16; ++c) {
+                    const std::size_t at = (std::size_t(r) * K + std::size_t(s)) * 16 + std::size_t(c);
+                    ids[at]   = 10 + (c * 3 + (s % 2)) % 20; // overlaps across steps; distinct in a step
+                    unary[at] = 4.0F - 0.55F * float(c) + 0.3F * float(rng() % 100) / 100.0F;
+                }
+            }
+        }
+        std::vector<int> counts(std::size_t(V), 0);
+        counts[10] = 2;
+        counts[13] = 1;
+        counts[16] = 4;
+        counts[22] = 1;
+        DeviceBuffer d_counts(counts.size() * 4);
+        CUDA_OK(cudaMemcpy(d_counts.p, counts.data(), d_counts.bytes, cudaMemcpyHostToDevice));
+        // Seven proposal rows (one seed each) and a greedy row in the same coupled call.
+        std::vector<ops::SamplingConfig> config(B);
+        for (int r = 0; r < B; ++r) {
+            auto& c             = config[std::size_t(r)];
+            c.temperature       = r == B - 1 ? 0.0F : 0.8F;
+            c.top_k             = 20;
+            c.top_p             = 0.9F;
+            c.min_p             = 0.01F;
+            c.draw              = ops::kSampleDrawProposal;
+            c.seed              = 31337U + std::uint64_t(r);
+            c.presence_penalty  = r == B - 1 ? 0.0F : 1.5F;
+            c.frequency_penalty = r == B - 1 ? 0.0F : 0.25F;
+            c.token_counts      = static_cast<std::int32_t*>(d_counts.p);
+        }
+        DeviceBuffer d_ids(ids.size() * 4), d_unary(unary.size() * 4), d_drafts(std::size_t(K) * B * 4),
+            d_q(std::size_t(16) * K * B * 4), d_conf(std::size_t(K) * B * 4),
+            d_configs(B * sizeof(ops::SamplingConfig));
+        CUDA_OK(cudaMemcpy(d_ids.p, ids.data(), d_ids.bytes, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_unary.p, unary.data(), d_unary.bytes, cudaMemcpyHostToDevice));
+        WorkspaceArena arena(
+            std::max<std::size_t>(ops::candidate_selector_path_workspace_capacity_bytes(K, K, B, B), 256));
+        long first_step[B][16] = {};
+        std::vector<float> first_conf(std::size_t(B), -1.0F); // step 0's confidence in round 0, per row
+        constexpr int rounds   = 700;
+        for (int round = 0; round < rounds; ++round) {
+            for (int r = 0; r < B; ++r) {
+                config[std::size_t(r)].seed = 31337U + std::uint64_t(round) * B + std::uint64_t(r);
+            }
+            CUDA_OK(cudaMemcpy(d_configs.p, config.data(), d_configs.bytes, cudaMemcpyHostToDevice));
+            const Tensor t_ids(d_ids.p, DType::I32, {16, K, B});
+            const Tensor t_unary(d_unary.p, DType::FP32, {16, K, B});
+            const Tensor t_hidden(d_hidden.p, DType::BF16, {256, K, B});
+            const Tensor t_anchors(d_anchors.p, DType::I32, {B});
+            const Tensor t_pred(d_pred.p, DType::BF16, {256, V});
+            const Tensor t_succ(d_succ.p, DType::BF16, {256, V});
+            const Tensor t_pos(d_pos.p, DType::I32, {B});
+            Tensor t_drafts(d_drafts.p, DType::I32, {K, B});
+            Tensor t_q(d_q.p, DType::FP32, {16, K, B});
+            Tensor t_conf(d_conf.p, DType::FP32, {K, B});
+            ops::candidate_selector_path(t_ids, t_unary, t_hidden, t_anchors, t_pred, t_succ, t_pos,
+                                         static_cast<const ops::SamplingConfig*>(d_configs.p),
+                                         t_drafts, t_q, arena, stream, &t_conf, 0.0F, true);
+            CUDA_OK(cudaStreamSynchronize(stream));
+            std::vector<std::int32_t> drafts(std::size_t(K) * B);
+            std::vector<float> q(std::size_t(16) * K * B), conf(std::size_t(K) * B);
+            CUDA_OK(cudaMemcpy(drafts.data(), d_drafts.p, drafts.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(q.data(), d_q.p, q.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(conf.data(), d_conf.p, conf.size() * 4, cudaMemcpyDeviceToHost));
+            for (int r = 0; r < B; ++r) {
+                const ops::SamplingConfig& c = config[std::size_t(r)];
+                for (int s = 0; s < K; ++s) {
+                    const std::size_t at = (std::size_t(r) * K + std::size_t(s)) * 16;
+                    // The law this step's candidates must have: their edges, penalized by the
+                    // counts and the drafts before it, truncated and renormalized.
+                    std::vector<double> edge(16);
+                    for (int cnd = 0; cnd < 16; ++cnd) {
+                        int count = counts[std::size_t(ids[at + std::size_t(cnd)])];
+                        for (int j = 0; j < s; ++j) {
+                            count += drafts[std::size_t(r) * K + std::size_t(j)] == ids[at + std::size_t(cnd)] ? 1 : 0;
+                        }
+                        double e = double(unary[at + std::size_t(cnd)]);
+                        if (c.temperature > 0.0F) {
+                            if (count > 0) { e -= double(c.presence_penalty); }
+                            e -= double(c.frequency_penalty) * double(count);
+                        }
+                        edge[std::size_t(cnd)] = e;
+                    }
+                    {
+                        // The confidence the draft policy reads: the most likely candidate's
+                        // probability under softmax(edge) at temperature 1, whatever the draw (a
+                        // greedy row's draw is that candidate).
+                        double top = edge[0];
+                        for (const double e : edge) { top = std::max(top, e); }
+                        double total = 0.0;
+                        for (const double e : edge) { total += std::exp(e - top); }
+                        const float got = conf[std::size_t(r) * K + std::size_t(s)];
+                        if (std::fabs(double(got) - 1.0 / total) > 1e-5) {
+                            std::fprintf(stderr, "K=%d round %d row %d step %d: confidence %.7f, most likely %.7f\n",
+                                         K, round, r, s, double(got), 1.0 / total);
+                            CHECK(false);
+                        }
+                        if (s == 0) {
+                            // Step 0 has no earlier draft: the same bits in every round, whatever the seed.
+                            if (round == 0) { first_conf[std::size_t(r)] = got; }
+                            CHECK(got == first_conf[std::size_t(r)]);
+                        }
+                    }
+                    std::vector<double> expected(16, 0.0);
+                    if (c.temperature <= 0.0F) {
+                        int best = 0;
+                        for (int cnd = 1; cnd < 16; ++cnd) {
+                            if (edge[std::size_t(cnd)] > edge[std::size_t(best)]) { best = cnd; }
+                        }
+                        expected[std::size_t(best)] = 1.0;
+                    } else {
+                        double top = edge[0];
+                        for (const double e : edge) { top = std::max(top, e); }
+                        std::vector<double> w(16);
+                        for (int cnd = 0; cnd < 16; ++cnd) {
+                            w[std::size_t(cnd)] = std::exp((edge[std::size_t(cnd)] - top) / double(c.temperature));
+                        }
+                        // Rank by edge (the lower lane first on a tie).
+                        std::vector<int> order(16);
+                        for (int cnd = 0; cnd < 16; ++cnd) { order[std::size_t(cnd)] = cnd; }
+                        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                            return edge[std::size_t(a)] > edge[std::size_t(b)];
+                        });
+                        const int k = c.top_k <= 0 ? 16 : std::min(c.top_k, 16);
+                        double pool = 0.0;
+                        for (int rank = 0; rank < k; ++rank) { pool += w[std::size_t(order[std::size_t(rank)])]; }
+                        double ahead = 0.0, sum = 0.0;
+                        for (int rank = 0; rank < 16; ++rank) {
+                            const int cnd = order[std::size_t(rank)];
+                            bool kept     = rank < k;
+                            if (c.min_p > 0.0F && w[std::size_t(cnd)] < double(c.min_p)) { kept = false; }
+                            if (c.top_p < 1.0F && rank > 0 && !(ahead < double(c.top_p) * pool)) { kept = false; }
+                            ahead += w[std::size_t(cnd)];
+                            if (kept) {
+                                expected[std::size_t(cnd)] = w[std::size_t(cnd)];
+                                sum += w[std::size_t(cnd)];
+                            }
+                        }
+                        for (double& x : expected) { x /= sum; }
+                    }
+                    int chosen = -1;
+                    for (int cnd = 0; cnd < 16; ++cnd) {
+                        if (ids[at + std::size_t(cnd)] == drafts[std::size_t(r) * K + std::size_t(s)]) { chosen = cnd; }
+                        const double got = double(q[at + std::size_t(cnd)]);
+                        if (std::fabs(got - expected[std::size_t(cnd)]) > 2e-4) {
+                            std::fprintf(stderr,
+                                         "K=%d round %d row %d step %d candidate %d: q %.6f, expected %.6f\n",
+                                         K, round, r, s, cnd, got, expected[std::size_t(cnd)]);
+                            CHECK(false);
+                        }
+                    }
+                    CHECK(chosen >= 0);
+                    CHECK(expected[std::size_t(chosen)] > 0.0); // never a draft of probability zero
+                    if (s == 0 && r < B - 1) { ++first_step[r][chosen]; }
+                }
+            }
+        }
+        // The first step's draws follow q (its law does not depend on any earlier draft).
+        for (int r = 0; r < B - 1; ++r) {
+            const ops::SamplingConfig& c = config[std::size_t(r)];
+            (void)c;
+            // q of step 0 is the same for every round of the row (counts and candidates fixed).
+            std::vector<double> q0(16, 0.0);
+            {
+                // Recompute from the last round's planes: the first step has no earlier draft.
+                std::vector<float> q(std::size_t(16) * K * B);
+                CUDA_OK(cudaMemcpy(q.data(), d_q.p, q.size() * 4, cudaMemcpyDeviceToHost));
+                for (int cnd = 0; cnd < 16; ++cnd) { q0[std::size_t(cnd)] = double(q[std::size_t(r) * K * 16 + std::size_t(cnd)]); }
+            }
+            long total = 0;
+            for (int cnd = 0; cnd < 16; ++cnd) { total += first_step[r][cnd]; }
+            CHECK(total == rounds);
+            for (int cnd = 0; cnd < 16; ++cnd) {
+                if (!binomial_ok(double(first_step[r][cnd]), double(rounds), q0[std::size_t(cnd)])) {
+                    std::fprintf(stderr, "K=%d row %d: candidate %d drawn %ld of %d, q %.4f\n", K, r, cnd,
+                                 first_step[r][cnd], rounds, q0[std::size_t(cnd)]);
+                    CHECK(false);
+                }
+            }
+        }
+        std::printf("  proposal law K=%d (%s route): %d launches x %d rows\n", K,
+                    K <= 4 ? "direct" : "lattice", rounds, B);
+    }
+    std::printf("[PASS] test_proposal_draw_law\n");
+}
+
+// The drafter's sampler for rejection sampling: a sampling row draws as a proposal at the scaled
+// temperature, with the filters and penalties it was told to keep; a greedy row stays greedy.
+void test_proposal_sampling_config() {
+    ResolvedSamplingParameters s;
+    s.temperature       = 1.0F;
+    s.top_k             = 20;
+    s.top_p             = 0.95F;
+    s.min_p             = 0.02F;
+    s.presence_penalty  = 1.5F;
+    s.frequency_penalty = 0.25F;
+    s.seed              = 9;
+    std::int32_t counts[4]{};
+    auto c = runtime::proposal_sampling(s, 1.0F, true, true, counts);
+    CHECK(c.draw == ops::kSampleDrawProposal && c.temperature == 1.0F && c.top_k == 20 &&
+          c.top_p == 0.95F && c.min_p == 0.02F && c.presence_penalty == 1.5F &&
+          c.frequency_penalty == 0.25F && c.token_counts == counts && c.seed == 9 &&
+          c.non_finite_token == 0);
+    c = runtime::proposal_sampling(s, 0.5F, false, false, counts);
+    CHECK(c.draw == ops::kSampleDrawProposal && c.temperature == 0.5F && c.top_k == 0 &&
+          c.top_p == 1.0F && c.min_p == 0.0F && c.presence_penalty == 0.0F &&
+          c.frequency_penalty == 0.0F && c.token_counts == nullptr);
+    s.temperature = 0.0F;
+    c             = runtime::proposal_sampling(s, 1.0F, true, true, counts);
+    CHECK(c.draw == ops::kSampleDrawInverseCdf && c.temperature == 0.0F && c.token_counts == nullptr &&
+          c.non_finite_token == 0);
+    // The Gumbel drafter sampler of a Gumbel target is not touched.
+    s.temperature = 0.8F;
+    s.gumbel      = true;
+    c             = runtime::draft_sampling(s);
+    CHECK(c.draw == ops::kSampleDrawGumbel && c.temperature == 0.8F && c.presence_penalty == 0.0F);
+    std::printf("[PASS] test_proposal_sampling_config\n");
+}
+
+// WP11 (fix round). Rejection sampling commits exactly the target's law only if whether a draft is
+// verified never depends on the draft's own value. The window and carry choices of a row verified
+// that way (DraftPolicy::window_causal, carry_window_causal) must therefore verify draft j from the
+// confidences of drafts 0..j alone, each a function of the drafts before it (the selector's
+// confidence for a proposal row is the most likely candidate's probability, not the drawn one's).
+
+// A policy as the server has it after traffic: a measured cost table and calibrated confidence bins
+// (a draft of confidence c is kept 0.9 c of the time).
+runtime::DraftPolicy trained_causal_policy(const double* ms_by_t = nullptr) {
+    runtime::DraftPolicy pol(8, 0.03, true, 0.85, true);
+    static const double measured[9] = {0.0, 42.7, 70.0, 88.0, 108.0, 128.0, 150.0, 165.0, 179.0};
+    if (ms_by_t == nullptr) { ms_by_t = measured; }
+    for (int i = 0; i < 12; ++i) {
+        for (int t = 1; t <= 8; ++t) { pol.observe_cost(t, ms_by_t[t]); }
+    }
+    std::mt19937 rng(77);
+    for (int i = 0; i < 4000; ++i) {
+        const float c = 0.05F + 0.94F * float(rng() % 1000) / 1000.0F;
+        pol.observe_chances(&c, 2, float(rng() % 1000) / 1000.0F < 0.9F * c ? 1 : 0);
+    }
+    return pol;
+}
+
+void test_draft_policy_causal_choices() {
+    // Three policies: calibrated on the measured (convex) cost table, uncalibrated, and calibrated
+    // on a table whose wide windows are cheap (a wider window's rate can then beat a narrow one's
+    // only if later drafts are confident, which is what an unrestricted choice reads).
+    const double cheap_wide[9] = {0.0, 42.7, 100.0, 105.0, 108.0, 112.0, 115.0, 118.0, 120.0};
+    long classic_window_total = 0, classic_carry_total = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        const runtime::DraftPolicy pol =
+            kind == 0 ? trained_causal_policy() : kind == 1 ? runtime::DraftPolicy(8) : trained_causal_policy(cheap_wide);
+        std::mt19937 rng(2024U + unsigned(kind));
+        const auto uniform = [&] { return 0.04F + 0.955F * float(rng() % 10000) / 10000.0F; };
+        long classic_window = 0, classic_carry = 0, same_window = 0, arrays = 0, wide = 0, plain = 0;
+        for (int trial = 0; trial < 3000; ++trial) {
+            const int n = 1 + int(rng() % 7);
+            std::vector<float> c(static_cast<std::size_t>(n), 0.0F);
+            for (float& x : c) { x = trial % 2 == 0 ? 0.8F + 0.19F * uniform() : uniform(); }
+            const int wc = pol.window_causal(c.data(), n);
+            CHECK(wc >= 1 && wc <= n + 1);
+            const auto kc = pol.carry_window_causal(c.data(), n, 9.4);
+            CHECK(!kc.use || (kc.t >= 2 && kc.t <= n + 1));
+            const int vc = kc.use ? kc.t - 1 : 0;
+            ++arrays;
+            same_window += wc == pol.window(c.data(), n) ? 1 : 0;
+            wide += wc >= 3 ? 1 : 0;
+            plain += wc == 1 ? 1 : 0;
+            for (int j = 0; j < n; ++j) {
+                // Another block that agrees with this one on drafts 0..j and differs after them: the
+                // later confidences are functions of draft j's value.
+                std::vector<float> d = c;
+                for (int i = j + 1; i < n; ++i) { d[std::size_t(i)] = uniform(); }
+                const int wd = pol.window_causal(d.data(), n);
+                // Draft j is verified in c iff it is in d; a window that stops at or before j is the
+                // same window.
+                CHECK(wc - 1 <= j ? wd == wc : wd - 1 > j);
+                const auto kd = pol.carry_window_causal(d.data(), n, 9.4);
+                const int vd  = kd.use ? kd.t - 1 : 0;
+                CHECK(vc <= j ? vd == vc : vd > j);
+                // The unrestricted choices read the later confidences: the check can tell.
+                classic_window += ((pol.window(c.data(), n) - 1 > j) != (pol.window(d.data(), n) - 1 > j)) ? 1 : 0;
+                const auto oc = pol.carry_window(c.data(), n, 9.4), od = pol.carry_window(d.data(), n, 9.4);
+                classic_carry += ((oc.use ? oc.t - 1 : 0) > j) != ((od.use ? od.t - 1 : 0) > j) ? 1 : 0;
+            }
+        }
+        classic_window_total += classic_window;
+        classic_carry_total += classic_carry;
+        // It is a policy, not a constant: it takes wide windows on confident blocks, plain steps on
+        // doubtful ones, and mostly picks what the unrestricted choice picks.
+        CHECK(wide > 0 && plain > 0);
+        std::printf("  causal choices (%s policy): %ld arrays, same width as window() in %.0f%%, "
+                    "wide %ld, plain %ld; window() reads later drafts in %ld, carry_window() in %ld checks\n",
+                    kind == 0 ? "trained" : kind == 1 ? "fresh" : "cheap-wide", arrays, 100.0 * double(same_window) / double(arrays), wide, plain,
+                    classic_window, classic_carry);
+    }
+    CHECK(classic_window_total > 0 && classic_carry_total > 0);
+    // The easy cases a policy must get right.
+    const runtime::DraftPolicy pol = trained_causal_policy();
+    const float hi[7] = {0.97F, 0.96F, 0.95F, 0.94F, 0.93F, 0.92F, 0.91F};
+    const float lo[7] = {0.08F, 0.08F, 0.08F, 0.08F, 0.08F, 0.08F, 0.08F};
+    CHECK(pol.window_causal(hi, 7) >= 3);
+    CHECK(pol.window_causal(lo, 7) == 1);
+    CHECK(pol.window_causal(hi, 0) == 1);
+    CHECK(pol.window_causal(hi, 1) <= 2);
+    CHECK(pol.carry_window_causal(hi, 6, 9.4).use);
+    CHECK(!pol.carry_window_causal(lo, 6, 9.4).use);
+    CHECK(!pol.carry_window_causal(hi, 0, 9.4).use);
+    std::printf("[PASS] test_draft_policy_causal_choices\n");
+}
+
+// The committed law of a round over a toy Markov chain, by exact enumeration. Target P_i(x | previous
+// token), drafter Q_i(d | previous token), i = 0..n, anchor token 0. The round draws the drafts from
+// Q, takes its policy's window and verifies that many by rejection sampling (accept with probability
+// min(1, p / q), a rejection corrected from max(p - q, 0), a bonus from the target after a full
+// accept). Returns the law of the first two committed tokens (the second of a round that commits one
+// is taken from the next round, itself exact), to be compared with P_0(x0) P_1(x1 | x0).
+struct ToyChain {
+    static constexpr int V = 4, N = 4;
+    double P[N + 1][V][V];
+    double Q[N][V][V];
+};
+
+ToyChain make_toy_chain(unsigned seed, double sharp) {
+    std::mt19937 rng(seed);
+    const auto u01 = [&] { return (double(rng() % 100000) + 0.5) / 100000.0; };
+    const auto law = [&](double power) {
+        std::array<double, ToyChain::V> w{};
+        double s = 0.0;
+        for (double& x : w) { x = std::pow(u01(), power) + 0.01; s += x; }
+        for (double& x : w) { x /= s; }
+        return w;
+    };
+    ToyChain c{};
+    for (int i = 0; i <= ToyChain::N; ++i) {
+        for (int prev = 0; prev < ToyChain::V; ++prev) {
+            const auto p = law(sharp);
+            for (int x = 0; x < ToyChain::V; ++x) { c.P[i][prev][x] = p[std::size_t(x)]; }
+            if (i < ToyChain::N) {
+                // A drafter near the target and not equal to it, its confidence varying by context.
+                std::array<double, ToyChain::V> q{};
+                double s = 0.0;
+                for (int x = 0; x < ToyChain::V; ++x) {
+                    q[std::size_t(x)] = std::pow(p[std::size_t(x)], 1.6) * (0.35 + 1.3 * u01()) + 0.002;
+                    s += q[std::size_t(x)];
+                }
+                for (int x = 0; x < ToyChain::V; ++x) { c.Q[i][prev][x] = q[std::size_t(x)] / s; }
+            }
+        }
+    }
+    return c;
+}
+
+// `causal`: the confidences the policy reads are the drafter's largest probability at each step and
+// the choice is window_causal(); otherwise the drawn draft's probability and window() (the choice
+// before the fix).
+std::vector<double> toy_round_law(const ToyChain& c, const runtime::DraftPolicy& pol, bool causal) {
+    constexpr int V = ToyChain::V, N = ToyChain::N;
+    std::vector<double> law(std::size_t(V * V), 0.0);
+    int codes = 1;
+    for (int i = 0; i < N; ++i) { codes *= V; }
+    for (int code = 0; code < codes; ++code) {
+        int d[N];
+        double pd = 1.0;
+        int rest  = code, prev = 0;
+        float m[N];
+        for (int i = 0; i < N; ++i) {
+            d[i] = rest % V;
+            rest /= V;
+            pd *= c.Q[i][prev][d[i]];
+            double top = 0.0;
+            for (int x = 0; x < V; ++x) { top = std::max(top, c.Q[i][prev][x]); }
+            m[i] = float(causal ? top : c.Q[i][prev][d[i]]);
+            prev = d[i];
+        }
+        const int u = (causal ? pol.window_causal(m, N) : pol.window(m, N)) - 1;
+        std::vector<int> committed;
+        double pr = pd;
+        prev      = 0;
+        const auto emit = [&](int x, double w) {
+            if (w <= 0.0) { return; }
+            std::vector<int> tokens = committed;
+            tokens.push_back(x);
+            if (tokens.size() >= 2) {
+                law[std::size_t(tokens[0] * V + tokens[1])] += w;
+            } else {
+                for (int y = 0; y < V; ++y) { law[std::size_t(tokens[0] * V + y)] += w * c.P[1][tokens[0]][y]; }
+            }
+        };
+        for (int i = 0; i < u && pr > 0.0; ++i) {
+            const double p = c.P[i][prev][d[i]], q = c.Q[i][prev][d[i]];
+            const double a = std::min(1.0, p / q);
+            double z       = 0.0;
+            for (int x = 0; x < V; ++x) { z += std::max(c.P[i][prev][x] - c.Q[i][prev][x], 0.0); }
+            if (z > 0.0) {
+                for (int x = 0; x < V; ++x) {
+                    emit(x, pr * (1.0 - a) * std::max(c.P[i][prev][x] - c.Q[i][prev][x], 0.0) / z);
+                }
+            }
+            committed.push_back(d[i]);
+            pr *= a;
+            prev = d[i];
+        }
+        if (pr > 0.0) {
+            for (int x = 0; x < V; ++x) { emit(x, pr * c.P[u][prev][x]); }
+        }
+    }
+    return law;
+}
+
+void test_rejection_policy_exactness() {
+    constexpr int V = ToyChain::V;
+    const runtime::DraftPolicy pol = trained_causal_policy();
+    double worst_causal = 0.0, worst_classic = 0.0;
+    int biased_chains = 0;
+    for (unsigned seed = 1; seed <= 24; ++seed) {
+        const ToyChain c = make_toy_chain(seed, seed % 2 ? 2.5 : 1.2);
+        const auto causal  = toy_round_law(c, pol, true);
+        const auto classic = toy_round_law(c, pol, false);
+        double mass_causal = 0.0, error_causal = 0.0, error_classic = 0.0;
+        for (int x0 = 0; x0 < V; ++x0) {
+            for (int x1 = 0; x1 < V; ++x1) {
+                const double want = c.P[0][0][x0] * c.P[1][x0][x1];
+                const auto at     = std::size_t(x0 * V + x1);
+                mass_causal += causal[at];
+                error_causal  = std::max(error_causal, std::fabs(causal[at] - want));
+                error_classic = std::max(error_classic, std::fabs(classic[at] - want));
+            }
+        }
+        CHECK(std::fabs(mass_causal - 1.0) < 1e-12);
+        CHECK(error_causal < 1e-12); // exact: the target's law
+        worst_causal  = std::max(worst_causal, error_causal);
+        worst_classic = std::max(worst_classic, error_classic);
+        biased_chains += error_classic > 1e-3 ? 1 : 0;
+    }
+    // The choice that reads the drawn draft's own probability is not exact: the check can tell.
+    CHECK(biased_chains >= 4 && worst_classic > 5e-3);
+    std::printf("[PASS] test_rejection_policy_exactness (24 chains: window_causal max error %.1e; "
+                "drawn-confidence window() off in %d chains, max error %.3f)\n",
+                worst_causal, biased_chains, worst_classic);
+}
+
+// The proposal row's confidence the policy reads is the most likely candidate's probability at the
+// step, under the softmax of the (penalized) edges at temperature 1: the same in every draw of the
+// step given the drafts before it. A greedy row's is the same number (its draw is the largest).
+// Checked by the proposal-law test against the host oracle (test_proposal_draw_law).
+
+// The sparse acceptance's workspace is sized for the one row it runs (a lone request's block of the
+// drafter's own drafts): a wider --max-concurrency must not throw at startup.
+void test_sparse_workspace_one_row() {
+    constexpr std::int32_t V = 259840;
+    const std::size_t block = ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, 1, 15, 1, 1);
+    CHECK(block > 0);
+    for (std::int32_t k = 1; k <= 15; ++k) {
+        CHECK(ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, k, k, 1, 1) <= block);
+    }
+    // The coupled capacity the constructor already took at the same arguments covers it.
+    CHECK(block <= ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(V, 1, 15, 1, 64) ||
+          ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(V, 1, 15, 1, 1) >= block);
+    // More rows than the op serves are refused by the capacity function: the reason the constructor asks for one.
+    bool refused = false;
+    try {
+        (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, 1, 7, 1, 9);
+    } catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused);
+    std::printf("[PASS] test_sparse_workspace_one_row (%zu bytes for a block of 15 drafts)\n", block);
+}
+
 int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
@@ -1847,6 +3143,15 @@ int main() {
     test_rda_commit_sets_and_graph_bit_exact(stream);
     test_q8_0_vector_columns_alone(stream);
     run_raon1_wp9_tests(stream);
+    test_proposal_sampling_config();
+    test_proposal_draw_law(stream);
+    test_rejection_packed_layout(stream);
+    test_rejection_first_token_law(stream);
+    test_rejection_chain_law(stream);
+    test_rejection_end_to_end_law(stream);
+    test_draft_policy_causal_choices();
+    test_rejection_policy_exactness();
+    test_sparse_workspace_one_row();
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");

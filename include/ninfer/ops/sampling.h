@@ -39,6 +39,12 @@ enum SampleDraw : std::int32_t {
     // u(seed, position, purpose, id + 1), is largest. Two distributions drawn with one key then
     // agree wherever their weights are close, whatever their candidates' order.
     kSampleDrawGumbel = 1,
+    // A drafter row only (candidate_selector_path with `coupled`): the candidates are truncated by
+    // the target's filters as for kSampleDrawGumbel, and one is drawn by inverse CDF at the keyed
+    // uniform (seed, position, kSamplePurposeDFlash2Proposal). The draft is then a draw of the
+    // proposal law the Op writes, independent of the target's own randomness, as rejection-sampling
+    // verification (speculative_accept_sparse_drafts) requires. The target never reads this value.
+    kSampleDrawProposal = 2,
 };
 
 // Device-resident sampling parameters. token_counts is an optional device I32

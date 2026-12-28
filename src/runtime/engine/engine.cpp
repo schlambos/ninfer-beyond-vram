@@ -778,7 +778,11 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.sampling.gumbel = gumbel;
     if (reasoning && options.execution.post_thinking_sampling) {
         SamplingOverrides post_thinking = *options.execution.post_thinking_sampling;
-        if (!post_thinking.seed) { post_thinking.seed = resolved.execution.sampling.seed; }
+        if (!post_thinking.seed) {
+            // The answer keeps the request's seed, and with it whether the client fixed it.
+            post_thinking.seed       = resolved.execution.sampling.seed;
+            post_thinking.seed_drawn = !resolved.execution.sampling.seed_fixed;
+        }
         resolved.execution.post_thinking_sampling =
             runtime::resolve_sampling(defaults.post_thinking, post_thinking);
         resolved.execution.post_thinking_sampling->gumbel = gumbel;

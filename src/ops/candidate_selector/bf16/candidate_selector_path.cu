@@ -39,6 +39,36 @@ __device__ __forceinline__ bool coupled_row(const DeviceArgs& a, int batch) {
            a.configs[batch].temperature > 0.0F;
 }
 
+// Whether row `batch` truncates its candidates by the target's filters before it draws: a Gumbel
+// row (coupled_row) or a proposal row (kSampleDrawProposal, drawn by inverse CDF at the proposal
+// key). Only such rows apply the target's penalties to their edges, from their own config.
+__device__ __forceinline__ bool filtered_row(const DeviceArgs& a, int batch) {
+    return a.coupled && a.configs[batch].temperature > 0.0F &&
+           (a.configs[batch].draw == kSampleDrawGumbel ||
+            a.configs[batch].draw == kSampleDrawProposal);
+}
+
+constexpr int kMaxSteps = 15;
+
+// The target's presence/frequency penalties on a candidate's edge: `committed` occurrences of the
+// token in the request's generated tokens (the config's token_counts) and its occurrences among
+// the block's own drafts so far, the overlay sampling_adjusted_logit gives the verification
+// column that follows them. A non-finite edge is left as it is.
+__device__ __forceinline__ float penalized_edge(float edge, const SamplingConfig& config,
+                                                int committed, int in_block) {
+    if (!(edge == edge) || edge >= CUDART_INF_F || edge <= -CUDART_INF_F) { return edge; }
+    const int count = committed + in_block;
+    if (count > 0) { edge -= config.presence_penalty; }
+    if (config.frequency_penalty != 0.0F) {
+        edge -= config.frequency_penalty * static_cast<float>(count);
+    }
+    return edge;
+}
+
+__device__ __forceinline__ bool penalizing(const SamplingConfig& config) {
+    return config.presence_penalty != 0.0F || config.frequency_penalty != 0.0F;
+}
+
 constexpr int kQ4BlockBytes = 18, kQ4RowBytes = kRank / 32 * kQ4BlockBytes;
 constexpr int kQ8BlockBytes = 34, kQ8RowBytes = kRank / 32 * kQ8BlockBytes;
 
@@ -63,21 +93,26 @@ struct alignas(16) SelectorShared {
     int predecessor, base_position;
     float temperature;
     unsigned long long seed;
-    bool gumbel;
+    bool gumbel, filtered, penalized;
     Truncation cut;
+    int chosen[kMaxSteps]; // the tokens drawn so far (a penalized row's in-block overlay)
 };
 
-// The probabilities written here are the same FP32 values consumed by the draw. A Gumbel row
-// (`gumbel`, coupled_row()) first truncates its candidates as the target truncates its own
+// The probabilities written here are the same FP32 values consumed by the draw. A filtered row
+// (`filtered`, filtered_row(): a Gumbel row or a proposal row) first truncates its candidates as
+// the target truncates its own
 // (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie), of
 // those the ones whose weight is at least `cut.min_p` of the largest, and of those the shortest
 // run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. It then takes
 // the lane whose log probability plus the Gumbel noise of its token `token` at (seed, position,
 // kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates; the lower
-// lane wins a tie. Without the truncation a draw would often fall on a candidate the target's
-// filters exclude, which no verification keeps.
+// lane wins a tie (`gumbel`); a proposal row instead takes the first candidate whose cumulative
+// truncated weight exceeds the keyed uniform (seed, position, kSamplePurposeDFlash2Proposal), and
+// the probability written is exactly the law of that draw. Without the truncation a draw would
+// often fall on a candidate the target's filters exclude, which no verification keeps.
 __device__ int draw_from(float edge, float maximum, float temperature, unsigned long long seed,
-                         int position, bool gumbel, const Truncation& cut, int token, float* q) {
+                         int position, bool gumbel, bool filtered, const Truncation& cut,
+                         int token, float* q) {
     const int lane = threadIdx.x & 31;
     if (temperature <= 0.0F) {
         const unsigned winners =
@@ -87,7 +122,7 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
         return selected;
     }
     float weight = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
-    if (gumbel) {
+    if (filtered) {
         // This lane's rank by edge and the weight of the lanes ranked ahead of it.
         const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
         int rank         = 0;
@@ -132,22 +167,33 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
         if (lane >= offset) cumulative += previous;
     }
     const unsigned hits = __ballot_sync(kFullWarpMask, lane < kCandidates && uniform < cumulative);
-    return hits ? __ffs(hits) - 1 : kCandidates - 1;
+    // Rounding can leave the sum at or below u: the last candidate of positive probability then
+    // takes the draw (a draft of probability zero could not be verified).
+    const unsigned live = __ballot_sync(kFullWarpMask, lane < kCandidates && probability > 0.0F);
+    return hits ? __ffs(hits) - 1 : (live ? 31 - __clz(live) : kCandidates - 1);
 }
 
 // A warp's draw; with `confidence`, lane 0 also stores the drawn candidate's probability under
-// the softmax of the edges at temperature 1.
+// the softmax of the edges at temperature 1, except for a proposal row (a filtered row that does
+// not draw by Gumbel, at a positive temperature): it stores the probability of the most likely
+// candidate. A rejection-sampling verification is exact only if whether a draft is verified does
+// not depend on the draft's own value (the draft policy decides from these confidences), and the
+// drawn candidate's probability does; the most likely candidate's depends on the drafts before this
+// one (the edges' predecessor and the penalties' overlay) and on nothing the draw at this step
+// decides. A greedy row's drawn candidate is the most likely one, so its value is the same.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
-                         bool gumbel, const Truncation& cut, int token, float* q,
+                         bool gumbel, bool filtered, const Truncation& cut, int token, float* q,
                          float* confidence) {
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
     const int selected =
-        draw_from(edge, maximum, temperature, seed, position, gumbel, cut, token, q);
+        draw_from(edge, maximum, temperature, seed, position, gumbel, filtered, cut, token, q);
     if (confidence != nullptr) {
         const float weight = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
         const float total  = warp_sum(weight);
-        const float mine   = __shfl_sync(kFullWarpMask, weight, selected);
+        const bool proposal = filtered && !gumbel && temperature > 0.0F;
+        // The largest weight is exp(0) = 1: the value a greedy row's draw reads from its lane.
+        const float mine   = proposal ? 1.0F : __shfl_sync(kFullWarpMask, weight, selected);
         if (lane == 0) *confidence = mine / total;
     }
     return selected;
@@ -246,6 +292,8 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         shared.temperature   = a.configs[batch].temperature;
         shared.seed          = a.configs[batch].seed;
         shared.gumbel        = coupled_row(a, batch);
+        shared.filtered      = filtered_row(a, batch);
+        shared.penalized     = shared.filtered && penalizing(a.configs[batch]);
         shared.cut           = truncation(a.configs[batch]);
     }
 #pragma unroll 1
@@ -253,18 +301,28 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         const int column = batch * a.steps + step;
         score_row(a, column, shared);
         if (warp == 0) {
-            const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
+            float edge         = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
             const int token    = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
+            if (shared.penalized && lane < kCandidates) {
+                const SamplingConfig& config = a.configs[batch];
+                int in_block                 = 0;
+                for (int j = 0; j < step; ++j) { in_block += shared.chosen[j] == token ? 1 : 0; }
+                edge = penalized_edge(edge, config,
+                                      config.token_counts != nullptr ? config.token_counts[token] : 0,
+                                      in_block);
+            }
             // A Gumbel row keys the position its draft fills, one past the anchor's.
             const int position = shared.base_position + step + (shared.gumbel ? 1 : 0);
             const int selected = draw_rank(edge, shared.temperature, shared.seed, position,
-                                           shared.gumbel, shared.cut, token,
+                                           shared.gumbel, shared.filtered, shared.cut, token,
                                            a.q + column * kCandidates,
                                            a.confidence ? a.confidence + column : nullptr);
             if (lane == 0) {
-                shared.predecessor = a.ids[column * kCandidates + selected];
-                a.drafts[column]   = shared.predecessor;
+                shared.predecessor   = a.ids[column * kCandidates + selected];
+                shared.chosen[step]  = shared.predecessor;
+                a.drafts[column]     = shared.predecessor;
             }
+            __syncwarp();
         }
     }
 }
@@ -287,28 +345,50 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                                                                    const float* edges) {
     pdl::enter();
     const int lane = threadIdx.x, batch = blockIdx.x;
-    const auto seed         = a.configs[batch].seed;
-    const float temperature = a.configs[batch].temperature;
+    const SamplingConfig config = a.configs[batch];
+    const auto seed         = config.seed;
+    const float temperature = config.temperature;
     const bool gumbel       = coupled_row(a, batch);
-    const Truncation cut    = truncation(a.configs[batch]);
+    const bool filtered     = filtered_row(a, batch);
+    const bool penalized    = filtered && penalizing(config);
+    const Truncation cut    = truncation(config);
     // A Gumbel row keys the position its draft fills, one past the anchor's.
     const int position      = a.positions[batch] + (gumbel ? 1 : 0);
     int predecessor_rank    = 0;
+    // A penalized row's committed counts of its lane's candidate at every step, read before the
+    // walk (the loads do not depend on the draws), and the tokens drawn so far.
+    int committed[kMaxSteps];
+    int chosen[kMaxSteps];
+#pragma unroll
+    for (int s = 0; s < kMaxSteps; ++s) {
+        committed[s] = 0;
+        chosen[s]    = -1;
+        if (penalized && s < a.steps && lane < kCandidates && config.token_counts != nullptr) {
+            committed[s] =
+                config.token_counts[a.ids[(batch * a.steps + s) * kCandidates + lane]];
+        }
+    }
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
         const int column = batch * a.steps + step;
-        const float edge =
+        float edge =
             lane < kCandidates
                 ? edges[(static_cast<std::int64_t>(column) * kCandidates + predecessor_rank) *
                             kCandidates +
                         lane]
                 : -CUDART_INF_F;
         const int token = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
-        int selected    = draw_rank(edge, temperature, seed, position + step, gumbel, cut, token,
-                                    a.q + column * kCandidates,
+        if (penalized && lane < kCandidates) {
+            int in_block = 0;
+            for (int j = 0; j < step; ++j) { in_block += chosen[j] == token ? 1 : 0; }
+            edge = penalized_edge(edge, config, committed[step], in_block);
+        }
+        int selected    = draw_rank(edge, temperature, seed, position + step, gumbel, filtered, cut,
+                                    token, a.q + column * kCandidates,
                                     a.confidence ? a.confidence + column : nullptr);
         predecessor_rank = selected;
-        if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
+        chosen[step]     = a.ids[column * kCandidates + selected];
+        if (lane == 0) a.drafts[column] = chosen[step];
     }
 }
 

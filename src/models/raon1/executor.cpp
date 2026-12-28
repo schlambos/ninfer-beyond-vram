@@ -4359,6 +4359,12 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
     impl_->spine->draft(lanes, anchors, positions, k, drafts, confidence, impl_->stream, configs);
 }
 
+Executor::ProposalPlanes Executor::proposal_planes() const noexcept {
+    if (!impl_->spine) { return {}; }
+    const auto planes = impl_->spine->proposal_planes(0);
+    return {.ids = planes.ids, .q = planes.q, .steps = planes.steps, .serial = planes.serial};
+}
+
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {

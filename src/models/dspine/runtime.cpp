@@ -19,6 +19,16 @@
 namespace ninfer::models::dspine {
 namespace {
 
+// The seed of one drafter call's proposal draws: the request's seed mixed with the call's serial
+// (splitmix64 finalizer; the add is injective in the serial, the finalizer a bijection), so two
+// calls of one request never key a draw alike.
+std::uint64_t proposal_stream_seed(std::uint64_t seed, std::uint64_t serial) noexcept {
+    std::uint64_t x = seed + serial * 0x9E3779B97F4A7C15ull;
+    x               = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x               = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
 constexpr std::size_t kAlign            = 256;
 constexpr std::size_t kMaxRows          = 8;
 constexpr std::uint32_t kCommitGraphMax = 16;
@@ -541,11 +551,13 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     auto* operands = static_cast<std::uint8_t*>(operands_.p);
     CUDA_CHECK(cudaMemcpyAsync(operands + o.inputs, host, 4 * kMaxRows * 4,
                                cudaMemcpyHostToDevice, stream));
-    // Coupled when a row draws by Gumbel at a positive temperature; the operands keep greedy
-    // configs otherwise. Every other row of a coupled call selects greedily.
+    // Coupled when a row draws by Gumbel or as a rejection-sampling proposal at a positive
+    // temperature; the operands keep greedy configs otherwise. Every other row of a coupled call
+    // selects greedily.
     const bool coupled =
         std::any_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
-            return c.draw == ops::kSampleDrawGumbel && c.temperature > 0.0F;
+            return (c.draw == ops::kSampleDrawGumbel || c.draw == ops::kSampleDrawProposal) &&
+                   c.temperature > 0.0F;
         });
     if (coupled || sampled_configs_) {
         auto* configs = reinterpret_cast<ops::SamplingConfig*>(
@@ -559,8 +571,23 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                 config.top_k       = samplers[j].top_k;
                 config.top_p       = samplers[j].top_p;
                 config.min_p       = samplers[j].min_p;
-                config.seed        = samplers[j].seed;
-                config.draw        = samplers[j].draw;
+                // A proposal row draws at a stream of this call's own (the request's seed mixed
+                // with the call's serial): a drafter call that follows another at the same
+                // positions (a block re-drawn after a rejection, anchored one token on) never
+                // re-uses a uniform that may already have decided what the earlier block's
+                // drafts were verified for.
+                const bool proposal = samplers[j].draw == ops::kSampleDrawProposal;
+                config.seed         = proposal ? proposal_stream_seed(samplers[j].seed, proposal_serial_ + 1)
+                                               : samplers[j].seed;
+                config.draw         = samplers[j].draw;
+                // Only a proposal row takes penalties, and the counts they read: the target's
+                // penalties are those of the target's own draws, which a Gumbel row's drafter
+                // leaves to the verification.
+                if (proposal) {
+                    config.presence_penalty  = samplers[j].presence_penalty;
+                    config.frequency_penalty = samplers[j].frequency_penalty;
+                    config.token_counts      = samplers[j].token_counts;
+                }
             }
             configs[j] = config;
         }
@@ -609,6 +636,8 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
         }
         work_->reset();
     });
+    proposal_steps_ = k;
+    ++proposal_serial_;
     auto* back = host + 4 * kMaxRows;
     if (!drafts.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
@@ -628,6 +657,17 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     CUDA_CHECK(ninfer::wait_for_stream(stream));
     std::memcpy(drafts.data(), back, b * k * 4);
     std::memcpy(confidence.data(), back + b * k, b * k * 4);
+}
+
+Runtime::ProposalPlanes Runtime::proposal_planes(std::uint32_t row) const noexcept {
+    if (proposal_serial_ == 0 || row >= options_.draft_rows) { return {}; }
+    const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
+    const auto* operands  = static_cast<const std::uint8_t*>(operands_.p);
+    const std::size_t at  = std::size_t(row) * 16 * proposal_steps_;
+    return {.ids    = reinterpret_cast<const std::int32_t*>(operands + o.candidates) + at,
+            .q      = reinterpret_cast<const float*>(operands + o.q) + at,
+            .steps  = proposal_steps_,
+            .serial = proposal_serial_};
 }
 
 void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {

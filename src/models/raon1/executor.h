@@ -184,6 +184,18 @@ public:
                std::span<const ops::SamplingConfig> configs = {},
                std::span<const std::int32_t> lengths        = {});
 
+    // The proposal the last draft() call left on the device (dspine::Runtime::proposal_planes): the
+    // sixteen candidate ids and proposal probabilities of each of its `steps` positions, valid
+    // until the next draft() call changes `serial`. Empty before the first call or without
+    // DFlash2.
+    struct ProposalPlanes {
+        const std::int32_t* ids = nullptr;
+        const float* q          = nullptr;
+        std::uint32_t steps     = 0;
+        std::uint64_t serial    = 0;
+    };
+    [[nodiscard]] ProposalPlanes proposal_planes() const noexcept;
+
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);

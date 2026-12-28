@@ -14,9 +14,19 @@ namespace {
 constexpr std::int32_t kSparseMaxDrafts        = 63;
 constexpr std::int32_t kSparseBatchedMaxDrafts = 31;
 constexpr std::int32_t kSparseCandidates       = 16;
-constexpr std::int32_t kSparsePhysicalRows     = 248320;
-constexpr std::int32_t kSparseTokenDomain      = 248077;
 constexpr std::int32_t kSparseMaxBatch         = 8;
+
+// The sparse route exists only on the multi-block sampling pipeline: the single-block fallback
+// has no proposal-aware finalize. Any public vocabulary the pipeline represents is therefore
+// served (upstream registered the Qwen 3.5 profile, 248077 ids in 248320 rows, here; Raon-1's is
+// 259840 ids in 259840 rows).
+bool sparse_domain_supported(std::int32_t token_domain, std::int32_t max_drafts) {
+    if (token_domain <= kSamplerTileItems) { return false; }
+    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
+    return sampler_multiblock_ok(token_domain, max_drafts + 1, partial_blocks,
+                                 sampler_group_count(partial_blocks),
+                                 kSpeculativeSamplerMaxColumns);
+}
 
 std::size_t speculative_workspace_row_bytes(std::int32_t token_domain, std::int32_t min_drafts,
                                             std::int32_t max_drafts) {
@@ -104,9 +114,10 @@ std::size_t speculative_accept_coupled_drafts_workspace_capacity_bytes(std::int3
 std::size_t speculative_accept_sparse_drafts_workspace_capacity_bytes(
     std::int32_t token_domain, SpeculativeAcceptExecutionEnvelope envelope, std::int32_t min_drafts,
     std::int32_t max_drafts, std::int32_t min_batch, std::int32_t max_batch) {
-    if (token_domain != kSparseTokenDomain || min_drafts < 1 || max_drafts < min_drafts ||
-        max_drafts > kSparseMaxDrafts || min_batch < 1 || max_batch < min_batch ||
-        max_batch > kSparseMaxBatch || (max_drafts > kSparseBatchedMaxDrafts && max_batch != 1)) {
+    if (min_drafts < 1 || max_drafts < min_drafts || max_drafts > kSparseMaxDrafts ||
+        min_batch < 1 || max_batch < min_batch || max_batch > kSparseMaxBatch ||
+        (max_drafts > kSparseBatchedMaxDrafts && max_batch != 1) ||
+        !sparse_domain_supported(token_domain, max_drafts)) {
         throw std::invalid_argument("sparse speculative accept workspace: unsupported profile");
     }
     if (envelope.all_rows_greedy_without_penalties) { return 0; }
@@ -247,12 +258,9 @@ void speculative_accept_sparse_drafts(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream) {
+    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    const Tensor* column_starts) {
     constexpr const char* op = "speculative_accept_sparse_drafts";
-    if (token_domain != kSparseTokenDomain) {
-        throw std::invalid_argument(
-            "speculative_accept_sparse_drafts: token_domain must be 248077");
-    }
     const std::int32_t k = drafts.ne[0];
     if (k < 1 || k > kSparseMaxDrafts)
         throw std::invalid_argument("speculative_accept_sparse_drafts: K must be 1..63");
@@ -264,9 +272,30 @@ void speculative_accept_sparse_drafts(
     if (k > kSparseBatchedMaxDrafts && batch != 1) {
         throw std::invalid_argument("speculative_accept_sparse_drafts: K>31 requires B=1");
     }
-    require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
-    require_tensor3(logits, logits_dtype(logits), kSparsePhysicalRows, columns, batch, op,
-                    "logits");
+    if (!sparse_domain_supported(token_domain, k)) {
+        throw std::invalid_argument(
+            "speculative_accept_sparse_drafts: token_domain must exceed one sampling tile and fit "
+            "the multi-block sampling route");
+    }
+    require_dtype(logits, logits_dtype(logits), op, "logits");
+    if (column_starts != nullptr) {
+        // Rows packed at their own widths: row b's column i at column_starts[b]+i.
+        require_vector(*column_starts, DType::I32, batch, op, "column_starts");
+        const std::int32_t packed = target_tokens.ne[0];
+        require_vector(target_tokens, DType::I32, packed, op, "target_tokens");
+        if (packed < batch || logits.ne[0] < token_domain || logits.ne[1] != packed ||
+            logits.ne[2] != 1 || logits.ne[3] != 1) {
+            throw std::invalid_argument(
+                "speculative_accept_sparse_drafts: packed logits must be [rows>=domain,columns]");
+        }
+    } else {
+        require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
+        if (logits.ne[0] < token_domain || logits.ne[1] != columns || logits.ne[2] != batch ||
+            logits.ne[3] != 1) {
+            throw std::invalid_argument(
+                "speculative_accept_sparse_drafts: logits must be [rows>=domain,K+1,B]");
+        }
+    }
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
     require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");
@@ -287,7 +316,9 @@ void speculative_accept_sparse_drafts(
     detail::speculative_accept_sparse_drafts_launch(
         target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, round_lengths,
         round_anchors, licensed_tokens, licensed_counts, accepted_drafts, token_domain, configs,
-        envelope.all_rows_greedy_without_penalties, scratch, stream);
+        envelope.all_rows_greedy_without_penalties,
+        column_starts != nullptr ? static_cast<const std::int32_t*>(column_starts->data) : nullptr,
+        scratch, stream);
 }
 
 void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors, Tensor& out,

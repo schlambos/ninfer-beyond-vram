@@ -27,6 +27,48 @@ namespace ninfer::runtime {
     return config;
 }
 
+// A drafting row's sampler for rejection-sampling verification
+// (speculative_accept_sparse_drafts): a target row that samples drafts by a draw of the drafter's
+// own proposal law at a key no target draw shares (ops::kSampleDrawProposal), instead of the
+// argmax. The verification accepts a draft d with probability min(1, p(d) / q(d)) and corrects a
+// rejection from max(p - q, 0), which commits exactly the target's law p whatever q is; the closer
+// q is to p, the more drafts it keeps (1 - TV(p, q) a draft, where the greedy draft the coupled
+// verification takes keeps p(argmax q)).
+//   temperature_scale  scales the target's temperature for the proposal's softmax (1: the
+//                      drafter's own law; below 1 sharpens it toward the greedy draft);
+//   filters            applies the target's top_k / top_p / min_p to the drafter's candidates, so
+//                      the proposal puts no weight where the target's truncation does not;
+//   counts             a device I32 [token_domain] array of the request's generated-token counts,
+//                      or null, with the target's presence/frequency penalties applied to the
+//                      candidates' edges as the target's logits are (null with penalties off: the
+//                      proposal ignores them).
+// A greedy target row drafts greedily (temperature 0), as draft_sampling().
+[[nodiscard]] inline ops::SamplingConfig proposal_sampling(
+    const ResolvedSamplingParameters& sampling, float temperature_scale, bool filters,
+    bool penalize, std::int32_t* counts) noexcept {
+    ops::SamplingConfig config;
+    config.non_finite_token = 0;
+    if (!(sampling.temperature > 0.0F)) { return config; }
+    config.temperature = sampling.temperature * temperature_scale;
+    if (filters) {
+        config.top_k = sampling.top_k;
+        config.top_p = sampling.top_p;
+        config.min_p = sampling.min_p;
+    } else {
+        config.top_k = 0;
+        config.top_p = 1.0F;
+        config.min_p = 0.0F;
+    }
+    config.seed = sampling.seed;
+    config.draw = ops::kSampleDrawProposal;
+    if (penalize) {
+        config.presence_penalty  = sampling.presence_penalty;
+        config.frequency_penalty = sampling.frequency_penalty;
+        config.token_counts      = counts;
+    }
+    return config;
+}
+
 [[nodiscard]] inline ops::SamplingConfig draft_sampling(
     const ResolvedSamplingParameters& sampling) noexcept {
     ops::SamplingConfig target;

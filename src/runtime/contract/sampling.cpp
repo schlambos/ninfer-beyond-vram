@@ -45,6 +45,7 @@ ResolvedSamplingParameters resolve_sampling(const SamplingPreset& preset,
         .presence_penalty  = overrides.presence_penalty.value_or(preset.presence_penalty),
         .frequency_penalty = overrides.frequency_penalty.value_or(preset.frequency_penalty),
         .seed              = overrides.seed.value_or(0),
+        .seed_fixed        = overrides.seed.has_value() && !overrides.seed_drawn,
     };
     // The registered sampling pipeline has an exact top-64 candidate domain. Zero means no
     // explicit limit (the cap); runtimes see only concrete values.
