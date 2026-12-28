@@ -812,6 +812,28 @@ void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, 
     gguf_cpu_detail::geglu_scalar(gate, up, count, out);
 }
 
+std::size_t gguf_cpu_fixed_accumulate([[maybe_unused]] std::uint64_t* sum, [[maybe_unused]] const float* row,
+                                      [[maybe_unused]] std::size_t count, [[maybe_unused]] float weight,
+                                      [[maybe_unused]] GgufCpuBackend backend) {
+#if defined(NINFER_CPU_EXPERT_X86)
+    if (gguf_cpu_backend_avx2(backend)) { return gguf_cpu_detail::fixed_accumulate_avx2(sum, row, count, weight); }
+#endif
+    return 0;
+}
+
+bool gguf_cpu_situ_bf16([[maybe_unused]] const float* gate, [[maybe_unused]] const float* up,
+                        [[maybe_unused]] std::size_t count, [[maybe_unused]] float scale,
+                        [[maybe_unused]] float gate_cap, [[maybe_unused]] float up_cap,
+                        [[maybe_unused]] std::uint16_t* out, [[maybe_unused]] GgufCpuBackend backend) {
+#if defined(NINFER_CPU_EXPERT_X86)
+    if (gguf_cpu_backend_avx2(backend)) {
+        gguf_cpu_detail::situ_bf16_avx2(gate, up, count, scale, gate_cap, up_cap, out);
+        return true;
+    }
+#endif
+    return false;
+}
+
 void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_t count, float scale,
                                   float limit, bool bf16_inputs, std::uint16_t* out,
                                   [[maybe_unused]] GgufCpuBackend backend) {

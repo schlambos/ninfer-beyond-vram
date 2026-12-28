@@ -145,11 +145,17 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const float s = scales.empty() ? 1.0F : scales.at(std::size_t(job.expert));
         for (std::size_t j = 0; j < job.pairs.size(); ++j) {
             const std::size_t at = j * std::size_t(width_);
-            for (int r = task.begin; r < task.end; ++r) {
-                const float g = ops::silu_detail::mul(job.gate[at + r], s);
-                const float u = ops::silu_detail::mul(job.up[at + r], s);
-                job.middle_bf16[at + r] =
-                    ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
+            // The AVX2 form of the loop below, bit for bit (gguf_cpu_situ_bf16); a backend without
+            // one runs situ.h's.
+            if (!ops::gguf_cpu_situ_bf16(job.gate.data() + at + task.begin, job.up.data() + at + task.begin,
+                                         std::size_t(task.end - task.begin), s, gate_cap_, up_cap_,
+                                         job.middle_bf16.data() + at + task.begin, backend_)) {
+                for (int r = task.begin; r < task.end; ++r) {
+                    const float g = ops::silu_detail::mul(job.gate[at + r], s);
+                    const float u = ops::silu_detail::mul(job.up[at + r], s);
+                    job.middle_bf16[at + r] =
+                        ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
+                }
             }
             job.middle.quantize_bf16(int(j), job.middle_bf16.data() + at, task.begin / 32,
                                      task.end / 32);
@@ -170,9 +176,16 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                 const float weight = weights[job.pairs[j]];
                 const float* row   = job.rows.data() + j * hidden_;
                 std::uint64_t* sum = sums + std::size_t(job.tokens[j]) * hidden_;
-                // Two's complement: the GPU's unsigned atomic additions, modulo 2^64.
-                for (int r = begin; r < end; ++r) {
-                    sum[r] += static_cast<std::uint64_t>(ops::fixed_product(row[r], weight));
+                // Two's complement: the GPU's unsigned atomic additions, modulo 2^64. The vector
+                // form takes the runs of ordinary values (gguf_cpu_fixed_accumulate) and
+                // fixed_product the rest.
+                int r = begin;
+                while (r < end) {
+                    r += int(ops::gguf_cpu_fixed_accumulate(sum + r, row + r, std::size_t(end - r), weight,
+                                                            backend_));
+                    for (const int stop = std::min(end, r + 4); r < stop; ++r) {
+                        sum[r] += static_cast<std::uint64_t>(ops::fixed_product(row[r], weight));
+                    }
                 }
             }
         }
