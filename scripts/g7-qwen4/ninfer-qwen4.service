@@ -1,0 +1,19 @@
+[Unit]
+Description=NInfer Qwen4-35B-A3B (g7)
+After=network.target
+
+[Service]
+User=matt
+Group=matt
+WorkingDirectory=/home/matt/ninfer-lab
+Environment=HOME=/home/matt
+Environment=PATH=/usr/local/cuda-13.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/matt/ninfer-lab/config/qwen4/run-qwen4.sh
+LimitMEMLOCK=infinity
+KillSignal=SIGTERM
+TimeoutStartSec=1800
+TimeoutStopSec=180
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

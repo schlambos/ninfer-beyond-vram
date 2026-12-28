@@ -1144,7 +1144,7 @@ def configure_ngram_gguf(model, recipe, table):
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
     """A Qwen4 / Qwen3.8-Flash-Next GGUF release (GSQ-RCO's two shards or a llama.cpp split) in its
     own block formats: the first shard as `--source gguf=SHARD1.gguf` (for the text component) and
-    the n-gram table shard (when the model has PLE), as `--source ngram=SHARD.gguf`. The Vision
+    the n-gram table shard (when the model has PLE), or existing table artifact as `--source ngram=PATH`. The Vision
     tower comes from the release's BF16 `mmproj` GGUF (`--source vision=mmproj.gguf`) and stays
     BF16; the MTP block from an MTP GGUF (`--source mtp=mtp-*.gguf`) or, without one, from the
     model's GGUF when it stores the block (nextn_block); its matrices keep their blocks. Every
