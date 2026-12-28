@@ -375,6 +375,7 @@ struct ExpertDelivery::Impl {
         // round's once its copy has landed.
         bool pending             = false;
         std::uint64_t generation = 0;
+        std::uint64_t lru_used   = 0;
         bool from_bg_fill        = false;
         bool bg_hit_seen         = false;
         std::vector<std::uint64_t> written;
@@ -660,7 +661,12 @@ struct ExpertDelivery::Impl {
         std::uint64_t bytes[HostExpertCache::kMaxBlobs]{};
         std::uint32_t nb = 0;
     };
-    std::vector<std::pair<std::int32_t, std::uint32_t>> host_stage_pending;
+    struct HostStagePending {
+        std::int32_t hslot = -1;
+        std::uint32_t rem  = 0;
+        bool force_main    = false;
+    };
+    std::vector<HostStagePending> host_stage_pending;
     std::vector<std::pair<std::size_t, std::int32_t>> serve_host_releases;
     std::vector<ServeHostDemote> serve_host_demotes;
     struct PendingHostDemote {
@@ -676,6 +682,14 @@ struct ExpertDelivery::Impl {
     bool demote_low_prio = true;
     bool demote_defer = true;
     std::size_t demote_reserve_env = 0;
+    bool demote_reserve_env_set = false;
+    bool vram_2hit_lru = false;
+    std::uint64_t vram_lru_clock = 0;
+    float vram_pool0_pct = 0.0F;
+    bool host_promote_cnt2 = false;
+    std::uint32_t host_prefill_min_hits = 0;
+    std::uint32_t gpu_pref_base = 32;
+    std::uint32_t gpu_pref_per_bank = 16;
     bool pin_threads = false;
     int pin_cpu_service = 0;
     int pin_cpu_pf = 1;
@@ -1326,6 +1340,40 @@ struct ExpertDelivery::Impl {
         }
         if (options.bank_slots > 0 && options.bank_slots < max_experts) {
             mini_bank_cap = options.bank_slots;
+            gpu_pref_base = mini_bank_cap / 2U;
+            gpu_pref_per_bank = 16U;
+#if defined(__linux__)
+            if (options.decode_scratch_bank && !options.fxs && options.top_k == 16 &&
+                options.bank_slots >= 32) {
+                auto parse_u_early = [](const char* k, std::uint32_t def, std::uint32_t lo,
+                                        std::uint32_t hi) {
+                    const char* e = std::getenv(k);
+                    if (!e || !e[0]) { return def; }
+                    const long v = std::strtol(e, nullptr, 10);
+                    return (v >= long(lo) && v <= long(hi)) ? std::uint32_t(v) : def;
+                };
+                const char* la_e = std::getenv("NINFER_HY4_LOOKAHEAD");
+                const bool la_on = !(la_e && la_e[0] == '0');
+                const std::uint32_t gk = parse_u_early("NINFER_LA_GPU_K", 6U, 0U, 14U);
+                const std::uint32_t gcap = parse_u_early("NINFER_LA_GPU_CAP", 0U, 0U, 14U);
+                const std::uint32_t per_b = (!la_on || gk == 0U)
+                    ? 0U
+                    : (gcap > 0U ? std::min<std::uint32_t>(16U, std::min(gk, gcap))
+                                 : std::min<std::uint32_t>(16U, std::min<std::uint32_t>(gk + 1U, 14U)));
+                // Size banks[0] tightly to decode_scratch_slots (default 36 for Q<=24 headroom,
+                // overridable via NINFER_DECODE_SCRATCH_SLOTS) + 2*per_b, reclaiming dead gpu_pref
+                // slots directly into permanent GPU expert cache (+88..105 MiB = +21..26 GPU slots!).
+                const std::uint32_t want_scratch =
+                    parse_u_early("NINFER_DECODE_SCRATCH_SLOTS", 36U, 16U, options.bank_slots);
+                const std::uint32_t total_b0 =
+                    std::min<std::uint32_t>(options.bank_slots, want_scratch + 2U * per_b);
+                if (total_b0 >= 2U * per_b + 16U) {
+                    mini_bank_cap = total_b0;
+                    gpu_pref_per_bank = per_b;
+                    gpu_pref_base = total_b0 - 2U * per_b;
+                }
+            }
+#endif
             active_sweep_cap = mini_bank_cap;
             bank_bytes = checked_mul(mini_bank_cap, slot_bytes);
             for (const auto size : bank_size) {
@@ -1367,8 +1415,7 @@ struct ExpertDelivery::Impl {
             artifact_files    = mirror.empty() ? 0 : paths.size();
             mirror_is_full    = expert_mirror_is_full(paths, mirror);
             if (artifact_files != 0) {
-                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s)
-",
+                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s)\n",
                              mirror_is_full ? "full-dynamic-unsplit" : "sparse-striped-62.5/37.5",
                              options.disk.mirror.string().c_str());
             }
@@ -1447,7 +1494,22 @@ struct ExpertDelivery::Impl {
             }
             if (const char* env = std::getenv("NINFER_DEMOTE_RESERVE"); env && env[0]) {
                 const long v = std::strtol(env, nullptr, 10);
-                if (v >= 0 && v <= 512) { demote_reserve_env = std::size_t(v); }
+                if (v >= 0 && v <= 512) {
+                    demote_reserve_env = std::size_t(v);
+                    demote_reserve_env_set = true;
+                }
+            }
+            if (const char* env = std::getenv("NINFER_HOST_PREFILL_MIN_HITS"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= 0 && v <= 65536) { host_prefill_min_hits = std::uint32_t(v); }
+            }
+            if (host_cache) {
+                const char* c2 = std::getenv("NINFER_HOST_PROMOTE_CNT2");
+                if (c2 && c2[0]) {
+                    host_promote_cnt2 = (c2[0] != '0');
+                } else {
+                    host_promote_cnt2 = (host_cache->pinned_bytes() >= (std::uint64_t(1) << 30));
+                }
             }
             if (const char* env = std::getenv("NINFER_PIN_THREADS"); env && env[0]) {
                 pin_threads = (env[0] != '0');
@@ -1499,6 +1561,18 @@ struct ExpertDelivery::Impl {
                 half_bytes = direct_half;
                 allocation.metadata_bytes += direct->bytes();
             } else {
+                // With HostTier zero-copy O_DIRECT active, staging is only a fallback for
+                // prefill_bypass / rejected admissions: cap 128 MiB -> 32 MiB (+96 MiB RAM saved!).
+                if (host_cache) {
+                    std::uint64_t cap_mib = 32ULL;
+                    if (const char* sm = std::getenv("NINFER_STAGING_MIB"); sm && sm[0]) {
+                        const long v = std::strtol(sm, nullptr, 10);
+                        if (v >= 8 && v <= 256) { cap_mib = std::uint64_t(v); }
+                    }
+                    const std::uint64_t cap_half =
+                        ((cap_mib << 19) + 4095ULL) & ~4095ULL;
+                    half_bytes = std::min(half_bytes, std::max<std::uint64_t>(cap_half, largest_expert));
+                }
                 staging = std::make_unique<PinnedHostBuffer>(2 * half_bytes);
                 allocation.pinned_bytes += staging->size();
             }
@@ -1694,6 +1768,34 @@ struct ExpertDelivery::Impl {
         // An explicit request must preserve the same reserve, including VMM rounding.
         const std::uint64_t tier_hold =
             rans_tier.growable ? std::min<std::uint64_t>(tier_arena.capacity(), remaining) : 0;
+        // Non-uniform VRAM Pool 0 (20 large Q6_K-down layers) vs Pool 1 (21 small Q4_K-down)
+        // byte budget (cache-sim #22: 56% large / 44% small). Default 56% when >=1 GiB HostTier;
+        // NINFER_VRAM_POOL0_PCT=0 restores equal slots/layer.
+        if (pools.size() == 2 && pools[0].slot_bytes > pools[1].slot_bytes) {
+            if (const char* env = std::getenv("NINFER_VRAM_POOL0_PCT"); env && env[0]) {
+                char* end = nullptr;
+                const float v = std::strtof(env, &end);
+                if (end != env && std::isfinite(v) && v >= 0.0F && v <= 85.0F) {
+                    vram_pool0_pct = v;
+                }
+            } else if (host_cache && host_cache->pinned_bytes() >= (std::uint64_t(1) << 30)) {
+                vram_pool0_pct = 56.0F;
+            }
+        }
+        if (decode_scratch_mode && host_cache && !options.fxs) {
+            const char* vp = std::getenv("NINFER_VRAM_POLICY");
+            if (vp && vp[0]) {
+                vram_2hit_lru = (std::strcmp(vp, "2hit_lru") == 0 || std::strcmp(vp, "lru") == 0);
+            } else {
+                vram_2hit_lru = (host_cache->pinned_bytes() >= (std::uint64_t(1) << 30));
+            }
+            if (vram_2hit_lru) {
+                std::fprintf(stderr,
+                             "expert delivery: VRAM policy=2hit_lru (pool0_pct=%.0f%%, cnt2_prot=%d, bank0=%u [scratch=%u + 2x%u gpu_pref])\n",
+                             double(vram_pool0_pct), int(host_promote_cnt2), mini_bank_cap,
+                             gpu_pref_base, gpu_pref_per_bank);
+            }
+        }
         const auto budget = options.cache_bytes.value_or(
             (remaining - tier_hold) / cache_granule * cache_granule);
         const auto counts = fill_pools(budget, std::vector<std::uint32_t>(pools.size(), 0));
@@ -1817,7 +1919,9 @@ struct ExpertDelivery::Impl {
                 tier->backing(li, int(e), on_file(source[e]));
         }
         set_free();
-        if (disk && !direct) {
+        // Allocate round_staging lazily inside issue_rounds() when disk rounds are actually
+        // needed (reclaims 8 MiB pinned RAM when NINFER_ROUNDS_RAM_ONLY=1 or swaps=0).
+        if (disk && !direct && !rounds_ram_only && options.tier.swaps != 0) {
             round_staging = std::make_unique<PinnedHostBuffer>(
                 std::size_t(std::max(kRoundFileBytes, largest_expert)));
             allocation.pinned_bytes += round_staging->size();
@@ -2136,11 +2240,12 @@ struct ExpertDelivery::Impl {
                         }
                         la_enabled = true;
                         std::fprintf(stderr,
-                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d direct_host=%d fixed_bufs=%d, GPU ring=2x16 in bank0, gpu_k=%u, gpu_cap=%u, gpu_min_w=%.3f, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
+                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d direct_host=%d fixed_bufs=%d, GPU ring=2x%u (base=%u/bank0=%u), gpu_k=%u, gpu_cap=%u, gpu_min_w=%.3f, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
                                      la_nvme_active ? kPfRingSlots : std::size_t(0),
                                      double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
                                      int(pf_direct_host),
                                      int(pf_queue && pf_queue->using_fixed_buffers()),
+                                     gpu_pref_per_bank, gpu_pref_base, mini_bank_cap,
                                      la_gpu_k, la_gpu_cap, double(la_gpu_min_w),
                                      la_copies ? "dedicated-low" : "shared-copies",
                                      la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2,
@@ -2540,7 +2645,11 @@ struct ExpertDelivery::Impl {
     }
 
     std::size_t demote_reserve_for(const Pool& pool) const noexcept {
-        const std::size_t req = demote_reserve_env > 0 ? demote_reserve_env : options.demote_reserve;
+        const std::size_t req = demote_reserve_env_set
+            ? demote_reserve_env
+            : (options.demote_reserve > 0
+                   ? options.demote_reserve
+                   : ((host_cache && host_demote && demote_stream) ? std::size_t(6) : std::size_t(0)));
         return (demote_stream && req > 0)
                    ? std::min<std::size_t>(req, pool.count / 16)
                    : 0;
@@ -2586,6 +2695,16 @@ struct ExpertDelivery::Impl {
     // pool first among equals).
     [[nodiscard]] bool fewer(std::size_t a, std::uint32_t na, std::size_t b,
                              std::uint32_t nb) const {
+        if (vram_pool0_pct >= 15.0F && pools.size() == 2 && a < 2 && b < 2) {
+            const double ta = (a == 0) ? double(vram_pool0_pct) / 100.0
+                                       : (100.0 - double(vram_pool0_pct)) / 100.0;
+            const double tb = (b == 0) ? double(vram_pool0_pct) / 100.0
+                                       : (100.0 - double(vram_pool0_pct)) / 100.0;
+            const double fa = (double(na) * double(pools[a].slot_bytes)) / ta;
+            const double fb = (double(nb) * double(pools[b].slot_bytes)) / tb;
+            if (fa != fb) { return fa < fb; }
+            return a < b;
+        }
         const auto x = std::uint64_t(na) * pools[b].layers, y = std::uint64_t(nb) * pools[a].layers;
         return x != y ? x < y : a < b;
     }
@@ -4697,8 +4816,8 @@ struct ExpertDelivery::Impl {
             host_stage_pending.clear();
             return;
         }
-        for (const auto& [hslot, rem] : host_stage_pending) {
-            if (rem > 0) { host_cache->stage_abort(hslot); }
+        for (const auto& entry : host_stage_pending) {
+            if (entry.rem > 0) { host_cache->stage_abort(entry.hslot); }
         }
         host_stage_pending.clear();
     }
@@ -4706,9 +4825,9 @@ struct ExpertDelivery::Impl {
     void complete_host_stage_blob(std::int32_t hslot) noexcept {
         if (!host_cache || hslot < 0) { return; }
         for (std::size_t i = 0; i < host_stage_pending.size(); ++i) {
-            if (host_stage_pending[i].first == hslot && host_stage_pending[i].second > 0) {
-                if (--host_stage_pending[i].second == 0) {
-                    host_cache->stage_commit(hslot, false);
+            if (host_stage_pending[i].hslot == hslot && host_stage_pending[i].rem > 0) {
+                if (--host_stage_pending[i].rem == 0) {
+                    host_cache->stage_commit(hslot, host_stage_pending[i].force_main);
                     host_stage_pending[i] = host_stage_pending.back();
                     host_stage_pending.pop_back();
                 }
@@ -5701,17 +5820,19 @@ struct ExpertDelivery::Impl {
             }
             if (is_post) { bank.has_post = true; }
 
+            if (gpu_pref_per_bank == 0U) { continue; }
             const auto& layer = layers[tli];
-            const std::uint32_t base_pslot = (mini_bank_cap / 2U) + std::uint32_t(bi * 16U);
+            const std::uint32_t base_pslot = gpu_pref_base + std::uint32_t(bi * gpu_pref_per_bank);
             // Stage 1 (pre_ihc right after L.serve()): up to 2 top-6 experts fill the 152us miss_moe+post_moe gap!
             // Stage 2 (post_ihc during L+1.attn): top-up to scaled_k top-14 experts fill the 580us attn+rtr gap!
             std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 3U)
                                    : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 14U)
                                                   : la_gpu_k;
             if (la_gpu_cap > 0U) { scaled_k = std::min<std::uint32_t>(scaled_k, la_gpu_cap); }
+            scaled_k = std::min<std::uint32_t>(scaled_k, gpu_pref_per_bank);
             const std::uint32_t target_k = is_post
-                ? std::min<std::uint32_t>(scaled_k, 16U)
-                : std::min<std::uint32_t>(2U, std::min<std::uint32_t>(scaled_k, 16U));
+                ? scaled_k
+                : std::min<std::uint32_t>(2U, scaled_k);
             const std::uint32_t rcut = is_post ? 14U : 6U;
             const std::uint32_t scan_n = std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
             std::uint8_t seen[512]{};
@@ -5798,7 +5919,8 @@ struct ExpertDelivery::Impl {
 
     template <class TargetFn>
     void add_expert_pieces(std::size_t li, std::int32_t e, TargetFn&& target_fn, bool admit_host,
-                           std::int16_t scratch_bank = -1, std::int32_t scratch_slot = -1) {
+                           std::int16_t scratch_bank = -1, std::int32_t scratch_slot = -1,
+                           bool force_host_main = false) {
         const auto& blobs = layers[li].source.experts[std::size_t(e)];
         if (host_cache && on_file(blobs)) {
             auto try_pf_join = [&]() -> bool {
@@ -5939,7 +6061,7 @@ struct ExpertDelivery::Impl {
                         // Register the staged slot before any piece is added: a throw before the
                         // pending entry exists would strand the slot in the staging state.
                         try {
-                            host_stage_pending.push_back({st, std::uint32_t(blobs.size())});
+                            host_stage_pending.push_back({st, std::uint32_t(blobs.size()), force_host_main});
                         } catch (...) {
                             host_cache->stage_abort(st);
                             throw;
@@ -7329,7 +7451,7 @@ struct ExpertDelivery::Impl {
     // With demote_stream + demote_reserve, evictions D2H asynchronously on demote_stream into
     // HostTier while H2D writes the incoming expert into a reserved free slot on `copies` in parallel.
     std::int32_t admit_slot(std::size_t li, std::int32_t e, std::uint32_t pairs,
-                            ExpertDeliveryStats& delta) {
+                            ExpertDeliveryStats& delta, bool is_host_hit = false) {
         XportClassGuard bg(*this, transport::TrafficClass::Background);
         auto& pool = pool_of(li);
         auto& free = pool.free;
@@ -7339,10 +7461,38 @@ struct ExpertDelivery::Impl {
             free.pop_back();
             return s;
         }
-        const auto victim = tier->admission_victim(li, e, float(pairs), call_routed);
-        if (victim.expert < 0) { return -1; }
-        const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
-        if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
+        std::size_t vic_layer = 0;
+        std::int32_t vic_expert = -1;
+        std::int32_t s = -1;
+        if (vram_2hit_lru) {
+            // VRAM_2hit_LRU (cache-sim #22, -12.6 to -16.1 GB SSD free): promote to VRAM only on
+            // HostTier hit (2nd hit) or multi-token batch hit (pairs>=2), evict LRU resident slot
+            // in pool -> HostTier Protected.
+            if (!is_host_hit && pairs < 2U) { return -1; }
+            std::uint64_t best_lru = std::numeric_limits<std::uint64_t>::max();
+            for (std::int32_t cand = pool.first; cand < pool.first + std::int32_t(pool.count);
+                 ++cand) {
+                const auto& sl = slots[std::size_t(cand)];
+                if (sl.layer >= 0 && !sl.pending &&
+                    !(std::size_t(sl.layer) == li && call_routed[std::size_t(sl.expert)])) {
+                    if (sl.lru_used < best_lru) {
+                        best_lru = sl.lru_used;
+                        s = cand;
+                    }
+                }
+            }
+            if (s < 0) { return -1; }
+            vic_layer = std::size_t(slots[std::size_t(s)].layer);
+            vic_expert = slots[std::size_t(s)].expert;
+        } else {
+            const auto victim = tier->admission_victim(li, e, float(pairs), call_routed);
+            if (victim.expert < 0) { return -1; }
+            s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
+            if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
+            vic_layer = victim.layer;
+            vic_expert = victim.expert;
+        }
+        struct { std::size_t layer; std::int32_t expert; } victim{vic_layer, vic_expert};
         if (host_cache && host_exclusive && host_demote && !options.fxs) {
             const auto& vblobs = layers[victim.layer].source.experts[std::size_t(victim.expert)];
             if (on_file(vblobs) && !host_cache->contains(victim.layer, victim.expert) &&
@@ -7438,6 +7588,7 @@ struct ExpertDelivery::Impl {
         slot.layer        = std::int32_t(li);
         slot.expert       = e;
         slot.pending      = pending;
+        slot.lru_used     = ++vram_lru_clock;
         slot.from_bg_fill = false;
         slot.bg_hit_seen  = false;
         layers[li].slot_of[std::size_t(e)] = s;
@@ -7602,6 +7753,11 @@ struct ExpertDelivery::Impl {
         std::vector<FileRead> reads;
         std::vector<DirectRead> window_reads;
         std::vector<StagedCopy> staged_copies;
+        if (!direct && !round_staging && !rounds_ram_only) {
+            round_staging = std::make_unique<PinnedHostBuffer>(
+                std::size_t(std::max<std::uint64_t>(kRoundFileBytes, slot_bytes)));
+            allocation.pinned_bytes += round_staging->size();
+        }
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
         // Direct reads: the round area follows the window's two halves; `staged` counts covers.
         const std::uint64_t round_base = 2 * half_bytes;
@@ -8315,6 +8471,10 @@ struct ExpertDelivery::Impl {
             if (needed[e] & kHit) {
                 ++delta.hits;
                 delta.pair_hits += count;
+                if (vram_2hit_lru) {
+                    const auto hs = layer.slot_of[std::size_t(e)];
+                    if (hs >= 0) { slots[std::size_t(hs)].lru_used = ++vram_lru_clock; }
+                }
                 if (options.fxs) {
                     const auto s = layer.slot_of[std::size_t(e)];
                     const auto l = layer.lent_of[std::size_t(e)];
@@ -8454,6 +8614,9 @@ struct ExpertDelivery::Impl {
         }
         if (host_cache) {
             host_cache->begin_epoch();
+            if (!is_prefill_call && options.top_k > 0) {
+                host_cache->set_wide_slru_mode(request.width >= 12U * options.top_k);
+            }
             if (!rounds || cudaStreamQuery(rounds) == cudaSuccess) {
                 host_cache->release_round_pins();
             }
@@ -8854,7 +9017,8 @@ struct ExpertDelivery::Impl {
                 const std::byte* pbase = static_cast<const std::byte*>(banks[0].p) + pslot * slot_bytes;
                 const auto& blobs = layer.source.experts[std::size_t(e)];
                 if (!wide && !is_prefill_call && !options.fxs && s < 0) {
-                    const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
+                    const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta,
+                                                 /*is_host_hit=*/true);
                     if (slot >= 0) {
                         occupy(slot, li, e, false);
                         const bool was_in_host = host_cache && host_cache->contains(li, e);
@@ -8875,12 +9039,14 @@ struct ExpertDelivery::Impl {
                 continue;
             }
             if (!wide && !is_prefill_call && !options.fxs && s < 0) {
-                const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
+                const bool was_in_host = host_cache && host_cache->contains(li, e);
+                const std::uint32_t epairs = needed[e] & kCountMask;
+                const auto slot = admit_slot(li, e, epairs, delta, was_in_host);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
-                    const bool was_in_host = host_cache && host_cache->contains(li, e);
                     add_expert_pieces(li, e, [&](std::size_t b) { return slot_blob(slot, b); },
-                                      !host_exclusive && !call_prompt_transport);
+                                      !host_exclusive && !call_prompt_transport,
+                                      -1, -1, host_promote_cnt2 && epairs >= 2U);
                     if (host_exclusive && was_in_host) { serve_host_releases.emplace_back(li, e); }
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
                         slot_written(slot, b, layer.source.experts[std::size_t(e)][b].bytes);
@@ -8891,16 +9057,23 @@ struct ExpertDelivery::Impl {
                 }
             }
             if (decode_scratch_mode && !wide) {
-                const std::uint32_t scratch_lim = la_enabled ? (mini_bank_cap / 2U) : mini_bank_cap;
+                const std::uint32_t scratch_lim = la_enabled ? gpu_pref_base : mini_bank_cap;
                 if (scratch_cur < scratch_lim) {
                     const std::uint32_t sslot = scratch_cur++;
                     std::byte* sbase =
                         static_cast<std::byte*>(banks[0].p) + std::size_t(sslot) * slot_bytes;
+                    const std::uint32_t epairs = needed[e] & kCountMask;
+                    const bool hot_prefill_admit =
+                        host_prefill_bypass && is_prefill_call && host_prefill_min_hits > 0U &&
+                        epairs >= host_prefill_min_hits;
+                    const bool allow_host_admit =
+                        !call_prompt_transport &&
+                        (!(host_prefill_bypass && (wide || is_prefill_call)) || hot_prefill_admit);
                     add_expert_pieces(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
-                                      !call_prompt_transport &&
-                                          !(host_prefill_bypass && (wide || is_prefill_call)),
+                                      allow_host_admit,
                                       /*scratch_bank=*/std::int16_t(0),
-                                      /*scratch_slot=*/std::int32_t(sslot));
+                                      /*scratch_slot=*/std::int32_t(sslot),
+                                      host_promote_cnt2 && !is_prefill_call && epairs >= 2U);
                     compact_tails(sbase, li, e);
                     point(li, e, [&](std::size_t b) { return sbase + slot_offset[b]; },
                           [&](std::size_t b) {
@@ -11056,10 +11229,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     for (const auto& [count, li, e] : ranked) {
         auto& pool = p.pool_of(li);
         auto& free = pool.free;
-        const std::size_t reserve =
-            (p.demote_stream && p.options.demote_reserve > 0)
-                ? std::min<std::size_t>(p.options.demote_reserve, pool.count / 16)
-                : 0;
+        const std::size_t reserve = p.demote_reserve_for(pool);
         if (free.size() <= reserve) { continue; }
         const auto s = free.back();
         free.pop_back();
