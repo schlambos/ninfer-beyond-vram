@@ -5,6 +5,7 @@
 #include "core/device_launch.h"
 #include "ops/common/fp8_device.cuh"
 #include "ops/common/math.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -99,6 +100,8 @@ std::uint32_t ngram_row_bytes(NgramRowFormat format, std::uint32_t width) {
         return width + 2;
     case NgramRowFormat::Iq4Nl:
         return width / 32 * kIq4NlBlockBytes;
+    case NgramRowFormat::Q5_1:
+        return width / 32 * 24;
     case NgramRowFormat::Q8_0:
         return width / 32 * kQ8_0BlockBytes;
     }
@@ -136,6 +139,10 @@ void ngram_embed_rows(const Tensor& rows, NgramRowFormat format, std::int32_t he
     auto* out        = static_cast<__nv_bfloat16*>(embedding.data);
     if (format == NgramRowFormat::Iq4Nl) {
         ngram_iq4nl_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
+    } else if (format == NgramRowFormat::Q5_1) {
+        // Upstream 82ccbef58: decode the staged GGUF blocks directly in row order.
+        gguf::dequantize_rows(gguf::GgmlType::Q5_1, in, rows.ne[0], width, nullptr,
+                              static_cast<int>(row_count), out, width, stream);
     } else if (format == NgramRowFormat::Q8_0) {
         ngram_q8_0_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     } else {

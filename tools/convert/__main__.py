@@ -90,6 +90,13 @@ def usable_cpus(cgroup: Path = Path("/sys/fs/cgroup")) -> int:
 
 
 def _open_named_source(name: str, path: Path, block_sources: frozenset[str]):
+    if name == "ngram" and path.suffix == ".gguf_file":
+        return open_gguf(path)
+    if name == "ngram" and path.suffix == ".ninfer":
+        # An existing table artifact, named by a model stored without its table.
+        from tools.artifact.reader import Artifact
+
+        return Artifact(path)
     if path.suffix == ".gguf":
         # The ternary and GGUF block recipes read their block formats themselves, without gguf-py.
         if name in block_sources:

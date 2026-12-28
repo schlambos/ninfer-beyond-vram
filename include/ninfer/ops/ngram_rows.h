@@ -25,6 +25,8 @@ enum class NgramRowFormat : std::uint8_t {
     // width / 32 ggml Q8_0 blocks of 32 values, 34 bytes each: an FP16 scale d followed by
     // 32 signed int8 codes, value i = d * code i. The stored GGUF bytes are unchanged.
     Q8_0,
+    // 32 values per 24-byte block: FP16 d, m, 32 high bits and 16 packed nibble pairs.
+    Q5_1,
 };
 
 // The bytes of one `width`-wide row in `format`; refuses a width that is not a multiple of 32 up to
@@ -37,7 +39,7 @@ enum class NgramRowFormat : std::uint8_t {
  * U8 [ngram_row_bytes(format, width), heads * tokens], the rows of token t in head order at columns
  * t * heads .. t * heads + heads - 1, as the hash addressed them. The oracle decodes each stored
  * row exactly (an FP8 code times its FP16 scale in FP64) and the output is compared after its BF16
- * store: BF16 rows are copied bit-exactly, FP8, IQ4_NL and Q8_0 rows round once to nearest even.
+ * store: BF16 rows are copied bit-exactly, FP8, IQ4_NL, Q5_1 and Q8_0 rows round once to nearest even.
  * No workspace or state.
  */
 void ngram_embed_rows(const Tensor& rows, NgramRowFormat format, std::int32_t heads,
