@@ -2,6 +2,7 @@
 
 #include "core/decode_graph.h"
 #include "core/device_wait.h"
+#include "core/graph_branch.h"
 #include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -44,6 +45,15 @@ void check_cuda(cudaError_t err, const char* what) {
 }
 
 std::size_t align256(std::size_t n) { return (n + 255) & ~std::size_t(255); }
+
+// A runtime switch read once from the environment: unset keeps `fallback`; "0", "off", "false" and "no"
+// turn it off, anything else on.
+bool env_switch(const char* name, bool fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') { return fallback; }
+    const std::string s(v);
+    return !(s == "0" || s == "off" || s == "false" || s == "no");
+}
 
 gguf::GgmlType to_ggml(QType q) {
     switch (q) {
@@ -266,6 +276,19 @@ struct Executor::Impl {
     LinearMatrix token_embedding;
     LinearMatrix output_head;
     const float* final_norm = nullptr;
+
+    // Dense-projection and RDA-chain schedule switches (all bit-exact: the same kernels on the same
+    // values, fewer and better-placed launches). Env, read once; default on.
+    //   NINFER_RAON_RDA_FUSE   one launch for a layer's q/k/v/g products, one for the three
+    //                          convolutions, and the verify path's q/k/v/g/beta written straight
+    //                          into their saved slots (no D2D copies)
+    //   NINFER_RAON_RDA_BRANCH the f_a -> f_b / beta / rda chain on a GraphBranch beside the products
+    //   NINFER_RAON_MLA_BRANCH an MLA layer's gate product and kv_a chain on GraphBranches
+    //   NINFER_RAON_HEAD_BF16  the output head writes BF16 logits itself (no FP32 plane)
+    const bool rda_fuse   = env_switch("NINFER_RAON_RDA_FUSE", true);
+    const bool rda_branch = env_switch("NINFER_RAON_RDA_BRANCH", true);
+    const bool mla_branch = env_switch("NINFER_RAON_MLA_BRANCH", true);
+    const bool head_bf16  = env_switch("NINFER_RAON_HEAD_BF16", true);
 
     std::vector<PreparedLayer> layers;
     std::vector<int> rda_layers;
@@ -979,6 +1002,12 @@ struct Executor::Impl {
         const int dst_sl  = is_verify ? (1 - live_sl) : live_sl;
         const bool wide   = T > 8;
 
+        // The nodes this layer's side chain hangs from (before its own products): the stream's
+        // dependencies at entry (empty off a capture).
+        const ninfer::CaptureDependencies entry_deps =
+            (rda_branch && !wide && ninfer::capturing(stream)) ? ninfer::capture_dependencies(stream)
+                                                               : ninfer::CaptureDependencies{};
+
         auto sc        = phase_arena->scope();
         auto* raw_tmp  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
         auto* q_buf    = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
@@ -1052,19 +1081,91 @@ struct Executor::Impl {
             }
         };
 
-        proj_cur(pl.rda_q, is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-        run_conv_maybe_ckpt(
-            is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-            cq_live, pl.rda_conv_q, q_buf, cq_out, 0);
-        proj_cur(pl.rda_k, is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-        run_conv_maybe_ckpt(
-            is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-            ck_live, pl.rda_conv_k, k_buf, ck_out, 1);
-        proj_cur(pl.rda_v, is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
-        run_conv_maybe_ckpt(
-            is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
-            cv_live, pl.rda_conv_v, v_buf, cv_out, 2);
-        if (rda_f16 != nullptr && wide) {
+        // Verify: the layer's q/k/v/g/beta are written straight into the slots the partial-accept replay
+        // reads (the post-prep values the D2D copies below saved), so the five copies go.
+        const bool direct_slots = rda_fuse && is_verify;
+        if (direct_slots) {
+            auto* qkvg = static_cast<float*>(d_verify_qkvg.p) +
+                         std::size_t(pl.rda_idx) * max_verify_w * 4 * rda_d;
+            q_buf    = qkvg + 0 * std::size_t(max_verify_w) * rda_d;
+            k_buf    = qkvg + 1 * std::size_t(max_verify_w) * rda_d;
+            v_buf    = qkvg + 2 * std::size_t(max_verify_w) * rda_d;
+            g_buf    = qkvg + 3 * std::size_t(max_verify_w) * rda_d;
+            beta_buf = static_cast<float*>(d_verify_beta.p) +
+                       std::size_t(pl.rda_idx) * max_verify_w * rda_h;
+        }
+
+        // The f_a -> f_b / beta / rda chain reads only cur_bf16: it runs beside the products on a
+        // GraphBranch (its scratch is allocated above, before the fork, and aliases nothing).
+        const bool side_ok = rda_branch && !wide && pl.rda_f_a.is_bf16 && pl.rda_f_b.is_bf16 &&
+                             pl.rda_beta.is_bf16 && pl.rda_rda.is_bf16;
+        ninfer::GraphBranch side;
+        const auto side_chain = [&]() {
+            project_f32(pl.rda_f_a, cur_bf16, T, fa_buf);
+            kernels::f32_to_bf16(fa_buf, fa_bf16, std::int64_t(T) * cfg.rda_time_step_rank, stream);
+            project_f32(pl.rda_f_b, fa_bf16, T, fb_buf);
+            project_f32(pl.rda_beta, cur_bf16, T, beta_raw);
+            project_f32(pl.rda_rda, cur_bf16, T, rda_raw);
+        };
+
+        // q, k, v and g are products of one activation and one K: one launch, and one launch for the
+        // three convolutions, when the matrices allow it.
+        const auto same_shape = [&](const LinearMatrix& m) {
+            return !m.is_bf16 && m.ggml == pl.rda_q.ggml && m.k == pl.rda_q.k &&
+                   m.row_bytes == pl.rda_q.row_bytes;
+        };
+        const bool grouped = rda_fuse && cur_q8 != nullptr && !split_ckpt && same_shape(pl.rda_q) &&
+                             same_shape(pl.rda_k) && same_shape(pl.rda_v) && same_shape(pl.rda_g);
+        if (side_ok) { side.fork(stream, entry_deps, side_chain); }
+        if (grouped) {
+            const std::size_t slot = std::size_t(max_verify_w) * rda_d;
+            float* raw_q = is_verify ? raw_dst + 0 * slot : raw_tmp;
+            float* raw_k = is_verify ? raw_dst + 1 * slot
+                                     : static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+            float* raw_v = is_verify ? raw_dst + 2 * slot
+                                     : static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * rda_d * 4).data);
+            const auto job = [&](const LinearMatrix& m, float* dst) {
+                gguf::VectorJob j;
+                j.weight     = m.w.qdata;
+                j.rows       = m.rows;
+                j.activation = cur_q8;
+                j.out        = gguf::VectorOutput{.f32 = dst, .column_stride = m.rows};
+                return j;
+            };
+            const std::array<gguf::VectorJob, 4> jobs = {job(pl.rda_q, raw_q), job(pl.rda_k, raw_k),
+                                                         job(pl.rda_v, raw_v), job(pl.rda_g, g2_buf)};
+            gguf::vector_products(pl.rda_q.ggml, pl.rda_q.row_bytes, pl.rda_q.k, jobs, T, stream);
+            kernels::RdaConv3 conv3{};
+            const float* raws[3]   = {raw_q, raw_k, raw_v};
+            const float* states[3] = {cq_live, ck_live, cv_live};
+            const float* ws[3]     = {pl.rda_conv_q, pl.rda_conv_k, pl.rda_conv_v};
+            float* outs[3]         = {q_buf, k_buf, v_buf};
+            float* state_out[3]    = {cq_out, ck_out, cv_out};
+            for (int i = 0; i < 3; ++i) {
+                conv3.x_in[i]      = raws[i];
+                conv3.state_in[i]  = states[i];
+                conv3.conv_w[i]    = ws[i];
+                conv3.x_out[i]     = outs[i];
+                conv3.state_out[i] = state_out[i];
+            }
+            kernels::rda_conv_silu3(conv3, T, rda_d, stream);
+        } else {
+            proj_cur(pl.rda_q, is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+            run_conv_maybe_ckpt(
+                is_verify ? (raw_dst + 0 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+                cq_live, pl.rda_conv_q, q_buf, cq_out, 0);
+            proj_cur(pl.rda_k, is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+            run_conv_maybe_ckpt(
+                is_verify ? (raw_dst + 1 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+                ck_live, pl.rda_conv_k, k_buf, ck_out, 1);
+            proj_cur(pl.rda_v, is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp);
+            run_conv_maybe_ckpt(
+                is_verify ? (raw_dst + 2 * std::size_t(max_verify_w) * rda_d) : raw_tmp,
+                cv_live, pl.rda_conv_v, v_buf, cv_out, 2);
+        }
+        if (side_ok) {
+            // already captured beside the products
+        } else if (rda_f16 != nullptr && wide) {
             auto fsc   = phase_arena->scope();
             auto* x16  = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(T) * H * 2).data);
             auto* fa16 = static_cast<__half*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.rda_time_step_rank * 2).data);
@@ -1076,18 +1177,15 @@ struct Executor::Impl {
             kernels::gemm_f16_f32(rda_h, T, H, rda_f16->w_beta, x16, beta_raw, stream);
             kernels::gemm_f16_f32(rda_h, T, H, rda_f16->w_rda, x16, rda_raw, stream);
         } else {
-            project_f32(pl.rda_f_a, cur_bf16, T, fa_buf);
-            kernels::f32_to_bf16(fa_buf, fa_bf16, std::int64_t(T) * cfg.rda_time_step_rank, stream);
-            project_f32(pl.rda_f_b, fa_bf16, T, fb_buf);
-            project_f32(pl.rda_beta, cur_bf16, T, beta_raw);
-            project_f32(pl.rda_rda, cur_bf16, T, rda_raw);
+            side_chain();
         }
-        proj_cur(pl.rda_g, g2_buf);
+        if (!grouped) { proj_cur(pl.rda_g, g2_buf); }
+        side.join(stream);
         kernels::rda_prep_gates_and_norm(q_buf, k_buf, v_buf, fb_buf, pl.rda_dt_bias,
                                          pl.rda_ssm_a, beta_raw, rda_raw, T, rda_h, rda_hd,
                                          cfg.rda_gate_lower_bound, g_buf, beta_buf, stream);
 
-        if (is_verify) {
+        if (is_verify && !direct_slots) {
             auto* qkvg = static_cast<float*>(d_verify_qkvg.p) +
                          std::size_t(pl.rda_idx) * max_verify_w * 4 * rda_d;
             check_cuda(cudaMemcpyAsync(qkvg + 0 * std::size_t(max_verify_w) * rda_d, q_buf,
@@ -1364,14 +1462,38 @@ struct Executor::Impl {
                 auto* m_gate   = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 4).data);
                 auto* m_g16    = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * n_h * v_dim * 2).data);
 
-                project_f32(pl.mla_q_a, cur_bf16, T, m_qa);
+                // Decode and verify (T <= 8): the KV append chain (kv_a -> norm + append) reads only
+                // cur_bf16 and the gate product only the quantized cur_bf16, so they run on
+                // GraphBranches beside the q chain and the attention, and join before the kernels
+                // that read their results. q_a and the gate share one quantization of cur_bf16.
+                const bool kv_side  = mla_branch && !wide && pl.mla_kv_a_mqa.is_bf16;
+                const bool gate_side = mla_branch && !wide && !pl.mla_q_a.is_bf16 &&
+                                       !pl.mla_gate.is_bf16 && pl.mla_q_a.ggml == pl.mla_gate.ggml &&
+                                       pl.mla_q_a.k == H && pl.mla_gate.k == H &&
+                                       T <= gguf::vector_columns(pl.mla_q_a.ggml) &&
+                                       !gguf::vector_activation_transposed(pl.mla_q_a.ggml, T);
+                ninfer::GraphBranch kv_branch, gate_branch;
+                const auto append_kv = [&]() {
+                    project_f32(pl.mla_kv_a_mqa, cur_bf16, T, m_kva);
+                    kernels::kv_norm_append_bf16(m_kva, pl.mla_kv_a_norm, T, kv_lora, qk_e,
+                                                 cfg.mla_latent_norm_eps, d_pos, nullptr, int(seq),
+                                                 mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
+                };
+                void* mla_q8 = gate_side ? phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data
+                                         : nullptr;
+                if (kv_side) { kv_branch.fork(stream, ninfer::capture_dependencies(stream), append_kv); }
+                if (gate_side) {
+                    gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, mla_q8, stream, false);
+                    gate_branch.fork(stream, ninfer::capture_dependencies(stream),
+                                     [&]() { project_f32_q8(pl.mla_gate, mla_q8, T, m_gate); });
+                    project_f32_q8(pl.mla_q_a, mla_q8, T, m_qa);
+                } else {
+                    project_f32(pl.mla_q_a, cur_bf16, T, m_qa);
+                }
                 kernels::rms_rows(m_qa, q_lora, q_lora, T, pl.mla_q_a_norm, cfg.mla_latent_norm_eps,
                                   m_qa16, nullptr, stream);
                 project_f32(pl.mla_q_b, m_qa16, T, m_qb);
-                project_f32(pl.mla_kv_a_mqa, cur_bf16, T, m_kva);
-                kernels::kv_norm_append_bf16(m_kva, pl.mla_kv_a_norm, T, kv_lora, qk_e,
-                                             cfg.mla_latent_norm_eps, d_pos, nullptr, int(seq),
-                                             mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
+                if (!kv_side) { append_kv(); }
 
                 bool ran_unabs = false;
                 if (is_prefill && sm75_fp16_tc && T >= 64 && base_pos_hint >= 0 &&
@@ -1450,6 +1572,7 @@ struct Executor::Impl {
                                                         stream);
                     kernels::pack_q_absorbed_bf16(m_qabs, m_qextra, T, n_h, kv_lora, qk_e, m_qpack,
                                                   stream);
+                    kv_branch.join(stream);
                     kernels::mla_attention_bf16(
                         {m_qpack, T, n_h, kv_lora, qk_e, d_pos, nullptr, int(seq),
                          mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride,
@@ -1458,7 +1581,11 @@ struct Executor::Impl {
                     const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.mla_v_b, deq_buf);
                     kernels::batched_head_gemm_bf16_f32(T, n_h, v_dim, kv_lora, m_lat, vb_bf16, m_v,
                                                         stream);
-                    project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                    if (gate_side) {
+                        gate_branch.join(stream);
+                    } else {
+                        project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                    }
                     kernels::mla_gate_mul(m_v, m_gate, T, n_h * v_dim, m_g16, stream);
                     project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
                 }
@@ -1612,18 +1739,33 @@ struct Executor::Impl {
                                static_cast<__nv_bfloat16*>(d_final_bf16.p), stream);
         const int V    = int(cfg.vocab_size);
         const int step = std::min(logit_rows, 16);
-        auto* lg_f32   = static_cast<float*>(
-            phase_arena->alloc_bytes(std::size_t(step) * V * 4).data);
+        // The head product writes the BF16 logits itself where the vector kernel takes the columns
+        // (vec_store rounds the FP32 sum with __float2bfloat16, as f32_to_bf16 does: the same bits,
+        // without the FP32 plane's write, read and launch).
+        const bool direct = head_bf16 && !output_head.is_bf16 &&
+                            step <= gguf::vector_columns(output_head.ggml) &&
+                            !gguf::vector_activation_transposed(output_head.ggml, step) &&
+                            output_head.rows == V;
+        float* lg_f32 = direct ? nullptr
+                               : static_cast<float*>(
+                                     phase_arena->alloc_bytes(std::size_t(step) * V * 4).data);
         for (int off = 0; off < logit_rows; off += step) {
             const int n = std::min(step, logit_rows - off);
-            project_f32(output_head,
-                        static_cast<const __nv_bfloat16*>(d_final_bf16.p) +
-                            std::int64_t(off) * H,
-                        n, lg_f32);
-            kernels::f32_to_bf16(lg_f32,
-                                 static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
-                                     std::int64_t(logit_dst_row + off) * V,
-                                 std::int64_t(n) * V, stream);
+            auto* const dst = static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
+                              std::int64_t(logit_dst_row + off) * V;
+            const auto* const x = static_cast<const __nv_bfloat16*>(d_final_bf16.p) +
+                                  std::int64_t(off) * H;
+            if (direct) {
+                auto hsc  = phase_arena->scope();
+                void* act = phase_arena->alloc_bytes(gguf::vector_activation_bytes(output_head.k, n)).data;
+                gguf::quantize_vector_activation(x, output_head.k, n, nullptr, act, stream, false);
+                const gguf::VectorOutput vout{.bf16 = dst, .column_stride = V};
+                gguf::vector_product(output_head.ggml, output_head.w.qdata, output_head.row_bytes,
+                                     output_head.rows, output_head.k, act, n, vout, stream);
+                continue;
+            }
+            project_f32(output_head, x, n, lg_f32);
+            kernels::f32_to_bf16(lg_f32, dst, std::int64_t(n) * V, stream);
         }
     }
 

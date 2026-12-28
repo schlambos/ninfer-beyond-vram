@@ -1,4 +1,5 @@
 #include "core/device_buffer.h"
+#include "core/graph_branch.h"
 #include "core/qtype.h"
 #include "models/inkling2/situ.h"
 #include "models/raon1/config.h"
@@ -11,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -958,6 +960,187 @@ void test_rda_recurrence_smem_small_bit_exact(cudaStream_t stream) {
 }
 
 
+// WP3: a layer's RDA chain as the executor now runs it (the q/k/v/g products in one launch, the three
+// convolutions in one launch, the f_a -> f_b / beta / rda chain on a GraphBranch inside a captured graph,
+// the verify tensors written straight into their slots) against the chain as it was (separate products and
+// convolutions in stream order), byte for byte, at several widths and every dense Q6_K schedule.
+void test_rda_chain_grouped_branch_vs_serial(cudaStream_t stream) {
+    const int H = 2560, D = 5120, NH = 40, HD = 128, RANK = 128;
+    std::mt19937 rng(2468);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    const auto q6k = [&](int rows, int k) {
+        const std::size_t row_bytes = std::size_t(k / 256) * 210;
+        std::vector<std::uint8_t> w(row_bytes * rows);
+        for (auto& v : w) { v = std::uint8_t(rng()); }
+        for (std::size_t b = 0; b + 210 <= w.size(); b += 210) {
+            const std::uint16_t d = std::uint16_t(0x1000 + (rng() % 0x300)); // small positive FP16 scales
+            std::memcpy(w.data() + b + 208, &d, 2);
+        }
+        DeviceBuffer dev(w.size());
+        CUDA_OK(cudaMemcpy(dev.p, w.data(), w.size(), cudaMemcpyHostToDevice));
+        return dev;
+    };
+    const auto bf16_matrix = [&](int rows, int k, float scale) {
+        std::vector<__nv_bfloat16> w(std::size_t(rows) * k);
+        for (auto& v : w) { v = __float2bfloat16(dist(rng) * scale); }
+        DeviceBuffer dev(w.size() * 2);
+        CUDA_OK(cudaMemcpy(dev.p, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+        return dev;
+    };
+    const auto f32_vec = [&](std::size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        std::vector<float> w(n);
+        for (auto& v : w) { v = d(rng); }
+        DeviceBuffer dev(n * 4);
+        CUDA_OK(cudaMemcpy(dev.p, w.data(), n * 4, cudaMemcpyHostToDevice));
+        return dev;
+    };
+    DeviceBuffer wq = q6k(D, H), wk = q6k(D, H), wv = q6k(D, H), wg = q6k(D, H);
+    DeviceBuffer w_fa = bf16_matrix(RANK, H, 0.05F), w_fb = bf16_matrix(D, RANK, 0.05F),
+                 w_beta = bf16_matrix(NH, H, 0.05F), w_rda = bf16_matrix(NH, H, 0.05F);
+    DeviceBuffer conv_w[3] = {f32_vec(4 * D, -0.5F, 0.5F), f32_vec(4 * D, -0.5F, 0.5F), f32_vec(4 * D, -0.5F, 0.5F)};
+    DeviceBuffer dt_bias = f32_vec(D, -1.0F, 1.0F), ssm_a = f32_vec(NH, -1.0F, -0.1F), o_norm = f32_vec(HD, 0.5F, 1.5F);
+    const std::int64_t row_bytes = std::int64_t(H / 256) * 210;
+
+    for (const char* schedule : {static_cast<const char*>(nullptr), "staged:2x4", "static"}) {
+      for (const int T : {1, 2, 3, 5, 8}) {
+        std::vector<__nv_bfloat16> hx(std::size_t(T) * H);
+        for (auto& v : hx) { v = __float2bfloat16(dist(rng) * 2.0F); }
+        DeviceBuffer x(hx.size() * 2);
+        CUDA_OK(cudaMemcpy(x.p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        std::vector<float> hstate(std::size_t(NH) * HD * HD), hconv(std::size_t(3) * D * 3);
+        for (auto& v : hstate) { v = dist(rng) * 0.05F; }
+        for (auto& v : hconv) { v = dist(rng); }
+        const auto f32p = [](DeviceBuffer& b) { return static_cast<float*>(b.p); };
+        const auto cf32p = [](const DeviceBuffer& b) { return static_cast<const float*>(b.p); };
+        const auto bf16p = [](const DeviceBuffer& b) { return static_cast<const __nv_bfloat16*>(b.p); };
+
+        struct Chain {
+            DeviceBuffer act, raw[3], q, k, v, g2, fa, fa16, fb, beta_raw, rda_raw, g, beta, out, gated, state_s, state_c;
+            Chain(int T, int H, int D, int NH, int RANK, int HD, const std::vector<float>& hstate, const std::vector<float>& hconv)
+                : act(gguf::vector_activation_bytes(H, T)), raw{DeviceBuffer(std::size_t(T) * D * 4), DeviceBuffer(std::size_t(T) * D * 4), DeviceBuffer(std::size_t(T) * D * 4)},
+                  q(std::size_t(T) * D * 4), k(std::size_t(T) * D * 4), v(std::size_t(T) * D * 4), g2(std::size_t(T) * D * 4),
+                  fa(std::size_t(T) * RANK * 4), fa16(std::size_t(T) * RANK * 2), fb(std::size_t(T) * D * 4),
+                  beta_raw(std::size_t(T) * NH * 4), rda_raw(std::size_t(T) * NH * 4), g(std::size_t(T) * D * 4),
+                  beta(std::size_t(T) * NH * 4), out(std::size_t(T) * D * 4), gated(std::size_t(T) * D * 2),
+                  state_s(std::size_t(NH) * HD * HD * 4), state_c(std::size_t(3) * D * 3 * 4) {
+                CUDA_OK(cudaMemcpy(state_s.p, hstate.data(), hstate.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(state_c.p, hconv.data(), hconv.size() * 4, cudaMemcpyHostToDevice));
+            }
+        };
+        Chain ref(T, H, D, NH, RANK, HD, hstate, hconv), fast(T, H, D, NH, RANK, HD, hstate, hconv);
+        DeviceBuffer next_ref(std::size_t(NH) * HD * HD * 4), next_fast(std::size_t(NH) * HD * HD * 4);
+        const std::size_t cs = std::size_t(3) * D; // one conv state: [3][D]
+
+        // The chain as it was.
+        gguf::set_dense_q6k_schedule("legacy");
+        gguf::quantize_vector_activation(bf16p(x), H, T, nullptr, ref.act.p, stream, false);
+        const DeviceBuffer* mats[3] = {&wq, &wk, &wv};
+        for (int i = 0; i < 3; ++i) {
+            const gguf::VectorOutput vo{.f32 = f32p(ref.raw[0]), .column_stride = D};
+            gguf::vector_product(gguf::GgmlType::Q6_K, mats[i]->p, row_bytes, D, H, ref.act.p, T, vo, stream);
+            float* dst = i == 0 ? f32p(ref.q) : i == 1 ? f32p(ref.k) : f32p(ref.v);
+            rn::kernels::rda_conv_silu(cf32p(ref.raw[0]), cf32p(ref.state_c) + i * cs, cf32p(conv_w[i]), T, D, dst,
+                                       f32p(ref.state_c) + i * cs, stream);
+        }
+        rn::kernels::gemm_bf16_f32(RANK, T, H, bf16p(w_fa), bf16p(x), f32p(ref.fa), nullptr, 0, stream);
+        rn::kernels::f32_to_bf16(cf32p(ref.fa), static_cast<__nv_bfloat16*>(ref.fa16.p), std::int64_t(T) * RANK, stream);
+        rn::kernels::gemm_bf16_f32(D, T, RANK, bf16p(w_fb), bf16p(ref.fa16), f32p(ref.fb), nullptr, 0, stream);
+        rn::kernels::gemm_bf16_f32(NH, T, H, bf16p(w_beta), bf16p(x), f32p(ref.beta_raw), nullptr, 0, stream);
+        rn::kernels::gemm_bf16_f32(NH, T, H, bf16p(w_rda), bf16p(x), f32p(ref.rda_raw), nullptr, 0, stream);
+        {
+            const gguf::VectorOutput vo{.f32 = f32p(ref.g2), .column_stride = D};
+            gguf::vector_product(gguf::GgmlType::Q6_K, wg.p, row_bytes, D, H, ref.act.p, T, vo, stream);
+        }
+        rn::kernels::rda_prep_gates_and_norm(f32p(ref.q), f32p(ref.k), f32p(ref.v), cf32p(ref.fb), cf32p(dt_bias),
+                                             cf32p(ssm_a), cf32p(ref.beta_raw), cf32p(ref.rda_raw), T, NH, HD, 0.0F,
+                                             f32p(ref.g), f32p(ref.beta), stream);
+        rn::kernels::rda_recurrence(cf32p(ref.q), cf32p(ref.k), cf32p(ref.v), cf32p(ref.g), cf32p(ref.beta),
+                                    cf32p(ref.state_s), f32p(ref.out), f32p(next_ref), T, NH, stream);
+        rn::kernels::rda_norm_gate(cf32p(ref.out), cf32p(o_norm), cf32p(ref.g2), T, NH, HD, 1e-6F,
+                                   static_cast<__nv_bfloat16*>(ref.gated.p), stream);
+        CUDA_OK(cudaStreamSynchronize(stream));
+
+        // The chain as it is, captured with its side branch and replayed twice (the state it reads is
+        // restored between replays).
+        gguf::set_dense_q6k_schedule(schedule);
+        const std::vector<float>& s0 = hstate;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        {
+            const CaptureDependencies entry = capture_dependencies(stream);
+            GraphBranch side;
+            side.fork(stream, entry, [&]() {
+                rn::kernels::gemm_bf16_f32(RANK, T, H, bf16p(w_fa), bf16p(x), f32p(fast.fa), nullptr, 0, stream);
+                rn::kernels::f32_to_bf16(cf32p(fast.fa), static_cast<__nv_bfloat16*>(fast.fa16.p), std::int64_t(T) * RANK, stream);
+                rn::kernels::gemm_bf16_f32(D, T, RANK, bf16p(w_fb), bf16p(fast.fa16), f32p(fast.fb), nullptr, 0, stream);
+                rn::kernels::gemm_bf16_f32(NH, T, H, bf16p(w_beta), bf16p(x), f32p(fast.beta_raw), nullptr, 0, stream);
+                rn::kernels::gemm_bf16_f32(NH, T, H, bf16p(w_rda), bf16p(x), f32p(fast.rda_raw), nullptr, 0, stream);
+            });
+            gguf::quantize_vector_activation(bf16p(x), H, T, nullptr, fast.act.p, stream, false);
+            std::array<gguf::VectorJob, 4> jobs;
+            const DeviceBuffer* all[4] = {&wq, &wk, &wv, &wg};
+            float* outs[4] = {f32p(fast.raw[0]), f32p(fast.raw[1]), f32p(fast.raw[2]), f32p(fast.g2)};
+            for (int i = 0; i < 4; ++i) {
+                jobs[i].weight = all[i]->p;
+                jobs[i].rows = D;
+                jobs[i].activation = fast.act.p;
+                jobs[i].out = gguf::VectorOutput{.f32 = outs[i], .column_stride = D};
+            }
+            gguf::vector_products(gguf::GgmlType::Q6_K, row_bytes, H, jobs, T, stream);
+            rn::kernels::RdaConv3 c3{};
+            float* dsts[3] = {f32p(fast.q), f32p(fast.k), f32p(fast.v)};
+            for (int i = 0; i < 3; ++i) {
+                c3.x_in[i] = outs[i];
+                c3.state_in[i] = cf32p(fast.state_c) + i * cs;
+                c3.conv_w[i] = cf32p(conv_w[i]);
+                c3.x_out[i] = dsts[i];
+                c3.state_out[i] = f32p(fast.state_c) + i * cs;
+            }
+            rn::kernels::rda_conv_silu3(c3, T, D, stream);
+            side.join(stream);
+            rn::kernels::rda_prep_gates_and_norm(f32p(fast.q), f32p(fast.k), f32p(fast.v), cf32p(fast.fb), cf32p(dt_bias),
+                                                 cf32p(ssm_a), cf32p(fast.beta_raw), cf32p(fast.rda_raw), T, NH, HD, 0.0F,
+                                                 f32p(fast.g), f32p(fast.beta), stream);
+            rn::kernels::rda_recurrence(cf32p(fast.q), cf32p(fast.k), cf32p(fast.v), cf32p(fast.g), cf32p(fast.beta),
+                                        cf32p(fast.state_s), f32p(fast.out), f32p(next_fast), T, NH, stream);
+            rn::kernels::rda_norm_gate(cf32p(fast.out), cf32p(o_norm), cf32p(fast.g2), T, NH, HD, 1e-6F,
+                                       static_cast<__nv_bfloat16*>(fast.gated.p), stream);
+        }
+        CUDA_OK(cudaStreamEndCapture(stream, &graph));
+        CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+        for (int rep = 0; rep < 3; ++rep) {
+            CUDA_OK(cudaMemcpy(fast.state_c.p, hconv.data(), hconv.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fast.state_s.p, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemset(next_fast.p, 0xFF, std::size_t(NH) * HD * HD * 4));
+            CUDA_OK(cudaGraphLaunch(exec, stream));
+            CUDA_OK(cudaStreamSynchronize(stream));
+            const auto same = [&](const DeviceBuffer& a, const DeviceBuffer& b, std::size_t bytes) {
+                std::vector<std::uint8_t> ha(bytes), hb(bytes);
+                CUDA_OK(cudaMemcpy(ha.data(), a.p, bytes, cudaMemcpyDeviceToHost));
+                CUDA_OK(cudaMemcpy(hb.data(), b.p, bytes, cudaMemcpyDeviceToHost));
+                return std::memcmp(ha.data(), hb.data(), bytes) == 0;
+            };
+            CHECK(same(ref.q, fast.q, std::size_t(T) * D * 4));
+            CHECK(same(ref.k, fast.k, std::size_t(T) * D * 4));
+            CHECK(same(ref.v, fast.v, std::size_t(T) * D * 4));
+            CHECK(same(ref.g2, fast.g2, std::size_t(T) * D * 4));
+            CHECK(same(ref.g, fast.g, std::size_t(T) * D * 4));
+            CHECK(same(ref.beta, fast.beta, std::size_t(T) * NH * 4));
+            CHECK(same(ref.state_c, fast.state_c, cs * 3 * 4));
+            CHECK(same(next_ref, next_fast, std::size_t(NH) * HD * HD * 4));
+            CHECK(same(ref.out, fast.out, std::size_t(T) * D * 4));
+            CHECK(same(ref.gated, fast.gated, std::size_t(T) * D * 2));
+        }
+        CUDA_OK(cudaGraphExecDestroy(exec));
+        CUDA_OK(cudaGraphDestroy(graph));
+      }
+    }
+    gguf::set_dense_q6k_schedule(nullptr);
+    std::printf("[PASS] test_rda_chain_grouped_branch_vs_serial (T 1,2,3,5,8 x schedules: q/k/v/g/beta/state/out/gated memcmp-identical, graph replayed 3x)\n");
+}
+
 int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
@@ -982,6 +1165,7 @@ int main() {
     test_rda_recurrence_chunk16_tc_and_overflow(stream);
     test_rda_conv3_bit_exact(stream);
     test_rda_recurrence_smem_small_bit_exact(stream);
+    test_rda_chain_grouped_branch_vs_serial(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");
