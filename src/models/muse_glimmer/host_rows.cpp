@@ -267,11 +267,17 @@ int HostRows::add(std::span<const Weight* const> parts) {
     Job job;
     job.k      = parts.front()->k;
     job.format = parts.front()->qtype;
+    bool all_q4k = true;
     int total_rows = 0;
     for (const Weight* w : parts) {
-        if (!takes(*w) || w->k != job.k || w->qtype != job.format) {
+        if (!takes(*w) || w->k != job.k) {
             throw std::invalid_argument("host rows: the parts are not GGUF matrices of one input "
-                                        "and format with CPU rows");
+                                        "with CPU rows");
+        }
+        if (w->qtype != QType::GGUF_Q4_K) { all_q4k = false; }
+        if (std::find(job.unique_formats.begin(), job.unique_formats.end(), w->qtype) ==
+            job.unique_formats.end()) {
+            job.unique_formats.push_back(w->qtype);
         }
         const std::int64_t rb = row_bytes(*w);
         job.parts.push_back({w->qtype, static_cast<const std::uint8_t*>(w->qdata), rb, w->n, w->k});
@@ -288,7 +294,7 @@ int HostRows::add(std::span<const Weight* const> parts) {
         throw std::invalid_argument("host rows: a projection exceeds the planned buffers");
     }
     rebuild_tasks(job);
-    if (tiled_ && job.format == QType::GGUF_Q4_K) {
+    if (tiled_ && all_q4k) {
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             ops::Q4KTiledMatrix view = repack(job.parts[i]);
             job.cpu_row_bytes[i] = std::int64_t(view.blocks) * ops::q4k_tiled_block_bytes(view.layout);
@@ -298,8 +304,11 @@ int HostRows::add(std::span<const Weight* const> parts) {
         rebuild_tasks(job);
         interleaved_[job.k].resize(std::size_t(job.k) * std::size_t(options_.max_tokens));
     }
-    if (!activations_.contains(job.k)) {
-        activations_.emplace(job.k, ops::GgufCpuActivation(options_.max_tokens, job.k));
+    for (QType fmt : job.unique_formats) {
+        const auto key = std::make_pair(job.k, fmt);
+        if (!activations_.contains(key)) {
+            activations_.emplace(key, ops::GgufCpuActivation(options_.max_tokens, job.k));
+        }
     }
     jobs_.push_back(std::move(job));
     return int(jobs_.size() - 1);
@@ -434,7 +443,6 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     const auto started = std::chrono::steady_clock::now();
     const Job& job     = jobs_.at(request.tag);
     const int t        = int(request.width);
-    ops::GgufCpuActivation& x = activations_.at(job.k);
     const auto* base = static_cast<const std::int8_t*>(input_->data());
     const auto* ds = reinterpret_cast<const std::uint16_t*>(
         base + ops::gguf::vector_activation_scales_offset(job.k, t));
@@ -443,6 +451,7 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     const std::vector<RowTask>& tasks = shared ? job.tasks : job.whole_tasks;
     const bool tiled_path = !job.tiled.empty();
     if (tiled_path) {
+        ops::GgufCpuActivation& x = activations_.at({job.k, QType::GGUF_Q4_K});
         std::int8_t* codes = interleaved_.at(job.k).data();
         x.load_q4k_tiles(base, ds, t, codes);
         pool_->run(tasks.size(), [&](std::size_t i) {
@@ -457,10 +466,13 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     } else {
         std::vector<int> columns(static_cast<std::size_t>(t));
         std::iota(columns.begin(), columns.end(), 0);
-        x.load_q8_1(job.format, base, ds, columns);
+        for (QType fmt : job.unique_formats) {
+            activations_.at({job.k, fmt}).load_q8_1(fmt, base, ds, columns);
+        }
         pool_->run(tasks.size(), [&](std::size_t i) {
             const RowTask& task = tasks[i];
-            ops::gguf_cpu_rows(job.parts[task.part], x, task.begin, task.end,
+            const auto& part = job.parts[task.part];
+            ops::gguf_cpu_rows(part, activations_.at({job.k, part.format}), task.begin, task.end,
                                y + job.offsets[task.part], std::size_t(job.rows), backend_);
         });
     }

@@ -119,6 +119,9 @@ public:
     [[nodiscard]] int share(int tag, std::size_t part) const {
         return jobs_.at(std::size_t(tag)).gpu_rows.at(part);
     }
+    [[nodiscard]] int resident_rows(int tag, std::size_t part) const {
+        return jobs_.at(std::size_t(tag)).resident_rows.at(part);
+    }
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept { return resident_bytes_; }
     // Contiguous staging for the GPU's nonresident row prefixes, unused by
     // the prompt while HostRows is active. Bind before graph capture.
@@ -151,6 +154,7 @@ private:
         std::vector<RowTask> whole_tasks; // every row on the CPU (calls the GPU takes no share of)
         int rows = 0, k = 0;
         QType format = QType::GGUF_Q4_K;
+        std::vector<QType> unique_formats;
         std::uint64_t bytes = 0;
     };
 
@@ -173,7 +177,7 @@ private:
     int max_k_ = 0, max_rows_ = 0;
     ops::GgufCpuBackend backend_ = ops::GgufCpuBackend::Automatic;
     std::vector<Job> jobs_;
-    std::map<int, ops::GgufCpuActivation> activations_; // by k
+    std::map<std::pair<int, QType>, ops::GgufCpuActivation> activations_; // by (k, QType)
     // Tiled Q4_K rows: whether they run, the repacked weights, the interleaved codes (by k).
     bool tiled_ = false;
     ops::Q4KTiledLayout layout_ = ops::Q4KTiledLayout::Split134;

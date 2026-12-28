@@ -371,6 +371,15 @@ struct Executor::Impl {
         std::size_t part;
         void* data;
     };
+    struct PermanentSlice {
+        int tag;
+        std::size_t part;
+        int rows;
+        void* data;
+    };
+    DeviceBuffer vram_fill;
+    std::vector<PermanentSlice> permanent_parts;
+    std::unordered_map<const void*, const std::byte*> permanent_resident;
     std::vector<IdleMatrix> idle_matrices;
     bool idle_dirty = false;
     // Strata --prefill-head-alias adapted for fixed-VA dense spans: pinned host copy of
@@ -939,6 +948,7 @@ struct Executor::Impl {
         plan_streaming();
         log_placement();
         if (drafter() != nullptr) { make_spine(); }
+        plan_free_vram_fill();
         plan_idle_matrices();
         plan_head_alias();
         if (team == nullptr) {
@@ -1796,27 +1806,191 @@ struct Executor::Impl {
     // buffers already backed here. A short pass can use the same layout as
     // verification: keep its mask, head and workspace prefixes intact. A wide
     // pass streams every host product and may overwrite all four buffers.
+    void plan_free_vram_fill() {
+        if (team != nullptr || host_rows == nullptr) { return; }
+        const char* env_fill = std::getenv("NINFER_VRAM_FILL");
+        if (env_fill && env_fill[0] == '0') { return; }
+        const char* env_mib = std::getenv("NINFER_VRAM_FILL_MIB");
+        // Only auto-claim free VRAM when KV memory is already statically allocated (pages == nullptr),
+        // unless the user explicitly provides NINFER_VRAM_FILL_MIB.
+        if (pages != nullptr && env_mib == nullptr) { return; }
+        std::size_t reserve_mib = 220;
+        if (const char* v = std::getenv("NINFER_VRAM_FILL_RESERVE_MIB")) {
+            reserve_mib = std::size_t(std::max(64, std::atoi(v)));
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t reserve = (reserve_mib << 20) + (receives_media ? media_io_bytes : 0);
+        std::size_t avail = free_bytes > reserve ? free_bytes - reserve : 0;
+        if (env_mib != nullptr) {
+            avail = std::min(avail, std::size_t(std::atoll(env_mib)) << 20);
+        }
+        if (avail < (std::size_t(32) << 20)) { return; }
+
+        struct Candidate {
+            int tag;
+            std::size_t part;
+            int total_rows;
+            std::size_t row_bytes;
+            std::size_t bytes;
+            bool is_gate_up;
+            std::size_t num_parts;
+        };
+        std::vector<Candidate> cands;
+        std::size_t total_host_bytes = 0;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (const ProjectionRef& pr : block_projections(li)) {
+                if (pr.cls != ProjectionClass::GateUp && pr.cls != ProjectionClass::Down) { continue; }
+                const auto* r = route_of(pr.key);
+                if (!r || r->tag < 0) { continue; }
+                const std::size_t np = host_rows->parts(r->tag);
+                for (std::size_t part = 0; part < np; ++part) {
+                    if (host_rows->resident_rows(r->tag, part) > 0 ||
+                        loaned.contains(host_rows->part_host(r->tag, part))) {
+                        continue;
+                    }
+                    const int tr = host_rows->part_rows(r->tag, part);
+                    const std::size_t b = host_rows->part_bytes(r->tag, part);
+                    cands.push_back({r->tag, part, tr, b / std::size_t(tr), b,
+                                     pr.cls == ProjectionClass::GateUp, np});
+                    total_host_bytes += b;
+                }
+            }
+        }
+        if (cands.empty() || total_host_bytes == 0) { return; }
+
+        std::string mode = "balanced";
+        if (const char* v = std::getenv("NINFER_VRAM_FILL_MODE")) { mode = v; }
+        double frac_cap = 1.0;
+        bool has_frac_cap = false;
+        if (const char* v = std::getenv("NINFER_VRAM_FILL_FRAC")) {
+            frac_cap = std::clamp(std::atof(v), 0.0, 1.0);
+            has_frac_cap = true;
+        }
+
+        struct PlanItem {
+            int tag;
+            std::size_t part;
+            int rows;
+            int total_rows;
+            std::size_t bytes;
+            std::size_t offset;
+        };
+        std::vector<PlanItem> plan;
+        std::size_t used = 0;
+
+        if (mode == "whole") {
+            std::vector<std::size_t> order;
+            for (std::size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].is_gate_up && cands[i].num_parts >= 2 && cands[i].part == 0) order.push_back(i);
+            }
+            for (std::size_t i = 0; i < cands.size(); ++i) {
+                if (!cands[i].is_gate_up) order.push_back(i);
+            }
+            for (std::size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].is_gate_up && !(cands[i].num_parts >= 2 && cands[i].part == 0)) order.push_back(i);
+            }
+            for (std::size_t idx : order) {
+                const auto& c = cands[idx];
+                const std::size_t aligned = round_up(c.bytes, kAlign);
+                if (used + aligned > avail) { continue; }
+                plan.push_back({c.tag, c.part, c.total_rows, c.total_rows, c.bytes, used});
+                used += aligned;
+            }
+        } else {
+            const std::size_t align_slack = cands.size() * kAlign;
+            const std::size_t eff_avail = avail > align_slack ? avail - align_slack : 0;
+            double frac = std::min(1.0, double(eff_avail) / double(total_host_bytes));
+            if (has_frac_cap) { frac = std::min(frac, frac_cap); }
+            for (const auto& c : cands) {
+                double part_frac = frac;
+                if (c.is_gate_up && c.num_parts == 2 && frac < 0.9999) {
+                    if (c.part == 0) {
+                        part_frac = std::min(1.0, 2.0 * frac);
+                    } else {
+                        part_frac = std::max(0.0, 2.0 * frac - 1.0);
+                    }
+                }
+                int rows = part_frac >= 0.9999
+                               ? c.total_rows
+                               : (int(double(c.total_rows) * part_frac) / 32) * 32;
+                rows = std::clamp(rows, 0, c.total_rows);
+                if (rows <= 0) { continue; }
+                std::size_t b = std::size_t(rows) * c.row_bytes;
+                std::size_t aligned = round_up(b, kAlign);
+                while (rows > 0 && used + aligned > avail) {
+                    rows = std::max(0, ((rows - 1) / 32) * 32);
+                    b = std::size_t(rows) * c.row_bytes;
+                    aligned = round_up(b, kAlign);
+                }
+                if (rows <= 0) { continue; }
+                plan.push_back({c.tag, c.part, rows, c.total_rows, b, used});
+                used += aligned;
+            }
+        }
+        if (plan.empty() || used == 0) { return; }
+        vram_fill = DeviceBuffer(used);
+        std::size_t whole_count = 0, partial_count = 0;
+        for (const auto& p : plan) {
+            auto* dst = static_cast<std::byte*>(vram_fill.p) + p.offset;
+            const auto* host = host_rows->part_host(p.tag, p.part);
+            CUDA_CHECK(cudaMemcpyAsync(dst, host, p.bytes, cudaMemcpyHostToDevice, stream));
+            host_rows->set_share(p.tag, p.part, p.rows);
+            host_rows->set_resident(p.tag, p.part, p.rows, dst);
+            permanent_parts.push_back({p.tag, p.part, p.rows, dst});
+            if (p.rows == p.total_rows) {
+                permanent_resident.emplace(host, dst);
+                ++whole_count;
+            } else {
+                ++partial_count;
+            }
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        std::fprintf(stderr,
+                     "muse placement: permanent VRAM fill %.1f MiB / %.1f MiB host FFN (mode=%s, "
+                     "%zu whole + %zu partial slices, %zu MiB left free)\n",
+                     double(used) / 1048576.0, double(total_host_bytes) / 1048576.0,
+                     mode.c_str(), whole_count, partial_count,
+                     (free_bytes > used ? free_bytes - used : 0) >> 20);
+    }
+
     void plan_idle_matrices() {
         if (!can_span() || stream_rows <= 1) { return; }
         const auto narrow = std::size_t(stream_rows - 1);
         const auto head_r = std::max(narrow, std::size_t(decode_rows()));
         DeviceSpan spare{};
+        const auto try_place = [&](int tag, std::size_t part, void* base, std::size_t size,
+                                   std::size_t& at) {
+            if (tag < 0 || part >= host_rows->parts(tag)) { return; }
+            if (host_rows->resident_rows(tag, part) > 0) { return; }
+            const auto b = host_rows->part_bytes(tag, part);
+            if (b > size - at || loaned.contains(host_rows->part_host(tag, part)) ||
+                std::any_of(idle_matrices.begin(), idle_matrices.end(),
+                            [&](const auto& m) { return m.tag == tag && m.part == part; })) {
+                return;
+            }
+            void* dst = static_cast<std::byte*>(base) + at;
+            idle_matrices.push_back({tag, part, dst});
+            use_matrix(tag, part, dst);
+            at += round_up(b, kAlign);
+        };
         const auto lend = [&](void* base, std::size_t size, std::size_t keep) {
             if (base == nullptr || size <= keep) { return; }
             auto at = round_up(keep, kAlign);
             for (auto i = layers.rbegin(); i != layers.rend() && at < size; ++i) {
-                const auto* r = route_of(&i->gate_up);
-                if (!r || r->tag < 0 || host_rows->parts(r->tag) < 2) { continue; }
-                const auto b = host_rows->part_bytes(r->tag, 0);
-                if (b > size - at || loaned.contains(host_rows->part_host(r->tag, 0)) ||
-                    std::any_of(idle_matrices.begin(), idle_matrices.end(),
-                                [&](const auto& m) { return m.tag == r->tag; })) {
-                    continue;
+                if (const auto* r = route_of(&i->gate_up); r && host_rows->parts(r->tag) >= 2) {
+                    try_place(r->tag, 0, base, size, at);
                 }
-                void* dst = static_cast<std::byte*>(base) + at;
-                idle_matrices.push_back({r->tag, 0, dst});
-                use_matrix(r->tag, 0, dst);
-                at += round_up(b, kAlign);
+            }
+            for (auto i = layers.rbegin(); i != layers.rend() && at < size; ++i) {
+                if (const auto* r = route_of(&i->down); r) {
+                    try_place(r->tag, 0, base, size, at);
+                }
+            }
+            for (auto i = layers.rbegin(); i != layers.rend() && at < size; ++i) {
+                if (const auto* r = route_of(&i->gate_up); r && host_rows->parts(r->tag) >= 2) {
+                    try_place(r->tag, 1, base, size, at);
+                }
             }
             if (at < size && size - at > spare.bytes) {
                 spare = {static_cast<std::byte*>(base) + at, size - at};
@@ -1873,6 +2047,10 @@ struct Executor::Impl {
 
     void clear_pool_matrices() {
         host_rows->release_resident();
+        for (const auto& m : permanent_parts) {
+            host_rows->set_share(m.tag, m.part, m.rows);
+            host_rows->set_resident(m.tag, m.part, m.rows, m.data);
+        }
         for (const auto& m : idle_matrices) { use_matrix(m.tag, m.part, m.data); }
         loaned.clear();
     }
@@ -2052,7 +2230,10 @@ struct Executor::Impl {
         // 1 GiB), never below `least`, never what that reserve needs.
         const std::size_t beside = drafter_bytes() + (receives_media ? media_io_bytes : 0) +
                                    launch_reserve();
-        std::size_t want = std::size_t(1) << 30;
+        // When KV is statically allocated (pages == nullptr), keep stream_ring compact (256 MiB
+        // or least) so plan_free_vram_fill() gets maximum permanent VRAM for FFN weights.
+        std::size_t want = pages == nullptr ? std::max(least, std::size_t(256) << 20)
+                                            : (std::size_t(1) << 30);
         if (const char* v = std::getenv("NINFER_STREAM_RING_MIB")) {
             want = std::size_t(std::atoll(v)) << 20;
         }
@@ -2107,6 +2288,10 @@ struct Executor::Impl {
         if (!streaming) { return; }
         idle_dirty = !idle_matrices.empty();
         for (StreamUnit& u : stream_units) {
+            if (const auto perm = permanent_resident.find(u.host); perm != permanent_resident.end()) {
+                u.resident = perm->second;
+                continue;
+            }
             const auto found = loaned.find(u.host);
             u.resident = found != loaned.end() && found->second + u.bytes <= loan_keep
                              ? static_cast<const std::byte*>(loan->data()) + found->second
