@@ -977,22 +977,24 @@ void HostExpertCache::release_to_vram(std::size_t layer, std::int32_t expert) no
     }
 }
 
-void HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_main) noexcept {
-    if (slot < 0) { return; }
+std::int32_t HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_main) noexcept {
+    if (slot < 0) { return -1; }
     const std::size_t pi = decode_pool(slot);
     const std::int32_t ls = decode_local(slot);
-    if (pi >= pools_.size()) { return; }
+    if (pi >= pools_.size()) { return -1; }
     auto& p = *pools_[pi];
     std::lock_guard lk(p.mu);
-    if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
+    if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return -1; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
-    if (!sl.staging) { return; }
+    if (!sl.staging) { return -1; }
     if (sl.key >= 0 && p.index[static_cast<std::size_t>(sl.key)] >= 0) {
+        const std::int32_t existing = p.index[static_cast<std::size_t>(sl.key)];
         sl.staging = false;
         sl.valid = false;
         sl.key = -1;
         p.q_push_tail(kQueueFree, ls);
-        return;
+        ++p.slots[static_cast<std::size_t>(existing)].pref_pins;
+        return encode_handle(pi, existing);
     }
     sl.staging = false;
     sl.valid = true;
@@ -1019,6 +1021,7 @@ void HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_main) no
         p.q_push_tail((to_main || in_ghost) ? kQueueMain : kQueueSmall, ls);
     }
     ++p.inserts;
+    return slot;
 }
 
 void HostExpertCache::touch_hit(std::int32_t slot, bool count_stats) noexcept {

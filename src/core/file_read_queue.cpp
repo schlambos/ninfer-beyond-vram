@@ -375,6 +375,9 @@ struct IoUring {
         auto* self = static_cast<IoUring*>(ctx);
         unsigned flags = wait ? IORING_ENTER_GETEVENTS : 0U;
         if (self->sqpoll) {
+            // Full barrier (matching liburing io_uring_smp_mb) between publishing sq_tail
+            // and reading sq_flags to prevent x86-64 store-load reordering missing SQ_NEED_WAKEUP.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             const bool need_wake =
                 self->sq_flags && (acquire(self->sq_flags) & IORING_SQ_NEED_WAKEUP) != 0;
             if (need_wake) { flags |= IORING_ENTER_SQ_WAKEUP; }

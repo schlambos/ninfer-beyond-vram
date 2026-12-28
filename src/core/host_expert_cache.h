@@ -83,7 +83,7 @@ public:
     void stage_commit(std::int32_t slot, bool force_main = false) noexcept;
     // Commit a staged slot and atomically hold 1 prefetch pin on it (thread-safe for zero-copy
     // direct-to-HostTier NVMe lookahead without pf_mem_base or CPU memcpy).
-    void stage_commit_pinned(std::int32_t slot, bool force_main = false) noexcept;
+    [[nodiscard]] std::int32_t stage_commit_pinned(std::int32_t slot, bool force_main = false) noexcept;
     // Touch a known pinned/resident slot on hit (promotes SLRU probationary -> protected).
     void touch_hit(std::int32_t slot, bool count_stats = true) noexcept;
     void stage_abort(std::int32_t slot) noexcept;

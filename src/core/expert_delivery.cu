@@ -1360,11 +1360,11 @@ struct ExpertDelivery::Impl {
                     ? 0U
                     : (gcap > 0U ? std::min<std::uint32_t>(16U, std::min(gk, gcap))
                                  : std::min<std::uint32_t>(16U, std::min<std::uint32_t>(gk + 1U, 14U)));
-                // Size banks[0] tightly to decode_scratch_slots (default 36 for Q<=24 headroom,
-                // overridable via NINFER_DECODE_SCRATCH_SLOTS) + 2*per_b, reclaiming dead gpu_pref
-                // slots directly into permanent GPU expert cache (+88..105 MiB = +21..26 GPU slots!).
+                // Size banks[0] to decode_scratch_slots (default 56 so Q=16..24 post-DFly/chain
+                // verify bursts never overflow into un-demoted VRAM eviction, giving +24 scratch
+                // slots over baseline 32 at 0 extra VRAM when LA_GPU_CAP=4 -> 56+8=64) + 2*per_b.
                 const std::uint32_t want_scratch =
-                    parse_u_early("NINFER_DECODE_SCRATCH_SLOTS", 36U, 16U, options.bank_slots);
+                    parse_u_early("NINFER_DECODE_SCRATCH_SLOTS", 56U, 16U, options.bank_slots);
                 const std::uint32_t total_b0 =
                     std::min<std::uint32_t>(options.bank_slots, want_scratch + 2U * per_b);
                 if (total_b0 >= 2U * per_b + 16U) {
@@ -5611,10 +5611,19 @@ struct ExpertDelivery::Impl {
                                 auto& ps = pf_slots[std::size_t(alloc_slots[p_idx])];
                                 if (pf_direct_host && host_cache && ps.hslot >= 0 &&
                                     !slot_committed[p_idx]) {
-                                    host_cache->stage_commit_pinned(ps.hslot, /*force_main=*/false);
-                                    slot_committed[p_idx] = true;
+                                    const std::int32_t committed =
+                                        host_cache->stage_commit_pinned(ps.hslot, /*force_main=*/false);
+                                    if (committed >= 0) {
+                                        ps.hslot = committed;
+                                        slot_committed[p_idx] = true;
+                                        ps.state.store(2, std::memory_order_release);
+                                    } else {
+                                        ps.hslot = -1;
+                                        slot_failed[p_idx] = true;
+                                    }
+                                } else {
+                                    ps.state.store(2, std::memory_order_release);
                                 }
-                                ps.state.store(2, std::memory_order_release);
                             }
                         },
                         [&](const QueuedReadResult& res) {
@@ -5649,7 +5658,7 @@ struct ExpertDelivery::Impl {
                                 xport_acct.complete_read(sub_tickets[gi], ar);
                             }
                             if (res.error != 0) {
-                                slot_failed[p_idx] = true;
+                                if (!slot_committed[p_idx]) { slot_failed[p_idx] = true; }
                             } else {
                                 slot_success[p_idx] += logical;
                                 pf_nvme_read_bytes_ctr.fetch_add(logical, std::memory_order_relaxed);
@@ -5664,7 +5673,8 @@ struct ExpertDelivery::Impl {
                     const auto now = transport::monotonic_ns();
                     for (std::size_t i = at; i < end; ++i) {
                         release_pf_inflight(i);
-                        slot_failed[std::size_t(parent_slot[i])] = true;
+                        const std::size_t p_idx = std::size_t(parent_slot[i]);
+                        if (!slot_committed[p_idx]) { slot_failed[p_idx] = true; }
                         if (sub_reported[i]) { continue; }
                         sub_reported[i] = true;
                         if (xport_enabled) {
@@ -5709,13 +5719,21 @@ struct ExpertDelivery::Impl {
             std::vector<std::int32_t> failed_hslots_to_abort;
             std::vector<std::int32_t> failed_hslots_to_unpin;
             for (std::size_t idx = 0; idx < alloc_slots.size(); ++idx) {
-                slot_done[idx] =
-                    !slot_failed[idx] && !slot_cancelled[idx] && remaining[idx] == 0;
+                slot_done[idx] = slot_committed[idx] ||
+                    (!slot_failed[idx] && !slot_cancelled[idx] && remaining[idx] == 0);
                 if (slot_done[idx] && pf_direct_host && host_cache && !slot_committed[idx]) {
                     auto& ps = pf_slots[std::size_t(alloc_slots[idx])];
                     if (ps.hslot >= 0) {
-                        host_cache->stage_commit_pinned(ps.hslot, /*force_main=*/false);
-                        slot_committed[idx] = true;
+                        const std::int32_t committed =
+                            host_cache->stage_commit_pinned(ps.hslot, /*force_main=*/false);
+                        if (committed >= 0) {
+                            ps.hslot = committed;
+                            slot_committed[idx] = true;
+                        } else {
+                            ps.hslot = -1;
+                            slot_failed[idx] = true;
+                            slot_done[idx] = false;
+                        }
                     }
                 }
             }
@@ -5938,7 +5956,7 @@ struct ExpertDelivery::Impl {
                             pslot.exp == e) {
                             ++pslot.pin_count;
                             ps_idx = s;
-                            ps_hslot = pslot.hslot;
+                            ps_hslot = (ps_st == 2) ? pslot.hslot : -1;
                             if (!pslot.outcome_counted) {
                                 pslot.outcome_counted = true;
                                 xport_pending_joins.push_back(
@@ -7228,7 +7246,7 @@ struct ExpertDelivery::Impl {
                     --remaining_waits;
                     progressed = true;
                     if (st == 2) {
-                        const std::int32_t wh = (w.hslot >= 0) ? w.hslot : ps.hslot;
+                        const std::int32_t wh = ps.hslot;
                         if (pf_direct_host && host_cache && wh >= 0) {
                             host_cache->touch_hit(wh, /*count_stats=*/false);
                         }
@@ -9095,6 +9113,7 @@ struct ExpertDelivery::Impl {
                     // as admission_victim() and round_swaps() rank victims, recent-hit protection
                     // included, so a warm decode expert is not the one that gives way.
                     float best_score = std::numeric_limits<float>::infinity();
+                    std::uint64_t best_lru = std::numeric_limits<std::uint64_t>::max();
                     {
                         std::lock_guard lock(mutex);
                         for (std::int32_t cand = pool.first;
@@ -9103,11 +9122,18 @@ struct ExpertDelivery::Impl {
                             if (sl.layer >= 0 && !sl.pending &&
                                 !(std::size_t(sl.layer) == li &&
                                   call_routed[std::size_t(sl.expert)])) {
-                                const float sc =
-                                    tier->victim_priority(std::size_t(sl.layer), sl.expert);
-                                if (sc < best_score) {
-                                    best_score = sc;
-                                    fs         = cand;
+                                if (vram_2hit_lru) {
+                                    if (sl.lru_used < best_lru) {
+                                        best_lru = sl.lru_used;
+                                        fs       = cand;
+                                    }
+                                } else {
+                                    const float sc =
+                                        tier->victim_priority(std::size_t(sl.layer), sl.expert);
+                                    if (sc < best_score) {
+                                        best_score = sc;
+                                        fs         = cand;
+                                    }
                                 }
                             }
                         }
