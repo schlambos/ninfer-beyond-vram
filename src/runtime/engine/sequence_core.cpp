@@ -334,7 +334,8 @@ struct SequenceCore<Instance>::Impl {
     // cut it to a window): drafts the target's own tokens have confirmed in order leave the rest
     // of the block valid proposals, so a later round verifies them without running the drafter
     // (runtime/contract/draft_carry.h). A proposal is only ever a guess the verification checks, so
-    // which drafts a round takes never changes what it commits.
+    // which drafts a round takes never changes what it commits under the coupled verification (a
+    // sampled row verified by rejection sampling is the exception: see raon_reject below).
     runtime::DraftBlock raon_block;
     // NINFER_RAON_CARRY (default on): verify the leftover drafts of a block in place of drafting.
     bool raon_carry = true;
@@ -355,21 +356,31 @@ struct SequenceCore<Instance>::Impl {
     //                               drafter's candidates before the draw
     //   NINFER_RAON_REJECT_PENALTY  (default on)  the target's presence/frequency penalties applied
     //                               to the drafter's candidates
-    //   NINFER_RAON_REJECT_SEEDED   (default off) 1: a request that fixes its seed takes part too.
-    //                               Off, such a request (resolved seed != 0; an omitted seed is 0)
-    //                               keeps the coupled draw, whose committed tokens are the target's
-    //                               own keyed draws whatever was drafted, so a fixed seed fixes the
-    //                               reply at any draft window; under rejection sampling which tokens
-    //                               come out depends on the windows the policy picked.
+    //   NINFER_RAON_REJECT_SEEDED   (default off) 1: a request whose client or operator fixed the
+    //                               seed (ResolvedSamplingParameters::seed_fixed) takes part too.
+    //                               Off, such a request keeps the coupled draw, whose committed
+    //                               tokens are the target's own keyed draws whatever was drafted,
+    //                               so a fixed seed fixes the reply at any draft window; under
+    //                               rejection sampling which tokens come out depends on the
+    //                               windows the policy picked. A request that sends no seed (the
+    //                               server draws one at random: SamplingOverrides::seed_drawn) is
+    //                               not a fixed one, and takes part.
+    // The exactness of the committed law needs that whether a draft is verified never depends on
+    // the draft's own value (a draft that is verified only when it looks good is no longer a draw
+    // of its proposal). The policy's choices for such a row therefore read only what does not
+    // depend on the draw: the history, and the drafter's most likely candidate's probability at a
+    // draft's step given the drafts before it (the selector's confidence for a proposal row), and
+    // verify draft j from those of drafts 0..j (DraftPolicy::window_causal, carry_window_causal).
     static constexpr bool kRejection = requires(Instance& i) { i.executor->proposal_planes(); };
     bool raon_reject         = true;
     float raon_reject_temp   = 1.0F;
     bool raon_reject_filter  = true;
     bool raon_reject_penalty = true;
     bool raon_reject_seeded  = false;
-    // Whether a row's drafts are drawn from the drafter's proposal and verified by rejection sampling.
+    // Whether a row's drafts are drawn from the drafter's proposal and verified by rejection sampling
+    // (when its round is the Raon policy's lone request: drafter_proposals, speculative_round).
     [[nodiscard]] bool rejects(const ResolvedSamplingParameters& p) const noexcept {
-        return kRejection && raon_reject && p.temperature > 0.0F && (raon_reject_seeded || p.seed == 0);
+        return kRejection && raon_reject && p.temperature > 0.0F && (raon_reject_seeded || !p.seed_fixed);
     }
     // The proposal serial of the drafter run `raon_block` came from, and of the run the model drafts
     // of the round being planned come from (0: none) with the first draft's step in its planes.
@@ -394,6 +405,9 @@ struct SequenceCore<Instance>::Impl {
         std::uint64_t declined = 0; // leftover drafts available, the drafter asked instead
         // Rounds verified by rejection sampling, and the drafts they verified and kept.
         std::uint64_t reject_rounds = 0, reject_drafted = 0, reject_accepted = 0;
+        // Rounds of a sampled lone request that verified by the coupled draw instead (a lookup's
+        // or mixed drafts, a proposal a later drafter run overwrote).
+        std::uint64_t reject_coupled = 0;
         double draft_ms        = 0.0;
         std::uint64_t drafts   = 0;
     } raon_round;
@@ -609,11 +623,17 @@ struct SequenceCore<Instance>::Impl {
                                         static_cast<std::int32_t>(drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             if constexpr (kRejection) {
-                workspace = std::max(
-                    workspace, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                                   static_cast<std::int32_t>(domain), {false}, 1,
-                                   static_cast<std::int32_t>(drafts), 1,
-                                   static_cast<std::int32_t>(rows)));
+                // The rejection-sampling acceptance runs for a lone request and a block of the
+                // drafter's own drafts (speculative_round: b == 1, model_prefix >= k), so one row
+                // of up to the drafter's block; the op takes no more than 8 rows and 31 drafts
+                // beyond one, which a wider --max-concurrency or lookup would otherwise throw at
+                // startup.
+                if (model_drafts > 0) {
+                    workspace = std::max(
+                        workspace, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                                       static_cast<std::int32_t>(domain), {false}, 1,
+                                       static_cast<std::int32_t>(model_drafts), 1, 1));
+                }
             }
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
@@ -723,7 +743,9 @@ struct SequenceCore<Instance>::Impl {
                     *sample_workspace, stream);
                 if constexpr (kRejection) {
                     // The rejection-sampling acceptance's own finalize kernel, over scratch
-                    // proposal planes: loaded now like the others.
+                    // proposal planes: loaded now like the others (the widths of the drafter's
+                    // block only: a lookup's wider round verifies by the coupled draw).
+                    if (k > model_drafts) { continue; }
                     const Tensor candidates(spec_proposal_ids.p, DType::I32,
                                             {16, static_cast<std::int32_t>(k), 1});
                     const Tensor proposal_q(spec_proposal_q.p, DType::FP32,
@@ -3031,9 +3053,13 @@ struct SequenceCore<Instance>::Impl {
             // under rejection sampling a draw of its proposal law; without one every row drafts
             // greedily.
             std::vector<ops::SamplingConfig> samplers;
+            // Only the Raon policy's lone request (the caller asks for its confidences) is verified by
+            // rejection sampling; another round verifies by the coupled draw, which keeps a greedy
+            // draft far more often than a drawn one.
+            const bool lone = conf_out != nullptr;
             for (const auto& request : rows) {
                 const SampleRow row = sample_row(*request);
-                if (rejects(*row.params)) {
+                if (lone && rejects(*row.params)) {
                     // The proposal the round's rejection-sampling verification takes: a draw of
                     // the drafter's law, under the target's filters and penalties.
                     samplers.push_back(runtime::proposal_sampling(
@@ -3177,10 +3203,11 @@ struct SequenceCore<Instance>::Impl {
                      t.probing_plain ? "probing-plain" : t.drafting ? "drafting" : "plain", t.left,
                      t.pause);
         if constexpr (kRejection) {
-            std::fprintf(stderr, " | reject %llu rounds, %llu of %llu drafts kept",
+            std::fprintf(stderr, " | reject %llu rounds, %llu of %llu drafts kept, %llu sampled rounds coupled",
                          static_cast<unsigned long long>(s.reject_rounds),
                          static_cast<unsigned long long>(s.reject_accepted),
-                         static_cast<unsigned long long>(s.reject_drafted));
+                         static_cast<unsigned long long>(s.reject_drafted),
+                         static_cast<unsigned long long>(s.reject_coupled));
         }
         if constexpr (requires { instance.executor->round_counters(); }) {
             const auto g = instance.executor->round_counters();
@@ -3300,9 +3327,13 @@ struct SequenceCore<Instance>::Impl {
         int raon_chosen_t       = 1;
         std::size_t raon_gen0   = 0;
         std::shared_ptr<Request> raon_req;
+        // The lone request's drafts are verified by rejection sampling when they are verified at
+        // all: its window and carry choices may then not read a drawn draft's own value.
+        bool raon_rejects = false;
         if (raon_lone) {
             raon_req  = drafting.front();
             raon_gen0 = raon_req->generated.size();
+            if constexpr (kRejection) { raon_rejects = rejects(*sample_row(*raon_req).params); }
             if (!raon_policy->draft_next()) {
                 raon_plain_round = true;
                 batch.push_back(raon_req);
@@ -3382,8 +3413,10 @@ struct SequenceCore<Instance>::Impl {
                         raon_req->budget->remaining());
                     const int max_n = int(std::min<std::size_t>(left.size(), rem > 0 ? rem - 1 : 0));
                     const auto pick =
-                        max_n > 0 ? raon_policy->carry_window(left_conf.data(), max_n, raon_draft_ms)
-                                  : runtime::DraftPolicy::Carry{};
+                        max_n <= 0 ? runtime::DraftPolicy::Carry{}
+                        : raon_rejects
+                            ? raon_policy->carry_window_causal(left_conf.data(), max_n, raon_draft_ms)
+                            : raon_policy->carry_window(left_conf.data(), max_n, raon_draft_ms);
                     if (pick.use) {
                         raon_last_conf = std::move(left_conf);
                         drafted.emplace_back(std::move(left));
@@ -3428,7 +3461,9 @@ struct SequenceCore<Instance>::Impl {
                                                      .confidence      = raon_last_conf};
                     const auto rem  = raon_req->output.model_token_budget_remaining(raon_req->budget->remaining());
                     const int max_n = int(std::min<std::size_t>(window, rem > 0 ? rem - 1 : 0));
-                    raon_chosen_t   = max_n > 0 ? raon_policy->window(raon_last_conf.data(), max_n) : 1;
+                    raon_chosen_t   = max_n <= 0 ? 1
+                                      : raon_rejects ? raon_policy->window_causal(raon_last_conf.data(), max_n)
+                                                     : raon_policy->window(raon_last_conf.data(), max_n);
                 }
                 if (raon_chosen_t <= 1) {
                     // Best expected tok/ms is 1-token verify (skip multi-token MoE fan-out!).
@@ -4105,10 +4140,14 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
             r.speculative.rounds += 1;
-            if (sparse) {
-                ++raon_round.reject_rounds;
-                raon_round.reject_drafted += draft_extents[j];
-                raon_round.reject_accepted += std::uint32_t(drafts_n);
+            if constexpr (kRejection) {
+                if (sparse) {
+                    ++raon_round.reject_rounds;
+                    raon_round.reject_drafted += draft_extents[j];
+                    raon_round.reject_accepted += std::uint32_t(drafts_n);
+                } else if (b == 1 && rejects(*rows[j].params)) {
+                    ++raon_round.reject_coupled;
+                }
             }
             if (trace) trace->draft(draft_extents[j], std::uint32_t(drafts_n));
             r.speculative.drafted_tokens += draft_extents[j];
