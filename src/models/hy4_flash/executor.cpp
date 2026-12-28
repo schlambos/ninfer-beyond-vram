@@ -195,8 +195,9 @@ struct PreparedLayer {
     LinearMatrix mlp_gate, mlp_up, mlp_down;
 
     // Latent MoE
-    const float* router      = nullptr;
-    const float* router_bias = nullptr;
+    const float* router               = nullptr;
+    const __nv_bfloat16* router_bf16  = nullptr;
+    const float* router_bias          = nullptr;
     LinearMatrix routed_down, routed_up;
     LinearMatrix shared_gate, shared_up, shared_down;
     gguf::GgmlType exp_gu_ggml{}, exp_dn_ggml{};
@@ -592,8 +593,11 @@ struct Executor::Impl {
                 pl.mlp_down = bind_linear(model, *lw.mlp_down);
             } else {
                 const auto& mw  = *lw.moe;
-                pl.router       = fp32_ptr(model, mw.router,
-                                           std::int64_t(cfg.num_experts) * cfg.hidden_size);
+                pl.router_bf16  = model.router_bf16(std::size_t(pl.moe_idx));
+                if (mw.router) {
+                    pl.router = fp32_ptr(model, *mw.router,
+                                         std::int64_t(cfg.num_experts) * cfg.hidden_size);
+                }
                 if (mw.router_bias) {
                     pl.router_bias = fp32_ptr(model, *mw.router_bias, cfg.num_experts);
                 }
@@ -1720,6 +1724,17 @@ struct Executor::Impl {
         }
     }
 
+    void project_router(const PreparedLayer& pl, const __nv_bfloat16* x_bf16, const float* x_f32,
+                        int T, float* out, cudaStream_t st) const {
+        if (pl.router_bf16 != nullptr) {
+            kernels::gemv_bf16_f32_router(int(cfg.num_experts), T, int(cfg.hidden_size),
+                                          pl.router_bf16, x_bf16, out, st);
+        } else {
+            kernels::gemm_f32(int(cfg.num_experts), T, int(cfg.hidden_size), pl.router, x_f32, out,
+                              st);
+        }
+    }
+
     // Dequantize head matrix [heads * rows_per_head, k] to BF16 (or direct pointer if BF16).
     const __nv_bfloat16* head_weights_bf16(const LinearMatrix& m) {
         if (m.is_bf16) { return m.bf16; }
@@ -2628,8 +2643,8 @@ struct Executor::Impl {
                                   static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
                                   cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
                                   static_cast<float*>(d_la_nf.p), ls);
-            if (fuse_router_enabled && T <= 8 && d_la_router_counter.p != nullptr &&
-                d_router_counter.p != nullptr) {
+            if (fuse_router_enabled && tgt.router != nullptr && T <= 8 &&
+                d_la_router_counter.p != nullptr && d_router_counter.p != nullptr) {
                 auto* r_cnt = static_cast<unsigned int*>(
                     (ls == la_stream) ? d_la_router_counter.p : d_router_counter.p);
                 kernels::gemv_f32_route(int(cfg.num_experts), T, H, tgt.router,
@@ -2639,9 +2654,9 @@ struct Executor::Impl {
                                         static_cast<std::int32_t*>(d_la_ids.p),
                                         static_cast<float*>(d_la_wt.p), r_cnt, ls, {});
             } else {
-                kernels::gemm_f32(int(cfg.num_experts), T, H, tgt.router,
-                                  static_cast<const float*>(d_la_nf.p),
-                                  static_cast<float*>(d_la_rlg.p), ls);
+                project_router(tgt, static_cast<const __nv_bfloat16*>(d_la_nb.p),
+                               static_cast<const float*>(d_la_nf.p), T,
+                               static_cast<float*>(d_la_rlg.p), ls);
                 kernels::route_sigmoid_bias(static_cast<const float*>(d_la_rlg.p), tgt.router_bias, T,
                                             int(cfg.num_experts), 24, cfg.routed_scaling_factor,
                                             static_cast<std::int32_t*>(d_la_ids.p),
@@ -2953,7 +2968,8 @@ struct Executor::Impl {
                     held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
                                                      options.expert_route_bias);
                 }
-                if (fuse_router_enabled && T <= 8 && d_router_counter.p != nullptr) {
+                if (fuse_router_enabled && pl.router != nullptr && T <= 8 &&
+                    d_router_counter.p != nullptr) {
                     kernels::gemv_f32_route(
                         int(cfg.num_experts), T, H, pl.router, cur_f32,
                         static_cast<float*>(d_router_lg.p), pl.router_bias, top_k,
@@ -2961,8 +2977,8 @@ struct Executor::Impl {
                         static_cast<float*>(d_exp_wt.p),
                         static_cast<unsigned int*>(d_router_counter.p), stream, held_bias);
                 } else {
-                    kernels::gemm_f32(int(cfg.num_experts), T, H, pl.router, cur_f32,
-                                      static_cast<float*>(d_router_lg.p), stream);
+                    project_router(pl, cur_bf16, cur_f32, T, static_cast<float*>(d_router_lg.p),
+                                   stream);
                     kernels::route_sigmoid_bias(
                         static_cast<const float*>(d_router_lg.p), pl.router_bias, T,
                         int(cfg.num_experts), top_k, cfg.routed_scaling_factor,
@@ -3703,8 +3719,8 @@ struct Executor::Impl {
                                               static_cast<float*>(d_norm_f32.p), stream);
                         const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
                         const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
-                        kernels::gemm_f32(int(cfg.num_experts), tn, H, pl.router, cur_f32,
-                                          static_cast<float*>(d_router_lg.p), stream);
+                        project_router(pl, cur_bf16, cur_f32, tn,
+                                       static_cast<float*>(d_router_lg.p), stream);
                         ExpertRouteBias held_bias{};
                         if (options.expert_route_bias != 0.0F && options.expert_route_bias_prompts) {
                             held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
@@ -4487,8 +4503,8 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
                               static_cast<const float*>(impl_->d_la_pre.p), tgt.ffn_norm, 1, S, H,
                               impl_->cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
                               static_cast<float*>(impl_->d_la_nf.p), ls);
-        if (impl_->fuse_router_enabled && impl_->d_la_router_counter.p != nullptr &&
-            impl_->d_router_counter.p != nullptr) {
+        if (impl_->fuse_router_enabled && tgt.router != nullptr &&
+            impl_->d_la_router_counter.p != nullptr && impl_->d_router_counter.p != nullptr) {
             auto* r_cnt = static_cast<unsigned int*>(
                 (ls == impl_->la_stream) ? impl_->d_la_router_counter.p
                                          : impl_->d_router_counter.p);
@@ -4499,9 +4515,9 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
                                     static_cast<std::int32_t*>(impl_->d_la_ids.p),
                                     static_cast<float*>(impl_->d_la_wt.p), r_cnt, ls, {});
         } else {
-            kernels::gemm_f32(int(impl_->cfg.num_experts), 1, H, tgt.router,
-                              static_cast<const float*>(impl_->d_la_nf.p),
-                              static_cast<float*>(impl_->d_la_rlg.p), ls);
+            impl_->project_router(tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
+                                  static_cast<const float*>(impl_->d_la_nf.p), 1,
+                                  static_cast<float*>(impl_->d_la_rlg.p), ls);
             kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p), tgt.router_bias,
                                         1, int(impl_->cfg.num_experts), 24,
                                         impl_->cfg.routed_scaling_factor,

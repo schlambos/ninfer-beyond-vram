@@ -154,6 +154,106 @@ __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w
     }
 }
 
+// Fast 1-warp-per-row FP32 GEMV (zero __syncthreads, float4 coalesced loads, T=1..32 in chunks).
+template <int kMaxTc>
+__global__ void __launch_bounds__(128)
+gemv_f32_warp_kernel(int m, int n, int k, const float* __restrict__ w,
+                     const float* __restrict__ x, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = int(blockIdx.x) * 4 + warp;
+    const int t0   = int(blockIdx.y) * kMaxTc;
+    const int tc   = min(kMaxTc, n - t0);
+    if (row >= m || tc <= 0) { return; }
+    const int k4      = k >> 2;
+    const float4* wr4 = reinterpret_cast<const float4*>(w + std::int64_t(row) * k);
+    float acc[kMaxTc];
+#pragma unroll
+    for (int lt = 0; lt < kMaxTc; ++lt) { acc[lt] = 0.0F; }
+    for (int i = lane; i < k4; i += 32) {
+        const float4 wv = __ldg(wr4 + i);
+#pragma unroll
+        for (int lt = 0; lt < kMaxTc; ++lt) {
+            if (lt < tc) {
+                const float4 xv =
+                    __ldg(reinterpret_cast<const float4*>(x + std::int64_t(t0 + lt) * k) + i);
+                acc[lt] = fmaf(wv.x, xv.x, acc[lt]);
+                acc[lt] = fmaf(wv.y, xv.y, acc[lt]);
+                acc[lt] = fmaf(wv.z, xv.z, acc[lt]);
+                acc[lt] = fmaf(wv.w, xv.w, acc[lt]);
+            }
+        }
+    }
+#pragma unroll
+    for (int lt = 0; lt < kMaxTc; ++lt) {
+        if (lt < tc) {
+            const float s = warp_sum(acc[lt]);
+            if (lane == 0) { out[std::int64_t(t0 + lt) * m + row] = s; }
+        }
+    }
+}
+
+// Fast 1-warp-per-row BF16 router GEMV (uint4 8xBF16 coalesced loads, zero __syncthreads, T=1..32).
+template <int kMaxTc>
+__global__ void __launch_bounds__(128)
+gemv_bf16_f32_router_kernel(int m, int n, int k, const __nv_bfloat16* __restrict__ w,
+                            const __nv_bfloat16* __restrict__ x, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = int(blockIdx.x) * 4 + warp;
+    const int t0   = int(blockIdx.y) * kMaxTc;
+    const int tc   = min(kMaxTc, n - t0);
+    if (row >= m || tc <= 0) { return; }
+    const int k8     = k >> 3;
+    const uint4* w8  = reinterpret_cast<const uint4*>(w + std::int64_t(row) * k);
+    float acc[kMaxTc];
+#pragma unroll
+    for (int lt = 0; lt < kMaxTc; ++lt) { acc[lt] = 0.0F; }
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 wv = __ldg(w8 + i);
+        __nv_bfloat162 wb0, wb1, wb2, wb3;
+        memcpy(&wb0, &wv.x, 4);
+        memcpy(&wb1, &wv.y, 4);
+        memcpy(&wb2, &wv.z, 4);
+        memcpy(&wb3, &wv.w, 4);
+        const float2 wf0 = __bfloat1622float2(wb0);
+        const float2 wf1 = __bfloat1622float2(wb1);
+        const float2 wf2 = __bfloat1622float2(wb2);
+        const float2 wf3 = __bfloat1622float2(wb3);
+#pragma unroll
+        for (int lt = 0; lt < kMaxTc; ++lt) {
+            if (lt < tc) {
+                const uint4 xv =
+                    __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(t0 + lt) * k) + i);
+                __nv_bfloat162 xb0, xb1, xb2, xb3;
+                memcpy(&xb0, &xv.x, 4);
+                memcpy(&xb1, &xv.y, 4);
+                memcpy(&xb2, &xv.z, 4);
+                memcpy(&xb3, &xv.w, 4);
+                const float2 xf0 = __bfloat1622float2(xb0);
+                const float2 xf1 = __bfloat1622float2(xb1);
+                const float2 xf2 = __bfloat1622float2(xb2);
+                const float2 xf3 = __bfloat1622float2(xb3);
+                acc[lt] = fmaf(wf0.x, xf0.x, acc[lt]);
+                acc[lt] = fmaf(wf0.y, xf0.y, acc[lt]);
+                acc[lt] = fmaf(wf1.x, xf1.x, acc[lt]);
+                acc[lt] = fmaf(wf1.y, xf1.y, acc[lt]);
+                acc[lt] = fmaf(wf2.x, xf2.x, acc[lt]);
+                acc[lt] = fmaf(wf2.y, xf2.y, acc[lt]);
+                acc[lt] = fmaf(wf3.x, xf3.x, acc[lt]);
+                acc[lt] = fmaf(wf3.y, xf3.y, acc[lt]);
+            }
+        }
+    }
+#pragma unroll
+    for (int lt = 0; lt < kMaxTc; ++lt) {
+        if (lt < tc) {
+            const float s = warp_sum(acc[lt]);
+            if (lane == 0) { out[std::int64_t(t0 + lt) * m + row] = s; }
+        }
+    }
+}
+
 __global__ void gather_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ table,
                                           const std::int32_t* __restrict__ tokens, int count,
                                           int hidden, std::int64_t dst_stride,
@@ -1493,6 +1593,19 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* 
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
               cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    if (m >= 128 && n <= 32 && (k & 3) == 0) {
+        const int blocks = (m + 3) / 4;
+        if (n <= 2) {
+            gemv_f32_warp_kernel<2><<<dim3(blocks, 1), 128, 0, stream>>>(m, n, k, w, x, out);
+        } else if (n <= 4) {
+            gemv_f32_warp_kernel<4><<<dim3(blocks, 1), 128, 0, stream>>>(m, n, k, w, x, out);
+        } else {
+            gemv_f32_warp_kernel<8><<<dim3(blocks, (n + 7) / 8), 128, 0, stream>>>(m, n, k, w, x,
+                                                                                   out);
+        }
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (n <= kGemvRows) {
         gemv_f32_kernel<<<m, 256, 0, stream>>>(m, n, k, w, x, out);
         NINFER_CUDA_CHECK(cudaGetLastError());
@@ -1504,6 +1617,25 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
                     m) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasSgemm failed");
     }
+}
+
+void gemv_bf16_f32_router(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
+                          float* out, cudaStream_t stream) {
+    if (m <= 0 || n <= 0 || k <= 0) { return; }
+    if (n <= 32 && (k & 7) == 0) {
+        const int blocks = (m + 3) / 4;
+        if (n <= 2) {
+            gemv_bf16_f32_router_kernel<2><<<dim3(blocks, 1), 128, 0, stream>>>(m, n, k, w, x, out);
+        } else if (n <= 4) {
+            gemv_bf16_f32_router_kernel<4><<<dim3(blocks, 1), 128, 0, stream>>>(m, n, k, w, x, out);
+        } else {
+            gemv_bf16_f32_router_kernel<8><<<dim3(blocks, (n + 7) / 8), 128, 0, stream>>>(
+                m, n, k, w, x, out);
+        }
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    gemm_bf16_f32(m, n, k, w, x, out, stream);
 }
 
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,

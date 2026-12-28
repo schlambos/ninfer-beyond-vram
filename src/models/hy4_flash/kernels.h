@@ -28,6 +28,10 @@ inline constexpr float kEngramEps = 1.1920929e-07F;
 // FP32 matrix product: out[t][m] = sum_k w[m][k] * x[t][k].
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream);
 
+// Fast multi-warp BF16 router GEMV (1 warp/row, uint4 8xBF16 loads, T=1..32; cuBLAS TC for T>32).
+void gemv_bf16_f32_router(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
+                          float* out, cudaStream_t stream);
+
 // BF16 matrix products (row-major w[m][k], x[n][k] -> out[n][m]).
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream, int ldc = 0);
