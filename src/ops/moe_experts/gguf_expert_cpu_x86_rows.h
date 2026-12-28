@@ -78,7 +78,9 @@ inline int rows_prefetch_bytes() {
     static const int bytes = [] {
         const char* text = std::getenv("NINFER_CPU_ROWS_PREFETCH");
         if (text == nullptr || *text == 0) { return 2048; }
-        const long value = std::strtol(text, nullptr, 10);
+        char* end        = nullptr;
+        const long value = std::strtol(text, &end, 10);
+        if (end == text || *end != 0) { return 2048; } // not a number: the default, not "off"
         return value < 0 ? 0 : value > 65536 ? 65536 : int(value);
     }();
     return bytes;
