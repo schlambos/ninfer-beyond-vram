@@ -1,5 +1,6 @@
 #include "models/hy4_flash/kernels.h"
 #include "models/hy4_flash/mla_mma_decode.cuh"
+#include "models/hy4_flash/prefill_opt.h"
 
 #include "core/device_launch.h"
 #include "ops/common/cublas_call.h"
@@ -1883,6 +1884,7 @@ __global__ void mla_sparse_softmax_f32_kernel(float* __restrict__ scores_probs,
 inline std::size_t tc_align256(std::size_t n) { return (n + 255ULL) & ~255ULL; }
 
 bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t stream) {
+    if (prefill_opt::mla_attention_prefill_v2(a, stream)) { return true; }
     static const bool tc_enabled = []() {
         const char* e = std::getenv("NINFER_HY4_MLA_TC");
         return !(e && e[0] == '0');

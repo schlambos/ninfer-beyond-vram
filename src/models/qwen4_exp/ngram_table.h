@@ -169,6 +169,13 @@ private:
     std::vector<std::uint32_t> hot_blocks_;
     std::unique_ptr<ReadPool> pool_;
     std::unique_ptr<FileReadQueue> queue_;
+    // Multi-lane parallel FileReadQueue reader for wide prefill tickets (adapted from
+    // KurrynDev13/Basalt-Ada 61aacb282 src/ngram/ple_reader.cpp, MIT).
+    std::size_t wide_lanes_ = 4;
+    std::vector<std::unique_ptr<FileReadQueue>> wide_queues_;
+    std::unique_ptr<ReadPool> wide_pool_;
+    bool wide_init_tried_ = false;
+    bool used_wide_pool_  = false;
     std::vector<QueuedFileRead> reads_;
     std::unique_ptr<Lookahead> lookahead_;
     std::unique_ptr<Hints> hints_;
