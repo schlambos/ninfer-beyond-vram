@@ -214,7 +214,7 @@ public:
                     std::span<std::byte* const> pages, std::size_t page_bytes);
 
     void idle_rebalance();
-    void prompt_phase(bool active);
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
 
 private:
     struct Impl;

@@ -814,6 +814,12 @@ struct ExpertDelivery::Impl {
     std::int64_t previous_layer = -1;
     bool previous_wide          = false;
     bool prompting = false;
+    // Capy-flash continuation-aware residency & MRU lent/shrink refill
+    // (ported/adapted from capy-flash v0.21.0 9a871e94 m5_experts.h/.cpp).
+    bool prompt_is_continuation = false;
+    bool prompt_disrupted_vram  = false;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_lent_profile;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_shrink_profile;
     std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
@@ -3750,8 +3756,27 @@ struct ExpertDelivery::Impl {
     // A wide call takes bank k back: the experts of its slots leave (the call read their entries
     // as misses).
     void reclaim_bank(int k, ExpertDeliveryStats& delta) {
+        if (prompting) { prompt_disrupted_vram = true; }
         const auto lo = std::int32_t(std::size_t(k) * per_bank);
         const auto hi = std::int32_t(std::size_t(k + 1) * per_bank);
+        if (!options.fxs && per_bank > 0) {
+            struct LentRec { float prio; std::uint64_t used; std::size_t li; std::int32_t e; };
+            std::vector<LentRec> rec;
+            rec.reserve(per_bank);
+            for (std::uint32_t i = 0; i < per_bank; ++i) {
+                const auto l = lo + std::int32_t(i);
+                const auto& slot = lent_slots[std::size_t(l)];
+                if (slot.layer < 0 || slot.expert < 0) { continue; }
+                const auto li = std::size_t(slot.layer);
+                const float pr = tier ? tier->priority(li, slot.expert) : 0.0F;
+                rec.push_back({pr, slot.used, li, slot.expert});
+            }
+            std::stable_sort(rec.begin(), rec.end(), [](const LentRec& a, const LentRec& b) {
+                if (a.used != b.used) { return a.used > b.used; }
+                return a.prio > b.prio;
+            });
+            for (const auto& r : rec) { saved_lent_profile.emplace_back(r.li, r.e); }
+        }
         if (options.fxs) {
             fxs_free_lent.erase(
                 std::remove_if(fxs_free_lent.begin(), fxs_free_lent.end(),
@@ -5450,7 +5475,7 @@ struct ExpertDelivery::Impl {
         // A prompt's first wide call clears the CPU-miss history: what the last reply kept
         // computing on the CPU is no evidence about this one. A small wide call inside a reply
         // (a thinking-control feed) is not a prompt and clears nothing.
-        if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide) {
+        if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide && !prompt_is_continuation) {
             cpu_passes = 0;
             for (auto& l : layers) {
                 std::fill(l.cpu_misses.begin(), l.cpu_misses.end(), std::uint8_t{0});
@@ -6743,23 +6768,128 @@ void ExpertDelivery::drain() {
     impl_->quiesce();
     impl_->check();
 }
-void ExpertDelivery::prompt_phase(bool active) {
+void ExpertDelivery::record_prompt_hits(std::size_t layer, std::span<const int> counts) {
     auto& p = *impl_;
-    if (!p.options.tier.cost_aware || p.prompting == active) return;
+    std::lock_guard lock(p.mutex);
+    if (layer >= p.layers.size()) { return; }
+    auto& ph = p.layers[layer].prompt_hits;
+    const std::size_t n = std::min(ph.size(), counts.size());
+    for (std::size_t e = 0; e < n; ++e) {
+        if (counts[e] > 0) { ph[e] += std::uint64_t(counts[e]); }
+    }
+}
+
+void ExpertDelivery::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
+    auto& p = *impl_;
+    const bool enabled = p.options.tier.cost_aware || p.options.fxs ||
+                         (p.options.lend_banks && p.per_bank > 0);
+    if (!enabled || p.prompting == active) return;
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     p.prompting = active;
-    for (std::size_t l = 0; l < p.layers.size(); ++l) {
-        if (active) {
-            std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
+    if (active) {
+        p.prompt_is_continuation = (total > 0U && double(reused) >= 0.5 * double(total));
+        p.prompt_disrupted_vram  = false;
+        p.saved_lent_profile.clear();
+        p.saved_shrink_profile.clear();
+        for (std::size_t l = 0; l < p.layers.size(); ++l) {
+            if (!p.prompt_is_continuation) {
+                std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
+            }
+            p.layers[l].last_prompt.clear();
         }
-        auto& histogram = p.layers[l].last_prompt;
-        histogram.clear();
+        return;
     }
-    if (!active && p.options.fxs) {
+    for (std::size_t l = 0; l < p.layers.size(); ++l) {
+        p.layers[l].last_prompt.clear();
+    }
+    if (p.options.fxs) {
         p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+    } else if (!p.released && !p.all_resident && p.options.lend_banks && p.per_bank > 0) {
+        // Capy-flash continuation-aware residency & deferred new-prompt admission:
+        // Immediately return lent bank(s) at prompt end and refill free lent/persistent slots
+        // directly from pinned host RAM (MRU saved residents on continuations; deferred
+        // prompt_hits on new prompts).
+        bool any_changed = false;
+        for (std::size_t b = 0; b < p.banks.size(); ++b) {
+            if (!p.bank_lent[b]) {
+                p.lend_bank(int(b), /*lock_mutex=*/false);
+                any_changed = true;
+            }
+        }
+        if (any_changed) { p.quiet_passes = 2; }
+        std::vector<std::int32_t> free_lent;
+        for (std::size_t b = 0; b < p.bank_lent.size(); ++b) {
+            if (!p.bank_lent[b]) { continue; }
+            for (std::uint32_t i = 0; i < p.per_bank; ++i) {
+                const auto l = std::int32_t(b * p.per_bank + i);
+                if (p.lent_slots[std::size_t(l)].layer < 0) { free_lent.push_back(l); }
+            }
+        }
+        if (!free_lent.empty()) {
+            std::vector<std::pair<std::size_t, std::int32_t>> order;
+            if (p.prompt_is_continuation) {
+                order.reserve(p.saved_shrink_profile.size() + p.saved_lent_profile.size() + 256);
+                for (const auto& kv : p.saved_shrink_profile) { order.push_back(kv); }
+                for (const auto& kv : p.saved_lent_profile) { order.push_back(kv); }
+            }
+            struct HotRam { double sc; std::size_t li; std::int32_t e; };
+            std::vector<HotRam> hots;
+            hots.reserve(512);
+            for (std::size_t li = 0; li < p.layers.size(); ++li) {
+                const auto& layer = p.layers[li];
+                const auto E = std::int32_t(layer.source.experts.size());
+                for (std::int32_t e = 0; e < E; ++e) {
+                    if (layer.slot_of[std::size_t(e)] >= 0 ||
+                        layer.lent_of[std::size_t(e)] >= 0) { continue; }
+                    if (p.on_file(layer.source.experts[std::size_t(e)])) { continue; }
+                    const double tc = p.tier ? double(p.tier->count(li, e)) : 0.0;
+                    const double tt = double(layer.total[std::size_t(e)]);
+                    const double ph = double(layer.prompt_hits[std::size_t(e)]);
+                    const double sc = p.prompt_is_continuation
+                                          ? (tc * 100.0 + tt)
+                                          : (ph * 1000.0 + tc * 10.0 + tt * 0.1);
+                    if (sc > 0.0) { hots.push_back({sc, li, e}); }
+                }
+            }
+            std::stable_sort(hots.begin(), hots.end(),
+                             [](const HotRam& a, const HotRam& b) { return a.sc > b.sc; });
+            for (const auto& h : hots) { order.emplace_back(h.li, h.e); }
+
+            ExpertDeliveryStats rdelta;
+            std::size_t cursor = 0;
+            for (const auto& [li, e] : order) {
+                if (cursor >= free_lent.size()) { break; }
+                if (li >= p.layers.size() || e < 0 ||
+                    std::size_t(e) >= p.layers[li].slot_of.size()) { continue; }
+                if (p.layers[li].slot_of[std::size_t(e)] >= 0 ||
+                    p.layers[li].lent_of[std::size_t(e)] >= 0) { continue; }
+                if (p.on_file(p.layers[li].source.experts[std::size_t(e)])) { continue; }
+                p.admit_lent(free_lent[cursor++], li, e, rdelta);
+                any_changed = true;
+                if (p.pieces.size() >= 128) {
+                    p.flush_pieces(rdelta, p.copies);
+                }
+            }
+            if (!p.pieces.empty() || !p.zeroes.empty()) {
+                p.flush_pieces(rdelta, p.copies);
+            }
+            p.counters = p.counters + rdelta;
+        }
+        if (any_changed) {
+            if (p.ranges_dirty) {
+                p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(),
+                           p.host_ranges->size(), cudaMemcpyHostToDevice);
+                p.ranges_dirty = false;
+            }
+            p.upload_tables();
+            p.finish(p.copies);
+        }
     }
+    p.saved_lent_profile.clear();
+    p.saved_shrink_profile.clear();
+    p.prompt_disrupted_vram = false;
 }
 
 std::size_t ExpertDelivery::idle_rebalance() {

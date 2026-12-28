@@ -585,7 +585,10 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
-    void prompt_phase(bool active);
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
+    // Records layer-major prompt-span expert routing counts for deferred new-prompt admission
+    // (ported/adapted from capy-flash v0.21.0 9a871e94 m5_experts.cpp).
+    void record_prompt_hits(std::size_t layer, std::span<const int> counts);
     std::size_t idle_rebalance();
     void invalidate();
 

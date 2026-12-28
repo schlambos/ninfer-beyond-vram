@@ -10,6 +10,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/prompt_steps.h"
 #include "core/route_trace.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -1711,8 +1712,17 @@ struct SequenceCore<Instance>::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
-                if constexpr (requires { instance.executor->prompt_phase(true); })
+                if constexpr (requires {
+                                  instance.executor->prompt_phase(
+                                      true, prefilling->reused,
+                                      static_cast<std::uint32_t>(prefilling->prompt_tokens.size()));
+                              }) {
+                    instance.executor->prompt_phase(
+                        true, prefilling->reused,
+                        static_cast<std::uint32_t>(prefilling->prompt_tokens.size()));
+                } else if constexpr (requires { instance.executor->prompt_phase(true); }) {
                     instance.executor->prompt_phase(true);
+                }
                 if (trace) trace_prompt = true;
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
@@ -1739,7 +1749,9 @@ struct SequenceCore<Instance>::Impl {
         // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
         if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = prefill_state_at(r);
-        return std::min(instance.executor->prompt_step(), until - r.prefilled);
+        const std::uint32_t remaining = until - r.prefilled;
+        const std::uint32_t step      = instance.executor->prompt_step();
+        return remaining > step ? balanced_prompt_step(remaining, step, false, 64U) : remaining;
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).

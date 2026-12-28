@@ -1,4 +1,5 @@
 #include "models/raon1/executor.h"
+#include "core/prompt_steps.h"
 
 #include "core/decode_graph.h"
 #include "core/device_wait.h"
@@ -2731,10 +2732,16 @@ struct Executor::Impl {
             pf.pump(mla_layer ? tun.batch_mla : (h_res ? tun.batch_resident : tun.batch_stream));
         };
 
+        int step_c = chunk;
+        if (mid_ckpt_pos == 0 && S > chunk) {
+            const int bc = int(balanced_prompt_step(std::uint32_t(S), std::uint32_t(chunk), true, 64U));
+            const int last_len = S - ((S - 1) / bc) * bc;
+            if (std::uint32_t(last_len) >= logit_rows) { step_c = bc; }
+        }
         struct SpanChunk { int off; int len; };
         std::vector<SpanChunk> chunks;
-        for (int off = 0; off < S; off += chunk) {
-            chunks.push_back({off, std::min(chunk, S - off)});
+        for (int off = 0; off < S; off += step_c) {
+            chunks.push_back({off, std::min(step_c, S - off)});
         }
         const int n_chunks = int(chunks.size());
 
@@ -2921,6 +2928,7 @@ struct Executor::Impl {
                 const int e = h_ids[p];
                 if (e >= 0 && e < E) { exp_cnt[std::size_t(e)]++; }
             }
+            if (delivery) { delivery->record_prompt_hits(std::size_t(pl.moe_idx), exp_cnt); }
             exp_off[0] = 0;
             for (int e = 0; e < E; ++e) {
                 exp_off[std::size_t(e + 1)] = exp_off[std::size_t(e)] + exp_cnt[std::size_t(e)];
@@ -3983,8 +3991,8 @@ void Executor::idle_rebalance() {
     if (impl_->delivery) { (void)impl_->delivery->idle_rebalance(); }
 }
 
-void Executor::prompt_phase(bool active) {
-    if (impl_->delivery) { impl_->delivery->prompt_phase(active); }
+void Executor::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
+    if (impl_->delivery) { impl_->delivery->prompt_phase(active, reused, total); }
 }
 
 std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
