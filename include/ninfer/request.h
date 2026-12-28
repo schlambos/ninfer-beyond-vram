@@ -66,6 +66,7 @@ struct SamplingOverrides {
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
     std::optional<std::uint64_t> seed;
+    bool seed_drawn = false;
 };
 
 // Complete parameters after Engine resolution. Target runtimes consume only this type.

@@ -3,7 +3,7 @@
 #include "core/device_buffer.h"
 #include "core/graph_branch.h"
 #include "core/qtype.h"
-#include "models/inkling2/situ.h"
+#include "ops/common/situ.h"
 #include "models/raon1/config.h"
 #include "models/raon1/kernels.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -143,7 +143,7 @@ void test_situ_dense_and_q8(cudaStream_t stream) {
     CUDA_OK(cudaStreamSynchronize(stream));
     float max_err = 0.0F;
     for (int i = 0; i < T * W; ++i) {
-        const float ref = models::inkling2::situ(h_g[i], h_u[i], beta, lbeta);
+        const float ref = ops::situ(h_g[i], h_u[i], beta, lbeta);
         const float g   = __bfloat162float(got[i]);
         max_err = std::max(max_err, std::fabs(g - ref) / std::max(1.0F, std::fabs(ref)));
     }
@@ -913,7 +913,7 @@ void test_stream_moe_helpers(cudaStream_t stream) {
             ref_dst[std::size_t(t) * H + d] += h_wt1[std::size_t(i)] * h_src1[std::size_t(i) * H + d];
         }
         for (int w = 0; w < W; ++w) {
-            const float ref = models::inkling2::situ(h_gu[std::size_t(i) * 2 * W + w],
+            const float ref = ops::situ(h_gu[std::size_t(i) * 2 * W + w],
                                                      h_gu[std::size_t(i) * 2 * W + W + w], 4.0F, 25.0F);
             const float gm  = __half2float(got_mid[std::size_t(i) * W + w]);
             CHECK(std::fabs(gm - ref) / std::max(1.0F, std::fabs(ref)) < 1e-2F);
