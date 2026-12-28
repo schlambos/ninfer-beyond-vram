@@ -267,4 +267,70 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
     return result;
 }
 
+
+void ExpertTier::prompt(std::size_t layer, std::span<const std::uint32_t> counts, float per_pass) {
+    if (layer >= experts_.size() || counts.size() != experts_[layer]) {
+        throw std::invalid_argument("expert tier: prompt counts do not match layer");
+    }
+    const std::size_t first = offset_[layer];
+    const std::size_t n     = experts_[layer];
+    double sum              = 0.0;
+    for (std::size_t e = 0; e < n; ++e) {
+        Entry& entry = entries_[first + e];
+        if (counts[e] > 0U) {
+            entry.count += float(counts[e]);
+            entry.last = pass_;
+        }
+        sum += double(entry.count);
+    }
+    const float cap = steady(per_pass);
+    if (cap > 0.0F && sum > double(cap)) {
+        const float scale = float(double(cap) / sum);
+        for (std::size_t e = 0; e < n; ++e) { entries_[first + e].count *= scale; }
+    }
+}
+
+ExpertTier::Victim ExpertTier::background_victim(std::size_t layer, std::int32_t expert,
+                                                 std::size_t busy_layer,
+                                                 std::span<const unsigned char> busy) {
+    const std::size_t cand = index(layer, expert);
+    const std::uint32_t p  = pool_of_[cand];
+    const float cand_count = entries_[cand].count;
+    const float cand_score = score_of(cand);
+    Victim out;
+    if (entries_[cand].state != State::Out || cand_count < options_.min_count) { return out; }
+    float best_metric = 0.0F;
+    std::size_t best_idx = 0;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (pool_of_[i] != p || entries_[i].state != State::Held) { continue; }
+        const std::uint32_t l = layer_of_[i];
+        const std::int32_t e  = std::int32_t(i - offset_[l]);
+        if (l == busy_layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) {
+            out.saw_busy = true;
+            if (!out.has_non_busy || entries_[i].count < out.busy_count) {
+                out.busy_count = entries_[i].count;
+            }
+            continue;
+        }
+        const float m = options_.cost_aware ? entries_[i].count : score_of(i);
+        if (!out.has_non_busy || m < best_metric || (m == best_metric && i < best_idx)) {
+            out.has_non_busy = true;
+            best_metric      = m;
+            best_idx         = i;
+            out.layer        = l;
+            out.expert       = e;
+            out.count        = entries_[i].count;
+        }
+    }
+    if (!out.has_non_busy) { return {}; }
+    if (options_.cost_aware) {
+        if (!(cand_count >= options_.gain_ratio * out.count + options_.min_gain)) {
+            out.expert = -1;
+        }
+    } else if (!(cand_score > best_metric)) {
+        out.expert = -1;
+    }
+    return out;
+}
+
 } // namespace ninfer

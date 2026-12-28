@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/executor.h"
+#include "core/prompt_steps.h"
 #include "models/qwen4_exp/verification.h"
 #include "models/qwen4_exp/expert_budget.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
@@ -1894,6 +1895,13 @@ struct Executor::Impl {
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
     // and copying every routed expert the cache lacks into it.
     std::uint32_t prompt_miss_tokens = 0;
+    std::uint32_t pass_miss_tokens = 0;
+    bool async_host_decode         = false;
+    bool pending_single_decode     = false;
+    std::vector<std::size_t> visit_stored_layers;
+    static constexpr std::uint32_t kQwen4CpuMissAgeTokens = 64;
+    std::uint32_t decode_tokens_since_age                 = 0;
+    bool prompt_is_continuation                           = false;
     // Each expert layer's routes of the current pass, [layer][K * prefill_chunk] in one block per
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
@@ -9441,13 +9449,12 @@ struct Executor::Impl {
         const bool reads_ahead = t <= kVectorTokens && !prompt_weights() && rank.ahead_budget > 0 &&
                                  !(served_by_misses(t) && misses->service_submits(t));
         std::array<bool, 2> ahead_forked{};
-        // Whether layer i's launch went out.
-        const auto read_ahead = [&](std::size_t i) {
+        // Retimed L2 weight read-ahead (capy-flash 9a871e94 residual.h/moe.h):
+        // launch current layer second half (first=false) before run_mixer, and defer next
+        // layer first half (first=true) until AFTER run_moe so routed experts do not evict it.
+        const auto read_ahead_half = [&](std::size_t i, bool first) {
             models::WeightSpans spans;
-            read_ahead_spans(layers[i], false, spans);
-            if (i + 1 < layers.size() && layers[i + 1].rank == segment.rank) {
-                read_ahead_spans(layers[i + 1], true, spans);
-            }
+            read_ahead_spans(layers[i], first, spans);
             const int kept = read_ahead_fits(rank, spans);
             if (kept == 0) { return false; }
             const unsigned id      = ++rank.ahead_launches;
@@ -9459,10 +9466,13 @@ struct Executor::Impl {
             ahead_forked[lane] = true;
             return true;
         };
+        if (reads_ahead && segment.begin < segment.end) {
+            (void)read_ahead_half(segment.begin, true);
+        }
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
             const LayerPlan& plan = layers[i];
             const bool kv_only    = kv_only_pass && i + 1 == layers.size();
-            const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
+            const bool ahead      = reads_ahead && !kv_only && read_ahead_half(i, false);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
                 if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
@@ -9516,6 +9526,10 @@ struct Executor::Impl {
                                         rank.lanes, 0, rank.stream);
             }
             rank.side.read_ahead = false;
+            if (reads_ahead && !kv_only && i + 1 < layers.size() &&
+                layers[i + 1].rank == segment.rank) {
+                (void)read_ahead_half(i + 1, true);
+            }
             pending              = true;
             if (loop_exits(plan)) {
                 ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
@@ -11322,8 +11336,11 @@ struct Executor::Impl {
         }
         std::vector<SpanChunk> chunks;
         const auto chunk_up = [&](std::size_t begin, std::size_t end, std::uint32_t until) {
-            for (std::size_t at = begin; at < end; at += c) {
-                const auto t = static_cast<std::int32_t>(std::min(c, end - at));
+            for (std::size_t at = begin; at < end;) {
+                const std::size_t rem = end - at;
+                const auto t = static_cast<std::int32_t>(
+                    rem > c ? balanced_prompt_tail_step(std::uint32_t(rem), std::uint32_t(c), false, 128U)
+                            : rem);
                 chunks.push_back({.sequence = &sequence,
                                   .at       = at,
                                   .count    = t,
@@ -11332,6 +11349,7 @@ struct Executor::Impl {
                                   .tokens   = tokens.subspan(at, std::size_t(t))});
                 check_tokens(chunks.back().tokens,
                              at + std::size_t(t) == tokens.size() ? logit_rows : 1, true);
+                at += std::size_t(t);
             }
         };
         SpanCut span_cut;
@@ -11472,6 +11490,12 @@ struct Executor::Impl {
             return static_cast<float*>(span_stack_p) + chunks[k].at * width;
         };
         seal_appends = true;
+        if (!warming) {
+            if (!prompt_is_continuation) {
+                decode_tokens_since_age = 0;
+                if (misses) { misses->reset_cpu_miss_history(); }
+            }
+        }
         settle_routes();
         forget_prefetches();
         join_commit();
@@ -15629,6 +15653,13 @@ void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {
     // can die. Normal pass/draft boundaries have already drained and propagated any failure.
     if (!cancelled && impl_->hybrid) { try { impl_->hybrid->finish(); } catch (...) {} }
     impl_->cancelled = cancelled;
+}
+
+void Executor::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
+    if (active) {
+        impl_->prompt_is_continuation = (total > 0U && double(reused) >= 0.5 * double(total));
+    }
+    if (impl_->cache) { impl_->cache->prompt_phase(active, reused, total); }
 }
 
 void Executor::raise_service_failure() {

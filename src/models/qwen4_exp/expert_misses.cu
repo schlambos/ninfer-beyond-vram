@@ -1977,6 +1977,8 @@ std::int32_t ExpertMisses::stage_wide(std::size_t layer, cudaStream_t stream,
 }
 void ExpertMisses::keep_alive() { impl_->keep_alive(); }
 
+void ExpertMisses::reset_cpu_miss_history() {}
+
 void ExpertMisses::raise_failure() { impl_->raise_failure(); }
 void ExpertMisses::count_routes() { impl_->count_routes(); }
 void ExpertMisses::set_resident(std::size_t layer, const ExpertCache::Ranges& resident) {
