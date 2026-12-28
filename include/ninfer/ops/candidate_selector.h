@@ -52,9 +52,19 @@ namespace ninfer::ops {
  * largest (the lower rank on a tie): the decode key of the position the draft fills, with
  * base_positions[b] the anchor's position, so the draft and the target's Gumbel draw there
  * (sample(), speculative_accept_coupled_drafts) agree wherever their distributions do. The
- * selected global id is written to drafts[i,b] and becomes the next predecessor. The Op ignores
- * all other SamplingConfig fields (the filters too, in every other row) and never updates
- * token_counts.
+ * selected global id is written to drafts[i,b] and becomes the next predecessor.
+ * With `coupled`, a positive-temperature row whose configs[b].draw is kSampleDrawProposal
+ * truncates its candidates the same way and then draws by inverse CDF at the counter key
+ * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal): the draft is a draw of the
+ * proposal_q the Op writes, and independent of every draw the target makes (decode, accept,
+ * correction and bonus keys differ), which is what rejection-sampling verification
+ * (speculative_accept_sparse_drafts) needs from its proposal. A filtered row (this one or a
+ * Gumbel row) with configs[b].presence_penalty or frequency_penalty != 0 applies them to each
+ * candidate's edge before the softmax: a candidate that occurs configs[b].token_counts[id] times
+ * in the request's generated tokens (the array, a device I32 [V], may be null) or earlier among
+ * this block's own drafts is penalized as sampling_adjusted_logit penalizes the target's
+ * logits, so the proposal tracks the penalized target law. The Op ignores all other
+ * SamplingConfig fields (the filters too, in every other row) and never updates token_counts.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. With `confidence`,
  * contiguous FP32 [K,B], the Op also stores at [i,b] the selected candidate's probability under
