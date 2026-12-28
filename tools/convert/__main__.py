@@ -542,6 +542,33 @@ def main(argv=None):
                     source_paths[name] = {"path": str(paths[name])}
             write(model, recipe, source_paths)
             return
+        if architectures[0] in RAON1_ARCHITECTURES:
+            wanted = tuple((args.components or "text").split(","))
+            if args.layers or "gguf" not in paths:
+                raise ValueError("Raon-1 Mini converts from --source gguf=MODEL.gguf [--source dflash2=DRAFT.gguf]")
+            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            dflash2 = stack.enter_context(GGUFFile(paths["dflash2"])) if "dflash2" in paths else None
+            model = build_raon1(base, gguf, components=wanted, dflash2=dflash2, resource_overrides=overrides)
+            recipe = Recipe(model)
+            raon_sources = {"base": base, "gguf": gguf} | ({"dflash2": dflash2} if dflash2 else {})
+            _function(args.recipe)(model, recipe, raon_sources)
+            if args.override:
+                _function(args.override)(model, recipe, raon_sources)
+            provenance = {
+                "converter": f"ninfer-v{args.artifact_version}",
+                "recipe": args.recipe,
+                "sources": {k: str(v) for k, v in paths.items()},
+            }
+            report = convert(
+                model, recipe, args.out, name=args.name, provenance=provenance,
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes, artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
         if architectures[0] in HY4_FLASH_ARCHITECTURES:
             components = tuple((args.components or "text,engram").split(","))
             if args.layers or ("text" in components and not paths.keys() & {"gguf", "orbitquant"}):

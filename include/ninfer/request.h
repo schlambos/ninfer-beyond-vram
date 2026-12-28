@@ -77,6 +77,7 @@ struct ResolvedSamplingParameters {
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
     std::uint64_t seed      = 0;
+    bool seed_fixed         = false;
     // The sampled token is the one with the largest log probability plus a Gumbel noise keyed by
     // its id, instead of the one whose cumulative probability first passes one keyed uniform
     // (EngineOptions::gumbel_sampling). Both draw from the same distribution; for the same seed
