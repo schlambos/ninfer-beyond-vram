@@ -22,6 +22,11 @@
 #    include <pthread.h>
 #    include <sched.h>
 #endif
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_WIN32)
+#    include <cpuid.h>
+#    include <immintrin.h>
+#    include <x86intrin.h>
+#endif
 
 namespace ninfer {
 namespace {
@@ -366,12 +371,40 @@ std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t thr
     return tasks;
 }
 
-void spin_hint() noexcept {
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_WIN32) && defined(__GNUC__)
+bool detect_waitpkg() noexcept {
+    if (const char* v = std::getenv("NINFER_WAITPKG"); v && v[0] == '0') { return false; }
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) { return false; }
+    return (ecx & (1u << 5)) != 0; // CPUID.(EAX=7,ECX=0):ECX.WAITPKG[bit 5]
+}
+
+__attribute__((target("waitpkg"))) inline void waitpkg_wait(const std::atomic<std::uint64_t>* addr,
+                                                            std::uint64_t seen) noexcept {
+    _umonitor(const_cast<void*>(static_cast<const void*>(addr)));
+    if (addr->load(std::memory_order_acquire) == seen) {
+        _umwait(0, __rdtsc() + 65536ULL);
+    }
+}
+#endif
+
+void spin_hint(const std::atomic<std::uint64_t>* addr = nullptr,
+               std::uint64_t seen = 0) noexcept {
 #if defined(_WIN32)
+    (void)addr; (void)seen;
     YieldProcessor();
+#elif (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+    static const bool has_waitpkg = detect_waitpkg();
+    if (has_waitpkg && addr != nullptr) {
+        waitpkg_wait(addr, seen);
+        return;
+    }
+    __builtin_ia32_pause();
 #elif defined(__x86_64__) || defined(__i386__)
+    (void)addr; (void)seen;
     __builtin_ia32_pause();
 #else
+    (void)addr; (void)seen;
     std::this_thread::yield();
 #endif
 }
@@ -462,7 +495,7 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         if (wake_line_.spinning.load(std::memory_order_relaxed)) {
-            spin_hint();
+            spin_hint(&wake_line_.posted, seen);
             continue;
         }
         std::unique_lock lock(mutex_);

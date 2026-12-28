@@ -84,8 +84,8 @@ Config parse_config(const Json& value) {
             "the drafter's attention must be 32 query and 8 KV heads of 128");
     require(out.conv_kernel_size == 2 && out.conv_group_size == 16,
             "the convolution must have two taps over groups of 16 channels");
-    require(out.selector_rank == 256 && out.selector_top_k == 16,
-            "the selector must be rank 256 over 16 candidates");
+    require(out.selector_rank >= 1 && out.selector_rank <= 256 && out.selector_top_k == 16,
+            "the selector must be rank 1..256 over 16 candidates");
     require(out.hidden_size % 128 == 0 && out.intermediate_size % 128 == 0,
             "hidden and MLP widths must be multiples of 128");
     require(out.block_size >= 2 && out.block_size <= 16, "the block must be 2..16 wide");

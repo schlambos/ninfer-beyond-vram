@@ -112,7 +112,11 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     }
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
     require_tensor(unary_scores, DType::FP32, kCandidates, kSteps, batch_size, 1, "unary_scores");
-    require_tensor(projected_hidden, DType::BF16, kRank, kSteps, batch_size, 1, "projected_hidden");
+    const std::int32_t rank = projected_hidden.ne[0];
+    if (rank < 1 || rank > kRank || (codebooks.q4 && rank != kRank)) {
+        throw std::invalid_argument("candidate_selector_path: invalid projected_hidden rank");
+    }
+    require_tensor(projected_hidden, DType::BF16, rank, kSteps, batch_size, 1, "projected_hidden");
     require_tensor(anchors, DType::I32, batch_size, 1, 1, 1, "anchors");
     require_tensor(base_positions, DType::I32, batch_size, 1, 1, 1, "base_positions");
     if (edges) { require_tensor(*edges, DType::FP32, 16, 16, kSteps, batch_size, "edges"); }
@@ -164,8 +168,12 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
         throw std::invalid_argument("candidate_selector_path: a codebook holds fewer rows than "
                                     "the candidates");
     }
-    require_tensor(predecessor_codebook, DType::BF16, kRank, rows, 1, 1, "predecessor_codebook");
-    require_tensor(successor_codebook, DType::BF16, kRank, rows, 1, 1, "successor_codebook");
+    const std::int32_t rank = projected_hidden.ne[0];
+    if (rank < 1 || rank > kRank) {
+        throw std::invalid_argument("candidate_selector_path: invalid selector rank");
+    }
+    require_tensor(predecessor_codebook, DType::BF16, rank, rows, 1, 1, "predecessor_codebook");
+    require_tensor(successor_codebook, DType::BF16, rank, rows, 1, 1, "successor_codebook");
     const detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
                                               predecessor_codebook.bytes(), false};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,

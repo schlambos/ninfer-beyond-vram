@@ -29,6 +29,7 @@ struct DeviceArgs {
     float* q;
     float* confidence; // FP32 [K,B] or null: the selected candidate's softmax(edge) probability
     int steps;
+    int rank;      // 1..kRank (256 uses cp.async path, <256 uses general BF16 path)
     float softcap; // > 0: each edge becomes softcap * tanh(edge / softcap)
     bool coupled;  // a Gumbel row draws at the decode key of the position its draft fills
 };
@@ -165,6 +166,8 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int token = lane == 0 ? a.ids[column * kCandidates + warp] : 0;
     token     = __shfl_sync(kFullWarpMask, token, 0);
+    const int R = a.rank;
+    const bool full_bf16 = !a.q4 && R == kRank;
     if (a.q4) {
         // Lane l decodes values [8 (l % 4), 8 (l % 4) + 8) of block l / 4 of its warp's candidate.
         const auto* row = static_cast<const unsigned char*>(a.successor) +
@@ -173,36 +176,48 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
 #pragma unroll
         for (int k = 0; k < 8; ++k)
             shared.decoded[warp * kRank + first + k] = q4_value(row, first + k);
-    } else {
+    } else if (full_bf16) {
         cp_async<16, Cache::cg>(&shared.successors[warp * kRank + lane * 8],
                                 static_cast<const __nv_bfloat16*>(a.successor) +
                                     static_cast<std::int64_t>(token) * kRank + lane * 8);
         cp_commit();
+    } else {
+        const auto* succ = static_cast<const __nv_bfloat16*>(a.successor) +
+                           static_cast<std::int64_t>(token) * R;
+        for (int r = lane; r < R; r += 32) {
+            shared.successors[warp * R + r] = succ[r];
+        }
     }
     // Publish the preceding draw before reading its token. Successor prefetch is independent.
     __syncthreads();
-    if (tid < kRank) {
+    if (tid < R) {
         const std::int64_t predecessor = shared.predecessor;
         const float value =
             a.q4 ? q4_value(static_cast<const unsigned char*>(a.predecessor) +
                                 predecessor * kQ4RowBytes,
                             tid)
                  : __bfloat162float(static_cast<const __nv_bfloat16*>(
-                       a.predecessor)[predecessor * kRank + tid]);
+                       a.predecessor)[predecessor * R + tid]);
         shared.product[tid] =
-            value * __bfloat162float(a.hidden[static_cast<std::int64_t>(column) * kRank + tid]);
+            value * __bfloat162float(a.hidden[static_cast<std::int64_t>(column) * R + tid]);
     }
-    if (!a.q4) cp_wait<0>();
+    if (full_bf16) cp_wait<0>();
     __syncthreads();
     {
         const int c = warp;
         float sum   = 0;
+        if (R == kRank) {
 #pragma unroll
-        for (int r = lane; r < kRank; r += 32)
-            sum = fmaf(shared.product[r],
-                       a.q4 ? shared.decoded[c * kRank + r]
-                            : __bfloat162float(shared.successors[c * kRank + r]),
-                       sum);
+            for (int r = lane; r < kRank; r += 32)
+                sum = fmaf(shared.product[r],
+                           a.q4 ? shared.decoded[c * kRank + r]
+                                : __bfloat162float(shared.successors[c * kRank + r]),
+                           sum);
+        } else {
+            for (int r = lane; r < R; r += 32)
+                sum = fmaf(shared.product[r],
+                           __bfloat162float(shared.successors[c * R + r]), sum);
+        }
         sum = warp_reduce_sum(sum);
         if (lane == 0) {
             const float edge = a.unary[column * kCandidates + c] + sum;
@@ -311,6 +326,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           static_cast<float*>(proposal_q.data),
                           confidence,
                           candidate_ids.ne[1],
+                          projected_hidden.ne[0],
                           edge_softcap,
                           coupled};
     if (route == SelectorRoute::Direct) {

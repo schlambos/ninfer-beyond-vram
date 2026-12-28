@@ -373,6 +373,12 @@ struct Executor::Impl {
     };
     std::vector<IdleMatrix> idle_matrices;
     bool idle_dirty = false;
+    // Strata --prefill-head-alias adapted for fixed-VA dense spans: pinned host copy of
+    // output_head weights so forward_span() can borrow output_head VRAM in-place (works with
+    // sk4v4 where loan==nullptr and at 64K-128K context when KV fills the pool) without moving
+    // virtual addresses or invalidating CUDA graphs.
+    std::unique_ptr<PinnedHostBuffer> head_backup;
+    std::size_t head_alias_bytes = 0;
     std::vector<LayerPlan> layers;
     kernels::TokenRows embedding;
     // The token table in a GGUF's blocks or in STQ tiles, read in place of `embedding`.
@@ -934,6 +940,7 @@ struct Executor::Impl {
         log_placement();
         if (drafter() != nullptr) { make_spine(); }
         plan_idle_matrices();
+        plan_head_alias();
         if (team == nullptr) {
             ahead = std::make_unique<WeightReadAhead>();
             if (!ahead->active()) { ahead.reset(); }
@@ -1674,6 +1681,9 @@ struct Executor::Impl {
     }
 
     [[nodiscard]] static std::size_t matrix_bytes(const Weight& w) {
+        if (is_stq(w.qtype)) {
+            return std::size_t(stq_row_bytes(w.qtype, w.k)) * std::size_t(w.n);
+        }
         return std::size_t(w.k / gguf_block_shape(w.qtype).elements) *
                gguf_block_shape(w.qtype).bytes * std::size_t(w.n);
     }
@@ -1787,11 +1797,12 @@ struct Executor::Impl {
     // verification: keep its mask, head and workspace prefixes intact. A wide
     // pass streams every host product and may overwrite all four buffers.
     void plan_idle_matrices() {
-        if (!loan || !can_span() || stream_rows <= 1) { return; }
+        if (!can_span() || stream_rows <= 1) { return; }
         const auto narrow = std::size_t(stream_rows - 1);
-        const auto head = std::max(narrow, std::size_t(decode_rows()));
+        const auto head_r = std::max(narrow, std::size_t(decode_rows()));
         DeviceSpan spare{};
         const auto lend = [&](void* base, std::size_t size, std::size_t keep) {
+            if (base == nullptr || size <= keep) { return; }
             auto at = round_up(keep, kAlign);
             for (auto i = layers.rbegin(); i != layers.rend() && at < size; ++i) {
                 const auto* r = route_of(&i->gate_up);
@@ -1812,14 +1823,41 @@ struct Executor::Impl {
             }
         };
         lend(stream_ring.p, ring_bytes, 0);
-        lend(mask_full.p, mask_full.bytes, narrow * global_slots * 2);
-        lend(logits_bf16.p, logits_bf16.bytes, head * vocab * 2);
+        if (mask_full.p && mask_full.bytes > 0) {
+            lend(mask_full.p, mask_full.bytes, narrow * global_slots * 2);
+        }
+        lend(logits_bf16.p, logits_bf16.bytes, head_r * vocab * 2);
         lend(workspace->base(), workspace_bytes, plan_workspace(narrow));
         host_rows->set_row_staging(spare);
         idle_dirty = !idle_matrices.empty();
         std::fprintf(stderr, "muse placement: %zu extra FFN matrices in idle prompt buffers, "
                              "%zu MiB for GPU row staging\n",
                      idle_matrices.size(), spare.bytes >> 20);
+    }
+
+    void plan_head_alias() {
+        if (const char* v = std::getenv("NINFER_PREFILL_HEAD_ALIAS"); v && v[0] == '0') {
+            return;
+        }
+        if (team != nullptr || options.sequences != 1 || head_rows <= 0 || !can_span() ||
+            !(is_gguf(head.weight.qtype) || is_stq(head.weight.qtype)) ||
+            head.weight.qdata == nullptr) {
+            return;
+        }
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, head.weight.qdata) != cudaSuccess ||
+            attr.type != cudaMemoryTypeDevice) {
+            return;
+        }
+        const std::size_t bytes = matrix_bytes(head.weight);
+        if (bytes < (std::size_t(64) << 20)) { return; }
+        head_backup = std::make_unique<PinnedHostBuffer>(bytes);
+        CUDA_CHECK(cudaMemcpyAsync(head_backup->data(), head.weight.qdata, bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        head_alias_bytes = bytes;
+        std::fprintf(stderr, "muse placement: prefill head alias %.1f MiB armed (fixed-VA backup)\n",
+                     double(bytes) / 1048576.0);
     }
 
     // Outside graph capture. Consecutive wide calls need no intervening refill.
@@ -2817,8 +2855,12 @@ struct Executor::Impl {
         return team == nullptr && options.sequences == 1 && gguf_text_blocks &&
                !stream_units.empty() && int(options.prefill_chunk) >= stream_rows &&
                options.prefill_chunk <= kMlpRows && width >= std::max(hidden, query_heads * head_dim) &&
-               !options.lora && !receives_media && !final_tap && !kv.quantized() && !kv.sealed() &&
+               !options.lora && !receives_media && !final_tap &&
                !m1_prompt_order && !options.fast_prefill && !options.fast_prefill_int8_cores;
+    }
+
+    [[nodiscard]] std::size_t span_capacity() const noexcept {
+        return std::max(loan_bytes, head_alias_bytes);
     }
 
     [[nodiscard]] std::size_t span_bytes(std::size_t rows, std::size_t tapped) const noexcept {
@@ -2829,12 +2871,13 @@ struct Executor::Impl {
 
     [[nodiscard]] std::uint32_t prompt_step() const noexcept {
         const std::uint32_t c = options.prefill_chunk;
-        if (!can_span() || !loan) { return c; }
+        const std::size_t cap_bytes = span_capacity();
+        if (!can_span() || cap_bytes == 0) { return c; }
         // A chunk boundary remains a legal stopping point after the page pool takes
         // back some of the loan. Size the public step for the full DFlash2 window.
-        const std::size_t rows = loan_bytes / (std::size_t(hidden) * 4 + width * 2 + 4);
+        const std::size_t rows = cap_bytes / (std::size_t(hidden) * 4 + width * 2 + 4);
         std::size_t n = std::min<std::size_t>(options.max_context, rows / c * c);
-        while (n > c && span_bytes(n, std::min<std::size_t>(tap_window, n)) > loan_bytes) {
+        while (n > c && span_bytes(n, std::min<std::size_t>(tap_window, n)) > cap_bytes) {
             n -= c;
         }
         return std::max(c, std::uint32_t(n));
@@ -2876,7 +2919,7 @@ struct Executor::Impl {
 
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::uint32_t state_at, const ScoreRows& score,
-                      DeviceSpan storage, std::uint32_t checkpoint = 0) {
+                      DeviceSpan storage, std::uint32_t checkpoint = 0, bool alias_head = false) {
         const int n = int(tokens.size()), c = int(options.prefill_chunk);
         const auto start = positions[sequence];
         const auto end = start + std::uint32_t(n);
@@ -2935,16 +2978,21 @@ struct Executor::Impl {
             const auto& p = layers[li];
             visit(&p.qkvg, [&](SpanChunk& call, int t) {
                 const auto& pc = call.piece;
-                // One mask and its windows at a time. The mask still ends at THIS
-                // chunk's rounded prefix. Sliding layers advance their own rings in order.
-                const int slots = p.full ? pc.full_slots : prefill_ring;
-                auto* mask = static_cast<__half*>(p.full ? mask_full.p :
-                    workspace->alloc_bytes(std::size_t(t) * slots * 2).data);
-                kernels::build_mask(mask, t, slots, int(pc.first), p.full ? 0 : prefill_ring,
-                                    p.full ? 0 : window, stream, nullptr, 0);
-                auto* ranges = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 8).data);
-                gguf::flash_attention_windows(head_dim, mask, slots, t, slots, ranges, stream);
-                const Windows windows{ranges, ranges};
+                const bool seals = p.full && kv.sealed();
+                __half* mask = nullptr;
+                Windows windows{};
+                if (!seals) {
+                    // One mask and its windows at a time. The mask still ends at THIS
+                    // chunk's rounded prefix. Sliding layers advance their own rings in order.
+                    const int slots = p.full ? pc.full_slots : prefill_ring;
+                    mask = static_cast<__half*>(p.full ? mask_full.p :
+                        workspace->alloc_bytes(std::size_t(t) * slots * 2).data);
+                    kernels::build_mask(mask, t, slots, int(pc.first), p.full ? 0 : prefill_ring,
+                                        p.full ? 0 : window, stream, nullptr, 0);
+                    auto* ranges = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 8).data);
+                    gguf::flash_attention_windows(head_dim, mask, slots, t, slots, ranges, stream);
+                    windows = {ranges, ranges};
+                }
                 const bool kv_only = !pc.logit_rows && !score.before(pc.first - start + t);
                 call.finished = run_block(li, {&pc, 1}, t, call.h, call.x, nullptr, nullptr,
                                           mask, mask, windows, t, call.pos, kv_only, false,
@@ -2972,21 +3020,47 @@ struct Executor::Impl {
             });
         }
         streamed.finish();
-        for (const auto& call : calls) {
-            commit_span(call);
-            const auto& pc = call.piece;
-            if (spine && pc.first + pc.t == checkpoint) {
-                spine->copy_lane(spine->lane(sequence), spine->lane(sequence, 1), stream);
+        if (alias_head) {
+            // First consume all taps and copy the final logit hidden rows into workspace (outside
+            // head.weight.qdata), then restore output_head from pinned backup before head_logits().
+            auto scope = workspace->scope();
+            __nv_bfloat16* saved_x = nullptr;
+            int saved_rows = 0;
+            for (const auto& call : calls) {
+                commit_span(call);
+                const auto& pc = call.piece;
+                if (spine && pc.first + pc.t == checkpoint) {
+                    spine->copy_lane(spine->lane(sequence), spine->lane(sequence, 1), stream);
+                }
+                if (pc.logit_rows) {
+                    saved_rows = pc.logit_rows;
+                    const std::size_t b = std::size_t(saved_rows) * hidden * 2;
+                    saved_x = static_cast<__nv_bfloat16*>(workspace->alloc_bytes(b).data);
+                    CUDA_CHECK(cudaMemcpyAsync(saved_x,
+                                               call.x + std::size_t(pc.t - saved_rows) * hidden, b,
+                                               cudaMemcpyDeviceToDevice, stream));
+                }
             }
-            if (pc.logit_rows) {
-                head_logits(call.x + std::size_t(pc.t - pc.logit_rows) * hidden, pc.logit_rows, 0);
-            }
-            for (int at = 0; score.take && at < pc.t; at += int(kMaxLogitRows)) {
-                const int rows = std::min(int(kMaxLogitRows), pc.t - at);
-                const std::size_t base = pc.first - start + at;
-                if (!score.before(base + rows)) { continue; }
-                head_logits(call.x + std::size_t(at) * hidden, rows, 0);
-                score.hand(base, row_logits(std::size_t(rows)));
+            CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(head.weight.qdata), head_backup->data(),
+                                       head_alias_bytes, cudaMemcpyHostToDevice, stream));
+            if (saved_rows > 0) { head_logits(saved_x, saved_rows, 0); }
+        } else {
+            for (const auto& call : calls) {
+                commit_span(call);
+                const auto& pc = call.piece;
+                if (spine && pc.first + pc.t == checkpoint) {
+                    spine->copy_lane(spine->lane(sequence), spine->lane(sequence, 1), stream);
+                }
+                if (pc.logit_rows) {
+                    head_logits(call.x + std::size_t(pc.t - pc.logit_rows) * hidden, pc.logit_rows, 0);
+                }
+                for (int at = 0; score.take && at < pc.t; at += int(kMaxLogitRows)) {
+                    const int rows = std::min(int(kMaxLogitRows), pc.t - at);
+                    const std::size_t base = pc.first - start + at;
+                    if (!score.before(base + rows)) { continue; }
+                    head_logits(call.x + std::size_t(at) * hidden, rows, 0);
+                    score.hand(base, row_logits(std::size_t(rows)));
+                }
             }
         }
         positions[sequence] = ring_floor[sequence] = end;
@@ -3017,23 +3091,42 @@ struct Executor::Impl {
         }
     }
 
+    void head_aliased_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                           std::uint32_t logit_rows, std::uint32_t state_at, std::size_t bytes,
+                           std::uint32_t checkpoint = 0) {
+        try {
+            forward_span(sequence, tokens, logit_rows, state_at, {},
+                         {const_cast<void*>(head.weight.qdata), bytes}, checkpoint, true);
+        } catch (...) {
+            cudaMemcpy(const_cast<void*>(head.weight.qdata), head_backup->data(), head_alias_bytes,
+                       cudaMemcpyHostToDevice);
+            throw;
+        }
+    }
+
     // Glimmer's existing snapshot split across layer boundaries, as in the
     // per-span checkpoint schedule of Sluice (1f8c3db). Each side keeps its
     // own original 512-row chunk boundaries, even the final template closure.
     bool forward_checkpoint(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                             std::uint32_t first, bool logits, SequenceSnapshot& at) {
-        if (!can_span() || !loan || !options.checkpoints || first < std::uint32_t(stream_rows) ||
-            first >= tokens.size() || tokens.size() > options.max_context - positions.at(sequence)) {
+        if (!can_span() || span_capacity() == 0 || !options.checkpoints ||
+            first < std::uint32_t(stream_rows) || first >= tokens.size() ||
+            tokens.size() > options.max_context - positions.at(sequence)) {
             return false;
         }
         const auto split = positions[sequence] + first;
         const auto end = positions[sequence] + std::uint32_t(tokens.size());
         const auto taps = std::min<std::size_t>(first, tap_window) + tokens.size() - first;
         const auto bytes = span_bytes(tokens.size(), taps);
-        if (bytes > loan_bytes) { return false; }
+        if (bytes > span_capacity()) { return false; }
         back(sequence, end);
-        if (bytes > loan_bytes) { return false; }
-        borrowed_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
+        if (bytes <= loan_bytes) {
+            borrowed_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
+        } else if (bytes <= head_alias_bytes) {
+            head_aliased_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
+        } else {
+            return false;
+        }
         at.position = split;
         at.lora = lora_keys[sequence];
         return true;
@@ -3059,7 +3152,17 @@ struct Executor::Impl {
             } else {
                 const auto tapped = std::clamp<std::int64_t>(
                     std::int64_t(start + at + n) + tap_window - state_at, 0, std::int64_t(n));
-                borrowed_span(sequence, part, leave, state_at, span_bytes(n, std::size_t(tapped)));
+                const auto bytes = span_bytes(n, std::size_t(tapped));
+                if (bytes <= loan_bytes) {
+                    borrowed_span(sequence, part, leave, state_at, bytes);
+                } else if (bytes <= head_alias_bytes) {
+                    head_aliased_span(sequence, part, leave, state_at, bytes);
+                } else {
+                    for (std::size_t j = 0; j < part.size(); j += c) {
+                        const auto sub = part.subspan(j, std::min<std::size_t>(c, part.size() - j));
+                        forward(sequence, sub, j + sub.size() == part.size() ? leave : 0, {}, 0, state_at);
+                    }
+                }
             }
             at += n;
         }
