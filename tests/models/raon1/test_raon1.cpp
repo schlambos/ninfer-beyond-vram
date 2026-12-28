@@ -1394,6 +1394,7 @@ void test_rda_chain_grouped_branch_vs_serial(cudaStream_t stream) {
     std::printf("[PASS] test_rda_chain_grouped_branch_vs_serial (T 1,2,3,5,8 x schedules: q/k/v/g/beta/state/out/gated memcmp-identical, graph replayed 3x)\n");
 }
 void run_raon1_wp4_tests(cudaStream_t stream); // test_raon1_wp4.cpp
+void run_raon1_wp9_tests(cudaStream_t stream); // test_raon1_wp9.cpp
 
 
 // WP6: the regime gate's constants as a runtime struct. The defaults are the constants the policy had
@@ -1845,6 +1846,7 @@ int main() {
     test_confirmed_drafts();
     test_rda_commit_sets_and_graph_bit_exact(stream);
     test_q8_0_vector_columns_alone(stream);
+    run_raon1_wp9_tests(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");

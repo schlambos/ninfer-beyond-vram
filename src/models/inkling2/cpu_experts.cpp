@@ -37,12 +37,12 @@ void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
 
 CpuExperts::CpuExperts(std::vector<CpuExpertLayer> layers,
                        std::vector<std::vector<float>> gate_up_scales, int hidden, int width,
-                       int top_k, float gate_cap, float up_cap)
+                       int top_k, float gate_cap, float up_cap, int max_tokens)
     : layers_(std::move(layers)), gate_up_scales_(std::move(gate_up_scales)), hidden_(hidden),
-      width_(width), top_k_(top_k), gate_cap_(gate_cap), up_cap_(up_cap),
+      width_(width), top_k_(top_k), max_tokens_(max_tokens), gate_cap_(gate_cap), up_cap_(up_cap),
       backend_(ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic)) {
     if (hidden <= 0 || width <= 0 || hidden % 32 != 0 || width % 32 != 0 || top_k <= 0 ||
-        gate_up_scales_.size() != layers_.size()) {
+        max_tokens <= 0 || gate_up_scales_.size() != layers_.size()) {
         throw std::invalid_argument("Inkling 2 CPU experts: invalid expert geometry");
     }
 }
@@ -59,9 +59,9 @@ std::size_t CpuExperts::activation_bytes(int tokens) const {
 }
 std::size_t CpuExperts::weight_bytes(int tokens) const { return std::size_t(tokens) * top_k_ * 4; }
 std::size_t CpuExperts::input_bytes() const {
-    return activation_bytes(kMaxTokens) + weight_bytes(kMaxTokens);
+    return activation_bytes(max_tokens_) + weight_bytes(max_tokens_);
 }
-std::size_t CpuExperts::product_bytes() const { return std::size_t(kMaxTokens) * hidden_ * 8; }
+std::size_t CpuExperts::product_bytes() const { return std::size_t(max_tokens_) * hidden_ * 8; }
 
 bool CpuExperts::supports(std::size_t layer) const {
     return layer < layers_.size() && computes(layers_[layer], hidden_, width_);
@@ -73,8 +73,9 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const CpuExpertLayer& layer = layers_.at(work.layer);
     const int pairs  = int(work.ids.size());
     const int tokens = pairs / top_k_;
-    if (pairs % top_k_ != 0 || tokens < 1 || tokens > kMaxTokens) {
-        throw std::invalid_argument("Inkling 2 CPU experts: a call of 1 to 64 tokens");
+    if (pairs % top_k_ != 0 || tokens < 1 || tokens > max_tokens_) {
+        throw std::invalid_argument("Inkling 2 CPU experts: a call of 1 to " +
+                                    std::to_string(max_tokens_) + " tokens");
     }
     const auto* base    = reinterpret_cast<const std::uint8_t*>(work.inputs);
     const auto* codes   = reinterpret_cast<const std::int8_t*>(base);
