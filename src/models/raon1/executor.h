@@ -58,6 +58,29 @@ struct ExecutorOptions {
     bool expert_pace_rounds                 = false;
 };
 
+// CUPTI-free host timers of the decode and verify steps (ports of mistral5's StepHostTimings,
+// schlambos/ninfer-nemochonk-3090@5735c34b5, Apache-2.0): what runtime::SequenceCore folds into
+// the host_work "inter_step" counters when an executor has them.
+struct StepHostTimings {
+    std::uint64_t graph_launch_ns    = 0; // cudaGraphLaunch of a replayed step
+    std::uint64_t graph_launch_calls = 0;
+    std::uint64_t eager_launch_ns    = 0; // a step launched layer by layer (warm, uncaptured, failed)
+    std::uint64_t eager_launch_calls = 0;
+    std::uint64_t embed_gather_ns    = 0; // the step's tokens, positions and alphas to the device
+};
+
+// Counters of the speculative-round machinery, for the round log line.
+struct RoundCounters {
+    std::uint64_t graph_captures      = 0; // graphs captured and instantiated
+    std::uint64_t graph_capture_ns    = 0;
+    std::uint64_t graphs_failed       = 0; // keys that fell back to eager launches for good
+    std::uint64_t commit_replays      = 0; // partial/full-accept RDA commits replayed from a graph
+    std::uint64_t commit_eager        = 0; // the same, launched kernel by kernel
+    std::uint64_t drafter_deferred    = 0; // plain-step drafter commits left for a later flush
+    std::uint64_t drafter_flushes     = 0; // flushes of such commits
+    std::uint64_t drafter_flush_columns = 0;
+};
+
 struct PromptPiece {
     std::uint32_t sequence = 0;
     std::span<const std::int32_t> tokens;
@@ -129,6 +152,13 @@ public:
     [[nodiscard]] std::string expert_cpu_description() const;
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
     [[nodiscard]] std::uint32_t narrow_feed_width() const noexcept { return 8; }
+    [[nodiscard]] StepHostTimings step_host_timings() const noexcept;
+    [[nodiscard]] RoundCounters round_counters() const noexcept;
+    // While on, a single-sequence decode() step leaves the drafter's commit of its position for
+    // later: the next draft(), verify(), forward() or snapshot of the sequence commits every
+    // position left in one pass (NINFER_RAON_DEFER_COMMIT=0 disables it). The runtime turns it on
+    // for the rounds its policy steps plainly, where no draft comes soon to need the context.
+    void defer_drafter_commits(bool on) noexcept;
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t state_at = 0);
