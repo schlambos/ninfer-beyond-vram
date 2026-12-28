@@ -109,6 +109,11 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
 
+// The dense Q6_K vector schedule (NINFER_Q6K_VEC: legacy | static[:RxW] | staged[:RxW]; null or empty
+// is the default, staged) for the products that follow. Normally read once from the environment; tests
+// flip it between runs. Every schedule produces the same bits.
+void set_dense_q6k_schedule(const char* spec);
+
 // One of vector_products' products: `rows` rows of `weight` times `activation` into `out`. With
 // `row_map` (INT32 [rows], Weight::output_rows) output row r reads stored row row_map[r]: such a
 // product takes a call of its own, unfused; PTQ1_0 refuses it.
