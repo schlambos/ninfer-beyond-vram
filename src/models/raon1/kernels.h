@@ -103,6 +103,11 @@ void rda_conv_silu3(const RdaConv3& args, int tokens, int dim, cudaStream_t stre
 void rda_conv_commit(float* conv_state_live, const float* raw_x, int kept, int dim,
                      cudaStream_t stream);
 
+// rda_conv_commit of `sets` consecutive state sets in one launch: set s (a layer's q, k or v
+// convolution) is conv_states + s * 3 * dim, its raw inputs raw + s * raw_stride.
+void rda_conv_commit_sets(float* conv_states, const float* raw, int kept, int dim,
+                          std::int64_t raw_stride, int sets, cudaStream_t stream);
+
 void rda_prep_gates_and_norm(float* q, float* k, float* v, const float* fb_out,
                              const float* dt_bias, const float* ssm_a, const float* beta_raw,
                              const float* rda_raw, int tokens, int heads, int head_dim,

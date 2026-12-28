@@ -662,6 +662,29 @@ __global__ void rda_conv_commit_kernel(float* __restrict__ state, const float* _
     state[2 * std::int64_t(dim) + c] = s2;
 }
 
+// rda_conv_commit_kernel over `gridDim.y` state sets at once (WP6): set s is states + s * 3 * dim
+// with raw inputs raw + s * raw_stride; the same per-channel loop, so every state element gets the
+// bits the one-set launches gave it.
+__global__ void rda_conv_commit_sets_kernel(float* __restrict__ states,
+                                            const float* __restrict__ raw, int kept, int dim,
+                                            std::int64_t raw_stride) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) { return; }
+    float* state       = states + std::int64_t(blockIdx.y) * 3 * dim;
+    const float* raw_x = raw + std::int64_t(blockIdx.y) * raw_stride;
+    float s0           = state[0 * std::int64_t(dim) + c];
+    float s1           = state[1 * std::int64_t(dim) + c];
+    float s2           = state[2 * std::int64_t(dim) + c];
+    for (int t = 0; t < kept; ++t) {
+        s0 = s1;
+        s1 = s2;
+        s2 = raw_x[std::int64_t(t) * dim + c];
+    }
+    state[0 * std::int64_t(dim) + c] = s0;
+    state[1 * std::int64_t(dim) + c] = s1;
+    state[2 * std::int64_t(dim) + c] = s2;
+}
+
 __global__ void rda_prep_gates_and_norm_kernel(float* __restrict__ q, float* __restrict__ k,
                                                float* __restrict__ v,
                                                const float* __restrict__ fb_out,
@@ -3278,6 +3301,14 @@ void rda_conv_commit(float* conv_state_live, const float* raw_x, int kept, int d
                      cudaStream_t stream) {
     if (kept <= 0 || dim <= 0) { return; }
     rda_conv_commit_kernel<<<(dim + 255) / 256, 256, 0, stream>>>(conv_state_live, raw_x, kept, dim);
+    RAON_CUDA_CHECK(cudaGetLastError());
+}
+
+void rda_conv_commit_sets(float* conv_states, const float* raw, int kept, int dim,
+                          std::int64_t raw_stride, int sets, cudaStream_t stream) {
+    if (kept <= 0 || dim <= 0 || sets <= 0) { return; }
+    const dim3 grid((dim + 255) / 256, unsigned(sets));
+    rda_conv_commit_sets_kernel<<<grid, 256, 0, stream>>>(conv_states, raw, kept, dim, raw_stride);
     RAON_CUDA_CHECK(cudaGetLastError());
 }
 
