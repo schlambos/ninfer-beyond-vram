@@ -10,6 +10,7 @@
 #include "models/dspine/runtime.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/raon1/kernels.h"
+#include "models/raon1/span_prefetch.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -326,6 +327,10 @@ struct Executor::Impl {
     static constexpr int kMaxMlaSliceEv    = 8;
     cudaStream_t copy_stream = nullptr;
     cudaStream_t d2h_stream  = nullptr;
+    // Layer-ahead expert prefetch for prompt spans (models/raon1/span_prefetch.h): its own H2D stream
+    // (ordering against the ring is by events, never by queueing behind it).
+    cudaStream_t pf_stream   = nullptr;
+    span::Prefetcher pf;
     cudaEvent_t ev_ring_copied[kExpRingSlots]{};
     cudaEvent_t ev_ring_done[kExpRingSlots]{};
     cudaEvent_t ev_h2d_done[kMaxMlaSliceEv]{};
@@ -400,6 +405,8 @@ struct Executor::Impl {
         }
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "create copy_stream");
         check_cuda(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking), "create d2h_stream");
+        check_cuda(cudaStreamCreateWithFlags(&pf_stream, cudaStreamNonBlocking), "create pf_stream");
+        pf.create(stream, pf_stream);
         for (int i = 0; i < kExpRingSlots; ++i) {
             check_cuda(cudaEventCreateWithFlags(&ev_ring_copied[i], cudaEventDisableTiming), "ev_ring_copied");
             check_cuda(cudaEventCreateWithFlags(&ev_ring_done[i], cudaEventDisableTiming), "ev_ring_done");
@@ -868,6 +875,10 @@ struct Executor::Impl {
         if (d2h_stream) {
             (void)cudaStreamSynchronize(d2h_stream);
             cudaStreamDestroy(d2h_stream);
+        }
+        if (pf_stream) {
+            (void)cudaStreamSynchronize(pf_stream);
+            cudaStreamDestroy(pf_stream);
         }
         for (int i = 0; i < kExpRingSlots; ++i) {
             if (ev_ring_copied[i]) { cudaEventDestroy(ev_ring_copied[i]); }
@@ -1805,15 +1816,18 @@ struct Executor::Impl {
 
         // Compute dynamic span capacity inside bank 0 so every region is strictly disjoint.
         struct BankLoanGuard {
-            ExpertDelivery* d = nullptr;
+            ExpertDelivery* d       = nullptr;
+            cudaStream_t pf_copies  = nullptr;
             void release() {
+                // Speculative copies into the bank must have landed before the loan ends.
+                if (pf_copies) { (void)ninfer::wait_for_stream(pf_copies); pf_copies = nullptr; }
                 if (d) { d->release_prompt_bank(); d = nullptr; }
             }
             ~BankLoanGuard() { release(); }
         };
         check_cuda(ninfer::wait_for_stream(stream), "span borrow sync");
         const auto loan = delivery->borrow_prompt_bank();
-        BankLoanGuard loan_guard{loan.data ? delivery.get() : nullptr};
+        BankLoanGuard loan_guard{loan.data ? delivery.get() : nullptr, pf_stream};
         if (!loan.data || loan.bytes < (256ULL << 20)) {
             loan_guard.release();
             run_prompt_span_legacy(seq, tokens, logit_rows, state_at);
@@ -1910,101 +1924,268 @@ struct Executor::Impl {
         const int mid_ckpt_rel = mid_ckpt_pos != 0 ? int(mid_ckpt_pos - base_pos) : 0;
 
         // Carve strictly disjoint regions inside borrowed bank 0!
-        auto* bank_base = static_cast<std::uint8_t*>(loan.data);
-        std::size_t cur_off = 0;
-        auto bump = [&](std::size_t bytes) -> void* {
-            void* p = bank_base + cur_off;
-            cur_off += align256(bytes);
-            return p;
-        };
-        // Region A (0 .. reg_a_end): MoE persistent across Pass A -> B -> C (484 MiB at S=32768)
-        auto* d_moe_y     = static_cast<float*>(bump(std::size_t(S) * H * 4));
-        auto* d_ffn_post  = static_cast<float*>(bump(std::size_t(S) * 4 * 4));
-        auto* d_ffn_comb  = static_cast<float*>(bump(std::size_t(S) * 16 * 4));
-        auto* d_moe_x     = static_cast<__nv_bfloat16*>(bump(std::size_t(S) * H * 2));
-        auto* d_route_ids = static_cast<std::int32_t*>(bump(std::size_t(S) * K * 4));
-        auto* d_route_wt  = static_cast<float*>(bump(std::size_t(S) * K * 4));
-        const std::size_t reg_a_end = cur_off;
-
-        // MLA Overlay (strictly above Region A, sized for Q_sub <= 4096 + exact FP32 d_mla_h -> 379 MiB)
-        auto* d_mla_h     = static_cast<float*>(bump(std::size_t(Q_sub) * row_bytes));
-        auto* d_mla_cur   = static_cast<__nv_bfloat16*>(bump(std::size_t(Q_sub) * H * 2));
-        auto* d_mla_post  = static_cast<float*>(bump(std::size_t(Q_sub) * 4 * 4));
-        auto* d_mla_comb  = static_cast<float*>(bump(std::size_t(Q_sub) * 16 * 4));
-        auto* d_mla_o     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * v_dim * 4));
-        auto* d_mla_qnope = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_n * 2));
-        auto* d_mla_qex   = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_e * 2));
-        auto* d_mla_m     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
-        auto* d_mla_l     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
-        auto* d_w_kb16    = static_cast<__half*>(bump(std::size_t(n_h) * kv_lora * qk_n * 2));
-        auto* d_w_vb16    = static_cast<__half*>(bump(std::size_t(n_h) * v_dim * kv_lora * 2));
-        auto* d_ckv16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * kv_lora * 2));
-        auto* d_kex16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * qk_e * 2));
-        auto* d_knope16   = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * qk_n * 2));
-        auto* d_v16       = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * v_dim * 2));
-        auto* d_w_qa16    = static_cast<__half*>(bump(std::size_t(q_lora) * H * 2));
-        auto* d_w_kva16   = static_cast<__half*>(bump(std::size_t(kv_lora + qk_e) * H * 2));
-
-        // RDA layer-once FP16 BF16-weight staging + chunked WY KDA workspace (26 MiB total,
-        // overlays dead MLA region during RDA Pass A -> zero extra VRAM!).
-        std::size_t rda_off = reg_a_end;
-        auto bump_rda = [&](std::size_t bytes) -> void* {
-            void* p = bank_base + rda_off;
-            rda_off += align256(bytes);
-            return p;
-        };
-        auto* d_rda_w_fa   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_time_step_rank) * H * 2));
-        auto* d_rda_w_fb   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_dim()) * cfg.rda_time_step_rank * 2));
-        auto* d_rda_w_beta = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
-        auto* d_rda_w_rda  = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
-        void* d_rda_wy_ws  = bump_rda(
-            kernels::rda_recurrence_chunk16_tc_workspace_bytes(chunk, int(cfg.rda_num_heads)));
-        auto* d_rda_s_bak  = static_cast<float*>(bump_rda(rda_s_elems * sizeof(float)));
-
-        // Pass B MoE streaming ring + batch scratch (overlays dead MLA/RDA region from reg_a_end)
-        std::size_t pb_off = reg_a_end;
-        auto bump_pb = [&](std::size_t bytes) -> void* {
-            void* p = bank_base + pb_off;
-            pb_off += align256(bytes);
-            return p;
-        };
+        //
+        // Layout modes (models/raon1/span_prefetch.h; knobs NINFER_RAON_SPAN_*):
+        //   legacy    : exactly the layout this function always used.
+        //   streamed + prefetch : legacy layout plus a pool of expert slots in the idle space above the
+        //               overlays, filled with the next layer's experts while Pass A computes.
+        //   resident h: the span's FP32 hidden state [S][4][H] stays in the bank (no per-layer PCIe round
+        //               trip, the MLA d_mla_h slice aliases it, the two h staging buffers disappear).
+        const auto& tun                = span::tuning();
+        auto* bank_base                = static_cast<std::uint8_t*>(loan.data);
+        const std::size_t slot_b       = gu_pad + dn_pad;
+        float* d_moe_y                 = nullptr;
+        float* d_ffn_post              = nullptr;
+        float* d_ffn_comb              = nullptr;
+        __nv_bfloat16* d_moe_x         = nullptr;
+        std::int32_t* d_route_ids      = nullptr;
+        float* d_route_wt              = nullptr;
+        std::int32_t* d_span_tok       = nullptr; // whole-span token / position / alpha copies (device)
+        std::int32_t* d_span_pos       = nullptr;
+        float* d_span_alp              = nullptr;
+        float* d_h_res                 = nullptr; // resident hidden state, null when streamed
+        float* d_mla_h                 = nullptr;
+        __nv_bfloat16* d_mla_cur       = nullptr;
+        float* d_mla_post              = nullptr;
+        float* d_mla_comb              = nullptr;
+        float* d_mla_o                 = nullptr;
+        __half* d_mla_qnope            = nullptr;
+        __half* d_mla_qex              = nullptr;
+        float* d_mla_m                 = nullptr;
+        float* d_mla_l                 = nullptr;
+        __half* d_w_kb16               = nullptr;
+        __half* d_w_vb16               = nullptr;
+        __half* d_ckv16                = nullptr;
+        __half* d_kex16                = nullptr;
+        __half* d_knope16              = nullptr;
+        __half* d_v16                  = nullptr;
+        __half* d_w_qa16               = nullptr;
+        __half* d_w_kva16              = nullptr;
+        __half* d_rda_w_fa             = nullptr;
+        __half* d_rda_w_fb             = nullptr;
+        __half* d_rda_w_beta           = nullptr;
+        __half* d_rda_w_rda            = nullptr;
+        void* d_rda_wy_ws              = nullptr;
+        float* d_rda_s_bak             = nullptr;
         void* ring_gu[kExpRingSlots]{};
         void* ring_dn[kExpRingSlots]{};
-        for (int s = 0; s < kExpRingSlots; ++s) {
-            ring_gu[s] = bump_pb(gu_pad);
-            ring_dn[s] = bump_pb(dn_pad);
+        std::int32_t* d_grp_tok        = nullptr;
+        float* d_grp_wt                = nullptr;
+        __half* d_w_gu16               = nullptr;
+        __half* d_w_dn16               = nullptr;
+        __half* d_x_exp16              = nullptr;
+        float* d_gu_f32                = nullptr;
+        __half* d_mid_f16              = nullptr;
+        float* d_dn_f32                = nullptr;
+        void* d_act_mmq                = nullptr;
+        void* d_h_stage1               = nullptr;
+        void* d_h_stage2               = nullptr;
+        float* d_h_buf[3]              = {static_cast<float*>(d_h.p), nullptr, nullptr};
+
+        struct Carve {
+            bool ok          = false;
+            bool resident    = false;
+            bool meta        = false;
+            int pool_slots   = 0;
+            std::size_t pool_off = 0;
+            std::vector<span::Region> regions;
+        };
+        auto carve = [&](bool resident, bool meta) -> Carve {
+            Carve cv;
+            cv.resident = resident;
+            cv.meta     = meta;
+            std::size_t cur_off = 0;
+            auto bump = [&](std::size_t bytes) -> void* {
+                void* p = bank_base + cur_off;
+                cur_off += align256(bytes);
+                return p;
+            };
+            // Region A: MoE persistent across Pass A -> B -> C (484 MiB at S=32768)
+            d_moe_y     = static_cast<float*>(bump(std::size_t(S) * H * 4));
+            d_ffn_post  = static_cast<float*>(bump(std::size_t(S) * 4 * 4));
+            d_ffn_comb  = static_cast<float*>(bump(std::size_t(S) * 16 * 4));
+            d_moe_x     = static_cast<__nv_bfloat16*>(bump(std::size_t(S) * H * 2));
+            d_route_ids = static_cast<std::int32_t*>(bump(std::size_t(S) * K * 4));
+            d_route_wt  = static_cast<float*>(bump(std::size_t(S) * K * 4));
+            d_span_tok = nullptr; d_span_pos = nullptr; d_span_alp = nullptr; d_h_res = nullptr;
+            if (meta) {
+                d_span_tok = static_cast<std::int32_t*>(bump(std::size_t(S) * 4));
+                d_span_pos = static_cast<std::int32_t*>(bump(std::size_t(S) * 4));
+                d_span_alp = static_cast<float*>(bump(std::size_t(S) * 4));
+            }
+            if (resident) { d_h_res = static_cast<float*>(bump(std::size_t(S) * row_bytes)); }
+            const std::size_t reg_a_end = cur_off; // everything above overlays (strictly)
+            cv.regions.push_back({"region_a", 0, reg_a_end, span::kPhaseAll});
+
+            // MLA Overlay (strictly above Region A, sized for Q_sub <= 4096 + exact FP32 d_mla_h -> 379 MiB;
+            // with the resident hidden state d_mla_h is the slice of d_h_res instead)
+            d_mla_h     = resident ? nullptr : static_cast<float*>(bump(std::size_t(Q_sub) * row_bytes));
+            d_mla_cur   = static_cast<__nv_bfloat16*>(bump(std::size_t(Q_sub) * H * 2));
+            d_mla_post  = static_cast<float*>(bump(std::size_t(Q_sub) * 4 * 4));
+            d_mla_comb  = static_cast<float*>(bump(std::size_t(Q_sub) * 16 * 4));
+            d_mla_o     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * v_dim * 4));
+            d_mla_qnope = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_n * 2));
+            d_mla_qex   = static_cast<__half*>(bump(std::size_t(n_h) * Q_sub * qk_e * 2));
+            d_mla_m     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
+            d_mla_l     = static_cast<float*>(bump(std::size_t(n_h) * Q_sub * 4));
+            d_w_kb16    = static_cast<__half*>(bump(std::size_t(n_h) * kv_lora * qk_n * 2));
+            d_w_vb16    = static_cast<__half*>(bump(std::size_t(n_h) * v_dim * kv_lora * 2));
+            d_ckv16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * kv_lora * 2));
+            d_kex16     = static_cast<__half*>(bump(std::size_t(kSpanSkv) * qk_e * 2));
+            d_knope16   = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * qk_n * 2));
+            d_v16       = static_cast<__half*>(bump(std::size_t(n_h) * kSpanSkv * v_dim * 2));
+            d_w_qa16    = static_cast<__half*>(bump(std::size_t(q_lora) * H * 2));
+            d_w_kva16   = static_cast<__half*>(bump(std::size_t(kv_lora + qk_e) * H * 2));
+            const std::size_t mla_end = cur_off;
+            cv.regions.push_back({"mla_overlay", reg_a_end, mla_end,
+                                  span::kPhaseMlaA | span::kPhaseFinal});
+
+            // RDA layer-once FP16 BF16-weight staging + chunked WY KDA workspace (26 MiB total,
+            // overlays dead MLA region during RDA Pass A -> zero extra VRAM!).
+            std::size_t rda_off = reg_a_end;
+            auto bump_rda = [&](std::size_t bytes) -> void* {
+                void* p = bank_base + rda_off;
+                rda_off += align256(bytes);
+                return p;
+            };
+            d_rda_w_fa   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_time_step_rank) * H * 2));
+            d_rda_w_fb   = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_dim()) * cfg.rda_time_step_rank * 2));
+            d_rda_w_beta = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
+            d_rda_w_rda  = static_cast<__half*>(bump_rda(std::size_t(cfg.rda_num_heads) * H * 2));
+            d_rda_wy_ws  = bump_rda(
+                kernels::rda_recurrence_chunk16_tc_workspace_bytes(chunk, int(cfg.rda_num_heads)));
+            d_rda_s_bak  = static_cast<float*>(bump_rda(rda_s_elems * sizeof(float)));
+            cv.regions.push_back({"rda_overlay", reg_a_end, rda_off, span::kPhaseRdaA});
+
+            // Pass B MoE streaming ring + batch scratch (overlays dead MLA/RDA region from reg_a_end)
+            std::size_t pb_off = reg_a_end;
+            auto bump_pb = [&](std::size_t bytes) -> void* {
+                void* p = bank_base + pb_off;
+                pb_off += align256(bytes);
+                return p;
+            };
+            for (int s = 0; s < kExpRingSlots; ++s) {
+                ring_gu[s] = bump_pb(gu_pad);
+                ring_dn[s] = bump_pb(dn_pad);
+            }
+            d_grp_tok  = static_cast<std::int32_t*>(bump_pb(std::size_t(S) * K * 4));
+            d_grp_wt   = static_cast<float*>(bump_pb(std::size_t(S) * K * 4));
+            d_w_gu16   = static_cast<__half*>(bump_pb(std::size_t(2) * W_moe * H * 2));
+            d_w_dn16   = static_cast<__half*>(bump_pb(std::size_t(H) * W_moe * 2));
+            d_x_exp16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * H * 2));
+            d_gu_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * 2 * W_moe * 4));
+            d_mid_f16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * W_moe * 2));
+            d_dn_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * H * 4));
+            d_act_mmq  = bump_pb(act_mmq_b);
+            cv.regions.push_back({"pass_b", reg_a_end, pb_off, span::kPhaseB});
+
+            // Region E (top of bank 0): 2 extra h staging buffers paired with d_h.p -> 3-buffer ring
+            // so Compute (buf[i%3]), D2H (buf[(i-1)%3]), and H2D (buf[(i+1)%3]) run simultaneously!
+            // Not needed when the hidden state is resident.
+            std::size_t top = loan.bytes & ~std::size_t(255);
+            d_h_stage1 = nullptr;
+            d_h_stage2 = nullptr;
+            d_h_buf[1] = nullptr;
+            d_h_buf[2] = nullptr;
+            if (!resident) {
+                const std::size_t stage_top = (loan.bytes - h_stage_b) & ~std::size_t(255);
+                d_h_stage1 = bank_base + stage_top;
+                d_h_stage2 = bank_base + stage_top + h_one_b;
+                d_h_buf[1] = static_cast<float*>(d_h_stage1);
+                d_h_buf[2] = static_cast<float*>(d_h_stage2);
+                cv.regions.push_back({"h_stage", stage_top, stage_top + h_stage_b, span::kPhaseAll});
+                top = stage_top;
+            }
+
+            // Idle space above every overlay: the expert prefetch pool (slots are never overlaid).
+            const std::size_t used_end = std::max({mla_end, rda_off, pb_off});
+            cv.ok = used_end + 8192 <= top;
+            if (cv.ok && meta) {
+                cv.pool_off   = align256(used_end);
+                cv.pool_slots = cv.pool_off + 8192 <= top ? int((top - 8192 - cv.pool_off) / slot_b) : 0;
+                cv.pool_slots = std::min(cv.pool_slots, span::Prefetcher::kMaxSlots);
+                if (tun.max_slots > 0) { cv.pool_slots = std::min(cv.pool_slots, tun.max_slots); }
+                cv.regions.push_back({"pf_pool", cv.pool_off,
+                                      cv.pool_off + std::size_t(cv.pool_slots) * slot_b,
+                                      span::kPhaseRdaA | span::kPhaseMlaA | span::kPhaseB});
+            }
+            if (cv.ok && (resident || meta)) {
+                const auto why = span::check_regions(cv.regions, loan.bytes);
+                if (!why.empty()) {
+                    std::fprintf(stderr, "raon1 span: layout rejected (%s); using the legacy layout\n",
+                                 why.c_str());
+                    cv.ok = false;
+                }
+            }
+            return cv;
+        };
+
+        // Pick the richest layout that fits: resident h + prefetch, streamed h + prefetch, resident h
+        // alone, then the legacy layout (which always fits: S_cap was chosen against it).
+        const bool want_res = tun.h_resident && std::uint32_t(S) <= tun.h_resident_max;
+        const bool want_pf  = tun.prefetch;
+        Carve cv;
+        {
+            struct Try { bool res; bool meta; };
+            std::vector<Try> tries;
+            if (want_res && want_pf) { tries.push_back({true, true}); }
+            if (want_pf) { tries.push_back({false, true}); }
+            if (want_res) { tries.push_back({true, false}); }
+            tries.push_back({false, false});
+            for (const auto& t : tries) {
+                Carve c = carve(t.res, t.meta);
+                if (!c.ok) { continue; }
+                if (t.meta && c.pool_slots < tun.min_slots) { continue; }
+                cv = std::move(c);
+                break;
+            }
+            if (!cv.ok) {
+                // Re-carve the legacy layout to see whether it fits at all.
+                cv = carve(false, false);
+            }
+            if (!cv.ok) {
+                loan_guard.release();
+                run_prompt_span_legacy(seq, tokens, logit_rows, state_at);
+                return;
+            }
+            // carve() leaves the pointers of the LAST attempt; settle on the chosen one.
+            cv = carve(cv.resident, cv.meta);
         }
-        auto* d_grp_tok  = static_cast<std::int32_t*>(bump_pb(std::size_t(S) * K * 4));
-        auto* d_grp_wt   = static_cast<float*>(bump_pb(std::size_t(S) * K * 4));
-        auto* d_w_gu16   = static_cast<__half*>(bump_pb(std::size_t(2) * W_moe * H * 2));
-        auto* d_w_dn16   = static_cast<__half*>(bump_pb(std::size_t(H) * W_moe * 2));
-        auto* d_x_exp16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * H * 2));
-        auto* d_gu_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * 2 * W_moe * 4));
-        auto* d_mid_f16  = static_cast<__half*>(bump_pb(std::size_t(kExpBatch) * W_moe * 2));
-        auto* d_dn_f32   = static_cast<float*>(bump_pb(std::size_t(kExpBatch) * H * 4));
-        void* d_act_mmq  = bump_pb(act_mmq_b);
+        const bool h_res = cv.resident;
+        const bool pf_on = cv.meta && cv.pool_slots >= tun.min_slots;
+        span::PoolGeometry pool_geo{};
+        if (pf_on) {
+            pool_geo = {bank_base + cv.pool_off, gu_pad, dn_pad, cv.pool_slots};
+        }
 
-        // Region E (top of bank 0): 2 extra h staging buffers paired with d_h.p -> 3-buffer ring
-        // so Compute (buf[i%3]), D2H (buf[(i-1)%3]), and H2D (buf[(i+1)%3]) run simultaneously!
-        const std::size_t stage_top = (loan.bytes - h_stage_b) & ~std::size_t(255);
-        void* d_h_stage1  = bank_base + stage_top;
-        void* d_h_stage2  = bank_base + stage_top + h_one_b;
-        float* d_h_buf[3] = {static_cast<float*>(d_h.p), static_cast<float*>(d_h_stage1),
-                             static_cast<float*>(d_h_stage2)};
-
-        // Zero the 512-byte safety tails of all 4 expert ring slots once.
+        // Zero the 512-byte safety tails of all 4 expert ring slots once (and of every pool slot).
         for (int s = 0; s < kExpRingSlots; ++s) {
             check_cuda(cudaMemsetAsync(static_cast<std::uint8_t*>(ring_gu[s]) + max_gu_bytes, 0,
                                        gu_pad - max_gu_bytes, stream), "zero ring_gu tail");
             check_cuda(cudaMemsetAsync(static_cast<std::uint8_t*>(ring_dn[s]) + max_dn_bytes, 0,
                                        dn_pad - max_dn_bytes, stream), "zero ring_dn tail");
         }
+        if (pf_on) {
+            check_cuda(cudaMemset2DAsync(pool_geo.base + max_gu_bytes, slot_b, 0, gu_pad - max_gu_bytes,
+                                         std::size_t(pool_geo.slots), stream), "zero pool gu tails");
+            check_cuda(cudaMemset2DAsync(pool_geo.base + gu_pad + max_dn_bytes, slot_b, 0,
+                                         dn_pad - max_dn_bytes, std::size_t(pool_geo.slots), stream),
+                       "zero pool dn tails");
+            pf.configure(pool_geo, E, tun.max_slots);
+        }
 
         // Lazy pinned host staging buffers (grow lazily from 4K up to 32K; zero VRAM cost).
         const std::size_t span_tier =
             (S <= 4096) ? 4096 : ((S <= 8192) ? 8192 : std::size_t(kPromptSpanTokens));
         const std::size_t span_bytes = std::size_t(S) * row_bytes;
-        if (!h_span || h_span->size() < span_bytes) {
+        if (h_res) {
+            // The hidden state never leaves the device: the host buffer only receives the trailing
+            // logit rows of the last MoE layer (at most one chunk).
+            const std::size_t tail_bytes = std::size_t(chunk) * row_bytes;
+            if (!h_span || h_span->size() < tail_bytes) {
+                h_span = std::make_unique<PinnedHostBuffer>(tail_bytes);
+            }
+        } else if (!h_span || h_span->size() < span_bytes) {
             h_span = std::make_unique<PinnedHostBuffer>(
                 std::max<std::size_t>(span_bytes, span_tier * row_bytes));
         }
@@ -2067,13 +2248,58 @@ struct Executor::Impl {
             h_span_pos[i] = int(base_pos) + i;
             h_span_alp[i] = st.effort_alpha;
         }
-        auto upload_span_chunk = [&](int off, int len) {
+        // With the prefetch on, every host-to-device copy of the process waits in ONE copy-engine FIFO behind
+        // the speculative expert copies (measured: a 6 KB upload queued behind 64 experts lands after them).
+        // So the span's tokens / positions / alphas go up once, before the first speculative copy, and the
+        // chunks take theirs by device-to-device copies, which do not queue behind them.
+        if (d_span_tok != nullptr) {
+            check_cuda(cudaMemcpyAsync(d_span_tok, h_span_tok, std::size_t(S) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span meta tokens");
+            check_cuda(cudaMemcpyAsync(d_span_pos, h_span_pos, std::size_t(S) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span meta positions");
+            check_cuda(cudaMemcpyAsync(d_span_alp, h_span_alp, std::size_t(S) * 4,
+                                       cudaMemcpyHostToDevice, stream), "span meta alphas");
+        }
+        auto upload_span_chunk = [&](int off, int len, bool from_host = false) {
+            if (d_span_tok != nullptr && !from_host) {
+                check_cuda(cudaMemcpyAsync(d_tokens.p, d_span_tok + off, std::size_t(len) * 4,
+                                           cudaMemcpyDeviceToDevice, stream), "span chunk tokens");
+                check_cuda(cudaMemcpyAsync(d_positions.p, d_span_pos + off, std::size_t(len) * 4,
+                                           cudaMemcpyDeviceToDevice, stream), "span chunk positions");
+                check_cuda(cudaMemcpyAsync(d_effort_alphas.p, d_span_alp + off, std::size_t(len) * 4,
+                                           cudaMemcpyDeviceToDevice, stream), "span chunk alphas");
+                return;
+            }
             check_cuda(cudaMemcpyAsync(d_tokens.p, h_span_tok + off, std::size_t(len) * 4,
                                        cudaMemcpyHostToDevice, stream), "span upload tokens");
             check_cuda(cudaMemcpyAsync(d_positions.p, h_span_pos + off, std::size_t(len) * 4,
                                        cudaMemcpyHostToDevice, stream), "span upload positions");
             check_cuda(cudaMemcpyAsync(d_effort_alphas.p, h_span_alp + off, std::size_t(len) * 4,
                                        cudaMemcpyHostToDevice, stream), "span upload alphas");
+        };
+
+        // Prefetch helpers (see models/raon1/span_prefetch.h).  begin: the next MoE layer's experts that
+        // are not in the persistent cache, ascending; pump: release the next batch once the compute work
+        // enqueued so far has finished (a batch per Pass-A chunk keeps the copy FIFO shallow).
+        std::vector<const void*> pf_res_gu(std::size_t(E), nullptr);
+        std::vector<const void*> pf_res_dn(std::size_t(E), nullptr);
+        auto pf_begin = [&](std::uint32_t il_t) {
+            if (!pf_on) { return; }
+            const auto& plt = layers[il_t];
+            delivery->resident_expert_ptrs(std::size_t(plt.moe_idx), pf_res_gu, pf_res_dn);
+            auto cand = span::select_candidates(E, pf.slots(), [&](int e) {
+                return pf_res_gu[std::size_t(e)] != nullptr && pf_res_dn[std::size_t(e)] != nullptr;
+            });
+            const auto* bank_p = &model.expert_banks()[std::size_t(plt.moe_idx)];
+            pf.begin_layer(int(il_t), std::move(cand), [bank_p](int e) {
+                const auto& bls = bank_p->delivery.experts[std::size_t(e)];
+                return span::ExpertSrc{bls[0].pinned, std::size_t(bls[0].bytes), bls[1].pinned,
+                                       std::size_t(bls[1].bytes)};
+            });
+        };
+        auto pf_pump = [&](bool mla_layer) {
+            if (!pf_on) { return; }
+            pf.pump(mla_layer ? tun.batch_mla : (h_res ? tun.batch_resident : tun.batch_stream));
         };
 
         struct SpanChunk { int off; int len; };
@@ -2158,7 +2384,7 @@ struct Executor::Impl {
                                  pl.ffn_norm, ck.len, H, cfg.mhc_eps, cfg.rms_norm_eps,
                                  cfg.mhc_magnitude, post_ck, comb_ck, x_ck,
                                  static_cast<float*>(d_norm_f32.p), stream);
-            if (d2h_h_after_pre) {
+            if (d2h_h_after_pre && !h_res) {
                 check_cuda(cudaEventRecord(ev_comp_done[buf_idx], stream), "rec comp done");
                 check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[buf_idx], 0), "d2h wait");
                 check_cuda(cudaMemcpyAsync(h_host + std::size_t(ck.off) * row_bytes, h_ptr,
@@ -2186,6 +2412,14 @@ struct Executor::Impl {
         auto run_chunked_h_range = [&](int c_begin, int c_end, bool need_d2h, auto&& body_fn) {
             const int cnt = c_end - c_begin;
             if (cnt <= 0) { return; }
+            if (h_res) {
+                // The hidden state lives in the bank: each chunk is processed in place, no PCIe.
+                for (int ci = c_begin; ci < c_end; ++ci) {
+                    (void)body_fn(ci, chunks[ci],
+                                  d_h_res + std::int64_t(chunks[ci].off) * 4 * H, 0);
+                }
+                return;
+            }
             sync_compute_to_copy();
             for (int pre = 0; pre < std::min(3, cnt); ++pre) {
                 const auto& pck = chunks[c_begin + pre];
@@ -2240,7 +2474,7 @@ struct Executor::Impl {
         res_list.reserve(std::size_t(E));
         miss_list.reserve(std::size_t(E));
 
-        auto run_moe_pass_b = [&](const PreparedLayer& pl) {
+        auto run_moe_pass_b = [&](const PreparedLayer& pl, std::uint32_t il_b) {
             const int pairs = S * K;
             auto* h_ids     = static_cast<std::int32_t*>(h_route_ids_pin->data());
             auto* h_wt      = static_cast<float*>(h_route_wt_pin->data());
@@ -2291,6 +2525,12 @@ struct Executor::Impl {
                     miss_list.push_back(e);
                 }
             }
+
+            // Experts this layer's Pass A already copied into the prefetch pool.  They are a PREFIX of
+            // miss_list (candidates are the lowest non-resident expert ids), so consuming them first and
+            // the ring after keeps the legacy order: shared, resident ascending, misses ascending.
+            const bool pf_here = pf_on && pf.layer() == int(il_b);
+            const int pf_lead  = pf_here ? pf.leading(miss_list) : 0;
 
             const bool can_mmq_gu = gguf::has_matrix_kernel(pl.exp_gu_ggml) &&
                                     ((2 * W_moe) % 128 == 0) && (H % 512 == 0);
@@ -2393,13 +2633,15 @@ struct Executor::Impl {
                 }
             };
 
-            auto run_ring = [&](bool force_mmq, bool run_shared_f16_inside, int* ovf) {
-                const int M = int(miss_list.size());
+            auto run_ring = [&](bool force_mmq, bool run_shared_f16_inside, int* ovf, bool use_pf) {
+                const int n_pf = (use_pf && pf_here) ? pf_lead : 0;
+                const int M    = int(miss_list.size()) - n_pf;
+                auto ring_expert = [&](int mi) { return miss_list[std::size_t(n_pf + mi)]; };
                 // Ensure zero-tail memsets / prior stream work complete before copy_stream writes ring.
                 sync_compute_to_copy();
                 // Prefill up to kExpRingSlots on copy_stream while GPU runs shared + resident experts!
                 for (int mi = 0; mi < std::min(kExpRingSlots, M); ++mi) {
-                    const int e     = miss_list[std::size_t(mi)];
+                    const int e     = ring_expert(mi);
                     const auto& bls = bank.delivery.experts[std::size_t(e)];
                     check_cuda(cudaMemcpyAsync(ring_gu[mi], bls[0].pinned, bls[0].bytes,
                                                cudaMemcpyHostToDevice, copy_stream), "ring gu pre");
@@ -2418,11 +2660,21 @@ struct Executor::Impl {
                     }
                 }
 
+                // Experts prefetched during Pass A: landed (or landing) in the pool, consumed in miss order.
+                for (int k = 0; k < n_pf; ++k) {
+                    const int e    = miss_list[std::size_t(k)];
+                    const int slot = pf.slot_of(e);
+                    pf.wait_ready(slot);
+                    compute_expert(pf.gu(slot), pf.dn(slot), exp_off[std::size_t(e)],
+                                   exp_cnt[std::size_t(e)], force_mmq, ovf);
+                }
+                if (n_pf > 0) { pf.note_used(n_pf); }
+
                 // Stream non-resident experts through 4-slot async ring!
                 if (M > 0) {
                     for (int mi = 0; mi < M; ++mi) {
                         const int slot = mi % kExpRingSlots;
-                        const int e    = miss_list[std::size_t(mi)];
+                        const int e    = ring_expert(mi);
                         check_cuda(cudaStreamWaitEvent(stream, ev_ring_copied[slot], 0),
                                    "wait ring copied");
                         compute_expert(ring_gu[slot], ring_dn[slot],
@@ -2430,7 +2682,7 @@ struct Executor::Impl {
                                        force_mmq, ovf);
                         check_cuda(cudaEventRecord(ev_ring_done[slot], stream), "rec ring done");
                         if (mi + kExpRingSlots < M) {
-                            const int next_e = miss_list[std::size_t(mi + kExpRingSlots)];
+                            const int next_e = ring_expert(mi + kExpRingSlots);
                             const auto& bls  = bank.delivery.experts[std::size_t(next_e)];
                             check_cuda(cudaStreamWaitEvent(copy_stream, ev_ring_done[slot], 0),
                                        "copy wait ring done");
@@ -2445,15 +2697,21 @@ struct Executor::Impl {
                         }
                     }
                 }
+                // Every prefetch copy of this layer (consumed or not) lands before later compute work, so the
+                // next layer's Pass A may overlay the pool-adjacent regions and refill the slots; the host
+                // sync that follows (read_overflow) then covers them too.
+                if (use_pf && pf_here) { pf.end_layer(); }
                 sync_copy_to_compute();
             };
 
             reset_overflow();
-            run_ring(use_mmq, /*run_shared_f16_inside=*/true, overflow_dev());
+            run_ring(use_mmq, /*run_shared_f16_inside=*/true, overflow_dev(), /*use_pf=*/true);
             if (read_overflow() && can_mmq_gu) {
                 // Rare FP16 activation overflow (> 65504): replay shared in exact BF16 + MMQ gate_up.
+                // The prefetched slots may already be refilled for the next layer: the replay streams
+                // every miss through the ring, exactly as before.
                 run_shared_span_exact();
-                run_ring(/*force_mmq=*/true, /*run_shared_f16_inside=*/false, nullptr);
+                run_ring(/*force_mmq=*/true, /*run_shared_f16_inside=*/false, nullptr, /*use_pf=*/false);
             }
         };
 
@@ -2485,14 +2743,17 @@ struct Executor::Impl {
             const auto& pl0 = layers[0];
             RdaFp16Weights rda0_f16{};
             const RdaFp16Weights* rda0_ptr = prep_rda_fp16(pl0, rda0_f16) ? &rda0_f16 : nullptr;
+            // Layer 1's experts start flowing while layer 0 computes.
+            pf_begin(1);
             for (int ci = 0; ci < n_chunks; ++ci) {
                 const auto& ck = chunks[ci];
                 const int b    = ci % 3;
-                if (ci >= 3) {
+                if (!h_res && ci >= 3) {
                     check_cuda(cudaStreamWaitEvent(stream, ev_d2h_done[b], 0), "l0 wait d2h");
                 }
+                pf_pump(false);
                 upload_span_chunk(ck.off, ck.len);
-                float* h_ptr = d_h_buf[b];
+                float* h_ptr = h_res ? d_h_res + std::int64_t(ck.off) * 4 * H : d_h_buf[b];
                 if (token_embedding.is_bf16) {
                     kernels::gather_bf16_to_f32(token_embedding.bf16,
                                                 static_cast<const std::int32_t*>(d_tokens.p),
@@ -2546,6 +2807,7 @@ struct Executor::Impl {
                                          static_cast<const float*>(d_hc_comb.p), ck.len, H,
                                          stream);
                 capture_taps(0, ck, h_ptr);
+                if (h_res) { continue; }
                 check_cuda(cudaEventRecord(ev_comp_done[b], stream), "l0 rec comp");
                 check_cuda(cudaStreamWaitEvent(d2h_stream, ev_comp_done[b], 0), "l0 d2h wait");
                 check_cuda(cudaMemcpyAsync(h_host + std::size_t(ck.off) * row_bytes, h_ptr,
@@ -2553,7 +2815,7 @@ struct Executor::Impl {
                                            cudaMemcpyDeviceToHost, d2h_stream), "l0 h D2H");
                 check_cuda(cudaEventRecord(ev_d2h_done[b], d2h_stream), "l0 rec d2h");
             }
-            sync_copy_to_compute();
+            if (!h_res) { sync_copy_to_compute(); }
         }
 
         // =====================================================================
@@ -2562,12 +2824,14 @@ struct Executor::Impl {
         for (std::uint32_t il = 1; il + 1 < cfg.num_hidden_layers; ++il) {
             const auto& pl    = layers[il];
             const bool has_pc = (il > 1);
+            if (il > 1) { pf_begin(il); } // layer 1 began during Step 1
             if (!pl.is_mla) {
                 RdaFp16Weights rda_f16{};
                 const RdaFp16Weights* rda_ptr = prep_rda_fp16(pl, rda_f16) ? &rda_f16 : nullptr;
                 // Fused Pass C[il-1] + RDA Attention + FFN Pre + Router (triple-buffered dual-DMA!)
                 run_chunked_h_pass(/*need_d2h=*/true, [&](int, const SpanChunk& ck, float* h_ptr,
                                                           int b) -> bool {
+                    pf_pump(false);
                     upload_span_chunk(ck.off, ck.len);
                     if (has_pc) { apply_prev_moe_post(il - 1, ck, h_ptr); }
                     kernels::hc_pre_norm(h_ptr, pl.hc_attn_fn, pl.hc_attn_scale,
@@ -2592,7 +2856,7 @@ struct Executor::Impl {
                     run_moe_prep_router(pl, ck, h_ptr, /*d2h_h_after_pre=*/true, b);
                     return true;
                 });
-                run_moe_pass_b(pl);
+                run_moe_pass_b(pl, il);
             } else {
                 // MLA layers: convert W_kb, W_vb, mla_q_a, mla_kv_a_mqa ONCE per layer, then
                 // process in slices of <= kMlaSubSpan (4096) keeping exact FP32 d_mla_h in VRAM
@@ -2630,12 +2894,15 @@ struct Executor::Impl {
 
                     // MLA Sub-pass 1: pre-queue ALL <= 8 async H2D chunks on copy_stream upfront
                     // so PCIe streams continuously while GPU runs Pass C[il-1] + Q/KV proj!
-                    sync_compute_to_copy();
+                    // (With the resident hidden state the slice is already in place: d_mla_h aliases it.)
+                    float* const mla_h_base =
+                        h_res ? d_h_res + std::int64_t(q_base) * 4 * H : d_mla_h;
+                    if (!h_res) { sync_compute_to_copy(); }
                     const int scnt = c_end - c_beg;
-                    for (int i = 0; i < scnt; ++i) {
+                    for (int i = 0; i < scnt && !h_res; ++i) {
                         const auto& ck    = chunks[c_beg + i];
                         const int loc_off = ck.off - q_base;
-                        float* h_dst      = d_mla_h + std::int64_t(loc_off) * 4 * H;
+                        float* h_dst      = mla_h_base + std::int64_t(loc_off) * 4 * H;
                         check_cuda(cudaMemcpyAsync(h_dst, h_host + std::size_t(ck.off) * row_bytes,
                                                    std::size_t(ck.len) * row_bytes,
                                                    cudaMemcpyHostToDevice, copy_stream),
@@ -2646,10 +2913,12 @@ struct Executor::Impl {
                     for (int i = 0; i < scnt; ++i) {
                         const auto& ck    = chunks[c_beg + i];
                         const int loc_off = ck.off - q_base;
-                        float* h_dst      = d_mla_h + std::int64_t(loc_off) * 4 * H;
-                        check_cuda(cudaStreamWaitEvent(stream, ev_h2d_done[i % kMaxMlaSliceEv], 0),
-                                   "mla s1 wait");
-
+                        float* h_dst      = mla_h_base + std::int64_t(loc_off) * 4 * H;
+                        if (!h_res) {
+                            check_cuda(cudaStreamWaitEvent(stream, ev_h2d_done[i % kMaxMlaSliceEv], 0),
+                                       "mla s1 wait");
+                        }
+                        pf_pump(true);
                         upload_span_chunk(ck.off, ck.len);
                         if (has_pc) { apply_prev_moe_post(il - 1, ck, h_dst); }
                         auto* cur_ck  = d_mla_cur + std::int64_t(loc_off) * H;
@@ -2695,7 +2964,7 @@ struct Executor::Impl {
                             static_cast<const std::int32_t*>(d_positions.p), nullptr, int(seq),
                             mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
                     }
-                    sync_copy_to_compute();
+                    if (!h_res) { sync_copy_to_compute(); }
 
                     // MLA Sub-pass 2: Unabsorbed sm_75 Flash-MLA for slice [q_base, q_base + q_len)
                     bool mla_ovf = false;
@@ -2732,10 +3001,11 @@ struct Executor::Impl {
                     for (int i = 0; i < scnt; ++i) {
                         const auto& ck      = chunks[c_beg + i];
                         const int loc_off   = ck.off - q_base;
-                        float* h_ptr        = d_mla_h + std::int64_t(loc_off) * 4 * H;
+                        float* h_ptr        = mla_h_base + std::int64_t(loc_off) * 4 * H;
                         const auto* cur_ck  = d_mla_cur + std::int64_t(loc_off) * H;
                         const auto* post_ck = d_mla_post + std::int64_t(loc_off) * 4;
                         const auto* comb_ck = d_mla_comb + std::int64_t(loc_off) * 16;
+                        pf_pump(true);
                         upload_span_chunk(ck.off, ck.len);
                         if (!mla_ovf) {
                             auto sc      = phase_arena->scope();
@@ -2799,9 +3069,9 @@ struct Executor::Impl {
                                                  post_ck, comb_ck, ck.len, H, stream);
                         run_moe_prep_router(pl, ck, h_ptr, /*d2h_h_after_pre=*/true, i % 3);
                     }
-                    sync_copy_to_compute();
+                    if (!h_res) { sync_copy_to_compute(); }
                 }
-                run_moe_pass_b(pl);
+                run_moe_pass_b(pl, il);
             }
         }
 
@@ -2822,12 +3092,14 @@ struct Executor::Impl {
                                              stream);
                 if (read_overflow()) { last_kva_f16 = false; }
             }
-            auto run_last_kv = [&](bool use_f16) {
+            // `redo_pc`: apply Pass C[last_il - 1] to h.  A streamed span re-reads h from the host on a replay,
+            // so it applies it again; a resident span updated h in place the first time and must not.
+            auto run_last_kv = [&](bool use_f16, bool redo_pc) {
                 if (use_f16) { reset_overflow(); }
                 run_chunked_h_pass(/*need_d2h=*/false, [&](int, const SpanChunk& ck, float* h_ptr,
                                                            int) -> bool {
                     upload_span_chunk(ck.off, ck.len);
-                    if (last_il > 1) { apply_prev_moe_post(last_il - 1, ck, h_ptr); }
+                    if (last_il > 1 && redo_pc) { apply_prev_moe_post(last_il - 1, ck, h_ptr); }
                     if (lrows > 0 && ck.off + ck.len > logit_start) {
                         const int s0       = std::max(0, logit_start - ck.off);
                         const int sn       = ck.len - s0;
@@ -2872,15 +3144,15 @@ struct Executor::Impl {
                     return false;
                 });
             };
-            run_last_kv(last_kva_f16);
-            if (last_kva_f16 && read_overflow()) { run_last_kv(false); }
+            run_last_kv(last_kva_f16, true);
+            if (last_kva_f16 && read_overflow()) { run_last_kv(false, !h_res); }
 
             // Return bank 0 to ExpertDelivery before running narrow Layer 24 tail (uses persistent cache!).
             check_cuda(ninfer::wait_for_stream(stream), "span release bank sync");
             loan_guard.release();
 
             if (lrows > 0) {
-                upload_span_chunk(logit_start, lrows);
+                upload_span_chunk(logit_start, lrows, /*from_host=*/true); // the bank is no longer ours
                 check_cuda(cudaMemcpyAsync(d_h.p, h_host, std::size_t(lrows) * row_bytes,
                                            cudaMemcpyHostToDevice, stream), "final layer h tail H2D");
                 const auto [splits, _] = mla_splits_for(base_pos + std::uint32_t(logit_start), lrows);
@@ -2888,6 +3160,18 @@ struct Executor::Impl {
                                      /*store_tap=*/false, int(base_pos + std::uint32_t(logit_start)));
                 run_final_head(lrows, lrows, 0);
             }
+        }
+
+        if (tun.stats) {
+            const auto& ps = pf.stats();
+            std::fprintf(stderr,
+                         "raon1 span: S=%d h=%s prefetch=%s pool=%d slots (%.1f MiB each) experts issued %llu "
+                         "used %llu over %llu layers\n",
+                         S, h_res ? "resident" : "streamed", pf_on ? "on" : "off",
+                         pf_on ? pool_geo.slots : 0, double(slot_b) / 1048576.0,
+                         static_cast<unsigned long long>(pf_on ? ps.issued : 0),
+                         static_cast<unsigned long long>(pf_on ? ps.used : 0),
+                         static_cast<unsigned long long>(pf_on ? ps.layers : 0));
         }
 
         // =====================================================================
