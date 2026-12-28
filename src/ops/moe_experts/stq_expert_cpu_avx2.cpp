@@ -160,24 +160,37 @@ void sums(const Decoder& decoder, const std::uint8_t* tiles, const StqCpuActivat
     const __m256 factor = _mm256_set1_ps(decoder.factor());
     const std::int16_t* inputs[kTokens];
     for (int i = 0; i < kTokens; ++i) { inputs[i] = x.codes(t + i); }
+    // L1-cache blocking over K tiles (64 tiles = ~6 KB STQ3 + ~32 KB inputs) so the 8 output
+    // passes reuse each tile from L1d instead of streaming 120 KB from DRAM/L2 eight times.
+    constexpr int kAtChunk = 64;
+    __m256i acc[kOutputs][kTokens];
     for (int o = 0; o < kOutputs; ++o) {
-        __m256i sum[kTokens];
-        for (__m256i& s : sum) { s = _mm256_setzero_si256(); }
-        const std::uint8_t* tile = tiles;
-        for (int at = 0; at < count; ++at, tile += decoder.tile_bytes()) {
-            const Codes c = decoder.slots(tile, o, factor);
-            for (int i = 0; i < kTokens; ++i) {
-                const auto* in = reinterpret_cast<const __m256i*>(inputs[i] + 32 * at);
-                sum[i]         = _mm256_add_epi32(
-                    sum[i],
-                    _mm256_add_epi32(_mm256_madd_epi16(c.first, _mm256_loadu_si256(in)),
-                                     _mm256_madd_epi16(c.second, _mm256_loadu_si256(in + 1))));
+        for (int i = 0; i < kTokens; ++i) { acc[o][i] = _mm256_setzero_si256(); }
+    }
+    for (int at0 = 0; at0 < count; at0 += kAtChunk) {
+        const int at1 = std::min(at0 + kAtChunk, count);
+        for (int o = 0; o < kOutputs; ++o) {
+            __m256i sum[kTokens];
+            for (int i = 0; i < kTokens; ++i) { sum[i] = acc[o][i]; }
+            const std::uint8_t* tile = tiles + std::size_t(at0) * decoder.tile_bytes();
+            for (int at = at0; at < at1; ++at, tile += decoder.tile_bytes()) {
+                const Codes c = decoder.slots(tile, o, factor);
+                for (int i = 0; i < kTokens; ++i) {
+                    const auto* in = reinterpret_cast<const __m256i*>(inputs[i] + 32 * at);
+                    sum[i]         = _mm256_add_epi32(
+                        sum[i],
+                        _mm256_add_epi32(_mm256_madd_epi16(c.first, _mm256_loadu_si256(in)),
+                                         _mm256_madd_epi16(c.second, _mm256_loadu_si256(in + 1))));
+                }
             }
+            for (int i = 0; i < kTokens; ++i) { acc[o][i] = sum[i]; }
         }
+    }
+    for (int o = 0; o < kOutputs; ++o) {
         for (int i = 0; i < kTokens; ++i) {
             // Of every four sums two are output o's and two are o + 8's.
             const __m128i four =
-                _mm_add_epi32(_mm256_castsi256_si128(sum[i]), _mm256_extracti128_si256(sum[i], 1));
+                _mm_add_epi32(_mm256_castsi256_si128(acc[o][i]), _mm256_extracti128_si256(acc[o][i], 1));
             const __m128i two                   = _mm_hadd_epi32(four, four);
             out[(t + i) * orbit::kTile + o]     = _mm_cvtsi128_si32(two);
             out[(t + i) * orbit::kTile + o + 8] = _mm_extract_epi32(two, 1);
