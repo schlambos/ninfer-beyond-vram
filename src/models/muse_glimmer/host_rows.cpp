@@ -2,6 +2,7 @@
 #include "models/muse_glimmer/kernels.h"
 
 #include "core/device_wait.h"
+#include "core/graph_branch.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -20,9 +21,6 @@
 namespace ninfer::models::muse_glimmer {
 namespace {
 
-// Calls of at least this many columns take the tiled Q4_K rows: measured on the i9-14900HX at
-// 0.88-0.90 of gguf_cpu_rows' speed at 2-4 columns, 1.28 at 8 and 1.45-1.64 at 12-32.
-constexpr int kTiledColumns = 6;
 constexpr int kHeader = 16;
 
 std::int64_t row_bytes(const Weight& w) {
@@ -69,7 +67,6 @@ HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, 
     }
     if (const char* share = std::getenv("NINFER_HOST_GPU_SHARE")) { gpu_share_ = std::atof(share); }
     if (const char* spin = std::getenv("NINFER_HOST_ROWS_SPIN_US")) { spin_us_ = std::atoi(spin); }
-    staged_ = DeviceBuffer(std::size_t(max_rows) * std::size_t(options_.max_tokens) * 4);
     if (std::getenv("NINFER_HOST_ROWS_DEVICE_STATS") != nullptr) {
         device_stats_ = true;
         device_counters_ = DeviceBuffer(std::size_t(kDeviceStatJobs) * 5 * sizeof(unsigned long long));
@@ -176,17 +173,22 @@ ops::Q4KTiledMatrix HostRows::repack(const ops::GgufCpuMatrix& part) {
     auto* base  = static_cast<std::uint8_t*>(repacked_.back()->data());
     auto* codes = base + ((64 - (reinterpret_cast<std::uintptr_t>(base) & 63)) & 63);
     auto* meta  = layout == ops::Q4KTiledLayout::Interleaved144 ? nullptr : codes + code_bytes;
-    // Repack on the pool: a layer's matrices are hundreds of MiB.
+    // Repack whole panels on the pool: a layer's matrices are hundreds of MiB.
+    const int panel_blocks = part.rows % ops::Q4KTiledMatrix::panel == 0 &&
+                             (layout == ops::Q4KTiledLayout::Split134 ||
+                              layout == ops::Q4KTiledLayout::Split136) ? part.k / 256 : 0;
+    const auto step = std::size_t(panel_blocks ? panel_blocks * ops::Q4KTiledMatrix::panel : 1);
     const std::size_t pieces = std::size_t(pool_->threads()) * 4;
     std::atomic<bool> fits{true};
     pool_->run(
         pieces,
         [&](std::size_t i) {
-            const std::size_t a = blocks * i / pieces, b = blocks * (i + 1) / pieces;
+            const std::size_t a = blocks / step * i / pieces * step;
+            const std::size_t b = blocks / step * (i + 1) / pieces * step;
             const auto r = ops::q4k_tiled_repack_range(
                 part.data + a * 144, codes + a * std::size_t(info.code_stride),
                 meta != nullptr ? meta + a * std::size_t(info.meta_stride) : nullptr,
-                table.empty() ? nullptr : table.data(), entries, b - a, layout);
+                table.empty() ? nullptr : table.data(), entries, b - a, layout, panel_blocks);
             if (!r.fits) { fits.store(false, std::memory_order_relaxed); }
         },
         [] {}, false);
@@ -202,10 +204,18 @@ ops::Q4KTiledMatrix HostRows::repack(const ops::GgufCpuMatrix& part) {
     w.code_stride = info.code_stride;
     w.meta_stride = info.meta_stride;
     w.layout      = layout;
+    w.panelled    = panel_blocks != 0;
     // The table must outlive this call: keep it beside the buffer.
     tables_.push_back(std::move(table));
     w.table = tables_.back().empty() ? nullptr : tables_.back().data();
     return w;
+}
+
+bool HostRows::uniform_q4k(int tag) const {
+    const auto& job = jobs_.at(std::size_t(tag));
+    return !job.tiled.empty() && std::all_of(job.tiled.begin(), job.tiled.end(), [](const auto& w) {
+        return ops::q4k_tiled_layout_info(w.layout).needs_uniform;
+    });
 }
 
 void HostRows::rebuild_tasks(Job& job) {
@@ -232,8 +242,9 @@ void HostRows::rebuild_tasks(Job& job) {
         job.cpu_rows += rows;
         job.cpu_bytes += std::uint64_t(job.cpu_row_bytes[i]) * std::uint64_t(rows);
     }
-    job.tasks       = row_tasks(row_parts, pool_->threads(), 32, options_.per_thread);
-    job.whole_tasks = row_tasks(whole, pool_->threads(), 32, options_.per_thread);
+    const int quantum = job.tiled.empty() ? 32 : 2 * ops::Q4KTiledMatrix::panel;
+    job.tasks       = row_tasks(row_parts, pool_->threads(), quantum, options_.per_thread);
+    job.whole_tasks = row_tasks(whole, pool_->threads(), quantum, options_.per_thread);
     // The CPU's rows start past the GPU's in each part.
     for (RowTask& task : job.tasks) {
         task.begin += job.gpu_rows[task.part];
@@ -302,7 +313,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                                     std::to_string(options_.max_tokens));
     }
     check();
-    if (job.split && job.cpu_rows == 0 && workspace != nullptr && t >= 2 &&
+    if (job.split && job.cpu_rows == 0 && workspace != nullptr &&
         t <= ops::gguf::kWideVectorColumns) {
         // Every row of this projection is the GPU's, from the card's own memory: the product runs
         // here with the bits of a one-column call and nothing crosses to the host.
@@ -336,53 +347,79 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
     CUDA_CHECK(cudaMemcpyAsync(input_->data(), activation_.p,
                                ops::gguf::vector_activation_bytes(job.k, t), cudaMemcpyDeviceToHost,
                                stream));
-    const bool share = job.split && workspace != nullptr && t >= 2 &&
+    const bool share = job.split && workspace != nullptr &&
                        t <= ops::gguf::kWideVectorColumns;
     handshake_->publish(std::uint32_t(tag), std::uint32_t(t), share ? 1U : 0U, stream);
     if (share) {
-        // The GPU's rows of each part, from the mapped block, into `out` while the CPU works.
+        // Sluice's pinned H2D prefetch (engine.cpp), here for the GPU row
+        // prefixes. A graph branch overlaps their transfer with the product
+        // already resident on the card. Direct mapped reads remain available
+        // when no prompt scratch is free.
         const ops::detail::GgufColumnsAlone alone(true);
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {job.k, t});
         std::vector<Weight> heads(job.parts.size());
-        std::vector<ops::detail::GgufProduct> products;
+        std::vector<ops::detail::GgufProduct> products, resident;
+        std::uint64_t device_resident = 0;
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             if (job.gpu_rows[i] == 0) { continue; }
             heads[i]   = job.mapped[i];
             heads[i].n = job.gpu_rows[i];
-            // A device copy of those rows, where the loan holds one: the kernels read the card's
-            // own memory instead of the mapped host pages over the bus.
-            if (job.resident[i] != nullptr) { heads[i].qdata = job.resident[i]; }
             ops::detail::GgufProduct p;
             p.weight   = &heads[i];
             p.row      = job.offsets[i];
             p.f32      = out;
             p.f32_rows = job.rows;
-            products.push_back(p);
-        }
-        ops::detail::gguf_project(in, products, *workspace, stream);
-        if (beside != nullptr) { (*beside)(); }
-        std::uint64_t device_resident = 0;
-        for (std::size_t i = 0; i < job.parts.size(); ++i) {
             if (job.resident[i] != nullptr) {
+                heads[i].qdata = job.resident[i];
                 device_resident += std::uint64_t(job.parts[i].row_bytes) *
                                    std::uint64_t(job.resident_rows[i]);
+                resident.push_back(p);
+            } else {
+                products.push_back(p);
             }
         }
+        GraphBranch copies;
+        if (!products.empty() && job.share_bytes - device_resident <= row_staging_.bytes) {
+            const auto stage = [&] {
+                auto* dst = static_cast<std::byte*>(row_staging_.data);
+                for (std::size_t i = 0; i < job.parts.size(); ++i) {
+                    if (job.resident[i] || !job.gpu_rows[i]) { continue; }
+                    const auto bytes = std::size_t(job.gpu_rows[i]) * job.parts[i].row_bytes;
+                    CUDA_CHECK(cudaMemcpyAsync(dst, job.parts[i].data, bytes,
+                                               cudaMemcpyHostToDevice, stream));
+                    heads[i].qdata = dst;
+                    dst += bytes;
+                }
+            };
+            if (resident.empty()) {
+                stage();
+            } else {
+                const auto from = capturing(stream) ? capture_dependencies(stream)
+                                                    : CaptureDependencies{};
+                copies.fork(stream, from, stage);
+            }
+        }
+        if (!resident.empty()) {
+            ops::detail::gguf_project(in, resident, *workspace, stream, activation_.p);
+        }
+        copies.join(stream);
+        if (!products.empty()) {
+            ops::detail::gguf_project(in, products, *workspace, stream, activation_.p);
+        }
+        if (beside != nullptr) { (*beside)(); }
         account_device(tag, t, job.share_bytes - device_resident, device_resident, job.bytes,
                        stream);
         handshake_->wait_prepared(stream);
-        // The CPU's rows: the whole plane lands in staging, then each part's CPU rows into `out`.
-        CUDA_CHECK(cudaMemcpyAsync(staged_.p, output_->data(),
-                                   std::size_t(job.rows) * std::size_t(t) * 4,
-                                   cudaMemcpyHostToDevice, stream));
+        // Land only the CPU's rows directly in their final columns. The pinned output has
+        // the same pitch as the device product, including the holes the GPU filled.
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             const int first = job.offsets[i] + job.gpu_rows[i];
             const int count = job.parts[i].rows - job.gpu_rows[i];
             if (count == 0) { continue; }
             CUDA_CHECK(cudaMemcpy2DAsync(out + first, std::size_t(job.rows) * 4,
-                                         static_cast<const float*>(staged_.p) + first,
+                                         static_cast<const float*>(output_->data()) + first,
                                          std::size_t(job.rows) * 4, std::size_t(count) * 4,
-                                         std::size_t(t), cudaMemcpyDeviceToDevice, stream));
+                                          std::size_t(t), cudaMemcpyHostToDevice, stream));
         }
         return;
     }
@@ -398,19 +435,16 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     const Job& job     = jobs_.at(request.tag);
     const int t        = int(request.width);
     ops::GgufCpuActivation& x = activations_.at(job.k);
-    std::vector<int> columns(static_cast<std::size_t>(t));
-    std::iota(columns.begin(), columns.end(), 0);
-    const auto* base = static_cast<const std::uint8_t*>(input_->data());
-    x.load_q8_1(job.format, reinterpret_cast<const std::int8_t*>(base),
-                reinterpret_cast<const std::uint16_t*>(
-                    base + ops::gguf::vector_activation_scales_offset(job.k, t)),
-                columns);
+    const auto* base = static_cast<const std::int8_t*>(input_->data());
+    const auto* ds = reinterpret_cast<const std::uint16_t*>(
+        base + ops::gguf::vector_activation_scales_offset(job.k, t));
     auto* y = static_cast<float*>(output_->data());
     const bool shared = job.split && request.flags != 0;
     const std::vector<RowTask>& tasks = shared ? job.tasks : job.whole_tasks;
-    if (!job.tiled.empty() && t >= kTiledColumns) {
+    const bool tiled_path = !job.tiled.empty();
+    if (tiled_path) {
         std::int8_t* codes = interleaved_.at(job.k).data();
-        ops::q4k_tiled_interleave(x, codes);
+        x.load_q4k_tiles(base, ds, t, codes);
         pool_->run(tasks.size(), [&](std::size_t i) {
             thread_local std::vector<float> scratch;
             if (scratch.size() < ops::q4k_tiled_scratch_floats(t)) {
@@ -418,9 +452,12 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
             }
             const RowTask& task = tasks[i];
             ops::q4k_tiled_rows(job.tiled[task.part], codes, x, task.begin, task.end,
-                                y + job.offsets[task.part], std::size_t(job.rows), scratch.data());
+                                y + job.offsets[task.part], std::size_t(job.rows), scratch.data(), true);
         });
     } else {
+        std::vector<int> columns(static_cast<std::size_t>(t));
+        std::iota(columns.begin(), columns.end(), 0);
+        x.load_q8_1(job.format, base, ds, columns);
         pool_->run(tasks.size(), [&](std::size_t i) {
             const RowTask& task = tasks[i];
             ops::gguf_cpu_rows(job.parts[task.part], x, task.begin, task.end,
@@ -430,7 +467,6 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     calls_.fetch_add(1, std::memory_order_relaxed);
     columns_.fetch_add(std::uint64_t(t), std::memory_order_relaxed);
     logical_bytes_.fetch_add(job.bytes, std::memory_order_relaxed);
-    const bool tiled_path = !job.tiled.empty() && t >= kTiledColumns;
     std::uint64_t cpu_original = 0, cpu_compact = 0;
     for (std::size_t i = 0; i < job.parts.size(); ++i) {
         const int rows = shared ? job.parts[i].rows - job.gpu_rows[i] : job.parts[i].rows;
@@ -441,8 +477,7 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     std::uint64_t accounted_mapped = 0, accounted_resident = 0;
     if (shared) {
         // The CPU took its rows; the GPU took the share, from its own memory where a device copy
-        // exists and over the bus from mapped host memory otherwise. Below six columns the CPU
-        // uses the original rows, so only the tiled path reads the compact view.
+        // exists and over the bus from pinned host memory otherwise.
         cpu_bytes_.fetch_add(accounted_cpu, std::memory_order_relaxed);
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             if (job.resident[i] == nullptr) { continue; }
@@ -453,7 +488,7 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
         gpu_resident_bytes_.fetch_add(accounted_resident, std::memory_order_relaxed);
         gpu_mapped_bytes_.fetch_add(accounted_mapped, std::memory_order_relaxed);
     } else {
-        // Every row on the CPU: a call of one column, or one too wide for the vector kernels.
+        // Every row on the CPU: no GPU share or too wide for the vector kernels.
         cpu_bytes_.fetch_add(accounted_cpu, std::memory_order_relaxed);
     }
     const std::uint64_t elapsed_ns = std::uint64_t(

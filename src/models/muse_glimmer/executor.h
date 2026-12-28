@@ -182,6 +182,10 @@ public:
     // (runtime::SharedRoundPlanner::seed); none without shared_rows.
     [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
     shared_round_seconds() const noexcept;
+    // Single-sequence host verification: measured full draft + verify times
+    // by tree width, including the anchor. Empty for a fixed tree.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    tree_round_seconds() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The sequence holds nothing; with the shared KV page pool its pages go back unless
@@ -215,6 +219,10 @@ public:
     // last `logit_rows` (at most kMaxLogitRows) in logits().
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t state_at = 0);
+    // Two prompt steps in one weight pass, with the ordinary snapshot after
+    // the first. False leaves the sequence untouched for separate calls.
+    bool forward_checkpoint(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                            std::uint32_t first, bool logits, SequenceSnapshot& at);
     void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
                const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position.

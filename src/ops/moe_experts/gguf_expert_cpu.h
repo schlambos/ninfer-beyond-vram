@@ -86,6 +86,11 @@ public:
     // int8 codes [column][k], then a binary16 (d, s) pair [column][k / 32] at `ds`) for `format`.
     void load_q8_1(QType format, const std::int8_t* codes, const std::uint16_t* ds,
                    std::span<const int> columns);
+    // Contiguous GPU columns for q4k_tiled_rows(..., block_major=true) only.
+    // The two factor planes and the external codes are [block][token][slice].
+    // Requires q4k_tiled_available().
+    void load_q4k_tiles(const std::int8_t* codes, const std::uint16_t* ds, int tokens,
+                        std::int8_t* tiled);
     [[nodiscard]] int tokens() const noexcept { return tokens_; }
     [[nodiscard]] int capacity() const noexcept { return capacity_; }
     [[nodiscard]] int k() const noexcept { return k_; }

@@ -6,6 +6,7 @@
 
 #include <immintrin.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -24,6 +25,7 @@ constexpr int kCodes      = 128;
 #endif
 constexpr int kRowTile   = NINFER_Q4K_ROWS;   // rows a register tile holds
 constexpr int kTokenTile = NINFER_Q4K_TOKENS; // tokens a register tile holds
+constexpr int kPanel     = Q4KTiledMatrix::panel;
 
 inline std::uint32_t load32(const std::uint8_t* p) {
     std::uint32_t v;
@@ -142,6 +144,82 @@ inline float butterfly8(const float* lanes) {
     return _mm_cvtss_f32(_mm_add_ss(e, _mm_shuffle_ps(e, e, 1)));
 }
 
+// Specialize the existing tile for a verification call. Like Sluice's fixed-M
+// cpu_iq4_worker and NInfer's rows_in_lane_order, hold the dots for an entire
+// call in registers. The 6x3 generic tile needs 18 dots before its inputs,
+// more than AVX-VNNI's 16 registers, and unpacks a block twice at width six.
+// Traverse a small panel of adjacent rows at each g so the activations stay
+// hot. Each output still accumulates in the same four groups of eight lanes.
+template <int T, Q4KTiledLayout Layout>
+void verify_rows(const Q4KTiledMatrix& w, const std::int8_t* __restrict__ codes,
+                 const GgufCpuActivation& x, int row_begin, int row_end,
+                 float* __restrict__ y, std::size_t y_stride, float* __restrict__ lanes,
+                 bool block_major, int column = 0) {
+    constexpr int stride = Layout == Q4KTiledLayout::Split134 ? 6 : 8;
+    const int blocks = w.blocks;
+    const auto low = _mm256_set1_epi8(0x0F);
+    const auto t_stride = std::size_t(block_major ? 1 : blocks) * 8;
+    const auto g_stride = std::size_t(block_major ? x.tokens() : 1) * 8;
+    const auto* sc = x.scales(0) + column * t_stride;
+    const auto* vs = x.value_sums(0) + column * t_stride;
+    for (int r0 = row_begin; r0 < row_end;) {
+        const int rows = std::min(w.panelled ? kPanel - r0 % kPanel : kRowTile, row_end - r0);
+        const std::size_t begin = w.index(r0, 0);
+        const std::size_t row_step = w.panelled ? 1 : blocks;
+        const std::size_t block_step = w.panelled ? kPanel : 1;
+        std::memset(lanes, 0, sizeof(float) * std::size_t(rows) * T * 32);
+        for (int g = 0; g < blocks; ++g) {
+            const auto* a = codes + (std::size_t(g) * x.tokens() + column) * 256;
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t at = begin + r * row_step + g * block_step;
+                const auto* b = w.codes + at * kCodes;
+                __m256i dot[T] = {};
+                for (int j = 0; j < 4; ++j) {
+                    const __m256i bytes =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 * j));
+                    const __m256i lo = _mm256_and_si256(bytes, low);
+                    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), low);
+                    for (int t = 0; t < T; ++t) {
+                        const auto* p = a + 256 * t + 64 * j;
+                        dot[t] = dpbusd(dot[t], lo, _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(p)));
+                        dot[t] = dpbusd(dot[t], hi, _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(p + 32)));
+                    }
+                }
+                const auto* meta = w.meta + at * stride;
+                __m256 f0, f1;
+                if constexpr (Layout == Q4KTiledLayout::Split134) {
+                    factors_uniform(half_at(meta), half_at(meta + 2), meta[4], meta[5], f0, f1);
+                } else {
+                    float d, m;
+                    std::memcpy(&d, meta, 4);
+                    std::memcpy(&m, meta + 4, 4);
+                    f0 = _mm256_set1_ps(d);
+                    f1 = _mm256_set1_ps(m);
+                }
+                for (int t = 0; t < T; ++t) {
+                    const std::size_t i = t * t_stride + g * g_stride;
+                    const __m256 at = _mm256_loadu_ps(sc + i);
+                    const __m256 sum = _mm256_loadu_ps(vs + i);
+                    const __m256 product =
+                        _mm256_mul_ps(_mm256_mul_ps(f0, at), _mm256_cvtepi32_ps(dot[t]));
+                    const __m256 term = _mm256_sub_ps(product, _mm256_mul_ps(f1, sum));
+                    float* l = lanes + (r * T + t) * 32 + 8 * (g & 3);
+                    _mm256_storeu_ps(l, _mm256_add_ps(_mm256_loadu_ps(l), term));
+                }
+            }
+        }
+        for (int r = 0; r < rows; ++r) {
+            for (int t = 0; t < T; ++t) {
+                y[std::size_t(t + column) * y_stride + std::size_t(r0 + r)] =
+                    butterfly8(lanes + (r * T + t) * 32);
+            }
+        }
+        r0 += rows;
+    }
+}
+
 // One block's slice products of `rows` rows and `tokens` tokens (activation vectors `a`, 256 bytes
 // a token for this block) added into the lanes: lanes[(r * tokens + t) * 32 + 8 (g mod 4) + s] for
 // slice s of block g. R rows by T tokens.
@@ -247,6 +325,87 @@ inline void stored_codes(const std::uint8_t* tiled, std::uint8_t* qs) noexcept {
             qs[32 * (s / 2) + v] = std::uint8_t((qs[32 * (s / 2) + v] & ~(15U << (4 * (s & 1)))) |
                                                 (std::uint32_t(nib) << (4 * (s & 1))));
         }
+    }
+}
+
+// The same call split into two column groups in one pass over the weights: a block's code
+// vectors are read once and both groups multiply them against their own columns. A single group
+// of eleven to sixteen columns needs more dot accumulators than AVX-VNNI has registers, and two
+// separate passes read the matrix twice. Every dot, scale and lane order is verify_rows'.
+template <int A, int B, Q4KTiledLayout Layout>
+void verify_rows_pair(const Q4KTiledMatrix& w, const std::int8_t* __restrict__ codes,
+                      const GgufCpuActivation& x, int row_begin, int row_end,
+                      float* __restrict__ y, std::size_t y_stride, float* __restrict__ lanes,
+                      bool block_major, int column = 0) {
+    constexpr int stride = Layout == Q4KTiledLayout::Split134 ? 6 : 8;
+    constexpr int T      = A + B;
+    const int blocks     = w.blocks;
+    const auto low       = _mm256_set1_epi8(0x0F);
+    const auto t_stride  = std::size_t(block_major ? 1 : blocks) * 8;
+    const auto g_stride  = std::size_t(block_major ? x.tokens() : 1) * 8;
+    const auto* sc       = x.scales(0) + column * t_stride;
+    const auto* vs       = x.value_sums(0) + column * t_stride;
+    for (int r0 = row_begin; r0 < row_end;) {
+        const int rows = std::min(w.panelled ? kPanel - r0 % kPanel : kRowTile, row_end - r0);
+        const std::size_t begin      = w.index(r0, 0);
+        const std::size_t row_step   = w.panelled ? 1 : blocks;
+        const std::size_t block_step = w.panelled ? kPanel : 1;
+        std::memset(lanes, 0, sizeof(float) * std::size_t(rows) * T * 32);
+        for (int g = 0; g < blocks; ++g) {
+            const auto* a = codes + (std::size_t(g) * x.tokens() + column) * 256;
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t at = begin + r * row_step + g * block_step;
+                const auto* b        = w.codes + at * kCodes;
+                __m256i bytes[4];
+                for (int j = 0; j < 4; ++j) {
+                    bytes[j] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 * j));
+                }
+                const auto* meta = w.meta + at * stride;
+                __m256 f0, f1;
+                if constexpr (Layout == Q4KTiledLayout::Split134) {
+                    factors_uniform(half_at(meta), half_at(meta + 2), meta[4], meta[5], f0, f1);
+                } else {
+                    float d, m;
+                    std::memcpy(&d, meta, 4);
+                    std::memcpy(&m, meta + 4, 4);
+                    f0 = _mm256_set1_ps(d);
+                    f1 = _mm256_set1_ps(m);
+                }
+                const auto group = [&]<int N, int C0>() {
+                    __m256i dot[N] = {};
+                    for (int j = 0; j < 4; ++j) {
+                        const __m256i lo = _mm256_and_si256(bytes[j], low);
+                        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bytes[j], 4), low);
+                        for (int t = 0; t < N; ++t) {
+                            const auto* p = a + 256 * (C0 + t) + 64 * j;
+                            dot[t]        = dpbusd(dot[t], lo, _mm256_loadu_si256(
+                                              reinterpret_cast<const __m256i*>(p)));
+                            dot[t]        = dpbusd(dot[t], hi, _mm256_loadu_si256(
+                                              reinterpret_cast<const __m256i*>(p + 32)));
+                        }
+                    }
+                    for (int t = 0; t < N; ++t) {
+                        const std::size_t i = std::size_t(C0 + t) * t_stride + g * g_stride;
+                        const __m256 at    = _mm256_loadu_ps(sc + i);
+                        const __m256 sum   = _mm256_loadu_ps(vs + i);
+                        const __m256 product =
+                            _mm256_mul_ps(_mm256_mul_ps(f0, at), _mm256_cvtepi32_ps(dot[t]));
+                        const __m256 term = _mm256_sub_ps(product, _mm256_mul_ps(f1, sum));
+                        float* l = lanes + (std::size_t(r) * T + C0 + t) * 32 + 8 * (g & 3);
+                        _mm256_storeu_ps(l, _mm256_add_ps(_mm256_loadu_ps(l), term));
+                    }
+                };
+                group.template operator()<A, 0>();
+                group.template operator()<B, A>();
+            }
+        }
+        for (int r = 0; r < rows; ++r) {
+            for (int t = 0; t < T; ++t) {
+                y[std::size_t(t + column) * y_stride + std::size_t(r0 + r)] =
+                    butterfly8(lanes + (std::size_t(r) * T + t) * 32);
+            }
+        }
+        r0 += rows;
     }
 }
 
@@ -362,7 +521,7 @@ bool q4k_tiled_restore_block(const Q4KTiledMatrix& w, int row, int block,
         return false;
     }
     q4k_tiled_header(w, row, block, out);
-    const std::size_t at = std::size_t(row) * std::size_t(w.blocks) + std::size_t(block);
+    const std::size_t at = w.index(row, block);
     stored_codes(w.codes + at * std::size_t(w.code_stride), out + kHeader);
     return true;
 }
@@ -411,9 +570,15 @@ std::size_t q4k_tiled_tuple_table(const std::uint8_t* src, std::size_t blocks,
 Q4KTiledRepack q4k_tiled_repack_range(const std::uint8_t* src, std::uint8_t* codes,
                                       std::uint8_t* meta, const std::uint32_t* table,
                                       std::size_t table_entries, std::size_t blocks,
-                                      Q4KTiledLayout layout) noexcept {
+                                      Q4KTiledLayout layout, int panel_blocks) noexcept {
     const Q4KTiledLayoutInfo info = q4k_tiled_layout_info(layout);
     Q4KTiledRepack out;
+    if (panel_blocks < 0 || (panel_blocks && (blocks % (std::size_t(panel_blocks) * kPanel) ||
+                                               layout == Q4KTiledLayout::Interleaved144))) {
+        out.fits = false;
+        out.error = Q4KTiledError::InvalidArgument;
+        return out;
+    }
     out.code_bytes = blocks * std::size_t(info.code_stride);
     out.meta_bytes = blocks * std::size_t(info.meta_stride);
     out.table_entries = table_entries;
@@ -431,8 +596,16 @@ Q4KTiledRepack q4k_tiled_repack_range(const std::uint8_t* src, std::uint8_t* cod
         out.fits = false;
         return out;
     }
+    // Adapted from ik_llama.cpp fa3ca5b6, iqk_quantize.cpp repack_q4_k
+    // (MIT notice below). Group eight rows by block, retaining NInfer's
+    // original order of the eight scale lanes inside each block.
     for (std::size_t b = 0; b < blocks; ++b) {
-        const std::uint8_t* in = src + b * kBlockBytes;
+        auto from = b;
+        if (panel_blocks) {
+            const auto ibl = b / kPanel % panel_blocks;
+            from = b - ibl * kPanel - b % kPanel + (b % kPanel) * panel_blocks + ibl;
+        }
+        const std::uint8_t* in = src + from * kBlockBytes;
         std::uint8_t* c        = codes + b * kCodes;
         std::uint8_t* m        = meta + b * std::size_t(info.meta_stride);
         tiled_codes(in + kHeader, c);
@@ -513,7 +686,7 @@ Q4KTiledRepack q4k_tiled_repack_layout(const std::uint8_t* src, std::uint8_t* co
 }
 
 void q4k_tiled_header(const Q4KTiledMatrix& w, int row, int block, std::uint8_t* out) noexcept {
-    const std::size_t at = std::size_t(row) * std::size_t(w.blocks) + std::size_t(block);
+    const std::size_t at = w.index(row, block);
     const std::uint8_t* meta = w.meta + at * std::size_t(w.meta_stride);
     switch (w.layout) {
     case Q4KTiledLayout::Interleaved144:
@@ -540,33 +713,143 @@ void q4k_tiled_header(const Q4KTiledMatrix& w, int row, int block, std::uint8_t*
     }
 }
 
+// Adapted from ik_llama.cpp fa3ca5b6, ggml/src/iqk/iqk_gemm_nt.cpp,
+// transpose_8x8_xor128. Q8_1 stays signed and uses adjacent 32-byte vectors.
+// MIT License
+// Copyright (c) 2023-2024 The ggml authors (https://github.com/ggml-org/ggml/blob/master/AUTHORS)
+// Copyright (c) 2023-2024 The llama.cpp authors (https://github.com/ggml-org/llama.cpp/blob/master/AUTHORS)
+// Copyright (c) 2024-2025 The ik_llama.cpp authors (https://github.com/ikawrakow/ik_llama.cpp/blob/main/AUTHORS)
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+static inline void interleave_block(const std::int8_t* in, std::int8_t* out) noexcept {
+    __m256i t[8], u[8];
+    for (int k = 0; k < 4; ++k) {
+        const auto* r = reinterpret_cast<const __m256i*>(in + 64 * k);
+        const __m256i a = _mm256_loadu_si256(r), b = _mm256_loadu_si256(r + 1);
+        t[2*k]     = _mm256_unpacklo_epi32(a, b);
+        t[2*k + 1] = _mm256_unpackhi_epi32(a, b);
+    }
+    for (int k = 0; k < 2; ++k) {
+        u[4*k]     = _mm256_unpacklo_epi64(t[4*k], t[4*k + 2]);
+        u[4*k + 1] = _mm256_unpackhi_epi64(t[4*k], t[4*k + 2]);
+        u[4*k + 2] = _mm256_unpacklo_epi64(t[4*k + 1], t[4*k + 3]);
+        u[4*k + 3] = _mm256_unpackhi_epi64(t[4*k + 1], t[4*k + 3]);
+    }
+    auto* v = reinterpret_cast<__m256i*>(out);
+    for (int m = 0; m < 4; ++m) {
+        _mm256_storeu_si256(v + m, _mm256_permute2x128_si256(u[m], u[m + 4], 0x20));
+        _mm256_storeu_si256(v + m + 4, _mm256_permute2x128_si256(u[m], u[m + 4], 0x31));
+    }
+}
+
 void q4k_tiled_interleave(const GgufCpuActivation& x, std::int8_t* out) noexcept {
-    const int k = x.k(), blocks = k / 256;
-    for (int t = 0; t < x.tokens(); ++t) {
-        const std::int8_t* in = x.codes(t);
-        std::int8_t* o        = out + std::size_t(t) * k;
-        for (int b = 0; b < blocks; ++b) {
-            // Vector 2 j (low) and 2 j + 1 (high), lane s: values 8 j + i and 8 j + 4 + i of slice s.
-            for (int j = 0; j < 4; ++j) {
-                for (int s = 0; s < 8; ++s) {
-                    std::memcpy(o + 256 * b + 64 * j + 4 * s, in + 256 * b + 32 * s + 8 * j, 4);
-                    std::memcpy(o + 256 * b + 64 * j + 32 + 4 * s, in + 256 * b + 32 * s + 8 * j + 4,
-                                4);
-                }
-            }
+    for (int b = 0; b < x.k() / 256; ++b) {
+        for (int t = 0; t < x.tokens(); ++t, out += 256) {
+            interleave_block(x.codes(t) + 256 * b, out);
+        }
+    }
+}
+
+// load_q8_1 without the intermediate column copy or the two integer sums
+// only Q2 consumes. As in gguf_expert_cpu_x86_rows.h, convert the exact
+// half factors eight at a time and undo the lane-local shuffle.
+void GgufCpuActivation::load_q4k_tiles(const std::int8_t* codes, const std::uint16_t* ds,
+                                       int tokens, std::int8_t* tiled) {
+    reset(QType::GGUF_Q4_K, tokens);
+    for (int b = 0; b < k_ / 256; ++b) {
+        for (int t = 0; t < tokens; ++t, tiled += 256) {
+            const auto g = std::size_t(t) * groups_ + 8 * b;
+            interleave_block(codes + 32 * g, tiled);
+            const auto* pair = reinterpret_cast<const __m128i*>(ds + g * 2);
+            const __m256 a = _mm256_cvtph_ps(_mm_loadu_si128(pair));
+            const __m256 c = _mm256_cvtph_ps(_mm_loadu_si128(pair + 1));
+            const auto ordered = [](__m256 v) {
+                return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v),
+                                                               _MM_SHUFFLE(3, 1, 2, 0)));
+            };
+            const auto at = (std::size_t(b) * tokens + t) * 8;
+            _mm256_storeu_ps(scales_.data() + at,
+                             ordered(_mm256_shuffle_ps(a, c, _MM_SHUFFLE(2, 0, 2, 0))));
+            _mm256_storeu_ps(value_sums_.data() + at,
+                             ordered(_mm256_shuffle_ps(a, c, _MM_SHUFFLE(3, 1, 3, 1))));
         }
     }
 }
 
 std::size_t q4k_tiled_scratch_floats(int tokens) noexcept {
-    return std::size_t(kRowTile) * std::size_t(tokens) * 32 + 16;
+    return std::size_t(std::max(kRowTile, kPanel)) * std::size_t(tokens) * 32 + 16;
 }
 
 void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
                     int row_begin, int row_end, float* y, std::size_t y_stride,
-                    float* scratch) noexcept {
+                    float* scratch, bool block_major) noexcept {
     const int tokens = x.tokens();
-    const int k = w.k, blocks = w.blocks;
+    const int blocks = w.blocks;
+    const auto fixed = [&]<int T>(int column = 0) {
+        if (w.layout == Q4KTiledLayout::Split134) {
+            return verify_rows<T, Q4KTiledLayout::Split134>(w, codes, x, row_begin, row_end, y,
+                                                            y_stride, scratch, block_major, column);
+        }
+        return verify_rows<T, Q4KTiledLayout::Split136>(w, codes, x, row_begin, row_end, y,
+                                                        y_stride, scratch, block_major, column);
+    };
+    const auto pair = [&]<int A, int B>() {
+        if (w.layout == Q4KTiledLayout::Split134) {
+            return verify_rows_pair<A, B, Q4KTiledLayout::Split134>(w, codes, x, row_begin, row_end,
+                                                                    y, y_stride, scratch, block_major);
+        }
+        return verify_rows_pair<A, B, Q4KTiledLayout::Split136>(w, codes, x, row_begin, row_end, y,
+                                                                y_stride, scratch, block_major);
+    };
+    static const bool paired = [] {
+        const char* v = std::getenv("NINFER_Q4K_PAIR");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (paired && (w.layout == Q4KTiledLayout::Split134 || w.layout == Q4KTiledLayout::Split136)) {
+        switch (tokens) {
+        case 11: return pair.template operator()<6, 5>();
+        case 12: return pair.template operator()<6, 6>();
+        case 13: return pair.template operator()<7, 6>();
+        case 14: return pair.template operator()<7, 7>();
+        case 15: return pair.template operator()<8, 7>();
+        case 16: return pair.template operator()<8, 8>();
+        default: break;
+        }
+    }
+    if (w.layout == Q4KTiledLayout::Split134 || w.layout == Q4KTiledLayout::Split136) {
+        switch (tokens) {
+        case 1: return fixed.template operator()<1>();
+        case 2: return fixed.template operator()<2>();
+        case 3: return fixed.template operator()<3>();
+        case 4: return fixed.template operator()<4>();
+        case 5: return fixed.template operator()<5>();
+        case 6: return fixed.template operator()<6>();
+        case 7: return fixed.template operator()<7>();
+        case 8: return fixed.template operator()<8>();
+        case 9: return fixed.template operator()<9>();
+        case 10: return fixed.template operator()<10>();
+        case 12: return fixed.template operator()<12>();
+        case 16:
+            fixed.template operator()<8>();
+            return fixed.template operator()<8>(8);
+        }
+    }
     float* lanes = scratch;
     for (int r0 = row_begin; r0 < row_end; r0 += kRowTile) {
         const int rows = row_end - r0 < kRowTile ? row_end - r0 : kRowTile;
@@ -575,7 +858,7 @@ void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const Ggu
             const std::uint8_t* b[kRowTile];
             __m256 f0[kRowTile], f1[kRowTile];
             for (int r = 0; r < rows; ++r) {
-                const std::size_t at = std::size_t(r0 + r) * std::size_t(blocks) + std::size_t(g);
+                const std::size_t at = w.index(r0 + r, g);
                 b[r] = w.codes + at * std::size_t(w.code_stride);
                 factors(w, w.meta + at * std::size_t(w.meta_stride), f0[r], f1[r]);
             }
@@ -584,9 +867,11 @@ void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const Ggu
                 const std::int8_t* a[kTokenTile];
                 float sc[kTokenTile * 8], vs[kTokenTile * 8];
                 for (int t = 0; t < n; ++t) {
-                    a[t] = codes + std::size_t(t0 + t) * k + 256 * g;
-                    std::memcpy(sc + 8 * t, x.scales(t0 + t) + 8 * g, 32);
-                    std::memcpy(vs + 8 * t, x.value_sums(t0 + t) + 8 * g, 32);
+                    a[t] = codes + (std::size_t(g) * tokens + t0 + t) * 256;
+                    const auto at = block_major ? (std::size_t(g) * tokens + t0 + t) * 8
+                                                : (std::size_t(t0 + t) * blocks + g) * 8;
+                    std::memcpy(sc + 8 * t, x.scales(0) + at, 32);
+                    std::memcpy(vs + 8 * t, x.value_sums(0) + at, 32);
                 }
                 float* l[kRowTile * kTokenTile];
                 for (int r = 0; r < rows; ++r) {

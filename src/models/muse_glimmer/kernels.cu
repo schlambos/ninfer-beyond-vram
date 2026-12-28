@@ -4,6 +4,7 @@
 #include "core/pdl_arch.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/kv_cache/row128_codec.cuh"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -384,6 +385,10 @@ __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
 }
 
+__device__ __forceinline__ __nv_bfloat16 swiglu_value(float g, float u) {
+    return __float2bfloat16(g / (1.0f + expf(-g)) * u);
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ x, int width,
                               __nv_bfloat16* __restrict__ out, int stride) {
     ninfer::pdl::arch_enter_glue();
@@ -392,7 +397,25 @@ __global__ void swiglu_kernel(const float* __restrict__ x, int width,
     if (r >= width) { return; }
     const float* row = x + std::int64_t(t) * 2 * width;
     const float g = row[r], u = row[width + r];
-    out[std::int64_t(t) * stride + r] = __float2bfloat16(g / (1.0f + expf(-g)) * u);
+    out[std::int64_t(t) * stride + r] = swiglu_value(g, u);
+}
+
+// Inkling2 SituMiddle and gguf::matrix_detail::glu_matrix_kernel (d7a2b246),
+// for contiguous Glimmer rows with the original SwiGLU and no expert routing.
+__global__ void swiglu_q8_kernel(const float* __restrict__ gu, int width, int tokens,
+                                 ops::gguf::matrix_detail::Block* __restrict__ out) {
+    ninfer::pdl::arch_enter_glue();
+    using namespace ops::gguf::matrix_detail;
+    const int t = blockIdx.x;
+    const int r = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    const float* row = gu + std::int64_t(t) * 2 * width;
+    const float4 g = *reinterpret_cast<const float4*>(row + r);
+    const float4 u = *reinterpret_cast<const float4*>(row + width + r);
+    const float4 v = make_float4(__bfloat162float(swiglu_value(g.x, u.x)),
+                                 __bfloat162float(swiglu_value(g.y, u.y)),
+                                 __bfloat162float(swiglu_value(g.z, u.z)),
+                                 __bfloat162float(swiglu_value(g.w, u.w)));
+    quantize_values<kDS4>(v, r, t, out, tokens);
 }
 
 __global__ void softcap_kernel(const float* __restrict__ plane, int stride, int vocab,
@@ -808,6 +831,17 @@ void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, int strid
     const dim3 grid(blocks_for(width, 256), tokens, 1);
     ninfer::pdl::launch_arch(grid, 256, 0, stream, swiglu_kernel, x, width, out, stride);
     check_launch("swiglu");
+}
+
+void swiglu_q8(const float* x, int tokens, int width, void* out, cudaStream_t stream) {
+    using namespace ops::gguf::matrix_detail;
+    if (width % (4 * kQuantizeThreads)) {
+        throw std::invalid_argument("muse_glimmer swiglu_q8: incomplete activation tile");
+    }
+    const dim3 grid(tokens, width / (4 * kQuantizeThreads));
+    ninfer::pdl::launch_arch(grid, kQuantizeThreads, 0, stream, swiglu_q8_kernel, x, width,
+                             tokens, static_cast<Block*>(out));
+    check_launch("swiglu_q8");
 }
 
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,

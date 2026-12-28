@@ -327,6 +327,10 @@ struct SequenceCore<Instance>::Impl {
     // --draft-tree auto: the draft-tree node budget of the next round (runtime/contract/tree_cap.h).
     // Empty under a fixed --draft-tree, which keeps the fixed budget as its own control.
     std::optional<runtime::TreeCapController> tree_cap;
+    // Single-sequence Glimmer with timed host verification widths. As in
+    // Qwen4's BatchWidthPlanner, the request supplies its own DraftYield.
+    std::optional<runtime::BatchWidthPlanner> tree_plan;
+    std::uint32_t tree_nodes = 0;
     // The drafts each request verifies in a round of several, where shared_rows allows them.
     runtime::SharedRoundPlanner shared_plan;
     mutable std::mutex stats_mutex;
@@ -434,6 +438,13 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { i.executor->shared_round_seconds(); }) {
             for (const auto& [rows, round_seconds] : i.executor->shared_round_seconds()) {
                 shared_plan.seed(rows, round_seconds);
+            }
+        }
+        if constexpr (requires { i.executor->tree_round_seconds(); }) {
+            for (const auto& [rows, round_seconds] : i.executor->tree_round_seconds()) {
+                if (!tree_plan) { tree_plan.emplace(); }
+                tree_plan->seed(1, rows, round_seconds);
+                tree_nodes = std::max(tree_nodes, rows - 1);
             }
         }
         if (reuse_prefixes) {
@@ -1798,6 +1809,31 @@ struct SequenceCore<Instance>::Impl {
         Request& r          = *request;
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            // A shared prefix followed by its anchor, or an anchor followed by
+            // the template closure. Save the earlier state while the weights
+            // pass, then publish both steps in order. There is one snapshot:
+            // a shared one is copied out before the new anchor replaces it.
+            const auto split = r.prefilled + n;
+            const auto stop = split < r.anchor_at ? r.anchor_at : prompt_n;
+            const auto next = std::upper_bound(r.shared_at.begin(), r.shared_at.end(), split);
+            if (reuse_prefixes && r.reusable && plain_prompt(r) && !r.observation.prompt_progress &&
+                split == prefill_state_at(r) && split < stop &&
+                (next == r.shared_at.end() || *next >= stop) &&
+                stop - r.prefilled <= executor.prompt_step()) {
+                const auto both = std::span<const TokenId>(r.prompt_tokens)
+                                      .subspan(r.prefilled, stop - r.prefilled);
+                auto& saved = slots[r.slot].snapshot;
+                if (executor.forward_checkpoint(r.slot, both, n, stop == prompt_n, saved)) {
+                    NINFER_CUDA_STAGE("prefill");
+                    end_prefill(request, n, 0, 1, {}, &saved);
+                    end_prefill(request, stop - split, 0, 1);
+                    return;
+                }
+                // Backing the second step may have recalled part of the loan.
+                n = std::min(n, executor.prompt_step());
+            }
+        }
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         // A branched read's last chunk takes the first branches into its pass when the first fits
         // beside it: the sequence keeps the chunk's rows and the branches run from its end.
@@ -1967,7 +2003,8 @@ struct SequenceCore<Instance>::Impl {
     // its first token.
     void end_prefill(const std::shared_ptr<Request>& request, std::uint32_t n,
                      std::uint32_t column, std::uint32_t rows,
-                     std::span<const std::uint32_t> lengths = {}) {
+                     std::span<const std::uint32_t> lengths = {},
+                     const typename Instance::Snapshot* saved = nullptr) {
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
         auto& executor      = *instance.executor;
@@ -1984,13 +2021,13 @@ struct SequenceCore<Instance>::Impl {
         count_prefill(r, r.prefilled - r.reused, r.progress);
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
-            store_image(r.slot, slot.fed, slot.media, nullptr,
+            store_image(r.slot, slot.fed, slot.media, saved,
                         r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
-            executor.snapshot(r.slot, slot.snapshot);
+            if (!saved) { executor.snapshot(r.slot, slot.snapshot); }
             slot.anchor_path  = anchor_path(r);
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
@@ -2724,15 +2761,19 @@ struct SequenceCore<Instance>::Impl {
                 if (instance.executor->options().draft_tree) {
                     auto& r = *drafting.front();
                     const auto row = sample_row(r);
-                    if (row.params->temperature == 0 && !row.counts && !row.logprobs &&
+                    // Penalties and grammar masks depend on the path. An ordinary
+                    // inverse-CDF draw depends only on the target column and depth.
+                    // Gumbel requests retain the drafter coupled to their draw.
+                    if ((row.params->temperature == 0 || !row.params->gumbel) &&
+                        !row.counts && !row.logprobs &&
                         !r.constrained && r.options.execution.bad_words.empty()) {
                         // --draft-tree auto: the controller's current budget, inside what the
                         // executor sized its verification for; a fixed budget is that budget.
                         const bool adaptive = instance.executor->options().draft_tree_auto;
-                        if (adaptive && !tree_cap) { tree_cap.emplace(); }
+                        if (adaptive && !tree_plan && !tree_cap) { tree_cap.emplace(); }
                         const int widest = int(instance.executor->options().draft_tree);
                         const int wanted =
-                            adaptive ? tree_cap->current_cap() : widest;
+                            tree_plan ? int(tree_nodes) : adaptive ? tree_cap->current_cap() : widest;
                         tree_cap_used = std::max(1, std::min({wanted, widest,
                                                              int(max_context - r.position - 1)}));
                         tree.emplace().budget = tree_cap_used;
@@ -2767,6 +2808,15 @@ struct SequenceCore<Instance>::Impl {
                 if (drafted[j].size() > window) {
                     tree.reset(); // Verify the extended chain with the ordinary causal mask.
                 } else {
+                    if (tree_plan) {
+                        const auto remaining = r.output.model_token_budget_remaining(
+                            r.budget->remaining());
+                        const auto room = std::min<std::size_t>(tree->count, remaining - 1);
+                        const auto take = tree_plan->select_tree(
+                            {tree->cum_prob.data() + 1, room}, r.draft_yield.ratio(),
+                            tree_request->predicted_drafts);
+                        if (take) { tree->count = int(take); }
+                    }
                     const auto first = tree->token.begin() + 1;
                     drafted[j].assign(first, first + tree->count);
                     model_prefix.back() = tree->count;
@@ -2805,6 +2855,9 @@ struct SequenceCore<Instance>::Impl {
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) {
             speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+            if (tree && tree_plan) {
+                tree_plan->observe(1, tree->count + 1, seconds(tree_t0, Clock::now()));
+            }
             if (tree && tree_cap && tree_request) {
                 // The whole round's wall time, not device events: on this host the critical path is
                 // the CPU's FFN product, the handshake's queue waits and the host copy back.
@@ -3156,7 +3209,22 @@ struct SequenceCore<Instance>::Impl {
                                        cudaMemcpyDeviceToDevice, stream));
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
-        ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
+        if (tree && configs[0].temperature > 0) {
+            // Same counter and draw as speculative_accept_coupled_drafts:
+            // L + i + 1 with i the depth, regardless of a node's storage column.
+            // Reuse the one-row sampler and its workspace. Every visited node
+            // contributes the target's own sample, including the correction.
+            const Tensor logical(spec_lengths.p, DType::I32, {1});
+            for (int i = 0; i < verified_columns; ++i) {
+                Tensor sampled(static_cast<std::int32_t*>(spec_targets.p) + i, DType::I32, {1});
+                const Tensor column = logits.slice(1, i, 1);
+                ops::sample(column, sampled, static_cast<std::int32_t>(domain), device_config,
+                            logical, ops::kSamplePurposeDecode, *sample_workspace, stream,
+                            tree->depth[i] + 1);
+            }
+        } else {
+            ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
+        }
         auto* host = staged + b * (k + 2);
         std::array<std::int32_t, 16> path{};
         if (tree) {

@@ -198,6 +198,8 @@ void tail(const TailArgs& args, cudaStream_t stream);
 // [stride] outputs.
 void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, int stride,
             cudaStream_t stream);
+// As above, then the Q4_K matrix activation, keeping the BF16 rounding in between.
+void swiglu_q8(const float* x, int tokens, int width, void* out, cudaStream_t stream);
 
 // The capped logits of `columns` head planes (FP32 [columns][stride]):
 // out[c][i] = bf16(cap * tanh(plane[c][i] * multiplier / cap)) for i < vocab, a column every

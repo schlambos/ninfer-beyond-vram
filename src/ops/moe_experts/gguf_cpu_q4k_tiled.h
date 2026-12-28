@@ -75,12 +75,19 @@ struct Q4KTiledLayoutInfo {
 
 // A repacked matrix: where each row's blocks keep their codes and their headers.
 struct Q4KTiledMatrix {
-    const std::uint8_t* codes = nullptr;    // block g of row r at codes + (r * blocks + g) * code_stride
-    const std::uint8_t* meta  = nullptr;    // block g of row r at meta  + (r * blocks + g) * meta_stride
+    const std::uint8_t* codes = nullptr;    // codes + index(r, g) * code_stride
+    const std::uint8_t* meta  = nullptr;    // meta  + index(r, g) * meta_stride
     const std::uint32_t* table = nullptr;   // Split132: (d_hi << 24) | (dmin_hi << 16) | (sc << 8) | m
     int rows = 0, k = 0, blocks = 0;        // blocks: per row
     int code_stride = 144, meta_stride = 144;
     Q4KTiledLayout layout = Q4KTiledLayout::Interleaved144;
+    static constexpr int panel = 8;
+    bool panelled = false; // [row / panel][block][row % panel] instead of [row][block]
+
+    [[nodiscard]] std::size_t index(int row, int block) const noexcept {
+        if (!panelled) { return std::size_t(row) * blocks + block; }
+        return std::size_t(row / panel * panel) * blocks + block * panel + row % panel;
+    }
 };
 
 // Restores one complete stored 144-byte block, including its header and original code order.
@@ -124,10 +131,11 @@ Q4KTiledRepack q4k_tiled_repack_layout(const std::uint8_t* src, std::uint8_t* co
 
 // The same over a range of `blocks` blocks whose Split132 tuple table is already built
 // (q4k_tiled_tuple_table): several threads repack disjoint ranges of one matrix at once.
+// Nonzero panel_blocks is the number of blocks in one row, for whole panels of split rows.
 Q4KTiledRepack q4k_tiled_repack_range(const std::uint8_t* src, std::uint8_t* codes,
                                       std::uint8_t* meta, const std::uint32_t* table,
                                       std::size_t table_entries, std::size_t blocks,
-                                      Q4KTiledLayout layout) noexcept;
+                                      Q4KTiledLayout layout, int panel_blocks = 0) noexcept;
 
 // The table Split132 needs for `blocks` stored blocks: its entries ascending by tuple value (so a
 // range finds its index by a binary search) and their number.
@@ -145,7 +153,7 @@ void q4k_tiled_header(const Q4KTiledMatrix& w, int row, int block, std::uint8_t*
 // block's 16-byte header as stored, then its codes in the tiled order.
 void q4k_tiled_repack(const std::uint8_t* src, std::uint8_t* dst, std::size_t blocks) noexcept;
 
-// Token t's q8_1 codes of `x` (gguf_cpu_rows' layout) in the tiled order: tokens * x.k() bytes.
+// The q8_1 codes of `x` in tiled order [block][token][256]: tokens * x.k() bytes.
 void q4k_tiled_interleave(const GgufCpuActivation& x, std::int8_t* out) noexcept;
 
 // The floats rows [row_begin, row_end) of a call need in `scratch`.
@@ -153,9 +161,10 @@ void q4k_tiled_interleave(const GgufCpuActivation& x, std::int8_t* out) noexcept
 
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every token of x, over the
 // repacked matrix `w` and the interleaved activation `codes`. The bits of gguf_cpu_rows.
+// Set block_major only for load_q4k_tiles (scale and sum planes in the codes' order).
 void q4k_tiled_rows(const Q4KTiledMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
                     int row_begin, int row_end, float* y, std::size_t y_stride,
-                    float* scratch) noexcept;
+                    float* scratch, bool block_major = false) noexcept;
 // M2 compatibility: a buffer filled by q4k_tiled_repack is the Interleaved144 view.
 void q4k_tiled_rows(const GgufCpuMatrix& w, const std::int8_t* codes, const GgufCpuActivation& x,
                     int row_begin, int row_end, float* y, std::size_t y_stride,

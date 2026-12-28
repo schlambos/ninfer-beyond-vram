@@ -1206,6 +1206,30 @@ public:
         return best;
     }
 
+    // The same rate comparison for a single proposal tree. Each heap entry's
+    // probability already includes its ancestors. A prefix earns one token
+    // for the anchor and the probability of visiting each of its other nodes.
+    [[nodiscard]] std::uint32_t select_tree(std::span<const double> nodes, float ratio,
+                                            float& predicted) const noexcept {
+        float best_rate = 0.0F, sum = 0.0F, tokens = 1.0F;
+        std::uint32_t best = 0;
+        predicted = 0.0F;
+        for (std::size_t i = 0; i < nodes.size() && i + 1 < kMaximumWidth; ++i) {
+            const float p = static_cast<float>(nodes[i]);
+            sum += p;
+            tokens += std::min(1.0F, ratio * p);
+            const float cost = seconds_[0][i + 1];
+            if (cost <= 0.0F) { continue; }
+            const float rate = tokens / cost;
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = std::uint32_t(i + 1);
+                predicted = sum;
+            }
+        }
+        return best;
+    }
+
 private:
     [[nodiscard]] static bool valid(std::size_t batch, std::uint32_t width) noexcept {
         return batch != 0 && batch <= kAdaptiveMtpMaximumBatch && width != 0 &&

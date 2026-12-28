@@ -83,6 +83,8 @@ public:
     [[nodiscard]] int k(int tag) const { return jobs_.at(std::size_t(tag)).k; }
     [[nodiscard]] std::uint64_t bytes(int tag) const { return jobs_.at(std::size_t(tag)).bytes; }
     [[nodiscard]] int max_tokens() const noexcept { return options_.max_tokens; }
+    // True only after the CPU repacker has inspected every block of every part.
+    [[nodiscard]] bool uniform_q4k(int tag) const;
 
     // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
     // [t][k(tag)]), for t columns. Capturable. With a GPU share, `workspace` holds its scratch.
@@ -118,6 +120,9 @@ public:
         return jobs_.at(std::size_t(tag)).gpu_rows.at(part);
     }
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept { return resident_bytes_; }
+    // Contiguous staging for the GPU's nonresident row prefixes, unused by
+    // the prompt while HostRows is active. Bind before graph capture.
+    void set_row_staging(DeviceSpan space) noexcept { row_staging_ = space; }
     // Rethrows a worker failure.
     void check() const;
 
@@ -183,8 +188,8 @@ private:
     std::map<int, std::vector<std::int8_t>> interleaved_;
     DeviceBuffer sequence_;   // the handshake's device word
     DeviceBuffer activation_; // the GPU's quantized input
+    DeviceSpan row_staging_{};
     std::unique_ptr<PinnedHostBuffer> input_, output_;
-    DeviceBuffer staged_; // the CPU's rows, copied in before the merge
     DeviceBuffer device_counters_; // opt-in accounting, five uint64 values per tag
     bool device_stats_ = false;
     static constexpr int kDeviceStatJobs = 256;

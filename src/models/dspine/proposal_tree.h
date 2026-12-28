@@ -15,6 +15,9 @@ struct ProposalTree {
     static constexpr int limit = 31, ranks = 16;
     int budget = 0, count = 0;
     std::array<std::int32_t, limit + 1> token{}, parent{}, depth{}, mask{};
+    // Stage 1's cumulative probabilities (ffc818165), in heap order.
+    // Every prefix of that order is itself a valid proposal tree.
+    std::array<double, limit + 1> cum_prob{};
 
     void build(std::int32_t anchor, int k, const std::int32_t* ids, const float* edges) {
         count = 0;
@@ -33,6 +36,7 @@ struct ProposalTree {
         std::array<Choice, ranks * limit> heap;
         int n = 0;
         token[0] = anchor;
+        cum_prob[0] = 1.0;
         parent[0] = depth[0] = 0;
         mask[0] = 1;
         Choice previous{1.0, 0, 0};
@@ -61,6 +65,7 @@ struct ProposalTree {
             count = i;
             std::pop_heap(heap.begin(), heap.begin() + n);
             previous  = heap[--n];
+            cum_prob[i] = previous.probability;
             parent[i] = previous.parent;
             depth[i]  = depth[parent[i]] + 1;
             mask[i]   = mask[parent[i]] | std::int32_t(1U << i);
