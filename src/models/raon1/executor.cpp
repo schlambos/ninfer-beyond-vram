@@ -2622,6 +2622,14 @@ struct Executor::Impl {
                     kva_w_ok = false;
                 }
 
+                // A complete KV block expands to the same K/V in every Q slice of this layer, so its
+                // non-finite scan (check_f16_finite, two 42 MB reads per block) runs once: in the
+                // first slice that covers it. `scanned_upto` is the end of the KV blocks a slice
+                // without any overflow has scanned; the first slice that overflows (for any reason)
+                // clears `scan_trusted` and every later slice scans again, exactly as before.
+                int scanned_upto = 0;
+                bool scan_trusted = true;
+
                 for (int c_beg = 0; c_beg < n_chunks; c_beg += sub_chunks_per_slice) {
                     const int c_end  = std::min(n_chunks, c_beg + sub_chunks_per_slice);
                     const int q_base = chunks[c_beg].off;
@@ -2699,10 +2707,11 @@ struct Executor::Impl {
 
                     // MLA Sub-pass 2: Unabsorbed sm_75 Flash-MLA for slice [q_base, q_base + q_len)
                     bool mla_ovf = false;
+                    const int tot_kv_slice = int(base_pos) + q_base + q_len;
                     if (kv_w_ok) {
                         const __nv_bfloat16* kv_seq_ptr =
                             mla_kv[pl.mla_idx].ptr + std::int64_t(seq) * mla_kv_seq_stride;
-                        const int tot_kv  = int(base_pos) + q_base + q_len;
+                        const int tot_kv  = tot_kv_slice;
                         const float scale = 1.0F / std::sqrt(float(cfg.qk_head_dim()));
                         for (int kv_b = 0; kv_b < tot_kv; kv_b += kSpanSkv) {
                             const int cur_kv = std::min(kSpanSkv, tot_kv - kv_b);
@@ -2711,11 +2720,14 @@ struct Executor::Impl {
                             kernels::mla_expand_kv_f16(n_h, cur_kv, kv_lora, qk_n, d_w_kb16,
                                                        d_w_vb16, d_ckv16, d_knope16, d_v16,
                                                        stream);
-                            kernels::check_f16_finite(d_knope16,
-                                                      std::int64_t(n_h) * cur_kv * qk_n, ovf,
-                                                      stream);
-                            kernels::check_f16_finite(d_v16, std::int64_t(n_h) * cur_kv * v_dim,
-                                                      ovf, stream);
+                            if (!(scan_trusted && kv_b + cur_kv <= scanned_upto)) {
+                                kernels::check_f16_finite(d_knope16,
+                                                          std::int64_t(n_h) * cur_kv * qk_n, ovf,
+                                                          stream);
+                                kernels::check_f16_finite(d_v16,
+                                                          std::int64_t(n_h) * cur_kv * v_dim, ovf,
+                                                          stream);
+                            }
                             kernels::mla_unabs_prefill_sm75(
                                 {d_mla_qnope, d_mla_qex, d_knope16, d_kex16, d_v16, d_mla_o,
                                  d_mla_m, d_mla_l, n_h, q_len, cur_kv, int(base_pos) + q_base,
@@ -2725,6 +2737,11 @@ struct Executor::Impl {
                         mla_ovf = read_overflow();
                     } else {
                         mla_ovf = true;
+                    }
+                    if (mla_ovf) {
+                        scan_trusted = false;
+                    } else {
+                        scanned_upto = std::max(scanned_upto, (tot_kv_slice / kSpanSkv) * kSpanSkv);
                     }
 
                     // MLA Sub-pass 3: reads d_mla_h DIRECTLY from VRAM (ZERO H2D!), applies MLA
