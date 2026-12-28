@@ -141,7 +141,9 @@ public:
     // proposal law candidate_selector_path writes (the candidates truncated by the target's
     // filters, its penalties applied to their edges from the sampler's counts), at a key no
     // target draw shares: a draw of the law proposal_planes() reports, which rejection-sampling
-    // verification takes as the proposal.
+    // verification takes as the proposal. Each call draws at a stream of its own (the sampler's
+    // seed mixed with the call's serial), and the confidence it returns for such a row is the
+    // probability of the row's most likely candidate at each step, not of the draft drawn there.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                std::span<const std::uint32_t> positions, std::uint32_t k,
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,

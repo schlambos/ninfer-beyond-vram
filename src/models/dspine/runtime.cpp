@@ -19,6 +19,16 @@
 namespace ninfer::models::dspine {
 namespace {
 
+// The seed of one drafter call's proposal draws: the request's seed mixed with the call's serial
+// (splitmix64 finalizer; the add is injective in the serial, the finalizer a bijection), so two
+// calls of one request never key a draw alike.
+std::uint64_t proposal_stream_seed(std::uint64_t seed, std::uint64_t serial) noexcept {
+    std::uint64_t x = seed + serial * 0x9E3779B97F4A7C15ull;
+    x               = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x               = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
 constexpr std::size_t kAlign            = 256;
 constexpr std::size_t kMaxRows          = 8;
 constexpr std::uint32_t kCommitGraphMax = 16;
@@ -561,12 +571,23 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                 config.top_k       = samplers[j].top_k;
                 config.top_p       = samplers[j].top_p;
                 config.min_p       = samplers[j].min_p;
-                config.seed        = samplers[j].seed;
-                config.draw        = samplers[j].draw;
-                // A proposal row's penalties and the counts they read (a Gumbel row's are zero).
-                config.presence_penalty  = samplers[j].presence_penalty;
-                config.frequency_penalty = samplers[j].frequency_penalty;
-                config.token_counts      = samplers[j].token_counts;
+                // A proposal row draws at a stream of this call's own (the request's seed mixed
+                // with the call's serial): a drafter call that follows another at the same
+                // positions (a block re-drawn after a rejection, anchored one token on) never
+                // re-uses a uniform that may already have decided what the earlier block's
+                // drafts were verified for.
+                const bool proposal = samplers[j].draw == ops::kSampleDrawProposal;
+                config.seed         = proposal ? proposal_stream_seed(samplers[j].seed, proposal_serial_ + 1)
+                                               : samplers[j].seed;
+                config.draw         = samplers[j].draw;
+                // Only a proposal row takes penalties, and the counts they read: the target's
+                // penalties are those of the target's own draws, which a Gumbel row's drafter
+                // leaves to the verification.
+                if (proposal) {
+                    config.presence_penalty  = samplers[j].presence_penalty;
+                    config.frequency_penalty = samplers[j].frequency_penalty;
+                    config.token_counts      = samplers[j].token_counts;
+                }
             }
             configs[j] = config;
         }

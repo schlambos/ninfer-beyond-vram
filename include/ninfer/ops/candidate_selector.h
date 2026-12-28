@@ -68,7 +68,11 @@ namespace ninfer::ops {
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. With `confidence`,
  * contiguous FP32 [K,B], the Op also stores at [i,b] the selected candidate's probability under
- * the FP32 softmax of edge at temperature 1, whatever the row's temperature. Every output is
+ * the FP32 softmax of edge at temperature 1, whatever the row's temperature, except for a proposal
+ * row (a coupled kSampleDrawProposal row at a positive temperature): its value is the most likely
+ * candidate's probability, which does not depend on the candidate the draw selects (a draft policy
+ * that reads it then never reads a draft's own value: rejection-sampling verification is exact only
+ * if whether a draft is verified does not depend on the draft). Every output is
  * completely overwritten. Inputs, outputs, codebooks, and the config array must be pairwise
  * non-overlapping. The Op has no persistent state or internal allocation. Caller workspace is
  * transient and must not overlap any input or output.

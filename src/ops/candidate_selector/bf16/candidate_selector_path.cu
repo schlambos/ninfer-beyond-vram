@@ -174,7 +174,13 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
 }
 
 // A warp's draw; with `confidence`, lane 0 also stores the drawn candidate's probability under
-// the softmax of the edges at temperature 1.
+// the softmax of the edges at temperature 1, except for a proposal row (a filtered row that does
+// not draw by Gumbel, at a positive temperature): it stores the probability of the most likely
+// candidate. A rejection-sampling verification is exact only if whether a draft is verified does
+// not depend on the draft's own value (the draft policy decides from these confidences), and the
+// drawn candidate's probability does; the most likely candidate's depends on the drafts before this
+// one (the edges' predecessor and the penalties' overlay) and on nothing the draw at this step
+// decides. A greedy row's drawn candidate is the most likely one, so its value is the same.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
                          bool gumbel, bool filtered, const Truncation& cut, int token, float* q,
                          float* confidence) {
@@ -185,7 +191,9 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
     if (confidence != nullptr) {
         const float weight = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
         const float total  = warp_sum(weight);
-        const float mine   = __shfl_sync(kFullWarpMask, weight, selected);
+        const bool proposal = filtered && !gumbel && temperature > 0.0F;
+        // The largest weight is exp(0) = 1: the value a greedy row's draw reads from its lane.
+        const float mine   = proposal ? 1.0F : __shfl_sync(kFullWarpMask, weight, selected);
         if (lane == 0) *confidence = mine / total;
     }
     return selected;
