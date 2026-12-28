@@ -3184,14 +3184,9 @@ struct ExpertDelivery::Impl {
 
     std::size_t fxs_refill_from_host_locked(bool include_lent) {
         if (!options.fxs || !fxs_host || released || all_resident) { return 0; }
-        std::size_t avail_pers = 0;
-        for (const auto& pool : pools) {
-            const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
-            if (pool.free.size() > keep) { avail_pers += pool.free.size() - keep; }
-        }
-        const std::size_t avail_lent = include_lent ? fxs_free_lent.size() : 0;
-        const std::size_t budget = avail_pers + avail_lent;
-        if (budget == 0) { return 0; }
+        std::size_t total_free = include_lent ? fxs_free_lent.size() : 0;
+        for (const auto& pool : pools) { total_free += pool.free.size(); }
+        if (total_free <= fxs_reserve_target()) { return 0; }
 
         std::vector<std::vector<double>> saved_bonus(layers.size());
         if (prompt_is_continuation) {
@@ -3265,10 +3260,10 @@ struct ExpertDelivery::Impl {
         for (const auto& t : ranked) {
             auto& layer = layers[t.li];
             auto& pool  = pools[layer.pool];
-            const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+            if (fxs_free_vram_count(layer.pool) <= fxs_reserve_target()) { continue; }
             bool dst_is_lent = false;
             std::int32_t dst_idx = -1;
-            if (pool.free.size() > keep) {
+            if (!pool.free.empty()) {
                 dst_idx = pool.free.back();
                 pool.free.pop_back();
                 dst_is_lent = false;
@@ -3932,7 +3927,10 @@ struct ExpertDelivery::Impl {
                     }
                 }
             }
-            if (!fxs_d2h_pending.empty()) { fxs_commit_d2h_only(); }
+            if (!fxs_d2h_pending.empty()) {
+                fxs_issue_d2h();
+                fxs_commit_d2h_only();
+            }
         }
         for (std::uint32_t i = 0; i < per_bank; ++i) {
             const auto l = lo + std::int32_t(i);
