@@ -726,7 +726,56 @@ struct ExpertDelivery::Impl {
     bool io_fixed_bufs = false;
     std::atomic<std::uint64_t> drive_inflight_bytes[2]{{0}, {0}};
     std::atomic<std::uint64_t> demand_inflight_bytes{0};
-    std::atomic<double> drive_bw_ewma[2]{{6.4e9}, {4.3e9}};
+    std::atomic<double> drive_bw_ewma[2]{{6.5e9}, {4.2e9}};
+    // Wave 3 Unified Persistent Async io_uring pipeline (single service-thread ring for both
+    // demand and L+1/L+2/L+3 NVMe lookahead, zero QD=0 drains, zero pf_thread/pf_mu contention).
+    bool unified_async_io = false;
+    float la_nvme_min_w_l2 = 0.25F;
+    float la_nvme_min_w_l3 = 0.32F;
+    std::uint32_t async_pf_max_inflight = 10U;
+    std::uint32_t async_pf_demand_max_exp = 6U;
+    static constexpr std::uint32_t kAsyncGroupDemand = 0U;
+    static constexpr std::uint32_t kAsyncGroupPf     = 1U;
+    static constexpr std::size_t   kAsyncPfSlots     = 32;
+    static constexpr std::uint64_t kAsyncTagPfBit    = 1ULL << 63;
+    struct AsyncPfSlot {
+        static constexpr std::size_t kMaxPieces = 16;
+        std::int32_t  li = -1;
+        std::int32_t  exp = -1;
+        std::int32_t  hslot = -1;
+        std::uint8_t  state = 0; // 0=free, 1=inflight, 2=ready_pinned
+        std::uint16_t gen = 0;
+        std::uint32_t nb = 0;
+        std::uint32_t rem_pieces = 0;
+        std::uint32_t total_pieces = 0;
+        std::uint64_t bytes[2]{0, 0};
+        std::uint32_t pfx[2]{0, 0};
+        bool          failed = false;
+        bool          used = false;
+        std::uint8_t  piece_blob[kMaxPieces]{};
+        std::uint8_t  piece_drive[kMaxPieces]{};
+        std::uint8_t  piece_done[kMaxPieces]{};
+        std::uint64_t piece_off[kMaxPieces]{};
+        std::uint64_t piece_len[kMaxPieces]{};
+        // Active in-flight join state during current serve(L) call (service thread only):
+        bool          joined = false;
+        std::byte*    join_dst[2]{nullptr, nullptr};
+        bool          join_force_main = false;
+        bool          join_fallback_needed = false;
+    };
+    std::unique_ptr<AsyncPfSlot[]> async_pf_slots;
+    std::vector<std::int16_t>      async_pf_map;
+    std::uint32_t                  async_pf_inflight_experts = 0;
+    std::size_t                    async_pf_cursor = 0;
+    std::uint32_t                  async_la_last_seq = 0;
+    std::vector<std::int16_t>      serve_async_joined_slots;
+    std::vector<std::int16_t>      serve_async_ready_pins;
+    std::vector<StagedCopy>        serve_async_prelanded_copies;
+    std::vector<FileReadQueue::AsyncReadOp> async_submit_buf;
+    std::vector<FileReadQueue::AsyncReadOp> async_demand_ops;
+    std::atomic<bool>              kick_la_pending{false};
+    std::atomic<std::uint64_t>     async_drain_req{0};
+    std::atomic<std::uint64_t>     async_drain_ack{0};
     // Reusable scratch vectors for read_cold_striped (eliminates ~10 vector allocs/layer x 41K).
     std::vector<transport::LogicalRead> rc_logical;
     std::vector<std::size_t> rc_orig_index;
@@ -1356,17 +1405,16 @@ struct ExpertDelivery::Impl {
                 };
                 const char* la_e = std::getenv("NINFER_HY4_LOOKAHEAD");
                 const bool la_on = !(la_e && la_e[0] == '0');
-                const std::uint32_t gk = parse_u_early("NINFER_LA_GPU_K", 6U, 0U, 14U);
-                const std::uint32_t gcap = parse_u_early("NINFER_LA_GPU_CAP", 0U, 0U, 14U);
+                const std::uint32_t gk = parse_u_early("NINFER_LA_GPU_K", 10U, 0U, 16U);
+                const std::uint32_t gcap = parse_u_early("NINFER_LA_GPU_CAP", 8U, 0U, 16U);
                 const std::uint32_t per_b = (!la_on || gk == 0U)
                     ? 0U
                     : (gcap > 0U ? std::min<std::uint32_t>(16U, std::min(gk, gcap))
-                                 : std::min<std::uint32_t>(16U, std::min<std::uint32_t>(gk + 1U, 14U)));
-                // Size banks[0] to decode_scratch_slots (default 56 so Q=16..24 post-DFly/chain
-                // verify bursts never overflow into un-demoted VRAM eviction, giving +24 scratch
-                // slots over baseline 32 at 0 extra VRAM when LA_GPU_CAP=4 -> 56+8=64) + 2*per_b.
+                                 : std::min<std::uint32_t>(16U, std::min<std::uint32_t>(gk + 1U, 16U)));
+                // Size banks[0] to decode_scratch_slots (default 48 for Q<=16 verify) + 2*per_b
+                // (default 2*8=16 GPU lookahead slots -> 48+16=64 slots, 0 extra VRAM vs baseline!).
                 const std::uint32_t want_scratch =
-                    parse_u_early("NINFER_DECODE_SCRATCH_SLOTS", 56U, 16U, options.bank_slots);
+                    parse_u_early("NINFER_DECODE_SCRATCH_SLOTS", 48U, 16U, options.bank_slots);
                 const std::uint32_t total_b0 =
                     std::min<std::uint32_t>(options.bank_slots, want_scratch + 2U * per_b);
                 if (total_b0 >= 2U * per_b + 16U) {
@@ -2113,31 +2161,34 @@ struct ExpertDelivery::Impl {
                         const long v = std::strtol(e, nullptr, 10);
                         return (v >= long(lo) && v <= long(hi)) ? std::uint32_t(v) : def;
                     };
-                    la_gpu_k        = parse_u("NINFER_LA_GPU_K", 6U, 0U, 14U);
-                    la_gpu_cap      = parse_u("NINFER_LA_GPU_CAP", 0U, 0U, 14U);
+                    auto parse_f = [](const char* k, float def, float lo, float hi) {
+                        const char* e = std::getenv(k);
+                        if (!e || !e[0]) { return def; }
+                        char* end = nullptr;
+                        const float v = std::strtof(e, &end);
+                        return (end != e && std::isfinite(v) && v >= lo && v <= hi) ? v : def;
+                    };
+                    la_gpu_k        = parse_u("NINFER_LA_GPU_K", 10U, 0U, 16U);
+                    la_gpu_cap      = parse_u("NINFER_LA_GPU_CAP", 8U, 0U, 16U);
                     if (const char* ls = std::getenv("NINFER_LA_GPU_STREAM"); ls && ls[0] == '0') {
                         la_gpu_stream_en = false;
                     }
-                    la_nvme_k_pre1  = parse_u("NINFER_LA_NVME_PRE1", 2U, 0U, 12U);
-                    la_nvme_k_post1 = parse_u("NINFER_LA_NVME_POST1", 2U, 0U, 12U);
-                    la_nvme_k_pre2  = parse_u("NINFER_LA_NVME_PRE2", 0U, 0U, 12U);
-                    la_nvme_k_pre3  = parse_u("NINFER_LA_NVME_PRE3", 0U, 0U, 12U);
-                    // Default LA_NVME_MIN_W=0.18 filters lowest ~14% speculative NVMe tail (cache-sim #22).
-                    la_nvme_min_w = host_cache ? 0.18F : 0.0F;
-                    if (const char* mw = std::getenv("NINFER_LA_NVME_MIN_W"); mw && mw[0]) {
-                        char* end = nullptr;
-                        const float v = std::strtof(mw, &end);
-                        if (end != mw && std::isfinite(v) && v >= 0.0F && v <= 10.0F) {
-                            la_nvme_min_w = v;
-                        }
-                    }
-                    if (const char* gw = std::getenv("NINFER_LA_GPU_MIN_W"); gw && gw[0]) {
-                        char* end = nullptr;
-                        const float v = std::strtof(gw, &end);
-                        if (end != gw && std::isfinite(v) && v >= 0.0F && v <= 10.0F) {
-                            la_gpu_min_w = v;
-                        }
-                    }
+                    const char* ua_env = std::getenv("NINFER_UNIFIED_ASYNC_IO");
+                    const bool want_unified_async = !(ua_env && ua_env[0] == '0');
+                    const bool can_unified_async =
+                        want_unified_async && cold_queue && cold_queue->async_supported() &&
+                        host_cache && !direct && !xport_enabled && !pf_all_files.empty();
+                    la_nvme_k_pre1  = parse_u("NINFER_LA_NVME_PRE1", can_unified_async ? 3U : 2U, 0U, 12U);
+                    la_nvme_k_post1 = parse_u("NINFER_LA_NVME_POST1", can_unified_async ? 3U : 2U, 0U, 12U);
+                    la_nvme_k_pre2  = parse_u("NINFER_LA_NVME_PRE2", can_unified_async ? 3U : 0U, 0U, 12U);
+                    la_nvme_k_pre3  = parse_u("NINFER_LA_NVME_PRE3", can_unified_async ? 2U : 0U, 0U, 12U);
+                    // Decaying per-hop confidence gates (L1 0.18 / L2 0.25 / L3 0.32; GPU 0.12).
+                    la_nvme_min_w    = parse_f("NINFER_LA_NVME_MIN_W",    host_cache ? 0.18F : 0.0F, 0.0F, 10.0F);
+                    la_nvme_min_w_l2 = parse_f("NINFER_LA_NVME_MIN_W_L2", host_cache ? 0.25F : 0.0F, 0.0F, 10.0F);
+                    la_nvme_min_w_l3 = parse_f("NINFER_LA_NVME_MIN_W_L3", host_cache ? 0.32F : 0.0F, 0.0F, 10.0F);
+                    la_gpu_min_w     = parse_f("NINFER_LA_GPU_MIN_W",     host_cache ? 0.12F : 0.0F, 0.0F, 10.0F);
+                    async_pf_max_inflight   = parse_u("NINFER_ASYNC_PF_MAX_INFLIGHT", 10U, 1U, 24U);
+                    async_pf_demand_max_exp = parse_u("NINFER_ASYNC_PF_DEMAND_MAX_EXP", 6U, 0U, 32U);
                     la_nvme_max_batch = parse_u("NINFER_LA_NVME_MAX_BATCH", 0U, 0U, 16U);
                     const std::uint32_t sc_kib = parse_u("NINFER_COLD_SUBCHUNK_KIB", 512U, 0U, 4096U);
                     cold_subchunk_bytes = std::uint64_t(sc_kib) << 10U;
@@ -2163,7 +2214,15 @@ struct ExpertDelivery::Impl {
                         for (std::size_t i = 0; i < layers.size() * max_experts; ++i) {
                             vram_present[i].store(0, std::memory_order_relaxed);
                         }
-                        if (want_nvme_pf) {
+                        if (want_nvme_pf && can_unified_async) {
+                            unified_async_io = true;
+                            pf_direct_host   = true;
+                            la_nvme_active   = true;
+                            async_pf_slots   = std::make_unique<AsyncPfSlot[]>(kAsyncPfSlots);
+                            async_pf_map.assign(layers.size() * max_experts, -1);
+                            async_submit_buf.reserve(64);
+                            async_demand_ops.reserve(64);
+                        } else if (want_nvme_pf) {
                             const std::size_t pf_qd = direct_qd ? direct_qd : (artifact_files != 0 ? 128 : 64);
                             pf_queue = FileReadQueue::open(pf_all_files, true, pf_qd);
                             if (pf_queue) {
@@ -2255,16 +2314,20 @@ struct ExpertDelivery::Impl {
                         }
                         la_enabled = true;
                         std::fprintf(stderr,
-                                     "expert delivery: lookahead prefetcher enabled (NVMe ring=%zu slots/%.1f MiB THP=%d direct_host=%d fixed_bufs=%d, GPU ring=2x%u (base=%u/bank0=%u), gpu_k=%u, gpu_cap=%u, gpu_min_w=%.3f, gpu_stream=%s, nvme_k=%u/%u/%u, nvme_min_w=%.3f, nvme_max_batch=%u, subchunk=%uKiB)\n",
-                                     la_nvme_active ? kPfRingSlots : std::size_t(0),
+                                     "expert delivery: lookahead prefetcher enabled (mode=%s NVMe ring=%zu slots/%.1f MiB THP=%d direct_host=%d fixed_bufs=%d max_inf=%u, GPU ring=2x%u (base=%u/bank0=%u), gpu_k=%u, gpu_cap=%u, gpu_min_w=%.3f, gpu_stream=%s, nvme_k=%u/%u/%u/%u, nvme_min_w=%.2f/%.2f/%.2f, nvme_max_batch=%u, subchunk=%uKiB)\n",
+                                     unified_async_io ? "unified-async" : "pf-thread",
+                                     la_nvme_active ? (unified_async_io ? kAsyncPfSlots : kPfRingSlots) : std::size_t(0),
                                      double(pf_mem_bytes) / 1048576.0, int(pf_mem_thp),
                                      int(pf_direct_host),
-                                     int(pf_queue && pf_queue->using_fixed_buffers()),
+                                     int((unified_async_io ? cold_queue : pf_queue) &&
+                                         (unified_async_io ? cold_queue->using_fixed_buffers() : pf_queue->using_fixed_buffers())),
+                                     async_pf_max_inflight,
                                      gpu_pref_per_bank, gpu_pref_base, mini_bank_cap,
                                      la_gpu_k, la_gpu_cap, double(la_gpu_min_w),
                                      la_copies ? "dedicated-low" : "shared-copies",
-                                     la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2,
-                                     double(la_nvme_min_w), la_nvme_max_batch, sc_kib);
+                                     la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, la_nvme_k_pre3,
+                                     double(la_nvme_min_w), double(la_nvme_min_w_l2), double(la_nvme_min_w_l3),
+                                     la_nvme_max_batch, sc_kib);
                     }
                 }
             }
@@ -5798,6 +5861,754 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Wave 3 Unified Persistent Async io_uring Pipeline (service thread only)
+    // -----------------------------------------------------------------------
+    static constexpr std::uint64_t encode_async_pf_tag(std::size_t slot_idx,
+                                                       std::uint16_t gen,
+                                                       std::size_t piece_idx) noexcept {
+        return kAsyncTagPfBit |
+               (std::uint64_t(gen & 0x7FFFU) << 48) |
+               (std::uint64_t(slot_idx & 0xFFFFU) << 32) |
+               std::uint64_t(piece_idx & 0xFFFFU);
+    }
+
+    void handle_async_pf_completion(std::uint64_t user_tag, const QueuedReadResult& res,
+                                    cudaStream_t active_h2d_stream) {
+        if (!unified_async_io || !async_pf_slots || !host_cache) { return; }
+        const std::size_t slot_idx = std::size_t((user_tag >> 32) & 0xFFFFULL);
+        const std::uint16_t gen    = std::uint16_t((user_tag >> 48) & 0x7FFFULL);
+        const std::size_t piece_idx = std::size_t(user_tag & 0xFFFFULL);
+        if (slot_idx >= kAsyncPfSlots) { return; }
+        auto& ps = async_pf_slots[slot_idx];
+        if (ps.state != 1 || ps.gen != gen || piece_idx >= ps.total_pieces) { return; }
+        const std::uint8_t d = ps.piece_drive[piece_idx] < 2U ? ps.piece_drive[piece_idx] : std::uint8_t(0);
+        const std::uint64_t plen = ps.piece_len[piece_idx];
+        drive_inflight_bytes[d].fetch_sub(plen, std::memory_order_relaxed);
+        if (res.error != 0) {
+            ps.failed = true;
+        } else {
+            ps.piece_done[piece_idx] = 1;
+            pf_nvme_read_bytes_ctr.fetch_add(plen, std::memory_order_relaxed);
+            if (ps.joined && active_h2d_stream != nullptr && ps.hslot >= 0 && plen > 0) {
+                const std::size_t b = ps.piece_blob[piece_idx];
+                const std::uint64_t off = ps.piece_off[piece_idx];
+                if (b < 2 && ps.join_dst[b] != nullptr) {
+                    const std::uint8_t* src = host_cache->stage_buf(ps.hslot, b) + ps.pfx[b] + off;
+                    transfer(active_h2d_stream, ps.join_dst[b] + off, src, src,
+                             std::size_t(plen), cudaMemcpyHostToDevice);
+                }
+            }
+        }
+        if (ps.rem_pieces > 0 && --ps.rem_pieces == 0) {
+            if (async_pf_inflight_experts > 0) { --async_pf_inflight_experts; }
+            if (ps.joined) {
+                // Keep ps.hslot staged (un-evictable, un-freeable) until finalize_serve_async_joins()
+                // runs after finish(copies), guaranteeing zero UAF while H2D DMA is in flight.
+                if (ps.failed) { ps.join_fallback_needed = true; }
+            } else {
+                if (!ps.failed && ps.hslot >= 0) {
+                    const std::int32_t committed =
+                        host_cache->stage_commit_pinned(ps.hslot, /*force_main=*/false);
+                    if (committed >= 0) {
+                        ps.hslot = committed;
+                        ps.state = 2;
+                    } else {
+                        ps.hslot = -1;
+                        ps.failed = true;
+                    }
+                }
+                if (ps.failed) {
+                    if (ps.hslot >= 0) {
+                        host_cache->stage_abort(ps.hslot);
+                        ps.hslot = -1;
+                    }
+                    if (ps.li >= 0 && ps.exp >= 0) {
+                        const std::size_t k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                        if (k < async_pf_map.size() && async_pf_map[k] == std::int16_t(slot_idx)) {
+                            async_pf_map[k] = -1;
+                        }
+                    }
+                    ps.li = ps.exp = -1;
+                    ps.state = 0;
+                }
+            }
+        }
+    }
+
+    void finalize_serve_async_joins() noexcept {
+        if (!unified_async_io || !async_pf_slots || !host_cache) { return; }
+        for (const std::int16_t s : serve_async_joined_slots) {
+            if (s < 0 || std::size_t(s) >= kAsyncPfSlots) { continue; }
+            auto& ps = async_pf_slots[std::size_t(s)];
+            if (ps.rem_pieces == 0) {
+                if (ps.li >= 0 && ps.exp >= 0) {
+                    const std::size_t k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                    if (k < async_pf_map.size() && async_pf_map[k] == s) { async_pf_map[k] = -1; }
+                }
+                if (ps.hslot >= 0) {
+                    if (!ps.failed) {
+                        host_cache->stage_commit(ps.hslot, ps.join_force_main);
+                    } else {
+                        host_cache->stage_abort(ps.hslot);
+                    }
+                    ps.hslot = -1;
+                }
+                ps.li = ps.exp = -1;
+                ps.state = 0;
+                ps.joined = false;
+                ps.join_fallback_needed = false;
+            } else {
+                // Abnormal unwind before join completed: detach so future completion cleans up.
+                ps.joined = false;
+                ps.join_dst[0] = ps.join_dst[1] = nullptr;
+            }
+        }
+        serve_async_joined_slots.clear();
+        serve_async_ready_pins.clear();
+        serve_async_prelanded_copies.clear();
+    }
+
+    void drain_unified_async() {
+        if (!unified_async_io || !cold_queue || !async_pf_slots) { return; }
+        auto pf_cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+            if ((tag & kAsyncTagPfBit) != 0) {
+                handle_async_pf_completion(tag, res, nullptr);
+            }
+        };
+        if (cold_queue->async_inflight() > 0) {
+            cold_queue->drain_async(pf_cb);
+        }
+        for (std::size_t s = 0; s < kAsyncPfSlots; ++s) {
+            auto& ps = async_pf_slots[s];
+            if (ps.li >= 0 && ps.exp >= 0) {
+                const std::size_t k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                if (k < async_pf_map.size() && async_pf_map[k] == std::int16_t(s)) {
+                    async_pf_map[k] = -1;
+                }
+            }
+            if (host_cache && ps.hslot >= 0) {
+                if (ps.state == 1) { host_cache->stage_abort(ps.hslot); }
+                else if (ps.state == 2) { host_cache->unpin_pref(ps.hslot); }
+                ps.hslot = -1;
+            }
+            ps.li = ps.exp = -1;
+            ps.state = 0;
+            ps.rem_pieces = 0;
+            ps.joined = false;
+            ps.join_fallback_needed = false;
+        }
+        async_pf_inflight_experts = 0;
+        serve_async_joined_slots.clear();
+        serve_async_ready_pins.clear();
+        serve_async_prelanded_copies.clear();
+    }
+
+    void request_drain_unified_async() {
+        if (!unified_async_io) { return; }
+        if (!service.joinable()) {
+            drain_unified_async();
+            return;
+        }
+        const std::uint64_t target = async_drain_req.fetch_add(1, std::memory_order_acq_rel) + 1;
+        while (async_drain_ack.load(std::memory_order_acquire) < target &&
+               !stopping.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+
+    void pump_unified_async_pf(int cur_li, bool allow_submit, std::size_t max_new_experts,
+                               const FileReadQueue::AsyncCompleteFn& active_cb = {}) {
+        if (!unified_async_io || !cold_queue || !host_cache || !la_ring_host || !async_pf_slots) {
+            return;
+        }
+        const FileReadQueue::AsyncCompleteFn default_pf_cb =
+            [&](std::uint64_t tag, const QueuedReadResult& res) {
+                if ((tag & kAsyncTagPfBit) != 0) {
+                    handle_async_pf_completion(tag, res, nullptr);
+                }
+            };
+        const auto& cb = active_cb ? active_cb : default_pf_cb;
+        if (cold_queue->async_inflight() > 0) {
+            (void)cold_queue->poll_async(cb);
+        }
+        if (!allow_submit || max_new_experts == 0 ||
+            async_pf_inflight_experts >= async_pf_max_inflight) {
+            return;
+        }
+        const std::uint32_t lat = la_ring_host->latest_seq;
+        if (lat == async_la_last_seq) { return; }
+        if (lat - async_la_last_seq > 12U) { async_la_last_seq = lat - 8U; }
+
+        std::vector<std::pair<std::size_t, std::int32_t>> cand_l1, cand_l2, cand_l3;
+        cand_l1.reserve(16);
+        cand_l2.reserve(12);
+        cand_l3.reserve(8);
+        const int n_layers_i = int(layers.size());
+        for (std::uint32_t seq = lat; seq != async_la_last_seq; --seq) {
+            const auto& sl = la_ring_host->slots[seq & (kExpertLookaheadRingSize - 1U)];
+            if (sl.seq != seq) { continue; }
+            const std::uint32_t tli  = sl.target_li;
+            const std::uint32_t cnt  = std::min<std::uint32_t>(sl.count, kExpertLookaheadMaxIds);
+            const std::uint32_t toks = sl.tokens;
+            const std::uint32_t kind = sl.kind;
+            std::int32_t local_ids[kExpertLookaheadMaxIds];
+            std::uint16_t local_scores[kExpertLookaheadMaxIds];
+            const bool local_has_scores = (sl.has_scores != 0);
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                local_ids[i] = sl.ids[i];
+                local_scores[i] = local_has_scores ? sl.score_fp16[i] : 0U;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (sl.seq != seq || tli >= layers.size()) { continue; }
+            if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
+
+            const bool wide_pre_dfly = (toks >= 4U);
+            std::uint32_t cap = 0;
+            float min_w = la_nvme_min_w;
+            auto* dst_vec = &cand_l1;
+            if (kind == kLookaheadPostL1) {
+                cap = la_nvme_k_post1;
+                min_w = la_nvme_min_w;
+                dst_vec = &cand_l1;
+            } else if (kind == kLookaheadPreL1) {
+                cap = la_nvme_k_pre1;
+                min_w = la_nvme_min_w;
+                dst_vec = &cand_l1;
+            } else if (kind == kLookaheadPreL2) {
+                cap = la_nvme_k_pre2 > 0 ? la_nvme_k_pre2 : (wide_pre_dfly ? la_nvme_k_pre1 : 0U);
+                min_w = la_nvme_min_w_l2;
+                dst_vec = &cand_l2;
+            } else {
+                cap = la_nvme_k_pre3 > 0 ? la_nvme_k_pre3
+                                         : (wide_pre_dfly ? std::min<std::uint32_t>(la_nvme_k_pre1, 2U) : 0U);
+                min_w = la_nvme_min_w_l3;
+                dst_vec = &cand_l3;
+            }
+            if (cap == 0) { continue; }
+            const std::uint32_t rcut = (kind == kLookaheadPreL1)  ? 4U
+                                     : (kind == kLookaheadPostL1) ? 6U : 8U;
+            const std::uint32_t hi_cnt =
+                std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
+            std::uint8_t seen[512]{};
+            std::uint32_t added = 0;
+            const bool use_min_w = local_has_scores && (min_w > 0.0F);
+            for (std::uint32_t i = 0; i < hi_cnt && added < cap; ++i) {
+                const int e = local_ids[i];
+                if (e < 0 || e >= int(max_experts) || seen[e]) { continue; }
+                seen[e] = 1;
+                if (local_has_scores) {
+                    const float w = decode_fp16_weight(local_scores[i]);
+                    if (std::isfinite(w)) {
+                        pf_nvme_score_cnt_ctr.fetch_add(1, std::memory_order_relaxed);
+                        if (w > 0.0F) {
+                            pf_nvme_score_sum_milli_ctr.fetch_add(
+                                std::uint64_t(double(w) * 1000.0), std::memory_order_relaxed);
+                        }
+                        float cur_min = pf_nvme_score_min_ctr.load(std::memory_order_relaxed);
+                        while (w < cur_min && !pf_nvme_score_min_ctr.compare_exchange_weak(
+                                                  cur_min, w, std::memory_order_relaxed)) {}
+                        float cur_max = pf_nvme_score_max_ctr.load(std::memory_order_relaxed);
+                        while (w > cur_max && !pf_nvme_score_max_ctr.compare_exchange_weak(
+                                                  cur_max, w, std::memory_order_relaxed)) {}
+                    }
+                    if (use_min_w && !(w >= min_w)) {
+                        pf_nvme_filtered_low_w_ctr.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                const std::size_t key = std::size_t(tli) * max_experts + std::size_t(e);
+                if (vram_present && vram_present[key].load(std::memory_order_relaxed)) { continue; }
+                if (host_cache->contains(tli, e)) { continue; }
+                if (async_pf_map[key] >= 0) { continue; }
+                if (!on_file(layers[tli].source.experts[std::size_t(e)])) { continue; }
+                dst_vec->emplace_back(std::size_t(tli), e);
+                ++added;
+            }
+        }
+        async_la_last_seq = lat;
+
+        const std::size_t room_exp =
+            std::min<std::size_t>(max_new_experts,
+                                  std::size_t(async_pf_max_inflight - async_pf_inflight_experts));
+        std::vector<std::pair<std::size_t, std::int32_t>> picked_cands;
+        picked_cands.reserve(room_exp);
+        auto take_from = [&](const std::vector<std::pair<std::size_t, std::int32_t>>& src) {
+            for (const auto& kv : src) {
+                if (picked_cands.size() >= room_exp) { break; }
+                bool dup = false;
+                for (const auto& ex : picked_cands) {
+                    if (ex == kv) { dup = true; break; }
+                }
+                if (!dup) { picked_cands.push_back(kv); }
+            }
+        };
+        take_from(cand_l1);
+        take_from(cand_l2);
+        take_from(cand_l3);
+        if (picked_cands.empty()) { return; }
+
+        const std::size_t cap_slots = cold_queue->async_capacity();
+        const std::size_t reserve_demand = std::min<std::size_t>(32, cap_slots / 2);
+        async_submit_buf.clear();
+        const double bw0 = std::max(5.0e8, drive_bw_ewma[0].load(std::memory_order_relaxed));
+        const double bw1 = std::max(5.0e8, drive_bw_ewma[1].load(std::memory_order_relaxed));
+        std::uint64_t load[2] = {
+            drive_inflight_bytes[0].load(std::memory_order_relaxed),
+            drive_inflight_bytes[1].load(std::memory_order_relaxed),
+        };
+
+        auto is_pinned_for_serve = [&](std::size_t idx) noexcept {
+            for (const std::int16_t p : serve_async_ready_pins) {
+                if (p == std::int16_t(idx)) { return true; }
+            }
+            return false;
+        };
+
+        for (const auto& [tli, e] : picked_cands) {
+            if (cold_queue->async_inflight() + async_submit_buf.size() + 4 > cap_slots - reserve_demand) {
+                break;
+            }
+            const std::size_t key = tli * max_experts + std::size_t(e);
+            if (async_pf_map[key] >= 0 || host_cache->contains(tli, e)) { continue; }
+            const auto& blobs = layers[tli].source.experts[std::size_t(e)];
+            if (blobs.empty() || blobs.size() > 2) { continue; }
+            bool ok = true;
+            std::uint32_t prefixes[HostExpertCache::kMaxBlobs]{};
+            for (std::size_t b = 0; b < blobs.size(); ++b) {
+                if (blobs[b].pinned || blobs[b].stored_bytes || blobs[b].pal2_bytes ||
+                    blobs[b].extents.size() != 1 || blobs[b].extents[0].bytes != blobs[b].bytes) {
+                    ok = false; break;
+                }
+                prefixes[b] = std::uint32_t(blobs[b].extents[0].offset & 4095ULL);
+            }
+            if (!ok) { continue; }
+
+            // Pick a free or recyclable AsyncPfSlot (protecting cur_li..cur_li+3 mod n_layers)
+            std::int16_t slot_idx = -1;
+            for (int pass = 0; pass < 2 && slot_idx < 0; ++pass) {
+                for (std::size_t tries = 0; tries < kAsyncPfSlots; ++tries) {
+                    const std::size_t idx = (async_pf_cursor + tries) % kAsyncPfSlots;
+                    const auto& ps = async_pf_slots[idx];
+                    if (ps.state == 1 || is_pinned_for_serve(idx)) { continue; }
+                    if (pass == 0 && ps.state == 2 && cur_li >= 0 && n_layers_i > 0 && ps.li >= 0) {
+                        const int dist = (ps.li - cur_li + n_layers_i) % n_layers_i;
+                        if (dist >= 0 && dist <= 3) { continue; }
+                    }
+                    slot_idx = std::int16_t(idx);
+                    async_pf_cursor = (idx + 1) % kAsyncPfSlots;
+                    break;
+                }
+            }
+            if (slot_idx < 0) { break; }
+
+            const std::int32_t hslot = host_cache->stage_begin(
+                tli, e, std::span<const std::uint32_t>(prefixes, blobs.size()),
+                /*bypass_gate=*/false);
+            if (hslot < 0) { continue; }
+
+            // Recycle prior ready_pinned occupant of slot_idx cleanly
+            auto& ps = async_pf_slots[std::size_t(slot_idx)];
+            if (ps.state == 2) {
+                if (ps.li >= 0 && ps.exp >= 0) {
+                    const std::size_t old_k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
+                    if (old_k < async_pf_map.size() && async_pf_map[old_k] == slot_idx) {
+                        async_pf_map[old_k] = -1;
+                    }
+                }
+                if (ps.hslot >= 0) {
+                    host_cache->unpin_pref(ps.hslot);
+                    ps.hslot = -1;
+                }
+                ps.state = 0;
+            }
+
+            // Plan 2-piece 4K-aligned unsplit reads on full mirror (matches demand latency!)
+            // or sparse-striped pieces on sparse mirror.
+            const std::size_t op_begin = async_submit_buf.size();
+            std::uint32_t n_pieces = 0;
+            const std::uint16_t next_gen = static_cast<std::uint16_t>((ps.gen + 1U) & 0x7FFFU);
+            bool plan_ok = true;
+            for (std::size_t b = 0; b < blobs.size() && plan_ok; ++b) {
+                const auto& ex = blobs[b].extents[0];
+                auto* dst_base = host_cache->stage_buf(hslot, b);
+                const std::size_t dcap = host_cache->blob_cap(hslot, b);
+                const std::uint64_t orig_aligned = ex.offset & ~4095ULL;
+                const std::uint64_t total = ex.bytes;
+                const std::size_t base_file = artifact_files ? (ex.file % artifact_files) : ex.file;
+
+                auto push_piece = [&](std::uint64_t off_in_blob, std::uint64_t len, std::uint8_t drive) {
+                    if (n_pieces >= AsyncPfSlot::kMaxPieces) { plan_ok = false; return; }
+                    const std::uint64_t c_off = ex.offset + off_in_blob;
+                    const std::uint64_t c_aligned = c_off & ~4095ULL;
+                    const std::uint64_t delta_b = c_aligned - orig_aligned;
+                    const std::size_t c_pfx = std::size_t(c_off & 4095ULL);
+                    const std::size_t need = (c_pfx + std::size_t(len) + 4095ULL) & ~4095ULL;
+                    std::uint8_t* c_dbuf = (delta_b + need <= dcap) ? (dst_base + delta_b) : nullptr;
+                    FileReadQueue::AsyncReadOp aop;
+                    aop.group = kAsyncGroupPf;
+                    aop.user_tag = encode_async_pf_tag(std::size_t(slot_idx), next_gen, n_pieces);
+                    aop.read.file = artifact_files ? (base_file + artifact_files * drive) : base_file;
+                    aop.read.offset = c_off;
+                    aop.read.destination = std::span<std::uint8_t>(
+                        dst_base + prefixes[b] + std::size_t(off_in_blob), std::size_t(len));
+                    aop.read.sector_aligned = true;
+                    aop.read.direct_buf = c_dbuf;
+                    aop.read.direct_cap = c_dbuf ? need : 0;
+                    aop.read.priority = 1U;
+                    async_submit_buf.push_back(aop);
+                    ps.piece_blob[n_pieces]  = std::uint8_t(b);
+                    ps.piece_drive[n_pieces] = drive;
+                    ps.piece_done[n_pieces]  = 0;
+                    ps.piece_off[n_pieces]   = off_in_blob;
+                    ps.piece_len[n_pieces]   = len;
+                    load[drive] += len;
+                    ++n_pieces;
+                };
+
+                if (mirror_is_full && artifact_files != 0) {
+                    if (total >= (1ULL << 20)) {
+                        const double numer =
+                            bw0 * (double(total) + double(load[1])) - bw1 * double(load[0]);
+                        const double ideal = std::clamp(numer / (bw0 + bw1), 0.0, double(total));
+                        const std::uint64_t target_end =
+                            (ex.offset + static_cast<std::uint64_t>(ideal)) & ~4095ULL;
+                        const std::uint64_t split =
+                            (target_end > ex.offset) ? (target_end - ex.offset) : 0ULL;
+                        if (split >= (384ULL << 10) && total - split >= (384ULL << 10)) {
+                            push_piece(0, split, 0U);
+                            push_piece(split, total - split, 1U);
+                            continue;
+                        }
+                    }
+                    const double t0 = double(load[0] + total) / bw0;
+                    const double t1 = double(load[1] + total) / bw1;
+                    push_piece(0, total, (t1 < t0) ? std::uint8_t(1U) : std::uint8_t(0U));
+                } else {
+                    std::uint64_t done = 0;
+                    while (done < total && plan_ok) {
+                        const std::uint64_t c_off = ex.offset + done;
+                        std::uint64_t max_len = artifact_files
+                            ? std::min<std::uint64_t>(total - done, expert_mirror_run_remaining(c_off))
+                            : (total - done);
+                        if (cold_subchunk_bytes > 0 && max_len > cold_subchunk_bytes) {
+                            max_len = cold_subchunk_bytes;
+                        }
+                        const std::uint8_t d = artifact_files
+                            ? static_cast<std::uint8_t>(expert_mirror_copy(c_off))
+                            : std::uint8_t(0U);
+                        push_piece(done, max_len, d);
+                        done += max_len;
+                    }
+                }
+            }
+            if (!plan_ok || n_pieces == 0 ||
+                cold_queue->async_inflight() + async_submit_buf.size() > cap_slots - reserve_demand) {
+                async_submit_buf.resize(op_begin);
+                host_cache->stage_abort(hslot);
+                continue;
+            }
+            ps.li = std::int32_t(tli);
+            ps.exp = e;
+            ps.hslot = hslot;
+            ps.gen = next_gen;
+            ps.nb = std::uint32_t(blobs.size());
+            ps.total_pieces = n_pieces;
+            ps.rem_pieces = n_pieces;
+            ps.failed = false;
+            ps.used = false;
+            ps.joined = false;
+            ps.join_fallback_needed = false;
+            for (std::size_t b = 0; b < blobs.size(); ++b) {
+                ps.bytes[b] = blobs[b].bytes;
+                ps.pfx[b]   = prefixes[b];
+            }
+            ps.state = 1;
+            async_pf_map[key] = slot_idx;
+            ++async_pf_inflight_experts;
+            pf_nvme_issued_ctr.fetch_add(1, std::memory_order_relaxed);
+            for (std::uint32_t pi = 0; pi < n_pieces; ++pi) {
+                drive_inflight_bytes[ps.piece_drive[pi]].fetch_add(
+                    ps.piece_len[pi], std::memory_order_relaxed);
+            }
+        }
+        if (async_submit_buf.empty()) { return; }
+        const std::size_t acc = cold_queue->submit_async(async_submit_buf, cb);
+        if (acc < async_submit_buf.size()) {
+            QueuedReadResult fail_r{};
+            fail_r.error = EAGAIN;
+            fail_r.fate = QueuedReadFate::NeverSubmitted;
+            for (std::size_t i = acc; i < async_submit_buf.size(); ++i) {
+                handle_async_pf_completion(async_submit_buf[i].user_tag, fail_r, nullptr);
+            }
+        }
+    }
+
+    void flush_unified_async_demand(cudaStream_t stream, ExpertDeliveryStats& delta) {
+        // Unified persistent async io_uring demand + piggybacked L+1/L+2/L+3 prefetch path:
+        // submits Layer L demand ops (group 0) + background prefetch ops (group 1) on the single
+        // service-thread cold_queue, fires sub-piece H2D immediately as each piece (demand OR
+        // joined prefetch) lands, and returns the microsecond Layer L finishes without draining
+        // L+1/L+2/L+3 SQEs to QD=0!
+        const bool used_staging = (staging_cursor > 0);
+        if (used_staging) { CUDA_CHECK(ninfer::wait_for_event(copied[half])); }
+
+        std::vector<QueuedFileRead> orig_reads;
+        const std::size_t n_batch = batch_reads.size();
+        const bool have_direct_meta =
+            (batch_direct_bufs.size() >= n_batch && batch_direct_caps.size() >= n_batch);
+        orig_reads.reserve(n_batch);
+        for (std::size_t i = 0; i < n_batch; ++i) {
+            QueuedFileRead q;
+            q.file = batch_reads[i].file;
+            q.offset = batch_reads[i].offset;
+            q.destination = batch_reads[i].destination;
+            q.sector_aligned = true;
+            if (have_direct_meta && batch_direct_bufs[i] != nullptr) {
+                q.direct_buf = batch_direct_bufs[i];
+                q.direct_cap = batch_direct_caps[i];
+            }
+            orig_reads.push_back(q);
+        }
+
+        auto& logical    = rc_logical;
+        auto& orig_index = rc_orig_index;
+        auto& sub_reads  = rc_sub_reads;
+        auto& parent_of  = rc_parent_of;
+        auto& sub_off_of = rc_sub_off_of;
+        auto& sub_len_of = rc_sub_len_of;
+        auto& sub_drive  = rc_sub_drive;
+        auto& sub_inflight = rc_sub_inflight;
+        auto& remaining  = rc_remaining;
+        logical.clear(); orig_index.clear(); sub_reads.clear(); parent_of.clear();
+        sub_off_of.clear(); sub_len_of.clear(); sub_drive.clear(); sub_inflight.clear();
+        remaining.assign(orig_reads.size(), 0);
+
+        for (std::size_t i = 0; i < orig_reads.size(); ++i) {
+            if (orig_reads[i].destination.empty()) { continue; }
+            transport::LogicalRead lr;
+            lr.file = orig_reads[i].file;
+            lr.offset = orig_reads[i].offset;
+            lr.bytes = orig_reads[i].destination.size();
+            lr.projection = transport::Projection::Whole;
+            lr.order = static_cast<std::uint32_t>(i);
+            lr.destination_offset = 0;
+            logical.push_back(lr);
+            orig_index.push_back(i);
+        }
+
+        std::size_t demand_rem = 0;
+        std::uint64_t batch_drive_bytes[2]{0, 0};
+        std::uint64_t batch_drive_end_ns[2]{0, 0};
+        const std::uint64_t batch_start_ns = transport::monotonic_ns();
+        int first_demand_err = 0;
+        async_demand_ops.clear();
+
+        if (!logical.empty()) {
+            transport::ColdReadPlanConfig cfg;
+            cfg.artifact_files = artifact_files;
+            cfg.max_subchunk = cold_subchunk_bytes;
+            cfg.direct = true;
+            cfg.gate_up_first = false;
+            cfg.full_mirror = mirror_is_full;
+            cfg.full_mirror_split_max_n = full_mirror_split_max_n;
+            cfg.drive_bw[0] = drive_bw_ewma[0].load(std::memory_order_relaxed);
+            cfg.drive_bw[1] = drive_bw_ewma[1].load(std::memory_order_relaxed);
+            cfg.drive_inflight[0] = drive_inflight_bytes[0].load(std::memory_order_relaxed);
+            cfg.drive_inflight[1] = drive_inflight_bytes[1].load(std::memory_order_relaxed);
+            const auto plan = transport::plan_cold_reads(logical, cfg);
+
+            // If a huge demand burst exceeds available async slots, drain background first cleanly.
+            if (cold_queue->async_inflight() + plan.size() > cold_queue->async_capacity()) {
+                auto pf_drain_cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+                    if ((tag & kAsyncTagPfBit) != 0) {
+                        handle_async_pf_completion(tag, res, stream);
+                    }
+                };
+                cold_queue->wait_async_group(kAsyncGroupPf, pf_drain_cb);
+            }
+
+            sub_reads.reserve(plan.size());
+            parent_of.reserve(plan.size());
+            sub_off_of.reserve(plan.size());
+            sub_len_of.reserve(plan.size());
+            sub_drive.reserve(plan.size());
+            sub_inflight.reserve(plan.size());
+            async_demand_ops.reserve(plan.size());
+
+            for (const auto& p : plan) {
+                if (p.source_index >= logical.size()) { continue; }
+                const std::size_t parent = orig_index[p.source_index];
+                const auto& r = orig_reads[parent];
+                const std::size_t dest_off = static_cast<std::size_t>(p.offset - r.offset);
+                std::uint8_t* c_dbuf = nullptr;
+                std::size_t c_dcap = 0;
+                if (r.direct_buf != nullptr) {
+                    const std::uint64_t delta_b = p.physical_offset - (r.offset & ~4095ULL);
+                    const std::size_t need = static_cast<std::size_t>(p.cover_bytes);
+                    if (delta_b + need <= r.direct_cap) {
+                        c_dbuf = r.direct_buf + delta_b;
+                        c_dcap = need;
+                    }
+                }
+                const std::size_t sub_idx = sub_reads.size();
+                QueuedFileRead q;
+                q.file = p.file;
+                q.offset = p.offset;
+                q.destination = std::span<std::uint8_t>(
+                    r.destination.data() + dest_off, static_cast<std::size_t>(p.bytes));
+                q.sector_aligned = true;
+                q.direct_buf = c_dbuf;
+                q.direct_cap = c_dcap;
+                q.priority = 0U;
+                sub_reads.push_back(q);
+                parent_of.push_back(parent);
+                sub_off_of.push_back(dest_off);
+                sub_len_of.push_back(static_cast<std::size_t>(p.bytes));
+                const std::uint8_t d = p.drive < 2U ? p.drive : std::uint8_t(0);
+                sub_drive.push_back(d);
+                sub_inflight.push_back(1);
+                ++remaining[parent];
+                drive_inflight_bytes[d].fetch_add(p.bytes, std::memory_order_relaxed);
+                demand_inflight_bytes.fetch_add(p.bytes, std::memory_order_relaxed);
+                async_demand_ops.push_back({q, kAsyncGroupDemand, std::uint64_t(sub_idx)});
+            }
+            demand_rem = async_demand_ops.size();
+        }
+
+        auto unified_cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+            if ((tag & kAsyncTagPfBit) != 0) {
+                handle_async_pf_completion(tag, res, stream);
+                return;
+            }
+            const std::size_t sub_idx = std::size_t(tag);
+            if (sub_idx >= sub_reads.size()) { return; }
+            if (sub_inflight[sub_idx]) {
+                sub_inflight[sub_idx] = 0;
+                const std::uint8_t d = sub_drive[sub_idx];
+                const std::uint64_t nb = sub_len_of[sub_idx];
+                drive_inflight_bytes[d].fetch_sub(nb, std::memory_order_relaxed);
+                demand_inflight_bytes.fetch_sub(nb, std::memory_order_relaxed);
+                if (res.error == 0) {
+                    batch_drive_bytes[d] += nb;
+                    batch_drive_end_ns[d] = transport::monotonic_ns();
+                }
+            }
+            if (demand_rem > 0) { --demand_rem; }
+            if (res.error != 0) {
+                if (first_demand_err == 0) { first_demand_err = res.error; }
+                return;
+            }
+            const std::size_t p = parent_of[sub_idx];
+            if (p < batch_copies.size() && sub_len_of[sub_idx] > 0) {
+                const auto& copy = batch_copies[p];
+                transfer(stream, static_cast<std::uint8_t*>(copy.target) + sub_off_of[sub_idx],
+                         copy.source + sub_off_of[sub_idx], sub_len_of[sub_idx],
+                         cudaMemcpyHostToDevice);
+            }
+            if (remaining[p] > 0 && --remaining[p] == 0) {
+                if (p < batch_host_slots.size() && batch_host_slots[p] >= 0) {
+                    complete_host_stage_blob(batch_host_slots[p]);
+                }
+            }
+        };
+
+        auto joined_done = [&]() noexcept {
+            if (demand_rem > 0) { return false; }
+            for (const std::int16_t s : serve_async_joined_slots) {
+                if (s >= 0 && std::size_t(s) < kAsyncPfSlots &&
+                    async_pf_slots[std::size_t(s)].rem_pieces > 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Submit demand ops (in chunks if > capacity)
+        std::size_t submitted_n = 0;
+        while (submitted_n < async_demand_ops.size()) {
+            const std::size_t n = cold_queue->submit_async(
+                std::span<const FileReadQueue::AsyncReadOp>(
+                    async_demand_ops.data() + submitted_n, async_demand_ops.size() - submitted_n),
+                unified_cb);
+            submitted_n += n;
+            if (submitted_n < async_demand_ops.size()) {
+                cold_queue->wait_async_until(
+                    [&]() { return cold_queue->async_inflight() < cold_queue->async_capacity(); },
+                    unified_cb);
+            }
+        }
+
+        // Piggyback L+1/L+2/L+3 prefetches into the SAME persistent io_uring whenever demand is
+        // small/moderate (<= async_pf_demand_max_exp experts, ~95% of decode layers!) so both NVMe
+        // drives stay saturated and NEVER drain to QD=0 when Layer L finishes!
+        const std::size_t n_demand_experts = (n_batch + 1) / 2;
+        if (n_demand_experts <= async_pf_demand_max_exp) {
+            pump_unified_async_pf(int(call_layer), /*allow_submit=*/true, 4U, unified_cb);
+        }
+
+        // Wait ONLY for Layer L demand + Layer L joined in-flight prefetches!
+        cold_queue->wait_async_until(joined_done, unified_cb);
+
+        // Update EWMA bandwidth only on >= 16 MiB drive batches (#83.1 balance polish).
+        if (mirror_is_full) {
+            for (int d = 0; d < 2; ++d) {
+                if (batch_drive_bytes[d] >= (16ULL << 20) && batch_drive_end_ns[d] > batch_start_ns) {
+                    const double dt = double(batch_drive_end_ns[d] - batch_start_ns) * 1e-9;
+                    if (dt > 1e-4) {
+                        const double sample =
+                            std::clamp(double(batch_drive_bytes[d]) / dt, 1.5e9, 7.5e9);
+                        const double prev = drive_bw_ewma[d].load(std::memory_order_relaxed);
+                        drive_bw_ewma[d].store(0.85 * prev + 0.15 * sample,
+                                               std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
+        if (used_staging) {
+            record(copied[half], stream);
+            half = 1 - half;
+        }
+        batch_reads.clear();
+        batch_xport.clear();
+        batch_direct_bufs.clear();
+        batch_direct_caps.clear();
+        batch_host_slots.clear();
+        direct_reads.clear();
+        batch_copies.clear();
+        staging_cursor = 0;
+
+        if (first_demand_err != 0) {
+            abort_host_stages();
+            throw FileReadError("expert delivery: unified async cold read failed (error " +
+                                std::to_string(first_demand_err) + ")");
+        }
+
+        // Lossless fallback if any joined in-flight prefetch hit an I/O error: read via
+        // synchronous FileReadPool into staging without disturbing live kAsyncGroupPf SQEs!
+        for (const std::int16_t s : serve_async_joined_slots) {
+            if (s < 0 || std::size_t(s) >= kAsyncPfSlots) { continue; }
+            auto& ps = async_pf_slots[std::size_t(s)];
+            if (!ps.join_fallback_needed) { continue; }
+            ps.join_fallback_needed = false;
+            const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
+            for (std::uint32_t b = 0; b < ps.nb; ++b) {
+                const auto& ex = blobs[b].extents[0];
+                CUDA_CHECK(ninfer::wait_for_event(copied[half]));
+                auto* sb = static_cast<std::uint8_t*>(staging->data()) + half * half_bytes;
+                FileRead fr{ex.file, ex.offset, {sb, std::size_t(ex.bytes)}};
+                files->read(std::span<const FileRead>(&fr, 1));
+                transfer(stream, ps.join_dst[b], sb, std::size_t(ex.bytes),
+                         cudaMemcpyHostToDevice);
+                record(copied[half], stream);
+                half = 1 - half;
+                delta.read_bytes += ex.bytes;
+                delta.copied_bytes += ex.bytes;
+            }
+        }
+    }
+
     void poll_gpu_lookahead() {
         if (!la_enabled || !la_ring_host || la_gpu_k == 0 || !decode_scratch_mode || call_wide) { return; }
         XportClassGuard prefetch_guard(*this, transport::TrafficClass::Prefetch);
@@ -5851,14 +6662,14 @@ struct ExpertDelivery::Impl {
             const std::uint32_t base_pslot = gpu_pref_base + std::uint32_t(bi * gpu_pref_per_bank);
             // Stage 1 (pre_ihc right after L.serve()): up to 2 top-6 experts fill the 152us miss_moe+post_moe gap!
             // Stage 2 (post_ihc during L+1.attn): top-up to scaled_k top-14 experts fill the 580us attn+rtr gap!
-            std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 3U)
-                                   : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 14U)
+            std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 4U)
+                                   : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 16U)
                                                   : la_gpu_k;
             if (la_gpu_cap > 0U) { scaled_k = std::min<std::uint32_t>(scaled_k, la_gpu_cap); }
             scaled_k = std::min<std::uint32_t>(scaled_k, gpu_pref_per_bank);
             const std::uint32_t target_k = is_post
                 ? scaled_k
-                : std::min<std::uint32_t>(2U, scaled_k);
+                : std::min<std::uint32_t>(4U, scaled_k);
             const std::uint32_t rcut = is_post ? 14U : 6U;
             const std::uint32_t scan_n = std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
             std::uint8_t seen[512]{};
@@ -5951,6 +6762,55 @@ struct ExpertDelivery::Impl {
         if (host_cache && on_file(blobs)) {
             auto try_pf_join = [&]() -> bool {
                 if (!la_nvme_active || direct || blobs.size() > 2) { return false; }
+                if (unified_async_io && async_pf_slots && !async_pf_map.empty()) {
+                    const std::size_t key = li * max_experts + std::size_t(e);
+                    const std::int16_t s = async_pf_map[key];
+                    if (s < 0) { return false; }
+                    auto& ps = async_pf_slots[std::size_t(s)];
+                    if ((ps.state != 1 && ps.state != 2) || ps.li != std::int32_t(li) || ps.exp != e) {
+                        return false;
+                    }
+                    if (ps.state == 2 && ps.hslot >= 0) {
+                        ++serve_la_nvme_hits;
+                        ps.used = true;
+                        serve_async_ready_pins.push_back(s);
+                        host_cache->touch_hit(ps.hslot, /*count_stats=*/false);
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            ExpertBlob bcopy = blobs[b];
+                            const std::byte* hp = host_cache->blob_data(ps.hslot, b);
+                            bcopy.pinned = hp;
+                            bcopy.pinned_device = hp;
+                            bcopy.pinned_region = 0;
+                            add_piece(target_fn(b), bcopy, tier_key_of(li, e, b),
+                                      -1, 0, 0, scratch_bank, scratch_slot);
+                        }
+                        return true;
+                    }
+                    if (ps.state == 1 && !ps.joined && ps.hslot >= 0) {
+                        ++serve_la_nvme_inflight_hits;
+                        ps.used = true;
+                        ps.joined = true;
+                        ps.join_force_main = force_host_main;
+                        ps.join_fallback_needed = false;
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            ps.join_dst[b] = target_fn(b);
+                        }
+                        serve_async_joined_slots.push_back(s);
+                        // Queue H2D immediately for any sub-pieces that already landed!
+                        for (std::uint32_t pi = 0; pi < ps.total_pieces; ++pi) {
+                            if (ps.piece_done[pi] && ps.piece_len[pi] > 0) {
+                                const std::size_t b = ps.piece_blob[pi];
+                                const std::uint64_t off = ps.piece_off[pi];
+                                const std::uint8_t* src =
+                                    host_cache->stage_buf(ps.hslot, b) + ps.pfx[b] + off;
+                                serve_async_prelanded_copies.push_back(
+                                    {ps.join_dst[b] + off, src, std::size_t(ps.piece_len[pi]), src});
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 std::int16_t ps_idx = -1;
                 std::int32_t ps_hslot = -1;
                 std::uint8_t ps_st  = 0;
@@ -6503,7 +7363,7 @@ struct ExpertDelivery::Impl {
         // Update per-drive EWMA bandwidth on substantial batches (>= 2 MiB on a drive).
         if (mirror_is_full) {
             for (int d = 0; d < 2; ++d) {
-                if (batch_drive_bytes[d] >= (2ULL << 20) && batch_drive_end_ns[d] > batch_start_ns) {
+                if (batch_drive_bytes[d] >= (16ULL << 20) && batch_drive_end_ns[d] > batch_start_ns) {
                     const double dt = double(batch_drive_end_ns[d] - batch_start_ns) * 1e-9;
                     if (dt > 1e-4) {
                         const double sample =
@@ -7177,6 +8037,12 @@ struct ExpertDelivery::Impl {
             }
             pinned_merged.push_back(copy);
         }
+        if (!serve_async_prelanded_copies.empty()) {
+            pinned_merged.insert(pinned_merged.end(),
+                                 serve_async_prelanded_copies.begin(),
+                                 serve_async_prelanded_copies.end());
+            serve_async_prelanded_copies.clear();
+        }
         transfer_batch(stream, pinned_merged, cudaMemcpyHostToDevice);
         if (tracking) {
             for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -7231,7 +8097,20 @@ struct ExpertDelivery::Impl {
             }
         }
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
-        flush_reads(stream, direct ? nullptr : share_reads);
+        const bool use_unified_demand =
+            unified_async_io && cold_demand && !direct && !xport_enabled &&
+            share_reads == nullptr && cold_queue != nullptr;
+        if (use_unified_demand) {
+            if (!batch_reads.empty() || !serve_async_joined_slots.empty()) {
+                flush_unified_async_demand(stream, delta);
+            } else {
+                // Zero-SSD RAM-only layer (~35% of decode layers): pump L+1/L+2/L+3 prefetches
+                // asynchronously into cold_queue while GPU executes RAM H2D copies!
+                pump_unified_async_pf(int(call_layer), /*allow_submit=*/true, 4U);
+            }
+        } else {
+            flush_reads(stream, direct ? nullptr : share_reads);
+        }
         if (!serve_pf_waits.empty()) {
             // Ready-first 2-pass poll over serve_pf_waits: launch batched H2D for every
             // already-landed (state==2) prefetch immediately before spinning on any remaining
@@ -8551,6 +9430,15 @@ struct ExpertDelivery::Impl {
                 layer.prompt_hits[std::size_t(e)] += call_count[std::size_t(e)];
             }
         }
+        if (unified_async_io) {
+            if (wide || is_prefill_call || call_prompt_transport) {
+                if (cold_queue && cold_queue->async_inflight() > 0) { drain_unified_async(); }
+            } else {
+                // Reap any L/L+1/L+2 prefetches that completed during L-1 MoE + L MLA so they are
+                // immediately visible as HostTier / ready_pinned hits during miss scanning!
+                pump_unified_async_pf(int(li), /*allow_submit=*/false, 0U);
+            }
+        }
         if (options.fxs) {
             fxs_commit_d2h(/*wait_all=*/wide, wide ? std::nullopt : std::optional<std::size_t>(li));
         }
@@ -9344,6 +10232,12 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: waiting for the call's copies",
              "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
+        if (unified_async_io) {
+            finalize_serve_async_joins();
+            if (!wide && !is_prefill_call && !call_prompt_transport) {
+                pump_unified_async_pf(int(li), /*allow_submit=*/false, 0U);
+            }
+        }
         if (la_enabled) {
             release_pf_pins(serve_pf_pins);
             auto& cur_gb = gpu_pref[li & 1U];
@@ -9757,6 +10651,7 @@ struct ExpertDelivery::Impl {
             }
             post_pf_host_admits.clear();
         }
+        if (unified_async_io) { finalize_serve_async_joins(); }
         discard_transfers();
 #ifdef NINFER_HY41_T2_READY_FIRST
         // Release phase waits as well as the original final wait.  The abort
@@ -9866,12 +10761,49 @@ struct ExpertDelivery::Impl {
                 pool->spin(false);
                 spinning = false;
             }
+            if (unified_async_io) {
+                const std::uint64_t dreq = async_drain_req.load(std::memory_order_acquire);
+                if (dreq != async_drain_ack.load(std::memory_order_relaxed)) {
+                    drain_unified_async();
+                    async_drain_ack.store(dreq, std::memory_order_release);
+                }
+            }
             if (!request) {
+                if (unified_async_io && !call_wide) {
+                    const bool kicked = kick_la_pending.exchange(false, std::memory_order_acq_rel);
+                    if (kicked) {
+                        pump_unified_async_pf(serve_cur_li.load(std::memory_order_relaxed),
+                                              /*allow_submit=*/true,
+                                              std::size_t(async_pf_max_inflight));
+                        active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    } else if (now < active_until) {
+                        pump_unified_async_pf(serve_cur_li.load(std::memory_order_relaxed),
+                                              /*allow_submit=*/true, 2U);
+                    } else if (cold_queue && cold_queue->async_inflight() > 0) {
+                        pump_unified_async_pf(serve_cur_li.load(std::memory_order_relaxed),
+                                              /*allow_submit=*/false, 0U);
+                    }
+                }
                 if (la_enabled) { poll_gpu_lookahead(); }
                 if (now < active_until) {
                     for (int spin = 0; spin < 64 && !handshake->pending(served).has_value();
                          ++spin) {
-                        if (la_enabled && (spin & 7) == 0) { poll_gpu_lookahead(); }
+                        if (unified_async_io &&
+                            async_drain_req.load(std::memory_order_acquire) !=
+                                async_drain_ack.load(std::memory_order_relaxed)) {
+                            break;
+                        }
+                        if ((spin & 7) == 0) {
+                            if (unified_async_io && !call_wide) {
+                                const bool kicked =
+                                    kick_la_pending.exchange(false, std::memory_order_acq_rel);
+                                pump_unified_async_pf(
+                                    serve_cur_li.load(std::memory_order_relaxed),
+                                    /*allow_submit=*/true,
+                                    kicked ? std::size_t(async_pf_max_inflight) : 2U);
+                            }
+                            if (la_enabled) { poll_gpu_lookahead(); }
+                        }
                         spin_hint();
                     }
                     if (!handshake->pending(served).has_value()) { std::this_thread::yield(); }
@@ -9917,6 +10849,11 @@ struct ExpertDelivery::Impl {
             finished.store(served, std::memory_order_release);
             active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }
+        if (unified_async_io) {
+            drain_unified_async();
+            async_drain_ack.store(async_drain_req.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+        }
     }
 
     // After the compute stream is idle: the worker has finished every published request,
@@ -9928,6 +10865,7 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
+        if (unified_async_io) { request_drain_unified_async(); }
         // T6: stream is idle and worker finished every published request -> harvest the tail
         // (last outstanding device wait included) so a run's final interval loses no samples.
         harvest_device_waits(finished.load(std::memory_order_acquire));
@@ -11588,6 +12526,11 @@ std::string ExpertDelivery::cpu_description() const {
 
 bool ExpertDelivery::lookahead_enabled() const noexcept { return impl_->la_enabled; }
 bool ExpertDelivery::lookahead_wants_pre2() const noexcept { return impl_->la_enabled && impl_->la_nvme_k_pre2 > 0; }
+void ExpertDelivery::kick_lookahead() noexcept {
+    if (impl_ && impl_->unified_async_io) {
+        impl_->kick_la_pending.store(true, std::memory_order_release);
+    }
+}
 ExpertLookaheadRing* ExpertDelivery::lookahead_ring_device() const noexcept { return impl_->la_ring_dev; }
 std::uint32_t* ExpertDelivery::lookahead_seq_device() const noexcept {
     return static_cast<std::uint32_t*>(impl_->d_la_seq.p);
