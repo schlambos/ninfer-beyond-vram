@@ -4,6 +4,7 @@
 // and activations are random bytes under a sane scale, so every product is an ordinary finite sum.
 #include "ops/linear/gguf/ggml_bridge_vec.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/common/device_route.h"
 
 #include <cstdint>
 #include <cstring>
@@ -248,6 +249,84 @@ void all_jobs() {
 }
 
 
+// Two Q8_0 products of one activation above the grouped launch's block budget (each launches alone) through
+// vec_launch with the profile's aligned single-warp route forced, against the plain four-warp kernel the
+// single-product group used to take: bit for bit.
+template <int T>
+void q8_single_group_case(int rows, int k) {
+    constexpr ggml_type kQ8 = GGML_TYPE_Q8_0;
+    const std::int64_t row_bytes = std::int64_t(k / 32) * 34;
+    std::mt19937 random(8800 + rows + k + T);
+    std::vector<std::uint8_t> w[2];
+    std::uint8_t* dw[2];
+    for (int i = 0; i < 2; ++i) {
+        w[i].resize(std::size_t(rows) * row_bytes);
+        for (auto& v : w[i]) { v = std::uint8_t(random()); }
+        for (std::size_t b = 0; b + 34 <= w[i].size(); b += 34) {
+            const std::uint16_t d = std::uint16_t(0x1400 + (random() % 0x300));
+            std::memcpy(w[i].data() + b, &d, 2);
+        }
+        checked(cudaMalloc(&dw[i], w[i].size()));
+        checked(cudaMemcpy(dw[i], w[i].data(), w[i].size(), cudaMemcpyHostToDevice));
+    }
+    std::vector<std::int8_t> qs(std::size_t(k) * T);
+    for (auto& v : qs) { v = std::int8_t(int(random() % 255) - 127); }
+    std::vector<half2> ds(std::size_t(k / 32) * T, __floats2half2_rn(0.05f, 3.0f));
+    for (auto& v : ds) { v = __floats2half2_rn(0.01f + 0.001f * float(random() % 8), float(int(random() % 200) - 100)); }
+    std::int8_t* dqs;
+    half2* dds;
+    checked(cudaMalloc(&dqs, qs.size()));
+    checked(cudaMalloc(&dds, ds.size() * sizeof(half2)));
+    checked(cudaMemcpy(dqs, qs.data(), qs.size(), cudaMemcpyHostToDevice));
+    checked(cudaMemcpy(dds, ds.data(), ds.size() * sizeof(half2), cudaMemcpyHostToDevice));
+    float* out[2];
+    std::vector<float> want[2], got[2];
+    for (int i = 0; i < 2; ++i) {
+        checked(cudaMalloc(&out[i], std::size_t(rows) * T * 4));
+        VecArgs a{dw[i], row_bytes, rows, k, dqs, dds, {}};
+        a.out.f32 = out[i];
+        a.out.column_stride = rows;
+        a.out.epilogue = gguf::Epilogue::Store;
+        vec::kernel<kQ8, T, false, 0, false><<<(rows + 7) / 8, 128>>>(a);
+        checked(cudaGetLastError());
+        want[i].resize(std::size_t(rows) * T);
+        checked(cudaDeviceSynchronize());
+        checked(cudaMemcpy(want[i].data(), out[i], want[i].size() * 4, cudaMemcpyDeviceToHost));
+        checked(cudaMemset(out[i], 0xFF, want[i].size() * 4));
+    }
+    for (const char* route : {"aligned_w1", "w1", ""}) {
+        const ninfer::ops::DeviceRouteForce force("gguf_vector/q8_0", route);
+        VecJobs jobs{};
+        for (int i = 0; i < 2; ++i) {
+            jobs.job[i] = VecArgs{dw[i], row_bytes, rows, k, dqs, dds, {}};
+            jobs.job[i].out.f32 = out[i];
+            jobs.job[i].out.column_stride = rows;
+            jobs.job[i].out.epilogue = gguf::Epilogue::Store;
+        }
+        jobs.count = 2;
+        vec_launch<kQ8>(jobs, T, false, nullptr);
+        checked(cudaGetLastError());
+        checked(cudaDeviceSynchronize());
+        for (int i = 0; i < 2; ++i) {
+            got[i].resize(want[i].size());
+            checked(cudaMemcpy(got[i].data(), out[i], got[i].size() * 4, cudaMemcpyDeviceToHost));
+            expect_equal(want[i], got[i], std::string("q8 single-product group, route '") + route + "' T=" + std::to_string(T));
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        checked(cudaFree(out[i]));
+        checked(cudaFree(dw[i]));
+    }
+    checked(cudaFree(dqs));
+    checked(cudaFree(dds));
+}
+
+template <int T>
+void all_q8() {
+    q8_single_group_case<T>(2560, 2560); // above the 300-block budget at four warps of two rows
+    q8_single_group_case<T>(2432, 576);
+}
+
 template <int T>
 void all_dispatch() {
     // stageable: rows * (k / 256) a multiple of 8
@@ -293,20 +372,28 @@ int main() {
         all_direct<8>();
         all_dispatch<1>();
         all_jobs<1>();
+        all_q8<1>();
         all_dispatch<2>();
         all_jobs<2>();
+        all_q8<2>();
         all_dispatch<3>();
         all_jobs<3>();
+        all_q8<3>();
         all_dispatch<4>();
         all_jobs<4>();
+        all_q8<4>();
         all_dispatch<5>();
         all_jobs<5>();
+        all_q8<5>();
         all_dispatch<6>();
         all_jobs<6>();
+        all_q8<6>();
         all_dispatch<7>();
         all_jobs<7>();
+        all_q8<7>();
         all_dispatch<8>();
         all_jobs<8>();
+        all_q8<8>();
         std::cout << "OK scheduled dense Q6_K kernels are bit-exact against the legacy kernel\n";
         return 0;
     } catch (const std::exception& error) {

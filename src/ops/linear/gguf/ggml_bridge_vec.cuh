@@ -1746,6 +1746,16 @@ inline std::pair<int, int> q6k_staged_shape(const Q6kSchedule& sc, int columns) 
     return columns >= 4 ? std::pair<int, int>{4, 4} : std::pair<int, int>{2, 1};
 }
 
+// Whether a product left alone in a grouped launch (jobs_launch) takes the calibrated route of a
+// single product (NINFER_VEC_SINGLE_ROUTE, default on): bit-exact either way.
+inline bool single_product_routed() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_VEC_SINGLE_ROUTE");
+        return v == nullptr || *v == '\0' || std::string_view(v) != "0";
+    }();
+    return on;
+}
+
 // Whether a Q6_K product's weight can go through the staged kernel's 16-byte granules: the matrix
 // starts and ends on 16 bytes, so no granule of a row's segment leaves it.
 inline bool q6k_stageable(const VecArgs& a) {
@@ -2219,7 +2229,20 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
             }
         }
         if (end - begin == 1) {
-            launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+            if constexpr (type == GGML_TYPE_Q8_0 && KS == 0) {
+                // A Q8_0 product left alone takes the device's calibrated route like any other one
+                // (launch_k: aligned, single-warp blocks at the widths the profile names). The
+                // drafter's 8192 x 2560 gate and up products took the plain four-warp kernel here:
+                // 150 us each at eight columns on an RTX 2060 against ~104 us routed.
+                // NINFER_VEC_SINGLE_ROUTE=0 restores the plain kernel.
+                if (single_product_routed()) {
+                    launch_k<type, T, false, Cooperative, Wide>(args.job[begin], stream);
+                } else {
+                    launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+                }
+            } else {
+                launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
+            }
         } else {
             jobs_launch_range<type, T, KS, Cooperative, 2, Wide>(args, begin, end, stream);
         }
