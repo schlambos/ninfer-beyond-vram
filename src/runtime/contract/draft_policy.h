@@ -24,6 +24,22 @@ public:
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true,
                          double off_card_share = 1.0, bool stabilize_width = false);
 
+    // The plain-vs-draft regime gate's constants (draft_next): the defaults are Basalt-Ada's,
+    // retuned for no one; a deployment sets them with set_regime before its first round.
+    struct Regime {
+        int probe_rounds   = 8;   // rounds a regime is measured over before it is judged
+        int draft_stretch  = 64;  // rounds drafting runs unjudged after it wins
+        int pause_first    = 16;  // rounds of plain after drafting loses, then doubling
+        int pause_most     = 256; // up to this many
+        long plain_stale   = 512; // rounds after which plain is measured again
+        double plain_sure  = 1.5; // while drafting is under this multiple of plain's rate
+        // How far a round that verifies a block's leftover must beat plain stepping and a drafted
+        // round, as a fraction (carry_window); the policy's own margin by default.
+        double carry_margin = 0.03;
+    };
+    void set_regime(const Regime& regime) { regime_ = regime; }
+    [[nodiscard]] const Regime& regime() const noexcept { return regime_; }
+
     struct Pick {
         bool lookup = false;
         int t       = 1; // window size (1 + drafts)
@@ -47,6 +63,38 @@ public:
     [[nodiscard]] double lookup_rate(int match) const;
     [[nodiscard]] double chance_rate(float chance) const;
     [[nodiscard]] double cost_ms(int t) const;
+
+    // E(t): the committed tokens a round verifying t (anchor and t - 1 drafts) is expected to
+    // take, from the drafts' confidences.
+    [[nodiscard]] double expected_tokens(const float* chance, int t) const;
+    // The drafts left of a block whose earlier drafts the target has since committed itself
+    // need no drafter run: their confidences are what the drafter said of them given those
+    // earlier drafts. Whether a round verifying them (n of them, `chance` their confidences)
+    // beats asking the drafter again, and at which width. A round that does not run the drafter
+    // costs cost_ms(t) less its `drafter_ms` (every measured width includes one); it must beat
+    // plain stepping and what a round that does draft takes (drafting_rate).
+    struct Carry {
+        bool use       = false;
+        int t          = 1;
+        double rate    = 0.0; // tokens a ms of the carried round
+        double against = 0.0; // tokens a ms of the better of plain stepping and a drafted round
+    };
+    [[nodiscard]] Carry carry_window(const float* chance, int n, double drafter_ms) const;
+
+    // What the policy has learned, for a log line: nothing here changes a decision.
+    struct Telemetry {
+        int max_t       = 0;
+        double scale    = 0.0;
+        std::array<double, kMaxT + 1> cost{};   // cost_ms(t) as priced now
+        std::array<bool, kMaxT + 1> measured{}; // t ran recently enough to price itself
+        std::array<double, 9> chance_ok{}, chance_n{};
+        double draft_tokens = 0.0, draft_ms = 0.0, plain_ms = 0.0; // round EMAs
+        int draft_rounds = 0, plain_rounds = 0;
+        bool drafting = true, probing_plain = false;
+        int left = 0, pause = 0;
+        long rounds = 0, regime_rounds = 0;
+    };
+    [[nodiscard]] Telemetry telemetry() const;
 
 private:
     static constexpr int kChanceBins = 9;
@@ -81,6 +129,7 @@ private:
     bool drafting_ = true, probing_plain_ = false;
     int left_  = 0;
     int pause_ = 0;
+    Regime regime_{};
 };
 
 } // namespace ninfer::runtime
