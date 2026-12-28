@@ -107,8 +107,9 @@ constexpr std::size_t kMaxBgCandidates = 64;
 // Proven end-of-token gap must be at least this multiple of a fill's fitted copy time so the
 // asynchronous transfer finishes with clear slack before the next token's first layer begins.
 constexpr double kEotSlackMultiplier = 2.0;
-// Maximum ordinary tier round bytes drained during a proven end-of-token gap when paced.
-constexpr std::uint64_t kEotRoundBytes = 16ULL << 20;
+// The most ordinary tier round bytes drained during a proven end-of-token gap when paced, and the
+// share of that gap their fitted copy time may fill, are ExpertCpuOptions::eot_round_bytes and
+// eot_gap_fraction (16 MiB and 0.65 unless the owner says otherwise).
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -4465,6 +4466,12 @@ struct ExpertDelivery::Impl {
     // The swaps of a round or a settle: each candidate's copy is queued for issue_rounds.
     void apply_swaps(const std::vector<ExpertTier::Swap>& swaps, ExpertDeliveryStats& delta) {
         for (const auto& swap : swaps) {
+            // A swap's victim leaves its slot now and its candidate's copy waits in `queued` for
+            // the paced drain: with the queue full the rest of the round (its least gain) waits for
+            // a later round, which re-ranks it, instead of emptying slots nothing refills soon.
+            if (options.cpu.round_queue_max != 0 && queued.size() >= options.cpu.round_queue_max) {
+                break;
+            }
             auto& layer = layers[swap.layer];
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
             std::int32_t s = -1;
@@ -4665,7 +4672,8 @@ struct ExpertDelivery::Impl {
 
     // Post work of a narrow call: copies of the oldest queued ordinary tier-round candidates on
     // the side stream. With pace_rounds, inter-layer drips skip calls with competing demand copies
-    // or a busy side stream, and end-of-token slack drains up to kEotRoundBytes cleanly.
+    // or a busy side stream (and with eot_only_rounds there are no drips), and end-of-token slack
+    // drains up to eot_round_bytes cleanly.
     bool issue_rounds(std::uint32_t served, bool at_token_end, ExpertDeliveryStats& delta) {
         if (queued.empty()) { return false; }
         if (options.cpu.pace_rounds) {
@@ -4673,7 +4681,9 @@ struct ExpertDelivery::Impl {
                 return false;
             }
             if (!round_stream_idle()) { return false; }
-            if (!at_token_end && call_had_demand_copies) { return false; }
+            if (!at_token_end && (call_had_demand_copies || options.cpu.eot_only_rounds)) {
+                return false;
+            }
         }
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
         const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
@@ -4704,9 +4714,12 @@ struct ExpertDelivery::Impl {
                 if (options.cpu.pace_rounds) {
                     if (!at_token_end) { break; }
                     const std::uint64_t next_bytes = round_bytes + bytes;
-                    if (next_bytes > kEotRoundBytes) { break; }
+                    if (next_bytes > options.cpu.eot_round_bytes) { break; }
                     if (eot_gap_samples > 0) {
-                        if (split.copy_us(double(next_bytes) / 1e6) > 0.65 * eot_gap_us) { break; }
+                        if (split.copy_us(double(next_bytes) / 1e6) >
+                            options.cpu.eot_gap_fraction * eot_gap_us) {
+                            break;
+                        }
                     } else if (next_bytes > kRoundBytes) {
                         break;
                     }

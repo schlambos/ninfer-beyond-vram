@@ -33,6 +33,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,49 @@ struct ExpertTierOptions {
     float gain_ratio    = 1.5F;
     bool cost_aware = false;
 };
+
+// The automatic expert-cache policy of a host-expert family that has a CPU share (Raon-1 Mini's
+// auto mode: no --expert-cache-mib): the tier's options plus how its round copies are paced.
+//
+// The first Raon auto block (preset "legacy") was Matt's cost-aware tier ported from the
+// Mistral 5 disk-expert path: GreedyDual aging on, CPU-miss background promotion on, rounds
+// dripped between layers. On a Dell G7 (RTX 2060 on PCIe 3.0 x8, 7.5 MB experts, every miss CPU- or
+// copy-served from pinned RAM) the tier's cost ratio is 1.0, so only the aging acts, and the aging
+// feeds itself: each eviction lifts the pool's inflation to the evicted key, every held expert not
+// routed since is that much staler, and the next candidates beat them without a count to show. The
+// measured result was 12.5-14 round swaps and ~96 MB of round copies a decode pass at the same
+// hits a call as a fixed cache that swapped 0.2-0.5 (Dell G7 profile, 2026-12-28). A round copy
+// issued mid-token costs the next layers roughly 0.3 ms (its DMA reads the DRAM the CPU pool is
+// streaming, and the next layer's demand copy queues behind it: 12.8 swaps = ~3 ms of a 39 ms
+// round) and one in the end-of-token gap costs nothing, so the default ("quiet") is the plain
+// count tier, no background promotion, round copies only in the end-of-token gap, and a bounded
+// queue of round candidates (Sluice's pacing rule: no promotion DMA while the CPU pool streams
+// experts, cascade-sm86 docs/phase3_step6c_redesign.md 2.1(4), Apache-2.0).
+struct ExpertAutoPolicy {
+    ExpertTierOptions tier{};
+    std::uint32_t promote_misses     = 0; // ExpertCpuOptions::promote_misses (0: no CPU-miss nomination)
+    std::uint32_t bg_fills_per_token = 0; // ExpertCpuOptions::bg_fills_per_token (needs promote_misses)
+    std::uint64_t bg_fill_max_bytes  = 16ULL << 20;
+    bool pace_rounds                 = true;  // ExpertCpuOptions::pace_rounds
+    bool eot_only                    = true;  // ExpertCpuOptions::eot_only_rounds
+    std::uint64_t eot_round_bytes    = 16ULL << 20; // ExpertCpuOptions::eot_round_bytes
+    float eot_gap_fraction           = 0.65F;       // ExpertCpuOptions::eot_gap_fraction
+    std::uint32_t round_queue_max    = 16;    // ExpertCpuOptions::round_queue_max
+};
+
+// "quiet": the default. "legacy": the auto block before this policy existed (bit-for-bit the same
+// options). "explicit": what --expert-cache-mib mode runs (default tier, no promotion, no pacing).
+[[nodiscard]] ExpertAutoPolicy expert_auto_policy_preset(std::string_view name);
+// Applies "preset" words and "key=value" items (separated by commas, semicolons or blanks) to
+// `base` in order. Keys: preset=quiet|legacy|explicit; tier: cost_aware every swaps decay min_gain
+// min_count gain_ratio; copies: promote bg bg_mib pace eot_only eot_mib eot_frac queue_max.
+// Booleans take 0/1/on/off/true/false. Throws std::invalid_argument naming a bad item.
+[[nodiscard]] ExpertAutoPolicy parse_expert_auto_policy(std::string_view spec,
+                                                        ExpertAutoPolicy base = {});
+// The policy for `environment_variable` (unset or empty: the quiet default).
+[[nodiscard]] ExpertAutoPolicy expert_auto_policy_from_env(const char* environment_variable);
+// One line for a log: "cost_aware=0 every=4 swaps=64 ...".
+[[nodiscard]] std::string describe_expert_auto_policy(const ExpertAutoPolicy& policy);
 
 class ExpertTier {
 public:

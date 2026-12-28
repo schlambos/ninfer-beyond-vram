@@ -7,7 +7,11 @@
 // fewer when its products do, and probe a side it left unused. The pinned pool must run every index
 // of a job exactly once, run after run, rethrow a job's failure, run a side once on the calling
 // thread, finish every job before a failing side's error and stamp its last job's end before it
-// returns; row tasks must cover a phase's rows once in about three tasks per thread.
+// returns; row tasks must cover a phase's rows once in about three tasks per thread. The auto
+// policy's presets and "key=value" overrides must parse (and name what they reject), "legacy" must
+// be the pre-throttle auto block's options exactly, and under the same stationary skewed routes
+// the cost-aware tier's aging must churn many times the swaps the plain count tier does at no gain
+// in hits (the churn the default policy removes).
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
 #include "core/expert_tier.h"
@@ -16,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -597,6 +602,232 @@ void rows() {
     require(reused == row_tasks(sample_parts, 8, 32), "in-place row_tasks matches by-value");
 }
 
+bool throws(const std::string& spec) {
+    try {
+        (void)parse_expert_auto_policy(spec);
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+void auto_policy() {
+    // The default is the quiet policy: the plain tier at the measured constants, no promotion or
+    // background fills, round copies only at the end of a token, a bounded queue.
+    const ExpertAutoPolicy quiet = expert_auto_policy_preset("quiet");
+    require(!quiet.tier.cost_aware && quiet.tier.every == 4 && quiet.tier.swaps == 64 &&
+                near(quiet.tier.decay, 0.95F) && near(quiet.tier.gain_ratio, 1.5F) &&
+                near(quiet.tier.min_gain, 2.0F) && near(quiet.tier.min_count, 2.0F) &&
+                quiet.promote_misses == 0 && quiet.bg_fills_per_token == 0 && quiet.pace_rounds &&
+                quiet.eot_only && quiet.eot_round_bytes == (16ULL << 20) &&
+                near(quiet.eot_gap_fraction, 0.65F) && quiet.round_queue_max == 16,
+            "the quiet preset");
+    // "legacy" is the auto block this policy replaced: cost-aware tier, CPU-miss promotion 2, one
+    // 16 MiB background fill a token, paced rounds that drip, no queue bound.
+    const ExpertAutoPolicy legacy = expert_auto_policy_preset("legacy");
+    require(legacy.tier.cost_aware && legacy.tier.every == 4 && legacy.tier.swaps == 64 &&
+                near(legacy.tier.decay, 0.95F) && near(legacy.tier.gain_ratio, 1.5F) &&
+                near(legacy.tier.min_gain, 2.0F) && near(legacy.tier.min_count, 2.0F) &&
+                legacy.promote_misses == 2 && legacy.bg_fills_per_token == 1 &&
+                legacy.bg_fill_max_bytes == (16ULL << 20) && legacy.pace_rounds &&
+                !legacy.eot_only && legacy.round_queue_max == 0,
+            "the legacy preset is the old auto block");
+    const ExpertAutoPolicy fixed = expert_auto_policy_preset("explicit");
+    require(!fixed.tier.cost_aware && fixed.promote_misses == 0 && !fixed.pace_rounds &&
+                !fixed.eot_only && fixed.round_queue_max == 0,
+            "the explicit preset");
+
+    require(describe_expert_auto_policy(parse_expert_auto_policy("")) == describe_expert_auto_policy(quiet), "an empty spec is quiet");
+    require(describe_expert_auto_policy(parse_expert_auto_policy("legacy")) == describe_expert_auto_policy(legacy) &&
+                describe_expert_auto_policy(parse_expert_auto_policy("preset=legacy")) == describe_expert_auto_policy(legacy),
+            "preset words, bare or as preset=");
+    const auto custom = parse_expert_auto_policy(
+        "legacy, cost_aware=0;every=8 swaps=32\tdecay=0.99 min_gain=3 min_count=1.5 gain_ratio=2 "
+        "promote=1 bg=3 bg_mib=24 pace=off eot_only=on eot_mib=32 eot_frac=0.5 queue_max=7");
+    require(!custom.tier.cost_aware && custom.tier.every == 8 && custom.tier.swaps == 32 &&
+                near(custom.tier.decay, 0.99F) && near(custom.tier.min_gain, 3.0F) &&
+                near(custom.tier.min_count, 1.5F) && near(custom.tier.gain_ratio, 2.0F) &&
+                custom.promote_misses == 1 && custom.bg_fills_per_token == 3 &&
+                custom.bg_fill_max_bytes == (24ULL << 20) && !custom.pace_rounds && custom.eot_only &&
+                custom.eot_round_bytes == (32ULL << 20) && near(custom.eot_gap_fraction, 0.5F) &&
+                custom.round_queue_max == 7,
+            "every key, in order, over a preset");
+    // A later preset replaces what came before it; a later key replaces the preset's.
+    require(parse_expert_auto_policy("every=9,quiet").tier.every == 4 &&
+                parse_expert_auto_policy("legacy,cost_aware=0").tier.cost_aware == false,
+            "items apply in order");
+    for (const char* bad : {"cost_aware=2", "every=-1", "every=x", "decay=1.5", "decay=nan",
+                            "gain_ratio=0.5", "eot_frac=0", "bg_mib=", "nosuchkey=1", "nosuchpreset",
+                            "promote=999", "pace=maybe"}) {
+        require(throws(bad), std::string("rejects '") + bad + "'");
+    }
+    // Every policy the parser builds is a tier the ExpertTier constructor accepts.
+    for (const char* ok : {"quiet", "legacy", "explicit", "decay=0,every=0", "gain_ratio=1,min_gain=0"}) {
+        ExpertTier tier({4}, {0}, parse_expert_auto_policy(ok).tier);
+        require(tier.layers() == 1, "a parsed tier constructs");
+    }
+}
+
+// A deterministic skewed-routing process, so the test needs no model: a layer's experts have
+// Zipf-like popularity, a topic reshuffles it every `topic_len` tokens, and a token routes top_k
+// distinct experts drawn in proportion to it (Gumbel top-k).
+struct Routes {
+    std::uint64_t state;
+    explicit Routes(std::uint64_t seed) : state(seed * 0x9E3779B97F4A7C15ULL + 1) {}
+    std::uint64_t next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+    double uniform() { return (double(next() >> 11) + 0.5) / 9007199254740992.0; }
+    double normal() {
+        return std::sqrt(-2 * std::log(uniform())) * std::cos(6.283185307179586 * uniform());
+    }
+};
+
+struct Churn {
+    double swaps_per_pass = 0, hits_per_call = 0;
+};
+
+// The tier-level model of what ExpertDelivery does with a tier (admit_slot, apply_swaps, the round
+// copies landing): a GPU-copied miss (9% of misses, the hottest by count) takes a free slot or the
+// victim admission_victim names, a round's swaps evict their victims at once and their candidates
+// land `drain` a token (the paced end-of-token drain) or, with `drips`, one after any layer whose
+// call copied nothing.
+Churn churn_run(const ExpertTierOptions& options, int slots, bool drips, int drain, std::uint64_t seed) {
+    constexpr int kLayers = 8, kExperts = 64, kTopK = 6, kTokens = 1800, kWarm = 400, kTopics = 4,
+                  kTopicLen = 200;
+    Routes rng(seed);
+    std::vector<std::vector<double>> base(kLayers, std::vector<double>(kExperts));
+    std::vector<std::vector<std::vector<double>>> topic(
+        kTopics, std::vector<std::vector<double>>(kLayers, std::vector<double>(kExperts)));
+    for (int l = 0; l < kLayers; ++l) {
+        std::vector<int> perm(kExperts);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (int e = kExperts - 1; e > 0; --e) { std::swap(perm[std::size_t(e)], perm[rng.next() % std::uint64_t(e + 1)]); }
+        for (int r = 0; r < kExperts; ++r) { base[l][perm[std::size_t(r)]] = -1.3 * std::log(r + 3.0); }
+        for (int t = 0; t < kTopics; ++t) {
+            for (int e = 0; e < kExperts; ++e) { topic[t][l][e] = base[l][e] + 0.6 * rng.normal(); }
+        }
+    }
+    using State = ExpertTier::State;
+    ExpertTier tier(std::vector<std::uint32_t>(kLayers, kExperts), std::vector<std::uint32_t>(kLayers, 0),
+                    options);
+    std::vector<std::vector<int>> held(kLayers, std::vector<int>(kExperts, 0)); // 0 out, 1 pending, 2 held
+    const auto put = [&](int l, int e, int state) {
+        held[l][e] = state;
+        tier.set(std::size_t(l), e, state == 0 ? State::Out : state == 1 ? State::Pending : State::Held);
+    };
+    int free_slots = slots;
+    std::vector<ExpertTier::Swap> queued;
+    long swaps = 0, hits = 0, calls = 0, passes = 0;
+    const auto land_one = [&] {
+        const auto s = queued.front();
+        queued.erase(queued.begin());
+        put(int(s.layer), s.in, 2);
+    };
+    for (int tok = 0; tok < kTokens; ++tok) {
+        const bool measured = tok >= kWarm;
+        const int topic_now = (tok / kTopicLen) % kTopics;
+        for (int l = 0; l < kLayers; ++l) {
+            std::vector<std::pair<double, int>> score(kExperts);
+            for (int e = 0; e < kExperts; ++e) {
+                score[std::size_t(e)] = {topic[topic_now][l][e] - std::log(-std::log(rng.uniform())), e};
+            }
+            std::partial_sort(score.begin(), score.begin() + kTopK, score.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::vector<int> ids;
+            std::vector<unsigned char> busy(kExperts, 0);
+            std::vector<int> missing;
+            for (int i = 0; i < kTopK; ++i) {
+                ids.push_back(score[std::size_t(i)].second);
+                busy[std::size_t(ids.back())] = 1;
+                if (held[l][ids.back()] == 2) {
+                    hits += measured;
+                } else {
+                    missing.push_back(ids.back());
+                }
+            }
+            calls += measured;
+            std::sort(missing.begin(), missing.end(), [&](int a, int b) {
+                return tier.count(std::size_t(l), a) > tier.count(std::size_t(l), b);
+            });
+            int copied = 0;
+            for (std::size_t i = 0; i < missing.size(); ++i) { copied += rng.uniform() < 0.09; }
+            bool demand = false;
+            for (int i = 0; i < copied && i < int(missing.size()); ++i) {
+                const int e = missing[std::size_t(i)];
+                if (held[l][e] != 0) { continue; } // a pending candidate keeps its slot
+                demand = true;
+                if (free_slots > 0) {
+                    --free_slots;
+                } else {
+                    const auto v = tier.admission_victim(std::size_t(l), e, 1.0F, busy);
+                    if (v.expert < 0 || held[v.layer][v.expert] != 2) { continue; }
+                    put(int(v.layer), v.expert, 0);
+                }
+                put(l, e, 2);
+            }
+            if (drips && !demand && !queued.empty()) { land_one(); }
+            for (const int e : ids) { tier.route(std::size_t(l), e, 1.0F); }
+        }
+        for (int d = 0; d < drain && !queued.empty(); ++d) { land_one(); }
+        tier.set_free(0, std::uint32_t(free_slots));
+        for (const auto& s : tier.end_pass()) {
+            if (held[s.layer][s.in] != 0) { continue; }
+            if (s.out < 0) {
+                if (free_slots == 0) { continue; }
+                --free_slots;
+            } else {
+                if (held[s.out_layer][s.out] != 2) { continue; }
+                put(int(s.out_layer), s.out, 0);
+            }
+            put(int(s.layer), s.in, 1);
+            queued.push_back(s);
+            swaps += measured;
+        }
+        passes += measured;
+    }
+    return {double(swaps) / double(passes), double(hits) / double(calls)};
+}
+
+// Why the default is the plain tier: the cost-aware tier's aging (each eviction lifts the pool's
+// inflation to the evicted key, so everything not routed since is staler and loses to the next
+// candidates) turns stationary traffic into a steady stream of swaps; the plain count tier on the
+// same routes swaps an order of magnitude less and hits as often or better.
+void churn_engine() {
+    ExpertTierOptions plain_tier, aged_tier;
+    aged_tier.cost_aware = true;
+    constexpr int kSlots = 43; // 8.4% of the 512 experts, as 259 of Raon's 3,072
+    double plain_swaps = 0, aged_swaps = 0, plain_hits = 0, aged_hits = 0;
+    constexpr int kSeeds = 3;
+    for (int seed = 1; seed <= kSeeds; ++seed) {
+        const auto p = churn_run(plain_tier, kSlots, /*drips=*/false, /*drain=*/2, std::uint64_t(seed));
+        const auto a = churn_run(aged_tier, kSlots, /*drips=*/true, /*drain=*/0, std::uint64_t(seed));
+        plain_swaps += p.swaps_per_pass / kSeeds;
+        aged_swaps += a.swaps_per_pass / kSeeds;
+        plain_hits += p.hits_per_call / kSeeds;
+        aged_hits += a.hits_per_call / kSeeds;
+    }
+    if (std::getenv("NINFER_TEST_VERBOSE") != nullptr) {
+        std::cout << "churn: plain " << plain_swaps << " swaps/pass, " << plain_hits
+                  << " hits/call; cost-aware " << aged_swaps << " swaps/pass, " << aged_hits
+                  << " hits/call\n";
+    }
+    require(aged_swaps > 1.0 && aged_swaps > 8 * plain_swaps,
+            "the aged tier churns: " + std::to_string(aged_swaps) + " swaps a pass against " +
+                std::to_string(plain_swaps));
+    require(plain_swaps < 0.5, "the plain tier is quiet: " + std::to_string(plain_swaps));
+    require(plain_hits >= 0.97 * aged_hits,
+            "the plain tier keeps its hits: " + std::to_string(plain_hits) + " against " +
+                std::to_string(aged_hits));
+    // Dripping or draining at the end of a token changes when the copies land, not how many swaps
+    // the plain tier asks for.
+    const auto drained = churn_run(plain_tier, kSlots, false, 2, 1);
+    const auto dripped = churn_run(plain_tier, kSlots, true, 2, 1);
+    require(std::fabs(drained.swaps_per_pass - dripped.swaps_per_pass) < 0.1,
+            "plain swaps do not depend on how their copies are drained");
+}
+
 void tier_background_victim() {
     using State = ExpertTier::State;
     ExpertTier tier({8}, {0}, {.every = 0, .decay = 0.95F, .min_gain = 2.0F, .min_count = 2.0F,
@@ -654,6 +885,8 @@ int main() {
         tier_rounds();
         tier_admission();
         tier_background_victim();
+        auto_policy();
+        churn_engine();
         tier_matches_whole_sort(1.0F);
         tier_matches_whole_sort(1.5F);
         tier_settle();

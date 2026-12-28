@@ -1,8 +1,13 @@
 #include "core/expert_tier.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer {
 
@@ -344,6 +349,170 @@ std::vector<ExpertTier::Swap> ExpertTier::settle() {
     auto result = round_swaps(entries_.size());
     refresh_cold();
     return result;
+}
+
+// ---- The automatic expert-cache policy (ExpertAutoPolicy): presets and "key=value" overrides. ----
+
+ExpertAutoPolicy expert_auto_policy_preset(std::string_view name) {
+    ExpertAutoPolicy policy; // "quiet"
+    if (name == "quiet") { return policy; }
+    if (name == "legacy") {
+        // Raon's auto block as it was before the churn throttle (executor.cpp, "ported from AW1 /
+        // inkling2"): GreedyDual cost-aware tier, CPU-miss promotion and one background fill a
+        // token, rounds dripped between layers when the call had no demand copies.
+        policy.tier.cost_aware = true;
+        policy.tier.decay      = 0.95F;
+        policy.tier.gain_ratio = 1.5F;
+        policy.tier.min_gain   = 2.0F;
+        policy.promote_misses     = 2;
+        policy.bg_fills_per_token = 1;
+        policy.bg_fill_max_bytes  = 16ULL << 20;
+        policy.pace_rounds        = true;
+        policy.eot_only           = false;
+        policy.round_queue_max    = 0;
+        return policy;
+    }
+    if (name == "explicit") {
+        // What a fixed --expert-cache-mib cache runs: default tier, no promotion, no pacing.
+        policy.promote_misses     = 0;
+        policy.bg_fills_per_token = 1;
+        policy.pace_rounds        = false;
+        policy.eot_only           = false;
+        policy.round_queue_max    = 0;
+        return policy;
+    }
+    throw std::invalid_argument("expert policy: no preset '" + std::string(name) +
+                                "' (quiet, legacy, explicit)");
+}
+
+namespace {
+
+bool parse_bool(const std::string& item, const std::string& value) {
+    if (value == "1" || value == "on" || value == "true" || value == "yes") { return true; }
+    if (value == "0" || value == "off" || value == "false" || value == "no") { return false; }
+    throw std::invalid_argument("expert policy: '" + item + "' wants 0/1/on/off");
+}
+
+std::uint64_t parse_uint(const std::string& item, const std::string& value, std::uint64_t max) {
+    if (value.empty() || value[0] == '-' || value[0] == '+') {
+        throw std::invalid_argument("expert policy: '" + item + "' wants a whole number");
+    }
+    errno           = 0;
+    char* end       = nullptr;
+    const auto n    = std::strtoull(value.c_str(), &end, 10);
+    if (errno != 0 || end == value.c_str() || *end != '\0' || n > max) {
+        throw std::invalid_argument("expert policy: '" + item + "' wants a whole number up to " +
+                                    std::to_string(max));
+    }
+    return n;
+}
+
+float parse_float(const std::string& item, const std::string& value) {
+    errno       = 0;
+    char* end   = nullptr;
+    const float f = std::strtof(value.c_str(), &end);
+    if (value.empty() || errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(f)) {
+        throw std::invalid_argument("expert policy: '" + item + "' wants a number");
+    }
+    return f;
+}
+
+} // namespace
+
+ExpertAutoPolicy parse_expert_auto_policy(std::string_view spec, ExpertAutoPolicy base) {
+    constexpr std::uint64_t kMaxMib = 1ULL << 20;
+    std::size_t at = 0;
+    while (at < spec.size()) {
+        while (at < spec.size() && (spec[at] == ',' || spec[at] == ';' || spec[at] == ' ' ||
+                                    spec[at] == '\t' || spec[at] == '\n')) {
+            ++at;
+        }
+        std::size_t end = at;
+        while (end < spec.size() && spec[end] != ',' && spec[end] != ';' && spec[end] != ' ' &&
+               spec[end] != '\t' && spec[end] != '\n') {
+            ++end;
+        }
+        if (end == at) { break; }
+        const std::string item(spec.substr(at, end - at));
+        at = end;
+        const auto eq = item.find('=');
+        if (eq == std::string::npos) {
+            base = expert_auto_policy_preset(item);
+            continue;
+        }
+        const std::string key = item.substr(0, eq), value = item.substr(eq + 1);
+        auto& t               = base.tier;
+        if (key == "preset") {
+            base = expert_auto_policy_preset(value);
+        } else if (key == "cost_aware") {
+            t.cost_aware = parse_bool(item, value);
+        } else if (key == "every") {
+            t.every = std::uint32_t(parse_uint(item, value, 1u << 20));
+        } else if (key == "swaps") {
+            t.swaps = std::uint32_t(parse_uint(item, value, 1u << 20));
+        } else if (key == "decay") {
+            t.decay = parse_float(item, value);
+            if (t.decay < 0 || t.decay > 1) {
+                throw std::invalid_argument("expert policy: '" + item + "' wants 0..1");
+            }
+        } else if (key == "min_gain") {
+            t.min_gain = parse_float(item, value);
+            if (t.min_gain < 0) { throw std::invalid_argument("expert policy: '" + item + "' wants >= 0"); }
+        } else if (key == "min_count") {
+            t.min_count = parse_float(item, value);
+            if (t.min_count < 0) { throw std::invalid_argument("expert policy: '" + item + "' wants >= 0"); }
+        } else if (key == "gain_ratio") {
+            t.gain_ratio = parse_float(item, value);
+            if (t.gain_ratio < 1) { throw std::invalid_argument("expert policy: '" + item + "' wants >= 1"); }
+        } else if (key == "promote") {
+            base.promote_misses = std::uint32_t(parse_uint(item, value, 254));
+        } else if (key == "bg") {
+            base.bg_fills_per_token = std::uint32_t(parse_uint(item, value, 1u << 20));
+        } else if (key == "bg_mib") {
+            base.bg_fill_max_bytes = parse_uint(item, value, kMaxMib) << 20;
+        } else if (key == "pace") {
+            base.pace_rounds = parse_bool(item, value);
+        } else if (key == "eot_only") {
+            base.eot_only = parse_bool(item, value);
+        } else if (key == "eot_mib") {
+            base.eot_round_bytes = parse_uint(item, value, kMaxMib) << 20;
+        } else if (key == "eot_frac") {
+            base.eot_gap_fraction = parse_float(item, value);
+            if (!(base.eot_gap_fraction > 0) || base.eot_gap_fraction > 4) {
+                throw std::invalid_argument("expert policy: '" + item + "' wants 0..4");
+            }
+        } else if (key == "queue_max") {
+            base.round_queue_max = std::uint32_t(parse_uint(item, value, 1u << 20));
+        } else {
+            throw std::invalid_argument("expert policy: unknown key '" + key + "'");
+        }
+    }
+    return base;
+}
+
+ExpertAutoPolicy expert_auto_policy_from_env(const char* environment_variable) {
+    const char* value = environment_variable ? std::getenv(environment_variable) : nullptr;
+    if (value == nullptr || *value == '\0') { return {}; }
+    try {
+        return parse_expert_auto_policy(value, {});
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(std::string(environment_variable) + ": " + error.what());
+    }
+}
+
+std::string describe_expert_auto_policy(const ExpertAutoPolicy& p) {
+    char line[384];
+    std::snprintf(line, sizeof line,
+                  "cost_aware=%d every=%u swaps=%u decay=%g gain_ratio=%g min_gain=%g min_count=%g "
+                  "promote=%u bg=%u bg_mib=%llu pace=%d eot_only=%d eot_mib=%llu eot_frac=%g "
+                  "queue_max=%u",
+                  int(p.tier.cost_aware), p.tier.every, p.tier.swaps, double(p.tier.decay),
+                  double(p.tier.gain_ratio), double(p.tier.min_gain), double(p.tier.min_count),
+                  p.promote_misses, p.bg_fills_per_token,
+                  (unsigned long long)(p.bg_fill_max_bytes >> 20), int(p.pace_rounds),
+                  int(p.eot_only), (unsigned long long)(p.eot_round_bytes >> 20),
+                  double(p.eot_gap_fraction), p.round_queue_max);
+    return line;
 }
 
 } // namespace ninfer
