@@ -512,7 +512,10 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
     check();
     const auto resident_data = [&](std::size_t i) -> const void* {
         if (const auto* v = transport(job.parts[i].data, true)) {
-            kernels::restore_ffn(job.resident[i], restore_space_, v->blocks, v->entropy, stream);
+            if (prepared_gate_ != job.resident[i]) {
+                kernels::restore_ffn(job.resident[i], restore_space_, v->blocks, v->entropy, stream);
+            }
+            prepared_gate_ = nullptr;
             return restore_space_;
         }
         return job.resident[i];
@@ -587,6 +590,24 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                 products.push_back(p);
             }
         }
+        // The previous gate is consumed. Restore the following layer's gate
+        // alongside the down row copy and the CPU product, using the existing
+        // graph fork. Capture is invalidated whenever the KV loan changes.
+        GraphBranch restore;
+        if (job.next_gate >= 0) {
+            const auto& gate = jobs_[std::size_t(job.next_gate)];
+            if (gate.resident[0]) {
+                if (const auto* v = transport(gate.parts[0].data, true)) {
+                    const auto from = capturing(stream) ? capture_dependencies(stream)
+                                                        : CaptureDependencies{};
+                    restore.fork(stream, from, [&] {
+                        kernels::restore_ffn(gate.resident[0], restore_space_, v->blocks,
+                                             v->entropy, stream);
+                    });
+                    prepared_gate_ = gate.resident[0];
+                }
+            }
+        }
         GraphBranch copies;
         if (!products.empty() && job.share_bytes - device_resident <= row_staging_.bytes) {
             const auto stage = [&] {
@@ -617,6 +638,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
             ops::detail::gguf_project(in, products, *workspace, stream, qact);
         }
         if (beside != nullptr) { (*beside)(); }
+        restore.join(stream);
         account_device(tag, t, job.share_bytes - device_resident, device_resident, job.bytes,
                        stream);
         handshake_->wait_prepared(stream);

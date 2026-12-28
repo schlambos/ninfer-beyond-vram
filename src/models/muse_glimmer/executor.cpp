@@ -1826,6 +1826,15 @@ struct Executor::Impl {
                     }
                 }
             }
+            if (compact_gates) {
+                for (std::size_t li = 1; li < layers.size(); ++li) {
+                    const auto* down = route_of(&layers[li - 1].down);
+                    const auto* gate = route_of(&layers[li].gate_up);
+                    if (down && gate && down->tag >= 0 && gate->tag >= 0) {
+                        host_rows->link_gate(down->tag, gate->tag);
+                    }
+                }
+            }
             if (std::getenv("NINFER_FFN_VERIFY")) { host_rows->verify_transport(stream); }
         }
         plan_loan();
@@ -2361,6 +2370,7 @@ struct Executor::Impl {
     };
 
     void stream_pass_begin(int rows) {
+        if (compact_gates) { host_rows->begin_pass(); }
         restored[0] = restored[1] = -1;
         streaming = !stream_units.empty() && rows >= stream_rows;
         held.clear();
@@ -2421,6 +2431,11 @@ struct Executor::Impl {
         const std::size_t b  = round_up(payload, kAlign);
         if (b > ring_bytes) { throw std::logic_error("muse placement: ring below a matrix"); }
         std::size_t off = ring_head;
+        // The encoded sizes vary. Keep the gate and up streams on stable
+        // slot boundaries so wrapping a larger neighbor cannot re-copy a gate.
+        if (v && ring_bytes >= 2 * restore_bytes) {
+            off = ((off + restore_bytes - 1) / restore_bytes) * restore_bytes;
+        }
         if (off < ring_bytes && off + b > ring_bytes) { off = ring_bytes; }
         if (off + b > ring_bytes + (restore_bytes ? 0 : logits_bf16.bytes)) { off = 0; }
         const auto overlapping = [&] {
@@ -2516,12 +2531,17 @@ struct Executor::Impl {
             if (entry == held.end()) {
                 throw std::logic_error("muse placement: a streamed matrix left the ring early");
             }
-            CUDA_CHECK(cudaStreamWaitEvent(stream, stream_units[std::size_t(unit)].landed, 0));
+            if (!restore_bytes) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, stream_units[std::size_t(unit)].landed, 0));
+            }
             out.push_back(ring_at(entry->offset));
         }
         if (restore_bytes) {
             for (std::size_t i = 0; i < units.size(); ++i) {
                 const auto& u = stream_units[std::size_t(units[i])];
+                if (!u.resident && out[i]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, u.landed, 0));
+                }
                 const auto* v = host_rows->transport(u.host, u.resident != nullptr);
                 if (!v) { continue; }
                 auto* dst = i == 0 ? static_cast<std::byte*>(stream_ring.p) + ring_bytes
@@ -4150,6 +4170,7 @@ struct Executor::Impl {
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
     void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
+        if (compact_gates) { host_rows->begin_pass(); }
         const bool gemv_order = !keep && options.draft_gemv_order;
         // AW1: every column of a decode or verification call takes the bits of a one-column call
         // on the GGUF vector kernels' wide form (up to gguf::kWideVectorColumns), as the CPU's

@@ -100,6 +100,8 @@ public:
     }
     void verify_transport(cudaStream_t stream) const;
     void set_restore_space(void* p) { restore_space_ = p; }
+    void begin_pass() { prepared_gate_ = nullptr; }
+    void link_gate(int down, int gate) { jobs_.at(std::size_t(down)).next_gate = gate; }
 
     // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
     // [t][k(tag)]), for t columns. Capturable. With a GPU share, `workspace` holds its scratch.
@@ -149,6 +151,7 @@ public:
 
 private:
     struct Job {
+        int next_gate = -1;
         std::vector<ops::GgufCpuMatrix> parts;
         // The same matrices repacked for q4k_tiled_rows (empty: gguf_cpu_rows), in the layout
         // NINFER_HOST_ROWS_LAYOUT names (default split134), or the 144-byte layout where a matrix
@@ -220,6 +223,7 @@ private:
     DeviceSpan row_staging_{};
     std::map<const void*, Transport> transport_;
     void* restore_space_ = nullptr;
+    const void* prepared_gate_ = nullptr;
     std::unique_ptr<PinnedHostBuffer> input_, output_;
     DeviceBuffer device_counters_; // opt-in accounting, five uint64 values per tag
     bool device_stats_ = false;
