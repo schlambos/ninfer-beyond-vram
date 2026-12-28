@@ -194,7 +194,7 @@ private:
     ops::Q4KTiledLayout layout_ = ops::Q4KTiledLayout::Split134;
     std::uint64_t repacked_bytes_ = 0, stored_bytes_ = 0, nonuniform_blocks_ = 0;
     std::uint64_t fallback_matrices_ = 0;
-    double gpu_share_ = 0.02;
+    double gpu_share_ = 0.09;
     int spin_us_ = 2000;
     std::vector<std::unique_ptr<PinnedHostBuffer>> repacked_;
     // Split132 tables, one per repacked matrix; their buffers do not move when this vector
