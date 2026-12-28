@@ -347,16 +347,22 @@ struct Executor::Impl {
     bool fuse_q8_vec_enabled     = true;
     bool overlap_dequant_enabled = true;
     bool fuse_router_enabled     = false;
+    bool warp_route_enabled      = true;
+    bool la_pre2_enabled         = true;
+    bool la_pre3_enabled         = true;
     bool la_shared_res_enabled   = true;
     bool l2_prefetch_enabled     = true;
     bool split_moe_enabled       = true;
     bool spec_dfly_l41_enabled   = false;
+    bool spec_dfly_pending       = false;
     bool pre_verify_la_pending   = false;
     std::size_t l2_prefetch_budget = 0;
     cudaStream_t spec_dfly_stream  = nullptr;
     cudaEvent_t spec_dfly_fork     = nullptr;
     cudaEvent_t spec_dfly_ready    = nullptr;
     DeviceBuffer d_l41_h_hat;
+    DeviceBuffer d_l41_h_tmp;
+    DeviceBuffer d_l41_hc_scr;
     // Dedicated stream overlapping slice_dequantize_kernel<Q8_0, bf16> for k_b / v_b with main-
     // stream Q/attention work using the existing d_dequant buffer (0 extra VRAM, bit-exact).
     cudaStream_t deq_stream = nullptr;
@@ -892,6 +898,20 @@ struct Executor::Impl {
             const char* e = std::getenv("NINFER_HY4_FUSE_ROUTER");
             return e && e[0] == '1';
         }();
+        warp_route_enabled = []() {
+            const char* e_ser = std::getenv("NINFER_HY4_T5_ROUTER");
+            if (e_ser && e_ser[0] == '0') { return false; }
+            const char* e = std::getenv("NINFER_HY4_WARP_ROUTE");
+            return !(e && e[0] == '0');
+        }();
+        la_pre2_enabled = []() {
+            const char* e = std::getenv("NINFER_LA_NVME_PRE2");
+            return !(e && e[0] == '0');
+        }();
+        la_pre3_enabled = []() {
+            const char* e = std::getenv("NINFER_LA_NVME_PRE3");
+            return !(e && e[0] == '0');
+        }();
         sweep_bf16_enabled = []() {
             const char* e = std::getenv("NINFER_HY4_SWEEP_BF16");
             return !(e && e[0] == '0');
@@ -906,7 +926,7 @@ struct Executor::Impl {
             check_cuda(cudaEventCreateWithFlags(&deq_fork, cudaEventDisableTiming), "deq_fork");
             check_cuda(cudaEventCreateWithFlags(&deq_done, cudaEventDisableTiming), "deq_done");
         }
-        if (fuse_router_enabled) {
+        if (fuse_router_enabled || warp_route_enabled) {
             d_router_counter    = alloc(256);
             d_la_router_counter = alloc(256);
             d_router_counter.fill(0);
@@ -1106,7 +1126,9 @@ struct Executor::Impl {
                            "spec_dfly_fork");
                 check_cuda(cudaEventCreateWithFlags(&spec_dfly_ready, cudaEventDisableTiming),
                            "spec_dfly_ready");
-                d_l41_h_hat = alloc(std::size_t(H) * 4);
+                d_l41_h_hat  = alloc(std::size_t(H) * 4);
+                d_l41_h_tmp  = alloc(std::size_t(cfg.hc_mult) * H * 4);
+                d_l41_hc_scr = alloc(kernels::ihc_mix_scratch_floats(1, int(cfg.hc_mult)) * 4);
             }
         }
 
@@ -1329,6 +1351,7 @@ struct Executor::Impl {
         if (la_done) { (void)cudaEventDestroy(la_done); }
         if (la_fork) { (void)cudaEventDestroy(la_fork); }
         if (la_stream) { (void)cudaStreamDestroy(la_stream); }
+        drain_spec_dfly();
         if (spec_dfly_stream) { (void)cudaStreamSynchronize(spec_dfly_stream); }
         if (spec_dfly_ready) { (void)cudaEventDestroy(spec_dfly_ready); }
         if (spec_dfly_fork) { (void)cudaEventDestroy(spec_dfly_fork); }
@@ -1542,6 +1565,57 @@ struct Executor::Impl {
         }
     }
 
+    void drain_spec_dfly() {
+        if (!spec_dfly_pending || !dfly21) { return; }
+        [&](auto& drafter) {
+            if constexpr (requires {
+                              drafter.try_consume_speculative(
+                                  std::int32_t(0), std::int32_t(0), std::int32_t(0),
+                                  static_cast<std::int32_t*>(nullptr),
+                                  static_cast<float*>(nullptr),
+                                  std::function<bool(const float*, int)>{}, stream);
+                          }) {
+                (void)drafter.try_consume_speculative(-1, -1, 0, nullptr, nullptr, {}, stream);
+            }
+        }(*dfly21);
+        spec_dfly_pending = false;
+    }
+
+    bool wants_la_pre2() const noexcept {
+        if (!delivery) { return false; }
+        return la_pre2_enabled || delivery->lookahead_wants_pre2();
+    }
+
+    bool wants_la_pre3() const noexcept {
+        if (!delivery || !la_pre3_enabled) { return false; }
+        bool wants = true;
+        [&](const auto& d) {
+            if constexpr (requires { d.lookahead_wants_pre3(); }) {
+                wants = d.lookahead_wants_pre3();
+            }
+        }(*delivery);
+        return wants;
+    }
+
+    void kick_delivery_lookahead() {
+        if (!delivery) { return; }
+        [&](auto& d) {
+            if constexpr (requires { d.kick_lookahead(); }) { d.kick_lookahead(); }
+        }(*delivery);
+    }
+
+    bool can_fuse_q8_for(const LinearMatrix& ref, int T, int k, bool& out_trans) const noexcept {
+        out_trans = false;
+        if (!cache_q8_act_enabled || ref.is_bf16 ||
+            (ref.w.qtype != QType::GGUF_Q8_0 && ref.w.qtype != QType::GGUF_Q6_K) ||
+            T < 1 || T > kMaxDecodeGraphT || T > gguf::vector_columns(ref.ggml) ||
+            gguf::vector_activation_f16_sums(ref.ggml) || (k & 31) != 0) {
+            return false;
+        }
+        out_trans = gguf::vector_activation_transposed(ref.ggml, T);
+        return !out_trans || (k & 127) == 0;
+    }
+
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
     // When cached_q8 != nullptr, reuses the pre-quantized Q8_1 activation buffer for Q8_0
     // sibling projections (bit-exact; eliminates redundant quantize_vector_kernel launches).
@@ -1695,6 +1769,7 @@ struct Executor::Impl {
         {
             std::size_t c = guard_sz;
             bump(c, d_attn_lat, std::size_t(lt) * max_nh * kv_l * 2);
+            bump(c, d_attn_gate, std::size_t(lt) * max_nh * v_dim * 4);
             const std::size_t after_lat = c;
             bump(c, d_q_a, std::size_t(lt) * cfg.q_lora_rank * 4);
             bump(c, d_q_a_bf16, std::size_t(lt) * cfg.q_lora_rank * 2);
@@ -1715,7 +1790,6 @@ struct Executor::Impl {
             peak = std::max(peak, c);
             std::size_t c2 = after_lat;
             bump(c2, d_attn_v, std::size_t(lt) * max_nh * v_dim * 4);
-            bump(c2, d_attn_gate, std::size_t(lt) * max_nh * v_dim * 4);
             bump(c2, d_attn_gated, std::size_t(lt) * max_nh * v_dim * 2);
             peak = std::max(peak, c2);
         }
@@ -2931,19 +3005,20 @@ struct Executor::Impl {
                                            cudaMemcpyDeviceToDevice, ls),
                            "la h copy");
             }
-            kernels::ihc_mix_split({static_cast<float*>(d_la_h.p), tgt.hc_ffn.fn,
-                                    static_cast<float*>(d_la_scr.p), T, S, H, tgt.hc_ffn.scale,
-                                    tgt.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
-                                    static_cast<float*>(d_la_pre.p),
-                                    static_cast<float*>(d_la_post.p)},
-                                   ls);
-            kernels::ihc_pre_norm(static_cast<const float*>(d_la_h.p),
-                                  static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
-                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
-                                  static_cast<float*>(d_la_nf.p), ls, nullptr,
-                                  static_cast<float*>(d_la_scr.p));
-            if (fuse_router_enabled && tgt.router != nullptr && T <= 8 &&
-                d_la_router_counter.p != nullptr && d_router_counter.p != nullptr) {
+            // Fused iHC mix + pre-norm + fast 1-warp/row fused FP32 router (5 -> 3 kernels/hop).
+            const bool use_fused_rtr =
+                (warp_route_enabled || fuse_router_enabled) && tgt.router != nullptr &&
+                tgt.router_bf16 == nullptr && T <= kMaxDecodeGraphT &&
+                d_la_router_counter.p != nullptr && d_router_counter.p != nullptr;
+            kernels::ihc_mix_pre_norm(
+                {static_cast<float*>(d_la_h.p), tgt.hc_ffn.fn, static_cast<float*>(d_la_scr.p), T,
+                 S, H, tgt.hc_ffn.scale, tgt.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                 cfg.hc_magnitude, static_cast<float*>(d_la_pre.p),
+                 static_cast<float*>(d_la_post.p)},
+                tgt.ffn_norm, cfg.rms_norm_eps,
+                use_fused_rtr ? nullptr : static_cast<__nv_bfloat16*>(d_la_nb.p),
+                static_cast<float*>(d_la_nf.p), ls);
+            if (use_fused_rtr) {
                 auto* r_cnt = static_cast<unsigned int*>(
                     (ls == la_stream) ? d_la_router_counter.p : d_router_counter.p);
                 kernels::gemv_f32_route(int(cfg.num_experts), T, H, tgt.router,
@@ -2967,21 +3042,24 @@ struct Executor::Impl {
                                               delivery->lookahead_ring_device(), ls,
                                               static_cast<const float*>(d_la_wt.p));
         };
+        // Multi-hop (up to L+1, L+2, L+3) residual-stream lookahead emitter on la_stream.
         // Snapshots h_ptr -> d_la_h on `stream` before forking la_stream so la_stream NEVER
-        // aliases h_ptr (safe across Engram/post-iHC in-place writes on `stream`) and joins
-        // cleanly before the next emit or end of execute_body (100% CUDA Graph capture safe).
-        auto emit_lookahead_pair = [&](const PreparedLayer* tgt1, std::uint32_t kind1,
-                                       const PreparedLayer* tgt2           = nullptr,
-                                       std::uint32_t kind2                 = 0,
-                                       const PreparedLayer* res_layer      = nullptr,
-                                       const kernels::L2PrefetchArgs* l2_pf = nullptr) {
+        // aliases h_ptr (100% CUDA Graph capture safe, 0 extra VRAM, 0 ms critical-path cost).
+        auto emit_lookahead_multi = [&](const PreparedLayer* tgt1, std::uint32_t kind1,
+                                        const PreparedLayer* tgt2           = nullptr,
+                                        std::uint32_t kind2                 = 0,
+                                        const PreparedLayer* tgt3           = nullptr,
+                                        std::uint32_t kind3                 = 0,
+                                        const PreparedLayer* res_layer      = nullptr,
+                                        const kernels::L2PrefetchArgs* l2_pf = nullptr) {
+            const bool any_tgt = (tgt1 != nullptr || tgt2 != nullptr || tgt3 != nullptr);
             const bool want_pf = (l2_pf != nullptr && l2_pf->count > 0);
-            if (!tgt1 && !tgt2 && !want_pf) { return; }
+            if (!any_tgt && !want_pf) { return; }
             const bool add_shared_res =
-                (res_layer != nullptr && la_shared_res_enabled && (tgt1 != nullptr || tgt2 != nullptr));
+                (res_layer != nullptr && la_shared_res_enabled && any_tgt);
             if (use_la_stream) {
                 join_la();
-                if (tgt1 || tgt2) {
+                if (any_tgt) {
                     check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
                                                cudaMemcpyDeviceToDevice, stream),
                                "la h copy");
@@ -3006,34 +3084,44 @@ struct Executor::Impl {
                 }
                 if (tgt1) { run_lookahead_on(*tgt1, kind1, la_stream, false); }
                 if (tgt2) { run_lookahead_on(*tgt2, kind2, la_stream, false); }
+                if (tgt3) { run_lookahead_on(*tgt3, kind3, la_stream, false); }
                 if (want_pf) { kernels::prefetch_l2_ranges(*l2_pf, la_stream); }
                 check_cuda(cudaEventRecord(la_done, la_stream), "la done");
                 la_pending = true;
             } else {
-                if (add_shared_res) {
+                if (any_tgt) {
                     check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
                                                cudaMemcpyDeviceToDevice, stream),
                                "la h copy");
+                }
+                if (add_shared_res) {
                     kernels::moe_post_ihc_fused(static_cast<float*>(d_la_h.p),
                                                 static_cast<const float*>(d_shared_f32.p), nullptr,
                                                 res_layer->post_ffw_norm,
                                                 static_cast<const float*>(d_post.p), T, S, H,
                                                 cfg.rms_norm_eps, stream,
                                                 static_cast<float*>(d_la_scr.p));
-                    if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, false); }
-                    if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, false); }
-                } else {
-                    if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, true); }
-                    if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, true); }
                 }
+                if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, false); }
+                if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, false); }
+                if (tgt3) { run_lookahead_on(*tgt3, kind3, stream, false); }
                 if (want_pf) { kernels::prefetch_l2_ranges(*l2_pf, stream); }
             }
         };
+        const bool la_want_pre2 = la_active && wants_la_pre2();
+        const bool la_want_pre3 = la_active && wants_la_pre3();
         if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
-        // Emit Layer-0 MoE (layers[1], moe_idx=0) lookahead right after expand_streams so it
-        // overlaps all of dense layer 0 (Engram + Attention + dense MLP). Gated by NINFER_HY4_LA_L0.
+        // Emit Layer 1 (+ L2 + L3) lookahead right after expand_streams so it overlaps
+        // all of dense layer 0 (Engram + Attention + dense MLP). Gated by NINFER_HY4_LA_L0.
         if (la_active && la_l0_enabled && cfg.num_hidden_layers > 1 && !layers[1].is_dense) {
-            emit_lookahead_pair(&layers[1], kLookaheadPreL1);
+            const PreparedLayer* t2 =
+                (la_want_pre2 && cfg.num_hidden_layers > 2 && !layers[2].is_dense) ? &layers[2]
+                                                                                   : nullptr;
+            const PreparedLayer* t3 =
+                (la_want_pre3 && cfg.num_hidden_layers > 3 && !layers[3].is_dense) ? &layers[3]
+                                                                                   : nullptr;
+            emit_lookahead_multi(&layers[1], kLookaheadPreL1, t2, kLookaheadPreL2, t3,
+                                 kLookaheadPreL3);
         }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             const auto& pl = layers[il];
@@ -3064,13 +3152,18 @@ struct Executor::Impl {
                     stream);
             }
 
-            // 2b. Attention iHC pre + input_norm (fused split-k reduce + pre-norm for T<=8)
+            // 2b. Attention iHC pre + input_norm (+ bit-exact fused Q8_1 write into d_act_cur_q8)
+            bool cur_q8_trans = false;
+            const bool fuse_attn_q8 =
+                d_act_cur_q8.p != nullptr && S <= 4 && (H & 255) == 0 &&
+                can_fuse_q8_for(pl.q_a, T, H, cur_q8_trans);
             kernels::ihc_mix_pre_norm(
                 {h_ptr, pl.hc_attn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
                  pl.hc_attn.scale, pl.hc_attn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
                  static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
                 pl.input_norm, cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                static_cast<float*>(d_norm_f32.p), stream);
+                static_cast<float*>(d_norm_f32.p), stream, nullptr,
+                fuse_attn_q8 ? d_act_cur_q8.p : nullptr, cur_q8_trans);
 
             // 2c. Gated MLA + Sinks (SWA or Sparse)
             const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
@@ -3089,6 +3182,7 @@ struct Executor::Impl {
             const bool want_deq_kb =
                 overlap_deq_active && !pl.k_b.is_bf16 && !direct_kb &&
                 safe_no_deq(pl.q_a) && safe_no_deq(pl.kv_a_mqa) && safe_no_deq(pl.q_b) &&
+                safe_no_deq(pl.gate) &&
                 (pl.is_swa || (safe_no_deq(pl.idx_k) && safe_no_deq(pl.idx_q_b)));
             const bool want_deq_vb = overlap_deq_active && !pl.v_b.is_bf16 && !direct_vb;
             if (want_deq_kb) {
@@ -3101,28 +3195,43 @@ struct Executor::Impl {
                 check_cuda(cudaEventRecord(deq_done, deq_stream), "deq kb done");
                 deq_pending = true;
             }
-            const void* cur_q8 = maybe_cache_q8(pl.q_a, cur_bf16, T, d_act_cur_q8);
-            // Batch disjoint Q8_0 projections on cur_bf16 (d_q_a, d_kv_pe, [d_idx_k]).
-            // Note: pl.gate is kept separate because d_attn_gate aliases d_q_a in layout_phase_scratch.
+            const void* cur_q8 =
+                fuse_attn_q8 ? d_act_cur_q8.p : maybe_cache_q8(pl.q_a, cur_bf16, T, d_act_cur_q8);
+            // Batch all disjoint projections on cur_bf16 (d_q_a, d_kv_pe, d_attn_gate, [d_idx_k])
+            // into ONE vector_products launch (d_attn_gate is non-aliasing in layout_phase_scratch).
             if (!pl.is_swa) {
-                const BatchLinearOut attn_in[3] = {
+                const BatchLinearOut attn_in[4] = {
                     {&pl.q_a, static_cast<float*>(d_q_a.p)},
                     {&pl.kv_a_mqa, static_cast<float*>(d_kv_pe.p)},
+                    {&pl.gate, static_cast<float*>(d_attn_gate.p)},
                     {&pl.idx_k, static_cast<float*>(d_idx_k.p)},
                 };
                 project_f32_batch(attn_in, cur_bf16, T, cur_q8);
             } else {
-                const BatchLinearOut attn_in[2] = {
+                const BatchLinearOut attn_in[3] = {
                     {&pl.q_a, static_cast<float*>(d_q_a.p)},
                     {&pl.kv_a_mqa, static_cast<float*>(d_kv_pe.p)},
+                    {&pl.gate, static_cast<float*>(d_attn_gate.p)},
                 };
                 project_f32_batch(attn_in, cur_bf16, T, cur_q8);
             }
-            kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
-                              int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
-                              static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
+            bool qa_q8_trans = false;
+            const bool fuse_qa_q8 =
+                d_act_qa_q8.p != nullptr &&
+                can_fuse_q8_for(pl.q_b, T, int(cfg.q_lora_rank), qa_q8_trans);
+            if (fuse_qa_q8) {
+                kernels::rms_rows_q8_1(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
+                                       int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
+                                       static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr,
+                                       d_act_qa_q8.p, qa_q8_trans, stream);
+            } else {
+                kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
+                                  int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
+                                  static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
+            }
             const auto* qa_bf16 = static_cast<const __nv_bfloat16*>(d_q_a_bf16.p);
-            const void* qa_q8   = maybe_cache_q8(pl.q_b, qa_bf16, T, d_act_qa_q8);
+            const void* qa_q8 =
+                fuse_qa_q8 ? d_act_qa_q8.p : maybe_cache_q8(pl.q_b, qa_bf16, T, d_act_qa_q8);
             if (!pl.is_swa) {
                 const BatchLinearOut qa_out[2] = {
                     {&pl.q_b, static_cast<float*>(d_q_b.p)},
@@ -3278,12 +3387,13 @@ struct Executor::Impl {
                              pl.heads * kv_l, static_cast<float*>(d_attn_v.p), v_dim,
                              pl.heads * v_dim, vb_pre);
 
-            // Output gate + projection + sandwich post_attention_norm + iHC post
-            project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p), cur_q8);
+            // Output gate (computed above in attn_in batch) + projection + post_attention_norm
             {
                 const int o_w = pl.heads * v_dim;
                 const bool fuse_out_q8 =
-                    !pl.output.is_bf16 && pl.output.w.qtype == QType::GGUF_Q8_0 &&
+                    !pl.output.is_bf16 &&
+                    (pl.output.w.qtype == QType::GGUF_Q8_0 ||
+                     pl.output.w.qtype == QType::GGUF_Q6_K) &&
                     T <= gguf::vector_columns(pl.output.ggml) &&
                     !gguf::vector_activation_f16_sums(pl.output.ggml) && (o_w & 31) == 0;
                 const bool out_trans =
@@ -3307,17 +3417,24 @@ struct Executor::Impl {
                                         T, S, H, cfg.rms_norm_eps, stream,
                                         static_cast<float*>(d_hc_scratch.p));
 
-            // 2d. FFN iHC pre + ffn_norm (fused split-k reduce + pre-norm for T<=8)
+            // 2d. FFN iHC pre + ffn_norm (+ bit-exact fused Q8_1 write into d_act_cur_q8)
+            const LinearMatrix& ffn_q8_ref = pl.is_dense ? pl.mlp_gate : pl.routed_down;
+            bool ffn_q8_trans              = false;
+            const bool fuse_ffn_q8 =
+                d_act_cur_q8.p != nullptr && S <= 4 && (H & 255) == 0 &&
+                can_fuse_q8_for(ffn_q8_ref, T, H, ffn_q8_trans);
             kernels::ihc_mix_pre_norm(
                 {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H, pl.hc_ffn.scale,
                  pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
                  static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
                 pl.ffn_norm, cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                static_cast<float*>(d_norm_f32.p), stream);
+                static_cast<float*>(d_norm_f32.p), stream, nullptr,
+                fuse_ffn_q8 ? d_act_cur_q8.p : nullptr, ffn_q8_trans);
 
             // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
             if (pl.is_dense) {
-                const void* ffn_q8 = maybe_cache_q8(pl.mlp_gate, cur_bf16, T, d_act_cur_q8);
+                const void* ffn_q8 =
+                    fuse_ffn_q8 ? d_act_cur_q8.p : maybe_cache_q8(pl.mlp_gate, cur_bf16, T, d_act_cur_q8);
                 const BatchLinearOut dense_gu[2] = {
                     {&pl.mlp_gate, static_cast<float*>(d_mlp_gate.p)},
                     {&pl.mlp_up, static_cast<float*>(d_mlp_up.p)},
@@ -3325,7 +3442,9 @@ struct Executor::Impl {
                 project_f32_batch(dense_gu, cur_bf16, T, ffn_q8);
                 const int mlp_w = int(cfg.intermediate_size);
                 const bool fuse_mlp_q8 =
-                    !pl.mlp_down.is_bf16 && pl.mlp_down.w.qtype == QType::GGUF_Q8_0 &&
+                    !pl.mlp_down.is_bf16 &&
+                    (pl.mlp_down.w.qtype == QType::GGUF_Q8_0 ||
+                     pl.mlp_down.w.qtype == QType::GGUF_Q6_K) &&
                     T <= gguf::vector_columns(pl.mlp_down.ggml) &&
                     !gguf::vector_activation_f16_sums(pl.mlp_down.ggml) && (mlp_w & 31) == 0;
                 const bool mlp_trans =
@@ -3351,7 +3470,8 @@ struct Executor::Impl {
                     held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
                                                      options.expert_route_bias);
                 }
-                if (fuse_router_enabled && pl.router != nullptr && T <= 8 &&
+                if ((warp_route_enabled || fuse_router_enabled) && pl.router != nullptr &&
+                    pl.router_bf16 == nullptr && T <= kMaxDecodeGraphT &&
                     d_router_counter.p != nullptr) {
                     kernels::gemv_f32_route(
                         int(cfg.num_experts), T, H, pl.router, cur_f32,
@@ -3399,7 +3519,9 @@ struct Executor::Impl {
                 }
 
                 // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
-                const void* ffn_q8 = maybe_cache_q8(pl.routed_down, cur_bf16, T, d_act_cur_q8);
+                const void* ffn_q8 =
+                    fuse_ffn_q8 ? d_act_cur_q8.p
+                                : maybe_cache_q8(pl.routed_down, cur_bf16, T, d_act_cur_q8);
                 project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p), ffn_q8);
                 const bool need_guard = gguf::vector_activation_f16_sums(pl.exp_gu_ggml) ||
                                         gguf::matrix_activation_f16_sums(pl.exp_gu_ggml);
@@ -3460,7 +3582,9 @@ struct Executor::Impl {
                             project_f32_batch(sh_gu, cur_bf16, T, ffn_q8);
                             const int sh_w = int(cfg.shared_intermediate());
                             const bool fuse_sh_q8 =
-                                !pl.shared_down.is_bf16 && pl.shared_down.w.qtype == QType::GGUF_Q8_0 &&
+                                !pl.shared_down.is_bf16 &&
+                                (pl.shared_down.w.qtype == QType::GGUF_Q8_0 ||
+                                 pl.shared_down.w.qtype == QType::GGUF_Q6_K) &&
                                 T <= gguf::vector_columns(pl.shared_down.ggml) &&
                                 !gguf::vector_activation_f16_sums(pl.shared_down.ggml) && (sh_w & 31) == 0;
                             const bool sh_trans =
@@ -3480,6 +3604,45 @@ struct Executor::Impl {
                                 project_f32(pl.shared_down,
                                             static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
                                             static_cast<float*>(d_shared_f32.p));
+                            }
+                            // Layer-41 SPEC_DFLY_L41 producer (opt-in NINFER_HY4_SPEC_DFLY_L41=1):
+                            // estimate h_hat for the last verify token (pre-MoE h + shared_out ->
+                            // ihc_head_norm) and signal spec_dfly_ready BEFORE L41 wait_phase so
+                            // spec_dfly_stream runs DFly2.1 in parallel with L41 NVMe stall!
+                            if (spec_dfly_l41_enabled && dfly21 != nullptr &&
+                                il + 1 == cfg.num_hidden_layers &&
+                                phase == Phase::Speculative && !is_prefill &&
+                                T <= kMaxDecodeGraphT && d_l41_h_hat.p != nullptr &&
+                                d_l41_h_tmp.p != nullptr && d_l41_hc_scr.p != nullptr &&
+                                spec_dfly_ready != nullptr) {
+                                check_cuda(cudaMemcpyAsync(d_l41_h_tmp.p,
+                                                           h_ptr + std::int64_t(T - 1) * S * H,
+                                                           std::size_t(S) * H * 4,
+                                                           cudaMemcpyDeviceToDevice, stream),
+                                           "l41 spec h copy");
+                                kernels::moe_post_ihc_fused(
+                                    static_cast<float*>(d_l41_h_tmp.p),
+                                    static_cast<const float*>(d_shared_f32.p) +
+                                        std::int64_t(T - 1) * H,
+                                    nullptr, pl.post_ffw_norm,
+                                    static_cast<const float*>(d_post.p) + std::int64_t(T - 1) * S,
+                                    1, S, H, cfg.rms_norm_eps, stream,
+                                    static_cast<float*>(d_l41_hc_scr.p));
+                                kernels::ihc_head_norm(
+                                    static_cast<const float*>(d_l41_h_tmp.p), hc_head_fn,
+                                    hc_head_scale, hc_head_base, final_norm,
+                                    static_cast<float*>(d_l41_hc_scr.p), 1, S, H,
+                                    cfg.rms_norm_eps, cfg.hc_eps, nullptr,
+                                    static_cast<float*>(d_l41_h_hat.p), stream);
+                                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                                const unsigned int ev_flags =
+                                    (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                     cap_st == cudaStreamCaptureStatusActive)
+                                        ? cudaEventRecordExternal
+                                        : cudaEventRecordDefault;
+                                check_cuda(
+                                    cudaEventRecordWithFlags(spec_dfly_ready, stream, ev_flags),
+                                    "spec dfly l41 ready");
                             }
                             kernels::L2PrefetchArgs l2_pf{};
                             if (l2_prefetch_enabled && l2_prefetch_budget > 0) {
@@ -3502,12 +3665,17 @@ struct Executor::Impl {
                                         ? &layers[il + 1]
                                         : nullptr;
                                 const PreparedLayer* t2 =
-                                    (delivery->lookahead_wants_pre2() &&
-                                     il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense)
+                                    (la_want_pre2 && il + 2 < cfg.num_hidden_layers &&
+                                     !layers[il + 2].is_dense)
                                         ? &layers[il + 2]
                                         : nullptr;
-                                emit_lookahead_pair(t1, kLookaheadPreL1, t2, kLookaheadPreL2, &pl,
-                                                    &l2_pf);
+                                const PreparedLayer* t3 =
+                                    (la_want_pre3 && il + 3 < cfg.num_hidden_layers &&
+                                     !layers[il + 3].is_dense)
+                                        ? &layers[il + 3]
+                                        : nullptr;
+                                emit_lookahead_multi(t1, kLookaheadPreL1, t2, kLookaheadPreL2, t3,
+                                                     kLookaheadPreL3, &pl, &l2_pf);
                             } else if (l2_pf.count > 0) {
                                 kernels::prefetch_l2_ranges(l2_pf, stream);
                             }
@@ -3595,15 +3763,29 @@ struct Executor::Impl {
                                     d_moe_dn_out.p, fixed_sums, stream);
                 }
 
-                // Convert fixed sums -> FP32 (+ fused BF16 cast) -> routed_up
-                kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
-                                             nullptr, top_k, fixed_sums, stream,
-                                             static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p));
-                // T6: the MoE latent this layer's fixed sums produced.
-                t6::dump("moe_lat", std::uint32_t(pl.moe_idx), d_moe_lat_f32.p, std::uint32_t(T),
-                         std::uint32_t(lat), 0, stream);
-                project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
-                            static_cast<float*>(d_moe_up_f32.p));
+                // Convert fixed sums -> FP32 (+ bit-exact fused Q8_1 write) -> routed_up
+                bool ru_q8_trans = false;
+                const bool fuse_ru_q8 =
+                    d_mat_act.p != nullptr && can_fuse_q8_for(pl.routed_up, T, lat, ru_q8_trans);
+                if (fuse_ru_q8) {
+                    kernels::moe_combine_replace_q8_1(
+                        static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr, nullptr, top_k,
+                        fixed_sums, d_mat_act.p, ru_q8_trans, stream, nullptr);
+                    // T6: the MoE latent this layer's fixed sums produced.
+                    t6::dump("moe_lat", std::uint32_t(pl.moe_idx), d_moe_lat_f32.p,
+                             std::uint32_t(T), std::uint32_t(lat), 0, stream);
+                    project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p),
+                                T, static_cast<float*>(d_moe_up_f32.p), d_mat_act.p);
+                } else {
+                    kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat,
+                                                 nullptr, nullptr, top_k, fixed_sums, stream,
+                                                 static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p));
+                    // T6: the MoE latent this layer's fixed sums produced.
+                    t6::dump("moe_lat", std::uint32_t(pl.moe_idx), d_moe_lat_f32.p,
+                             std::uint32_t(T), std::uint32_t(lat), 0, stream);
+                    project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p),
+                                T, static_cast<float*>(d_moe_up_f32.p));
+                }
 
                 if (!(offload && !layer_mini_bank_wide && T <= kMaxDecodeGraphT)) {
                     project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_sh_wide_gate.p));
@@ -3625,7 +3807,12 @@ struct Executor::Impl {
                 t6::dump("hidden", std::uint32_t(il), h_ptr, std::uint32_t(T),
                          std::uint32_t(S * H), 0, stream);
                 if (la_active && il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) {
-                    emit_lookahead_pair(&layers[il + 1], kLookaheadPostL1);
+                    const PreparedLayer* t2 =
+                        (la_want_pre2 && il + 2 < cfg.num_hidden_layers &&
+                         !layers[il + 2].is_dense)
+                            ? &layers[il + 2]
+                            : nullptr;
+                    emit_lookahead_multi(&layers[il + 1], kLookaheadPostL1, t2, kLookaheadPreL2);
                 }
             }
             if (pl.is_dense) {
@@ -3639,11 +3826,17 @@ struct Executor::Impl {
                             ? &layers[il + 1]
                             : nullptr;
                     const PreparedLayer* t2 =
-                        (delivery->lookahead_wants_pre2() && il + 2 < cfg.num_hidden_layers &&
+                        (la_want_pre2 && il + 2 < cfg.num_hidden_layers &&
                          !layers[il + 2].is_dense)
                             ? &layers[il + 2]
                             : nullptr;
-                    emit_lookahead_pair(t1, kLookaheadPostL1, t2, kLookaheadPreL2);
+                    const PreparedLayer* t3 =
+                        (la_want_pre3 && il + 3 < cfg.num_hidden_layers &&
+                         !layers[il + 3].is_dense)
+                            ? &layers[il + 3]
+                            : nullptr;
+                    emit_lookahead_multi(t1, kLookaheadPostL1, t2, kLookaheadPreL2, t3,
+                                         kLookaheadPreL3);
                 }
             }
         }
@@ -4528,6 +4721,7 @@ struct Executor::Impl {
                       std::uint32_t logit_rows, int logit_dst_row,
                       Phase phase = Phase::Prefill) {
         if (tokens.empty()) { return; }
+        drain_spec_dfly();
         const std::uint32_t max_step =
             sweep_max_tokens > 0 ? sweep_max_tokens : options.prefill_chunk;
         if (tokens.size() > max_step || logit_rows > Executor::kMaxLogitRows ||
@@ -4702,22 +4896,32 @@ struct Executor::Impl {
         }
     }
 
-    // Check (and for hot T<=8, reclaim from unlocked cache) VRAM headroom before lazy capture
-    // so T2 ready-first graphs (~29 MiB each) never starve cuBLAS or prefill_long's banks[1].
+    // Check (and for hot T<=8, reclaim from unlocked cache) VRAM headroom before lazy capture.
+    // T2 ready-first graphs cost ~29 MiB each; non-T2 graphs cost ~6-8 MiB each, so right-sizing
+    // the non-T2 guard saves +20..30 GPU expert slots and unblocks T=12/16 verify graph capture.
     bool ensure_lazy_graph_room(int T) {
         std::size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
+        bool t2_on = false;
+#ifdef NINFER_HY41_T2_READY_FIRST
+        if (auto* ctrl = ::ninfer::hy41_t2::current_controller();
+            ctrl != nullptr && (ctrl->active() || ctrl->deferred_binding())) {
+            t2_on = true;
+        }
+#endif
         if (T > 8) {
-            return free_b >= (192ULL << 20);
+            return free_b >= (t2_on ? (192ULL << 20) : (112ULL << 20));
         }
         const std::size_t guard =
-            std::max<std::size_t>(std::size_t(delivery_keep_free), 144ULL << 20);
+            t2_on ? std::max<std::size_t>(std::size_t(delivery_keep_free), 144ULL << 20)
+                  : std::min<std::size_t>(std::size_t(delivery_keep_free), 128ULL << 20);
+        const std::size_t margin = t2_on ? (36ULL << 20) : (12ULL << 20);
         if (free_b < guard && delivery && growing_kv) {
-            const std::size_t need = (guard + (36ULL << 20)) - free_b;
+            const std::size_t need = (guard + margin) - free_b;
             (void)delivery->shrink_cache(need);
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
         }
-        return free_b >= (96ULL << 20);
+        return free_b >= (t2_on ? (96ULL << 20) : (80ULL << 20));
     }
 
     // Opt-in pre-capture (NINFER_HY4_PRECAPTURE=1) for decode T=1 and bucketed verify graphs.
@@ -4820,6 +5024,7 @@ ExecutorMemory Executor::memory() const noexcept {
 }
 
 void Executor::reset(std::uint32_t sequence) {
+    impl_->drain_spec_dfly();
     impl_->join_pre_verify_la();
     impl_->clear_early_engram();
     impl_->positions.at(sequence)     = 0;
@@ -4869,6 +5074,7 @@ void Executor::warm_up() {
 }
 
 void Executor::drain_decode_graphs() noexcept {
+    try { impl_->drain_spec_dfly(); } catch (...) {}
     if (impl_->pre_verify_la_pending && impl_->la_stream != nullptr) {
         (void)cudaStreamSynchronize(impl_->la_stream);
         impl_->pre_verify_la_pending = false;
@@ -4999,6 +5205,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
         throw std::invalid_argument("Hy4-Flash decode: mismatched sequences/tokens");
     }
     impl_->device.activate_rank(0);
+    impl_->drain_spec_dfly();
     const int T = int(sequences.size());
     impl_->staged->synchronize();
     auto* h_tok = static_cast<std::int32_t*>(impl_->h_meta->data());
@@ -5269,47 +5476,61 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
                                   static_cast<float*>(impl_->d_la_h.p), std::int64_t(S) * H, ls);
         }
         kernels::expand_streams(static_cast<float*>(impl_->d_la_h.p), 1, S, H, ls);
-        kernels::ihc_mix_split({static_cast<float*>(impl_->d_la_h.p), tgt.hc_ffn.fn,
-                                static_cast<float*>(impl_->d_la_scr.p), 1, S, H, tgt.hc_ffn.scale,
-                                tgt.hc_ffn.base, impl_->cfg.rms_norm_eps, impl_->cfg.hc_eps,
-                                impl_->cfg.hc_magnitude, static_cast<float*>(impl_->d_la_pre.p),
-                                static_cast<float*>(impl_->d_la_post.p)},
-                               ls);
-        kernels::ihc_pre_norm(static_cast<const float*>(impl_->d_la_h.p),
-                              static_cast<const float*>(impl_->d_la_pre.p), tgt.ffn_norm, 1, S, H,
-                              impl_->cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
-                              static_cast<float*>(impl_->d_la_nf.p), ls, nullptr,
-                              static_cast<float*>(impl_->d_la_scr.p));
-        if (impl_->fuse_router_enabled && tgt.router != nullptr &&
-            impl_->d_la_router_counter.p != nullptr && impl_->d_router_counter.p != nullptr) {
-            auto* r_cnt = static_cast<unsigned int*>(
-                (ls == impl_->la_stream) ? impl_->d_la_router_counter.p
-                                         : impl_->d_router_counter.p);
-            kernels::gemv_f32_route(int(impl_->cfg.num_experts), 1, H, tgt.router,
-                                    static_cast<const float*>(impl_->d_la_nf.p),
-                                    static_cast<float*>(impl_->d_la_rlg.p), tgt.router_bias, 24,
-                                    impl_->cfg.routed_scaling_factor,
-                                    static_cast<std::int32_t*>(impl_->d_la_ids.p),
-                                    static_cast<float*>(impl_->d_la_wt.p), r_cnt, ls, {});
-        } else {
-            impl_->project_router(tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
-                                  static_cast<const float*>(impl_->d_la_nf.p), 1,
-                                  static_cast<float*>(impl_->d_la_rlg.p), ls);
-            kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p), tgt.router_bias,
-                                        1, int(impl_->cfg.num_experts), 24,
+        auto emit_pre_dfly = [&](const auto& layer_tgt, std::uint32_t kind) {
+            const bool use_fused =
+                (impl_->warp_route_enabled || impl_->fuse_router_enabled) &&
+                layer_tgt.router != nullptr && layer_tgt.router_bf16 == nullptr &&
+                impl_->d_la_router_counter.p != nullptr && impl_->d_router_counter.p != nullptr;
+            kernels::ihc_mix_pre_norm(
+                {static_cast<float*>(impl_->d_la_h.p), layer_tgt.hc_ffn.fn,
+                 static_cast<float*>(impl_->d_la_scr.p), 1, S, H, layer_tgt.hc_ffn.scale,
+                 layer_tgt.hc_ffn.base, impl_->cfg.rms_norm_eps, impl_->cfg.hc_eps,
+                 impl_->cfg.hc_magnitude, static_cast<float*>(impl_->d_la_pre.p),
+                 static_cast<float*>(impl_->d_la_post.p)},
+                layer_tgt.ffn_norm, impl_->cfg.rms_norm_eps,
+                use_fused ? nullptr : static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
+                static_cast<float*>(impl_->d_la_nf.p), ls);
+            if (use_fused) {
+                auto* r_cnt = static_cast<unsigned int*>(
+                    (ls == impl_->la_stream) ? impl_->d_la_router_counter.p
+                                             : impl_->d_router_counter.p);
+                kernels::gemv_f32_route(int(impl_->cfg.num_experts), 1, H, layer_tgt.router,
+                                        static_cast<const float*>(impl_->d_la_nf.p),
+                                        static_cast<float*>(impl_->d_la_rlg.p),
+                                        layer_tgt.router_bias, 24,
                                         impl_->cfg.routed_scaling_factor,
                                         static_cast<std::int32_t*>(impl_->d_la_ids.p),
-                                        static_cast<float*>(impl_->d_la_wt.p), ls, {});
+                                        static_cast<float*>(impl_->d_la_wt.p), r_cnt, ls, {});
+            } else {
+                impl_->project_router(layer_tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
+                                      static_cast<const float*>(impl_->d_la_nf.p), 1,
+                                      static_cast<float*>(impl_->d_la_rlg.p), ls);
+                kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p),
+                                            layer_tgt.router_bias, 1, int(impl_->cfg.num_experts),
+                                            24, impl_->cfg.routed_scaling_factor,
+                                            static_cast<std::int32_t*>(impl_->d_la_ids.p),
+                                            static_cast<float*>(impl_->d_la_wt.p), ls, {});
+            }
+            kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(impl_->d_la_ids.p),
+                                              1, 24, std::uint32_t(layer_tgt.moe_idx), kind,
+                                              impl_->delivery->lookahead_seq_device(),
+                                              impl_->delivery->lookahead_ring_device(), ls,
+                                              static_cast<const float*>(impl_->d_la_wt.p));
+        };
+        emit_pre_dfly(tgt, kLookaheadPreL1);
+        if (impl_->wants_la_pre2() && impl_->cfg.num_hidden_layers > 2 &&
+            !impl_->layers[2].is_dense) {
+            emit_pre_dfly(impl_->layers[2], kLookaheadPreL2);
         }
-        kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(impl_->d_la_ids.p), 1,
-                                          24, std::uint32_t(tgt.moe_idx), kLookaheadPreL1,
-                                          impl_->delivery->lookahead_seq_device(),
-                                          impl_->delivery->lookahead_ring_device(), ls,
-                                          static_cast<const float*>(impl_->d_la_wt.p));
+        if (impl_->wants_la_pre3() && impl_->cfg.num_hidden_layers > 3 &&
+            !impl_->layers[3].is_dense) {
+            emit_pre_dfly(impl_->layers[3], kLookaheadPreL3);
+        }
         if (use_ls) {
             check_cuda(cudaEventRecord(impl_->la_done, ls), "pre-dfly la done");
             pre_dfly_la_pending = true;
         }
+        impl_->kick_delivery_lookahead();
     }
     std::int32_t drafted = 0;
     [&](auto& drafter, auto& r) {
@@ -5318,14 +5539,32 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
                                                           r.max_draft, r.out_tokens, r.out_conf,
                                                           r.need, r.stream);
                       }) {
-            if (impl_->spec_dfly_l41_enabled) {
+            if (impl_->spec_dfly_l41_enabled && sampler == nullptr) {
                 drafted = drafter.try_consume_speculative(r.anchor_pos, r.anchor_token,
                                                           r.max_draft, r.out_tokens, r.out_conf,
                                                           r.need, r.stream);
+                impl_->spec_dfly_pending = false;
             }
         }
     }(*impl_->dfly21, req);
-    if (drafted <= 0) { drafted = impl_->dfly21->draft(req); }
+    if (drafted > 0) {
+        if (enable_early_eng) {
+            [&](auto& r) {
+                if constexpr (requires {
+                                  r.on_batch(std::span<const std::int32_t>{});
+                              }) {
+                    if (r.on_batch) {
+                        r.on_batch(std::span<const std::int32_t>(out_tokens, std::size_t(drafted)));
+                    }
+                } else if (r.on_row) {
+                    for (int j = 0; j < drafted; ++j) { r.on_row(j + 1, out_tokens[j]); }
+                }
+            }(req);
+        }
+    } else {
+        impl_->drain_spec_dfly();
+        drafted = impl_->dfly21->draft(req);
+    }
     if (pre_dfly_la_pending) {
         check_cuda(cudaStreamWaitEvent(impl_->stream, impl_->la_done, 0), "pre-dfly la join");
         pre_dfly_la_pending = false;
@@ -5396,26 +5635,38 @@ void Executor::pre_verify_lookahead(std::span<const std::int32_t> tokens) {
     }
     kernels::expand_streams(static_cast<float*>(impl_->d_la_h.p), nt, S, H, ls);
     auto emit_layer = [&](const auto& tgt, std::uint32_t kind) {
-        kernels::ihc_mix_split({static_cast<float*>(impl_->d_la_h.p), tgt.hc_ffn.fn,
-                                static_cast<float*>(impl_->d_la_scr.p), nt, S, H,
-                                tgt.hc_ffn.scale, tgt.hc_ffn.base, impl_->cfg.rms_norm_eps,
-                                impl_->cfg.hc_eps, impl_->cfg.hc_magnitude,
-                                static_cast<float*>(impl_->d_la_pre.p),
-                                static_cast<float*>(impl_->d_la_post.p)},
-                               ls);
-        kernels::ihc_pre_norm(static_cast<const float*>(impl_->d_la_h.p),
-                              static_cast<const float*>(impl_->d_la_pre.p), tgt.ffn_norm, nt, S, H,
-                              impl_->cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
-                              static_cast<float*>(impl_->d_la_nf.p), ls, nullptr,
-                              static_cast<float*>(impl_->d_la_scr.p));
-        impl_->project_router(tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
-                              static_cast<const float*>(impl_->d_la_nf.p), nt,
-                              static_cast<float*>(impl_->d_la_rlg.p), ls);
-        kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p), tgt.router_bias,
-                                    nt, int(impl_->cfg.num_experts), 24,
+        const bool use_fused =
+            (impl_->warp_route_enabled || impl_->fuse_router_enabled) && tgt.router != nullptr &&
+            tgt.router_bf16 == nullptr && impl_->d_la_router_counter.p != nullptr &&
+            impl_->d_router_counter.p != nullptr;
+        kernels::ihc_mix_pre_norm(
+            {static_cast<float*>(impl_->d_la_h.p), tgt.hc_ffn.fn,
+             static_cast<float*>(impl_->d_la_scr.p), nt, S, H, tgt.hc_ffn.scale, tgt.hc_ffn.base,
+             impl_->cfg.rms_norm_eps, impl_->cfg.hc_eps, impl_->cfg.hc_magnitude,
+             static_cast<float*>(impl_->d_la_pre.p), static_cast<float*>(impl_->d_la_post.p)},
+            tgt.ffn_norm, impl_->cfg.rms_norm_eps,
+            use_fused ? nullptr : static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
+            static_cast<float*>(impl_->d_la_nf.p), ls);
+        if (use_fused) {
+            auto* r_cnt = static_cast<unsigned int*>(
+                (ls == impl_->la_stream) ? impl_->d_la_router_counter.p
+                                         : impl_->d_router_counter.p);
+            kernels::gemv_f32_route(int(impl_->cfg.num_experts), nt, H, tgt.router,
+                                    static_cast<const float*>(impl_->d_la_nf.p),
+                                    static_cast<float*>(impl_->d_la_rlg.p), tgt.router_bias, 24,
                                     impl_->cfg.routed_scaling_factor,
                                     static_cast<std::int32_t*>(impl_->d_la_ids.p),
-                                    static_cast<float*>(impl_->d_la_wt.p), ls, {});
+                                    static_cast<float*>(impl_->d_la_wt.p), r_cnt, ls, {});
+        } else {
+            impl_->project_router(tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
+                                  static_cast<const float*>(impl_->d_la_nf.p), nt,
+                                  static_cast<float*>(impl_->d_la_rlg.p), ls);
+            kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p),
+                                        tgt.router_bias, nt, int(impl_->cfg.num_experts), 24,
+                                        impl_->cfg.routed_scaling_factor,
+                                        static_cast<std::int32_t*>(impl_->d_la_ids.p),
+                                        static_cast<float*>(impl_->d_la_wt.p), ls, {});
+        }
         kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(impl_->d_la_ids.p),
                                           nt, 24, std::uint32_t(tgt.moe_idx), kind,
                                           impl_->delivery->lookahead_seq_device(),
@@ -5423,14 +5674,17 @@ void Executor::pre_verify_lookahead(std::span<const std::int32_t> tokens) {
                                           static_cast<const float*>(impl_->d_la_wt.p));
     };
     emit_layer(impl_->layers[1], kLookaheadPreL1);
-    if (impl_->delivery->lookahead_wants_pre2() && impl_->cfg.num_hidden_layers > 2 &&
-        !impl_->layers[2].is_dense) {
+    if (impl_->wants_la_pre2() && impl_->cfg.num_hidden_layers > 2 && !impl_->layers[2].is_dense) {
         emit_layer(impl_->layers[2], kLookaheadPreL2);
+    }
+    if (impl_->wants_la_pre3() && impl_->cfg.num_hidden_layers > 3 && !impl_->layers[3].is_dense) {
+        emit_layer(impl_->layers[3], kLookaheadPreL3);
     }
     if (use_ls) {
         check_cuda(cudaEventRecord(impl_->la_done, ls), "pre-verify la done");
         impl_->pre_verify_la_pending = true;
     }
+    impl_->kick_delivery_lookahead();
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
@@ -5516,6 +5770,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         ledger_sizes[j] = impl_->compressed_ledger[sequences[j]].size();
     }
+    impl_->drain_spec_dfly();
     impl_->prepare_engram(seqs_u32, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
     impl_->join_pre_verify_la();
@@ -5562,6 +5817,74 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
         }
     } else {
         impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative);
+    }
+    // Launch asynchronous Layer-41 speculative DFly2.1 on spec_dfly_stream (waits on
+    // spec_dfly_ready recorded right before L41 wait_phase, zero blocking of verify()).
+    if (impl_->spec_dfly_l41_enabled && impl_->dfly21 != nullptr && impl_->delivery != nullptr &&
+        sequences.size() == 1 && T >= 1 && T <= kMaxDecodeGraphT &&
+        impl_->spec_dfly_stream != nullptr && impl_->spec_dfly_ready != nullptr &&
+        impl_->d_l41_h_hat.p != nullptr) {
+        const std::uint32_t s0       = sequences[0];
+        const std::uint32_t spec_pos = impl_->positions.at(s0) + std::uint32_t(T);
+        if (spec_pos >= 1 && spec_pos < impl_->options.max_context) {
+            const std::size_t nl = impl_->dfly_sparse_idx.size();
+            std::vector<const __half*> hist(nl);
+            std::vector<const std::int32_t*> vpos(nl);
+            std::vector<const std::int32_t*> vcnt(nl);
+            const std::size_t seq_kv_off =
+                std::size_t(s0) * impl_->options.max_context * impl_->lat_dim;
+            for (std::size_t dl = 0; dl < nl; ++dl) {
+                const int sp = impl_->dfly_sparse_idx[dl];
+                hist[dl] = static_cast<const __half*>(impl_->sparse_caches[sp].p) + seq_kv_off;
+                vpos[dl] = static_cast<const std::int32_t*>(impl_->d_dfly_vis_pos[dl].p) +
+                           std::size_t(T - 1) * impl_->cfg.index_topk;
+                vcnt[dl] = static_cast<const std::int32_t*>(impl_->d_dfly_vis_count[dl].p) +
+                           std::size_t(T - 1);
+            }
+            auto make_ref = [](const LinearMatrix& m, const std::uint8_t* hdata = nullptr) {
+                return Dfly21TargetMatrix{
+                    .is_bf16   = m.is_bf16,
+                    .ggml      = m.ggml,
+                    .data      = m.is_bf16 ? static_cast<const void*>(m.bf16)
+                                           : static_cast<const void*>(m.w.qdata),
+                    .host_data = hdata,
+                    .rows      = m.rows,
+                    .k         = m.k,
+                    .row_bytes = m.row_bytes,
+                };
+            };
+            const std::uint8_t* mmap_emb_ptr =
+                impl_->use_mmap_embed ? impl_->model.mmap_embedding().data : nullptr;
+            Dfly21DraftRequest spec_req{
+                .token_embedding = make_ref(impl_->token_embedding, mmap_emb_ptr),
+                .output_head     = [&] {
+                    auto r = make_ref(impl_->output_head);
+                    if (impl_->bf16e4_head.valid()) { r.bf16e4 = &impl_->bf16e4_head; }
+                    return r;
+                }(),
+                .freq_sparse     = static_cast<const float*>(impl_->freq_sparse.p),
+                .hist_caches     = hist,
+                .vis_pos         = vpos,
+                .vis_count       = vcnt,
+                .d_h_prev        = static_cast<const float*>(impl_->d_l41_h_hat.p),
+                .anchor_token    = -1,
+                .anchor_pos      = std::int32_t(spec_pos),
+                .max_draft       = std::int32_t(impl_->dfly21->max_draft_tokens()),
+                .out_tokens      = nullptr,
+                .out_conf        = nullptr,
+                .stream          = impl_->spec_dfly_stream,
+            };
+            [&](auto& drafter, auto& r) {
+                if constexpr (requires {
+                                  drafter.launch_speculative_async(r, impl_->spec_dfly_stream,
+                                                                   impl_->spec_dfly_ready);
+                              }) {
+                    drafter.launch_speculative_async(r, impl_->spec_dfly_stream,
+                                                     impl_->spec_dfly_ready);
+                    impl_->spec_dfly_pending = true;
+                }
+            }(*impl_->dfly21, spec_req);
+        }
     }
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {

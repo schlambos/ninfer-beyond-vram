@@ -96,12 +96,14 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
 // f16-sum guard_scale).
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
                   int hidden, float rms_eps, __nv_bfloat16* out, float* out_f32,
-                  cudaStream_t stream, float* guard_scale = nullptr, float* scratch = nullptr);
-// Fused ihc_mix_split (when T <= 8) + ihc_pre_norm: runs ihc_mix_splitk_kernel then a single
-// fused ihc_splitk_reduce + ihc_pre_norm kernel (84 fewer launches/round, bit-exact FP32).
+                  cudaStream_t stream, float* guard_scale = nullptr, float* scratch = nullptr,
+                  void* q8_out = nullptr, bool q8_transposed = false);
+// Fused ihc_mix_split (when T <= 24) + ihc_pre_norm (+ optional bit-exact planar Q8_1 write):
+// runs ihc_mix_splitk_kernel then split/fused reduce+norm (eliminates separate Q8_1 quantize).
 void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
                       __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
-                      float* guard_scale = nullptr);
+                      float* guard_scale = nullptr, void* q8_out = nullptr,
+                      bool q8_transposed = false);
 
 // Identity-comb iHC residual update: h[t][s][i] += post[t][s] * y[t][i].
 void ihc_post(float* h, const float* y, const float* post, int tokens, int streams, int hidden,
@@ -110,6 +112,12 @@ void ihc_post(float* h, const float* y, const float* post, int tokens, int strea
 // Row-wise RMSNorm: out[t] = rms_norm(x[t], eps) * w (rows of width `n`, `x_stride` apart).
 void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const float* w, float eps,
               __nv_bfloat16* out, float* out_f32, cudaStream_t stream);
+
+// Bit-exact fused rms_rows + planar Q8_1 activation write (requires n % 32 == 0,
+// and n % 128 == 0 when transposed).
+void rms_rows_q8_1(const float* x, std::int64_t x_stride, int n, int tokens, const float* w,
+                   float eps, __nv_bfloat16* out, float* out_f32, void* q8_out, bool transposed,
+                   cudaStream_t stream);
 
 // Adjacent-pair RoPE on the last `rope_dim` elements of [T][heads][dim].
 void rotate_heads_f32(float* x, int tokens, int heads, int dim, int rope_dim,
@@ -313,6 +321,13 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
                          int top_k, const unsigned long long* fixed, cudaStream_t stream,
                          __nv_bfloat16* out_bf16 = nullptr);
+
+// Bit-exact fused moe_combine_replace + planar Q8_1 activation write (requires width % 32 == 0,
+// and width % 128 == 0 when transposed).
+void moe_combine_replace_q8_1(float* y, int tokens, int width, const float* rows,
+                              const float* weights, int top_k, const unsigned long long* fixed,
+                              void* q8_out, bool transposed, cudaStream_t stream,
+                              __nv_bfloat16* out_bf16 = nullptr);
 
 void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
                            int tokens, int per_token, int row_values, unsigned long long* fixed,
