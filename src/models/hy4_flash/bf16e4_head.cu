@@ -257,23 +257,241 @@ __global__ void verify_bf16_eq_kernel(const std::uint16_t* __restrict__ a,
     if (local != 0U) { atomicAdd(diffs, local); }
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void bf16e4_ldsm4(std::uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(static_cast<std::uint32_t>(__cvta_generic_to_shared(p))));
+}
+
+__device__ __forceinline__ void bf16e4_mma16816(float (&c)[4], const std::uint32_t (&a)[4],
+                                                std::uint32_t b0, std::uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+// Unpack 256 BF16 weights of one row at `step` (32 lanes x 8 weights/lane) into dst_u4[lane].
+__device__ __forceinline__ void unpack_bf16e4_step(
+    const std::uint8_t* __restrict__ row, const std::uint8_t* __restrict__ ovf,
+    std::uint32_t ovf_start, int cols, int step, int lane, int& esc_running,
+    uint4* __restrict__ dst_u4) {
+    const int e4_off          = cols;
+    const int bas_off         = cols + (cols >> 1);
+    const uint2* sm_ptr       = reinterpret_cast<const uint2*>(row);
+    const std::uint32_t* e4_p = reinterpret_cast<const std::uint32_t*>(row + e4_off);
+    const std::uint8_t* bas_p = row + bas_off;
+    const int g_in_step       = lane >> 2;
+
+    const uint2 sm8          = __ldg(sm_ptr + step * 32 + lane);
+    const std::uint32_t e8   = __ldg(e4_p + step * 32 + lane);
+    const std::uint32_t base = static_cast<std::uint32_t>(__ldg(bas_p + step * 8 + g_in_step));
+    const std::uint32_t eq15 = e8 & (e8 >> 1) & (e8 >> 2) & (e8 >> 3) & 0x11111111U;
+    const std::uint32_t any_esc = __any_sync(0xffffffffU, eq15 != 0U);
+
+    std::uint16_t w[8];
+    if (__builtin_expect(!any_esc, 1)) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t b   = (sm8.x >> (k * 8)) & 0xFFU;
+            const std::uint32_t off = (e8 >> (k * 4)) & 0xFU;
+            w[k] = static_cast<std::uint16_t>(((b & 0x80U) << 8) | ((base - off) << 7) | (b & 0x7FU));
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t b   = (sm8.y >> (k * 8)) & 0xFFU;
+            const std::uint32_t off = (e8 >> ((k + 4) * 4)) & 0xFU;
+            w[4 + k] = static_cast<std::uint16_t>(((b & 0x80U) << 8) | ((base - off) << 7) |
+                                                  (b & 0x7FU));
+        }
+    } else {
+        const int esc = __popc(eq15);
+        int incl      = esc;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffU, incl, o);
+            if (lane >= o) { incl += n; }
+        }
+        int before = esc_running + incl - esc;
+        esc_running += __shfl_sync(0xffffffffU, incl, 31);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t b   = (sm8.x >> (k * 8)) & 0xFFU;
+            const std::uint32_t off = (e8 >> (k * 4)) & 0xFU;
+            const std::uint32_t e   = (off == 15U)
+                                          ? static_cast<std::uint32_t>(__ldg(ovf + ovf_start + before++))
+                                          : (base - off);
+            w[k] = static_cast<std::uint16_t>(((b & 0x80U) << 8) | (e << 7) | (b & 0x7FU));
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t b   = (sm8.y >> (k * 8)) & 0xFFU;
+            const std::uint32_t off = (e8 >> ((k + 4) * 4)) & 0xFU;
+            const std::uint32_t e   = (off == 15U)
+                                          ? static_cast<std::uint32_t>(__ldg(ovf + ovf_start + before++))
+                                          : (base - off);
+            w[4 + k] = static_cast<std::uint16_t>(((b & 0x80U) << 8) | (e << 7) | (b & 0x7FU));
+        }
+    }
+    uint4 pack;
+    pack.x       = static_cast<std::uint32_t>(w[0]) | (static_cast<std::uint32_t>(w[1]) << 16);
+    pack.y       = static_cast<std::uint32_t>(w[2]) | (static_cast<std::uint32_t>(w[3]) << 16);
+    pack.z       = static_cast<std::uint32_t>(w[4]) | (static_cast<std::uint32_t>(w[5]) << 16);
+    pack.w       = static_cast<std::uint32_t>(w[6]) | (static_cast<std::uint32_t>(w[7]) << 16);
+    dst_u4[lane] = pack;
+}
+
+// Ampere BF16 Tensor-Core fused BF16E4 unpack + GEMM for T=5..32 (pins T=7..32 near DRAM roof,
+// eliminating the T=7/8 register-spill cliff and the T>8 708 MiB DRAM unpack roundtrip).
+template <int kNTiles, bool OutBf16, typename OutT>
+__global__ void __launch_bounds__(256)
+gemm_bf16e4_mma_kernel(const std::uint8_t* __restrict__ packed,
+                       const std::uint8_t* __restrict__ ovf,
+                       const __nv_bfloat16* __restrict__ X,
+                       OutT* __restrict__ Y,
+                       int rows, int cols, int row_bytes, int T) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    constexpr int kNPad = kNTiles * 8;
+    constexpr int kLd   = 264; // 256 + 8 uint16_t pad (16B aligned, bank-conflict free)
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r0   = int(blockIdx.x) * 16;
+    if (r0 >= rows) { return; }
+
+    __shared__ __align__(16) std::uint16_t ws[16 * kLd];
+    __shared__ __align__(16) std::uint16_t xs[kNPad * kLd];
+
+    const int steps      = cols >> 8;
+    const int ovf_off_at = cols + (cols >> 1) + (cols >> 5);
+    const int gr0        = r0 + warp * 2;
+    const int gr1        = gr0 + 1;
+    const std::uint8_t* row0 = (gr0 < rows) ? (packed + static_cast<std::size_t>(gr0) * row_bytes) : nullptr;
+    const std::uint8_t* row1 = (gr1 < rows) ? (packed + static_cast<std::size_t>(gr1) * row_bytes) : nullptr;
+    const std::uint32_t ovf0 = row0 ? __ldg(reinterpret_cast<const std::uint32_t*>(row0 + ovf_off_at)) : 0U;
+    const std::uint32_t ovf1 = row1 ? __ldg(reinterpret_cast<const std::uint32_t*>(row1 + ovf_off_at)) : 0U;
+    int esc0 = 0, esc1 = 0;
+
+    float cf[kNTiles][4];
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+        cf[nt][0] = cf[nt][1] = cf[nt][2] = cf[nt][3] = 0.0F;
+    }
+
+    const int id = lane >> 3;
+    const int r8 = lane & 7;
+    const int kb = warp * 32; // 8 warps split K=256 into 8x 32-col slices (2 MMAs/warp/step)
+
+    for (int step = 0; step < steps; ++step) {
+        // 1. Each warp unpacks 2 rows of 256 BF16 weights into ws[16][kLd].
+        if (row0) {
+            unpack_bf16e4_step(row0, ovf, ovf0, cols, step, lane, esc0,
+                               reinterpret_cast<uint4*>(ws + (warp * 2) * kLd));
+        } else {
+            reinterpret_cast<uint4*>(ws + (warp * 2) * kLd)[lane] = make_uint4(0, 0, 0, 0);
+        }
+        if (row1) {
+            unpack_bf16e4_step(row1, ovf, ovf1, cols, step, lane, esc1,
+                               reinterpret_cast<uint4*>(ws + (warp * 2 + 1) * kLd));
+        } else {
+            reinterpret_cast<uint4*>(ws + (warp * 2 + 1) * kLd)[lane] = make_uint4(0, 0, 0, 0);
+        }
+
+        // 2. Cooperatively load X[0..T-1][step*256 .. +256] into xs[kNPad][kLd].
+        const int x_col = step * 256;
+        for (int idx = tid; idx < kNPad * 32; idx += 256) {
+            const int t  = idx >> 5;
+            const int c8 = idx & 31;
+            uint4 xv     = make_uint4(0, 0, 0, 0);
+            if (t < T) {
+                xv = __ldg(reinterpret_cast<const uint4*>(
+                    X + static_cast<std::size_t>(t) * cols + x_col + c8 * 8));
+            }
+            reinterpret_cast<uint4*>(xs + t * kLd)[c8] = xv;
+        }
+        __syncthreads();
+
+        // 3. Each warp executes m16n8k16 BF16 MMA over its 32-col slice [kb .. kb+31].
+        std::uint32_t ah0[4], ah1[4];
+        bf16e4_ldsm4(ah0, ws + ((id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
+        bf16e4_ldsm4(ah1, ws + ((id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
+#pragma unroll
+        for (int nt = 0; nt < kNTiles; ++nt) {
+            std::uint32_t bh[4];
+            bf16e4_ldsm4(bh, xs + (nt * 8 + r8) * kLd + kb + id * 8);
+            bf16e4_mma16816(cf[nt], ah0, bh[0], bh[1]);
+            bf16e4_mma16816(cf[nt], ah1, bh[2], bh[3]);
+        }
+        __syncthreads();
+    }
+
+    // 4. Reduce across the 8 K-split warps one 8-token tile at a time using ws as 4 KiB FP32 scratch.
+    float* red     = reinterpret_cast<float*>(ws); // [8][16][8] = 1024 floats = 4096 B <= 8448 B
+    const int mrow = lane >> 2;
+    const int ncol = (lane & 3) * 2;
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+        __syncthreads();
+        const int base            = warp * 128;
+        red[base + mrow * 8 + ncol]       = cf[nt][0];
+        red[base + mrow * 8 + ncol + 1]   = cf[nt][1];
+        red[base + (mrow + 8) * 8 + ncol] = cf[nt][2];
+        red[base + (mrow + 8) * 8 + ncol + 1] = cf[nt][3];
+        __syncthreads();
+        if (tid < 128) {
+            const int lr = tid >> 3;
+            const int lc = tid & 7;
+            const int gr = r0 + lr;
+            const int t  = nt * 8 + lc;
+            if (gr < rows && t < T) {
+                float s = 0.0F;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) { s += red[w * 128 + lr * 8 + lc]; }
+                const std::size_t idx = static_cast<std::size_t>(t) * rows + gr;
+                if constexpr (OutBf16) {
+                    Y[idx] = __float2bfloat16(s);
+                } else {
+                    Y[idx] = s;
+                }
+            }
+        }
+    }
+#else
+    (void)packed; (void)ovf; (void)X; (void)Y; (void)rows; (void)cols; (void)row_bytes; (void)T;
+#endif
+}
+
 template <bool OutBf16, typename OutT>
 void dispatch_gemv(const std::uint8_t* packed, const std::uint8_t* ovf, const __nv_bfloat16* x,
                    OutT* out, int rows, int cols, int row_bytes, int T, cudaStream_t stream) {
-    const int threads = 256;
-    const int blocks  = (rows + 7) / 8;
-    switch (T) {
-    case 1: gemv_bf16e4_kernel<1, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 2: gemv_bf16e4_kernel<2, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 3: gemv_bf16e4_kernel<3, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 4: gemv_bf16e4_kernel<4, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 5: gemv_bf16e4_kernel<5, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 6: gemv_bf16e4_kernel<6, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 7: gemv_bf16e4_kernel<7, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    case 8: gemv_bf16e4_kernel<8, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
-    default:
-        throw std::invalid_argument("hy4_flash bf16e4_head: gemv T out of range [1..8]: " +
+    if (T < 1 || T > 32) {
+        throw std::invalid_argument("hy4_flash bf16e4_head: gemv T out of range [1..32]: " +
                                     std::to_string(T));
+    }
+    if (T <= 4) {
+        const int threads = 256;
+        const int blocks  = (rows + 7) / 8;
+        switch (T) {
+        case 1: gemv_bf16e4_kernel<1, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
+        case 2: gemv_bf16e4_kernel<2, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
+        case 3: gemv_bf16e4_kernel<3, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
+        case 4: gemv_bf16e4_kernel<4, OutBf16><<<blocks, threads, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes); break;
+        }
+        return;
+    }
+    const int blocks = (rows + 15) / 16;
+    if (T <= 8) {
+        gemm_bf16e4_mma_kernel<1, OutBf16><<<blocks, 256, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes, T);
+    } else if (T <= 16) {
+        gemm_bf16e4_mma_kernel<2, OutBf16><<<blocks, 256, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes, T);
+    } else if (T <= 24) {
+        gemm_bf16e4_mma_kernel<3, OutBf16><<<blocks, 256, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes, T);
+    } else {
+        gemm_bf16e4_mma_kernel<4, OutBf16><<<blocks, 256, 0, stream>>>(packed, ovf, x, out, rows, cols, row_bytes, T);
     }
 }
 

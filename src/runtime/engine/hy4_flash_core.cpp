@@ -1125,6 +1125,10 @@ struct Hy4FlashCore::Impl {
             std::fprintf(stderr,
                          "Hy4 ready-first enabled (wave_slots=%u early_experts=%u poll_us=%u)\n",
                          cfg.wave_slots, cfg.early_experts_per_wave, cfg.poll_interval_us);
+            {
+                hy41_t2::ControllerScope scope(ready_first.get());
+                instance.executor->precapture_graphs();
+            }
         } else if (!enable_t2_rf) {
             std::fprintf(stderr, "Hy4 ready-first disabled (NINFER_T2_READY_FIRST=0)\n");
         }

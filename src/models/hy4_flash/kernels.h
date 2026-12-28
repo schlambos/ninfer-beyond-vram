@@ -28,6 +28,10 @@ inline constexpr float kEngramEps = 1.1920929e-07F;
 // FP32 matrix product: out[t][m] = sum_k w[m][k] * x[t][k].
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream);
 
+// Fast multi-warp BF16 router GEMV (1 warp/row, uint4 8xBF16 loads, T=1..32; cuBLAS TC for T>32).
+void gemv_bf16_f32_router(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
+                          float* out, cudaStream_t stream);
+
 // BF16 matrix products (row-major w[m][k], x[n][k] -> out[n][m]).
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream, int ldc = 0);
@@ -40,16 +44,22 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream);
+                                cudaStream_t stream, bool b_by_input = false,
+                                std::int64_t b_head_stride = 0);
 
 // Direct Q8_0 batched-head GEMV for T=1..8 decode: reads Q8_0 weights once without
 // materializing a BF16 copy into d_dequant (eliminating slice_dequantize_kernel + cuBLAS
 // GEMM). Rounds dequantized weights through BF16 to match head_weights_bf16 numerics.
 // Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT).
+// Direct Q8_0 batched-head GEMV for T=1..32 decode/verify using shared-head SMEM Q8_0 activation
+// quantization + sm_86 __dp4a. When `out_q_packed != nullptr`, writes F16 q_abs + q_pe directly
+// into absorbed Q [T][heads][n + qk_rope] (eliminating pack_absorbed_q_kernel and d_q_abs traffic).
 void batched_head_gemv_q8_0_bf16(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                  int a_head_stride, int a_token_stride,
                                  const std::uint8_t* b_q8, std::int64_t b_row_bytes, float* out,
-                                 int out_head_stride, int out_token_stride, cudaStream_t stream);
+                                 int out_head_stride, int out_token_stride, cudaStream_t stream,
+                                 __half* out_q_packed = nullptr, const float* q_pe = nullptr,
+                                 int qk_rope = 0);
 
 // Copy token embeddings [T][H] from BF16 table [vocab][H] into stream 0 of h [T][S][H] FP32.
 void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
@@ -86,7 +96,7 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
 // f16-sum guard_scale).
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
                   int hidden, float rms_eps, __nv_bfloat16* out, float* out_f32,
-                  cudaStream_t stream, float* guard_scale = nullptr);
+                  cudaStream_t stream, float* guard_scale = nullptr, float* scratch = nullptr);
 // Fused ihc_mix_split (when T <= 8) + ihc_pre_norm: runs ihc_mix_splitk_kernel then a single
 // fused ihc_splitk_reduce + ihc_pre_norm kernel (84 fewer launches/round, bit-exact FP32).
 void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
@@ -220,6 +230,9 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 // out[t][i] = bf16(attn[t][i] * sigmoid(gate[t][i])).
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
+// Fused mla_gate_mul + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>).
+void mla_gate_mul_q8_1(const float* attn, const float* gate, int tokens, int width, void* q8_out,
+                       bool transposed, cudaStream_t stream);
 
 // Decode Engram table rows (`Q4_0`, `IQ4_NL`, or `Q8_0`), RMS-norm each row (eps = kEngramEps),
 // multiply by lookup_norm[col][d] and valid[t], store BF16 [T][n_cols * head_dim].
@@ -269,11 +282,27 @@ void route_sigmoid_bias_serial(const float* logits, const float* bias, int token
 // Unclamped SwiGLU (dense layer 0 & shared expert): out = bf16(silu(gate) * up).
 void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat16* out,
             cudaStream_t stream);
+// Fused SwiGLU + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>).
+void swiglu_q8_1(const float* gate, const float* up, int rows, int width, void* q8_out,
+                 bool transposed, cudaStream_t stream);
 
 // Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream);
+// Fused clamped SwiGLU + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>;
+// eliminates d_moe_mid_bf16 write/read and quantize_vector_kernel launch).
+void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                         const float* scale, int per_token, void* q8_out, bool transposed,
+                         cudaStream_t stream);
+// CUDA-graph-safe Ampere L2 weight prefetcher (ported/adapted from Basalt-Ada @ 0d7ee9770).
+struct L2PrefetchArgs {
+    static constexpr int kMaxRanges = 4;
+    const void* ptr[kMaxRanges]     = {};
+    std::size_t bytes[kMaxRanges]   = {};
+    int count                       = 0;
+};
+void prefetch_l2_ranges(const L2PrefetchArgs& args, cudaStream_t stream);
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
@@ -307,7 +336,7 @@ void add_f32(float* dst, const float* src, std::int64_t n, cudaStream_t stream);
 // Adapted from chonk.cpp hy4-ops.cu (hy4_ihc_post_fused_f32_kernel, MIT).
 void moe_post_ihc_fused(float* h, const float* a, const float* b, const float* norm_w,
                         const float* post, int tokens, int streams, int hidden, float eps,
-                        cudaStream_t stream);
+                        cudaStream_t stream, float* scratch = nullptr);
 
 
 // F16-sum activation guard & unscale (matches deepseek_v41).
@@ -351,11 +380,12 @@ struct Dfly21MlaArgs {
     int anchor_pos               = 0;       // dense history length when *vis_count == 0
     const std::int32_t* vis_pos  = nullptr; // [top_k] target indexer picks at anchor_pos - 1
     const std::int32_t* vis_count = nullptr; // [1] (0 => dense 0..anchor_pos-1, >0 => sparse)
-    const __half* draft_k        = nullptr; // [K][kv_lora + qk_rope]
+    const __half* draft_k        = nullptr; // [draft_k_offset + K][kv_lora + qk_rope]
     bool causal                  = true;
     const float* sinks           = nullptr; // [heads], nullable
     float scale                  = 0.0625F;
     __nv_bfloat16* out           = nullptr; // [K][heads][kv_lora]
+    int draft_k_offset           = 0;       // chained block-2 offset into draft_k
 };
 void dfly21_mla_attention(const Dfly21MlaArgs& args, cudaStream_t stream);
 
