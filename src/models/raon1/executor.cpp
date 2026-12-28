@@ -1447,7 +1447,7 @@ struct Executor::Impl {
         // the host's answer, so it runs before the wait (the GPU is idle then) in a buffer of its own
         // instead of after it. (The missing route sort cannot move: the service rewrites the missing id
         // list, dropping the experts the CPU took, before it publishes `prepared`.)
-        const bool pre_zero_missing = split != nullptr && !use_mat_gu && !use_mat_dn &&
+        const bool pre_zero_missing = split != nullptr && !use_mat_gu && !use_mat_dn && !is_wide &&
                                       kernels::wp4_enabled(kernels::kWp4Reorder);
         float* d_moe_gu2 = pre_zero_missing ? static_cast<float*>(phase_arena->alloc_bytes(
                                                   std::size_t(pairs) * 2 * W_moe * 4).data)
@@ -1626,6 +1626,10 @@ struct Executor::Impl {
         const bool reorder = kernels::wp4_enabled(kernels::kWp4Reorder);
         kernels::HcPostInputs layer_out; // this layer's sub-block output: given (dense) or the MoE tail
 
+
+            // A call that does not defer (a prompt-span chunk, the span's last-layer tail) never continues a
+            // deferred chain: a step that threw earlier must not leave its layer's tail for it (WP4 review).
+            if (!defer_post) { pending_hc.valid = false; }
 
             // 2a. Attention mHC pre + input_norm (with the previous layer's deferred hc_post / MoE tail
             //     and the q8_1 activation of its output when fused)
@@ -4211,7 +4215,11 @@ RoundCounters Executor::round_counters() const noexcept {
     };
 }
 
-void Executor::defer_drafter_commits(bool on) noexcept { impl_->deferring = on; }
+// The parked taps live in columns shared by every sequence (pending_base + index), so deferral is for a
+// single-sequence executor only (WP6 review S3; the live service is --max-concurrency 1).
+void Executor::defer_drafter_commits(bool on) noexcept {
+    impl_->deferring = on && impl_->options.sequences == 1;
+}
 
 Tensor Executor::logits(std::uint32_t rows) const {
     return Tensor(impl_->d_logits_bf16.p, DType::BF16,
