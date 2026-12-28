@@ -345,6 +345,7 @@ struct Executor::Impl {
     // block's planes up to the chunk's end (the chunk's own rows after they are stored), the
     // staging that a block after it decodes into again. Decode rows go through the workspace.
     KvFormat kv;
+    DeviceBuffer full_stage_kv;
     KvArea full_stage_k, full_stage_v;
     DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
     // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
@@ -867,9 +868,13 @@ struct Executor::Impl {
                                    std::size_t(options.prefill_chunk) * 2);
             }
             if (kv.quantized()) {
-                for (KvArea* area : {&full_stage_k, &full_stage_v}) {
-                    *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
-                }
+                const std::size_t half_bytes =
+                    round_up(std::size_t(kv_heads) * std::size_t(global_slots) * row_f16, kAlign);
+                full_stage_kv = DeviceBuffer(2 * half_bytes);
+                full_stage_k.p = full_stage_kv.p;
+                full_stage_k.bytes = half_bytes;
+                full_stage_v.p = static_cast<std::byte*>(full_stage_kv.p) + half_bytes;
+                full_stage_v.bytes = half_bytes;
             }
         }
         {
@@ -2003,6 +2008,9 @@ struct Executor::Impl {
             }
         };
         lend(stream_ring.p, ring_bytes, 0);
+        if (full_stage_kv.p && full_stage_kv.bytes > 0) {
+            lend(full_stage_kv.p, full_stage_kv.bytes, 0);
+        }
         if (mask_full.p && mask_full.bytes > 0) {
             lend(mask_full.p, mask_full.bytes, narrow * global_slots * 2);
         }
@@ -3916,6 +3924,7 @@ struct Executor::Impl {
             // of an all-device pass; a narrower one gives every matrix the vector kernels' bits of
             // a one-column call (GgufColumnsAlone), which the CPU's rows reproduce column for
             // column. So no pass mixes the two orders, and the placement changes no value.
+            if (kv.quantized() && !idle_matrices.empty()) { idle_dirty = true; }
             const StreamPass streamed(*this, t);
             const ops::detail::GgufColumnsAlone alone(
                 !placement_routes.empty() && !streaming && t <= gguf::kWideVectorColumns &&

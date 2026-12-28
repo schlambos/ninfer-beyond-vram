@@ -3784,7 +3784,76 @@ struct SequenceCore<Instance>::Impl {
             // Follow only visited targets. Reorder the feed ledger to the same path as KV.
             std::array<std::int32_t, 32> choices{};
             std::copy_n(host, tokens.size(), choices.begin());
-            const int count = tree->follow({choices.data(), tokens.size()}, host, path.data());
+            static const float lenient_delta = []() {
+                const char* v = std::getenv("NINFER_SPEC_LENIENT_DELTA");
+                return (v && v[0] != '\0') ? std::max(0.0F, float(std::atof(v))) : 0.0F;
+            }();
+            int count = 0;
+            if (lenient_delta > 0.0F && configs[0].temperature == 0.0F &&
+                logits.dtype == DType::BF16) {
+                static std::atomic<std::uint64_t> total_steps{0}, lenient_steps{0};
+                const auto bf16_val = [&](int col, std::int32_t tok) -> float {
+                    if (tok < 0 || std::uint32_t(tok) >= domain) { return -1e30F; }
+                    std::uint16_t raw = 0;
+                    const auto* base = static_cast<const std::uint16_t*>(logits.data);
+                    const std::size_t idx = std::size_t(col) * std::size_t(logits.ne[0]) +
+                                            std::size_t(tok);
+                    CUDA_CHECK(cudaMemcpy(&raw, base + idx, sizeof(raw), cudaMemcpyDeviceToHost));
+                    std::uint32_t bits = std::uint32_t(raw) << 16;
+                    float out = 0.0F;
+                    std::memcpy(&out, &bits, sizeof(out));
+                    return out;
+                };
+                int node = 0;
+                const int n_nodes = int(tokens.size());
+                for (;;) {
+                    path[count] = node;
+                    std::int32_t chosen = choices[node];
+                    int next = node + 1;
+                    while (next < n_nodes &&
+                           (tree->parent[next] != node || tree->token[next] != chosen)) {
+                        ++next;
+                    }
+                    if (next == n_nodes) {
+                        // Exact top-1 missed; check if any drafted child is within lenient_delta
+                        // of target top-1 logit (i.e. p(child)/p(top1) >= exp(-lenient_delta)).
+                        const float l_top = bf16_val(node, chosen);
+                        if (std::isfinite(l_top)) {
+                            int best_child = -1;
+                            float best_l = -1e30F;
+                            for (int c = node + 1; c < n_nodes; ++c) {
+                                if (tree->parent[c] != node) { continue; }
+                                const float lc = bf16_val(node, tree->token[c]);
+                                if (std::isfinite(lc) && (l_top - lc) <= lenient_delta && lc > best_l) {
+                                    best_l = lc;
+                                    best_child = c;
+                                }
+                            }
+                            if (best_child >= 0) {
+                                chosen = tree->token[best_child];
+                                next = best_child;
+                                lenient_steps.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                    total_steps.fetch_add(1, std::memory_order_relaxed);
+                    host[count++] = chosen;
+                    if (next == n_nodes) { break; }
+                    node = next;
+                }
+                if (std::getenv("NINFER_SPEC_LENIENT_LOG") != nullptr) {
+                    const auto tot = total_steps.load(std::memory_order_relaxed);
+                    if (tot % 64 < std::uint64_t(count)) {
+                        const auto len = lenient_steps.load(std::memory_order_relaxed);
+                        std::fprintf(stderr, "lenient_spec: delta=%.2f exact_top1=%.2f%% (%llu/%llu)\n",
+                                     lenient_delta,
+                                     tot ? 100.0 * double(tot - len) / double(tot) : 100.0,
+                                     (unsigned long long)(tot - len), (unsigned long long)tot);
+                    }
+                }
+            } else {
+                count = tree->follow({choices.data(), tokens.size()}, host, path.data());
+            }
             for (int i = 0; i < count; ++i) { tokens[i] = tree->token[path[i]]; }
             host[w] = count;
             host[w + 1] = count - 1;
