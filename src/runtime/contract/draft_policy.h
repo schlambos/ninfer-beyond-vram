@@ -10,7 +10,16 @@
 // (finest resolution near 0.90..0.995) and cost_ms(t) is the measured EMA round latency for
 // verifying t tokens (anchor + t-1 drafts) on this host (tracking distinct-expert unions, VRAM
 // cache hit rate, CPU/PCIe speeds, and context growth). Chooses t* = argmax E(t) / cost_ms(t).
-// Output distribution is unchanged for every t* in 1..max_t.
+// Output distribution is unchanged for every t* in 1..max_t when the drafts are verified against
+// the target's own draw (the coupled verification: the committed token is that draw whatever was
+// drafted), and when the drafts are greedy. It is NOT unchanged when the drafts are draws of a
+// proposal law verified by rejection sampling (min(1, p/q) and the residual): the committed law is
+// the target's only if whether draft j is verified does not depend on draft j's value, and the
+// argmax over E(t) / cost_ms(t) reads every later draft's confidence, which depends on it (and, for
+// a drawn draft, its own). window_causal() and carry_window_causal() are the choices such a row may
+// take: draft j is verified from the confidences of drafts 0..j alone, each the probability of the
+// drafter's most likely candidate at its step (not of the candidate drawn), a function of the drafts
+// before it.
 
 #include <array>
 
@@ -49,6 +58,12 @@ public:
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
     [[nodiscard]] int window(const float* chance, int n) const;
+    // The window of a row verified by rejection sampling (see the top of this file): window()'s
+    // choice made one draft at a time. Draft j is verified iff the best window that verifies it
+    // beats the best that does not, the drafts after j forecast at the rate of draft j's own
+    // confidence (a window is never shortened once draft j is in), reading chance[0..j] only. The
+    // chance[i] must not depend on draft i's value: its draw-independent confidence.
+    [[nodiscard]] int window_causal(const float* chance, int n) const;
     [[nodiscard]] bool may_verify(const float* chance, int j, int n) const;
     [[nodiscard]] Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
     void observe_window(const float* chance, int t, int accepted, double round_ms);
@@ -80,6 +95,10 @@ public:
         double against = 0.0; // tokens a ms of the better of plain stepping and a drafted round
     };
     [[nodiscard]] Carry carry_window(const float* chance, int n, double drafter_ms) const;
+    // carry_window() for a row verified by rejection sampling: the same prices, the width chosen
+    // draft by draft as window_causal() does, whether to carry at all from the first leftover
+    // draft's confidence alone. Carry::rate is the chosen window's rate, E over the carried cost.
+    [[nodiscard]] Carry carry_window_causal(const float* chance, int n, double drafter_ms) const;
 
     // What the policy has learned, for a log line: nothing here changes a decision.
     struct Telemetry {
@@ -109,6 +128,9 @@ private:
     [[nodiscard]] double mtp_tokens(int t) const;
     [[nodiscard]] Pick lookup_over(int t, double rate, int lookup_k, int match) const;
     [[nodiscard]] double drafter_tokens(const float* chance, int t) const;
+    template <class Rate>
+    [[nodiscard]] int causal_width(const float* chance, int most, double baseline, bool probe,
+                                   const Rate& rate) const;
 
     int max_t_;
     double margin_;

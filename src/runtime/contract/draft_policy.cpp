@@ -194,6 +194,50 @@ int DraftPolicy::window(const float* chance, int n) const {
     return best_t;
 }
 
+// The widths a rejection-sampling row may take (draft_policy.h): draft j is verified from
+// chance[0..j] alone. `baseline` is the rate of verifying nothing, `rate(t, e)` the rate of a window
+// of t expecting e tokens, `probe` the freedom to widen to a width the cost table has not measured
+// (window()'s probe). The result is 1 (nothing) or the width t whose drafts 0..t-2 are verified.
+template <class Rate>
+int DraftPolicy::causal_width(const float* chance, int most, double baseline, bool probe,
+                              const Rate& rate) const {
+    int t = 1, best_t = 1;
+    double e = 1.0, all = 1.0, best = baseline;
+    for (int j = 0; j + 2 <= most; ++j) {
+        const double a = chance_rate(chance[j]);
+        // Would a window that verifies draft j beat the best that does not? Drafts after j are
+        // forecast at the rate of draft j: their own confidences are functions of its value.
+        bool verify    = false;
+        double ahead_e = e, ahead = all;
+        for (int u = j + 2; u <= most && !verify; ++u) {
+            ahead *= a;
+            ahead_e += ahead;
+            verify = rate(u, ahead_e) > best;
+        }
+        // window()'s probe: the best width so far is the current one, one wider has no price yet,
+        // and the drafts are near certain.
+        if (!verify && probe && best_t == t && unmeasured(j + 2) && all * a >= kProbeChance) {
+            verify = true;
+        }
+        if (!verify) { break; }
+        all *= a;
+        e += all;
+        t              = j + 2;
+        const double r = rate(t, e);
+        if (r > best) {
+            best   = r;
+            best_t = t;
+        }
+    }
+    return t;
+}
+
+int DraftPolicy::window_causal(const float* chance, int n) const {
+    const int most = std::clamp(n + 1, 1, max_t_);
+    return causal_width(chance, most, neural_rate(1, 1.0), /*probe=*/true,
+                        [this](int t, double e) { return neural_rate(t, e); });
+}
+
 double DraftPolicy::expected_tokens(const float* chance, int t) const {
     t = std::clamp(t, 1, max_t_);
     double e = 1.0, all = 1.0;
@@ -226,6 +270,27 @@ DraftPolicy::Carry DraftPolicy::carry_window(const float* chance, int n,
         }
     }
     out.use = out.t >= 2 && out.rate >= out.against * (1.0 + regime_.carry_margin);
+    return out;
+}
+
+DraftPolicy::Carry DraftPolicy::carry_window_causal(const float* chance, int n,
+                                                    double drafter_ms) const {
+    Carry out;
+    const int most = std::clamp(n + 1, 1, max_t_);
+    if (most < 2) { return out; }
+    const double plain_ms = p_n_ > 0 && p_ms_ > 0.0 ? p_ms_ : cost_ms(1);
+    out.against = std::max(plain_ms > 0.0 ? 1.0 / plain_ms : 0.0, drafting_rate());
+    const auto rate = [&](int t, double e) {
+        const double full = cost_ms(t);
+        const double c    = std::max(full - std::max(drafter_ms, 0.0), 0.5 * full);
+        return c > 0.0 ? e / c : 0.0;
+    };
+    // Carrying at all must beat plain stepping and a drafted round by the margin, judged from the
+    // first leftover draft's confidence alone.
+    out.t   = causal_width(chance, most, out.against * (1.0 + regime_.carry_margin),
+                           /*probe=*/false, rate);
+    out.use = out.t >= 2;
+    if (out.use) { out.rate = rate(out.t, expected_tokens(chance, out.t)); }
     return out;
 }
 
