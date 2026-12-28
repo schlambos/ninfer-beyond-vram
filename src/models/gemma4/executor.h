@@ -39,6 +39,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::gemma4 {
@@ -66,6 +67,9 @@ struct ExecutorOptions {
     std::uint32_t draft_tokens = 0;
     // End the assistant's chain after its first token at or below this probability.
     float draft_min_p = 0.0F;
+    // Rows a round of several sequences may verify, anchors included, which the Engine divides
+    // among them by the drafts' probabilities (runtime::SharedRoundPlanner): at most 8; 0 for none.
+    std::uint32_t shared_rows = 0;
     // Drafts of a context lookup a round may verify per sequence (--lookup-draft-tokens), beside
     // the drafter's: the verification and the rings take the wider of the two, the drafter keeps
     // draft_tokens. 0: no lookup.
@@ -153,7 +157,7 @@ struct ExecutorMemory {
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_owned_bytes  = 0;
     // A masked block drafter's rings, head-write table, features, operands and workspace.
-    std::uint64_t dspine_bytes = 0;
+    std::uint64_t drafter_bytes = 0;
     ExpertDeliveryMemory experts;
 };
 
@@ -184,6 +188,8 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // Of the device of `rank`; the caches, the drafter and the expert cache are the first's.
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
     // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);
@@ -212,6 +218,10 @@ public:
     void warm_up();
     // Check after a stream completion and before output publication.
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     // Every route the decode and verification calls took through each expert layer's experts
     // since warm-up, the form a recorded routing profile takes.
@@ -272,26 +282,15 @@ public:
     // The most drafts a verification takes per sequence: the drafter's or a lookup's, the wider.
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
-    // `steps` (1..draft_tokens) drafts after each sequence's anchor, the token its next position
-    // takes: drafts[j * steps + i] is sequence j's i-th draft, the assistant's argmax. With
-    // `configs` (one per sequence; penalties, masks and counts unused) and `lengths`, draft i of
-    // sequence j is drawn from the assistant's distribution under configs[j] with the key
-    // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
-    // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
-    // With extents, return each row's length through the first token at or below draft_min_p.
-    // Unused columns of that row contain zero.
-    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::span<std::int32_t> drafts, std::uint32_t steps,
-               std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths = {},
-               std::span<std::uint32_t> extents = {});
-    // The DSpine drafter's proposals (ExecutorOptions::dspine): for each of up to eight `sequences`
-    // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
-    // position takes, and each draft's probability under the drafter's refined law;
-    // drafts[j * k + i] and confidence[j * k + i] are sequence j's i-th. Returns once both are on
-    // the host. With `samplers` (one a sequence, runtime/contract/draft_sampling.h) a Gumbel row's
-    // DSpark drafts are the drafter's own draws under the noise of the target's decode keys there;
-    // a DFlash drafter without a Markov head and a DSpine drafter stay greedy.
+    // For each of up to eight `sequences` (distinct), the k (1..draft_tokens) drafts after its
+    // anchor, the token its next position takes, and each draft's probability; drafts[j * k + i]
+    // and confidence[j * k + i] are sequence j's i-th. Returns once both are on the host. The
+    // assistant's chain ends at the first draft at or below draft_min_p: later drafts and their
+    // probabilities are 0. It gives every probability with shared_rows, or with a floor and more
+    // than one draft, else 1. With `samplers` (one a sequence, runtime/contract/draft_sampling.h) a
+    // Gumbel row's drafts are the drafter's own draws under the noise of the target's decode keys
+    // there; every other row, a DFlash drafter without a Markov head and a DSpine drafter take the
+    // most likely token.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers = {});
@@ -302,6 +301,12 @@ public:
                 std::span<const std::uint32_t> widths = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    // The most rows of a round that several sequences share (ExecutorOptions::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 8;
+    // What verifying a round of (rows in all, seconds) took at startup, for the plan's first rounds
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    shared_round_seconds() const noexcept;
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
@@ -313,12 +318,13 @@ public:
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
     // How many positions past `position` (one the sequence has read, not before its last prompt,
     // checkpoint or image) it may read and still rewind() to it: the rings' spare slots, or the
-    // rows a hold() at or before that position keeps; with `hold`, as if hold() marked it now.
-    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position,
-                                             bool hold) const;
-    // The sequence may return to its current position: its next decode steps keep the rows they
-    // overwrite in rings no wider than the window. release_hold() ends that.
-    void hold(std::uint32_t sequence);
+    // rows that a hold() keeps; for the current position without a hold, those one would keep.
+    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
+    // The sequence may return to `position`, its current one: its next decode steps keep the rows
+    // they overwrite in rings no wider than the window. An earlier hold stays and serves both, and
+    // a later position (a round's, before its commit) keeps nothing: rings that take a round's
+    // drafts have the slots. release_hold() ends it.
+    void hold(std::uint32_t sequence, std::uint32_t position);
     void release_hold(std::uint32_t sequence);
     // Bytes of an image at `position`.
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;

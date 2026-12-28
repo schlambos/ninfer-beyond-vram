@@ -15,7 +15,13 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/device_multiprocessors.h"
+#include "ops/linear/stq/orbit_linear.h"
+#include "ops/linear/stq/orbit_long_block.h"
+#include "ops/linear/stq/orbit_long_rows.h"
+#include "ops/linear/stq/orbit_rows.h"
 #include "ops/op_tester.h"
+#include "ops/stq_oracle.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -36,315 +43,9 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::test;
-
-// --- the format ----------------------------------------------------------------------------------
-
-// A binary16 number below 2^-11 in units of 2^-24, the finest binary16 step.
-int half_units(std::uint32_t half) {
-    const int exponent = int((half >> 10) & 31U), mantissa = int(half & 1023U);
-    const int value = exponent == 0 ? mantissa : (mantissa + 1024) * (1 << (exponent - 1));
-    return (half & 0x8000U) != 0 ? -value : value;
-}
-
-// The binary16 sum of a hash's two halves times 4096, rounded to nearest even as binary16 does.
-double half_sum(std::uint32_t hash) {
-    const int sum = half_units(hash & 0xFFFFU) + half_units(hash >> 16);
-    int step      = 1;
-    while (std::abs(sum) / step >= 2048) { step *= 2; }
-    return std::nearbyint(double(sum) / step) * step / 4096.0;
-}
-
-struct Trellis {
-    int fresh, window;      // bits a step adds, bits of a window
-    std::uint32_t hash;     // the window times this
-    std::uint32_t masks[2]; // of the first and, for two weights a window, the second hash
-    double unit;            // codebook units to weights of unit variance
-    double int8;            // codebook units to INT8 codes
-};
-
-// sushi's pair1-w16-v1 (2 bits) and spec1-w15 (3 and 4 bits) tables, with OrbitQuant's two scales.
-Trellis trellis(int bits) {
-    switch (bits) {
-    case 2:
-        return {4, 16, 0x3B22BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 1.0325839, 46.545};
-    case 3:
-        return {3, 15, 0x84181FB5U, {0x8FE08F80U, 0U}, 0.867, 32.0};
-    default:
-        return {4, 15, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0.8897471, 32.0};
-    }
-}
-
-// The 256 values of one tile in codebook units, [output][input].
-std::vector<double> decode_tile(const std::uint8_t* tile, int bits) {
-    const Trellis t = trellis(bits);
-    const int total = 256 * bits, values = t.fresh / bits;
-    std::vector<int> stream(static_cast<std::size_t>(total));
-    for (int at = 0; at < total; ++at) {
-        // Little-endian 32-bit words, read from the most significant bit.
-        const int word = at / 32, bit = 31 - at % 32;
-        stream[std::size_t(at)] = (tile[4 * word + bit / 8] >> (bit % 8)) & 1;
-    }
-    std::vector<double> out(256);
-    for (int slot = 0; slot < 256; ++slot) {
-        const int end        = (slot / values + 1) * t.fresh;
-        std::uint32_t window = 0;
-        for (int b = t.window; b > 0; --b) {
-            window = window << 1 | std::uint32_t(stream[std::size_t((end - b + total) % total)]);
-        }
-        const std::uint32_t hash = window * t.hash;
-        const double value       = slot % values == 0 ? half_sum(hash & t.masks[0])
-                                                      : half_sum(std::rotl(hash, 3) & t.masks[1]);
-        // A tensor core's operand: lane slot / 8 holds two outputs and four inputs.
-        const int lane = slot / 8, j = slot % 8;
-        const int output                      = lane / 4 + 8 * (j / 4);
-        const int input                       = 2 * (lane % 4) + (j % 2) + 8 * ((j / 2) % 2);
-        out[std::size_t(output * 16 + input)] = value;
-    }
-    return out;
-}
-
-struct Basis {
-    std::int32_t k = 0, rounds = 1, block = 0;
-    std::vector<std::int32_t> permutation;
-    std::vector<std::int8_t> signs;
-    std::vector<float> boundaries; // empty: absmax
-    std::vector<std::int8_t> codes;
-    float code_scale = 1.0F, eps = 0.0F;
-};
-
-Basis make_basis(std::mt19937& rng, std::int32_t k, std::int32_t block, std::int32_t rounds,
-                 int levels) {
-    Basis b;
-    b.k      = k;
-    b.block  = block;
-    b.rounds = rounds;
-    for (std::int32_t round = 0; round < rounds; ++round) {
-        std::vector<std::int32_t> order(static_cast<std::size_t>(k));
-        std::iota(order.begin(), order.end(), 0);
-        std::shuffle(order.begin(), order.end(), rng);
-        b.permutation.insert(b.permutation.end(), order.begin(), order.end());
-        for (std::int32_t i = 0; i < k; ++i) { b.signs.push_back((rng() & 1U) ? 1 : -1); }
-    }
-    if (levels > 0) {
-        // Uneven cells around zero over +-3 deviations of a coordinate of a unit row.
-        const double sigma = 1.0 / std::sqrt(double(k));
-        for (int i = 1; i < levels; ++i) {
-            const double at = 2.0 * i / levels - 1.0;
-            b.boundaries.push_back(float(3.0 * sigma * at * (0.6 + 0.4 * std::fabs(at))));
-        }
-        for (int i = 0; i < levels; ++i) {
-            const double at = (2.0 * i + 1.0) / levels - 1.0;
-            b.codes.push_back(std::int8_t(std::lround(125.0 * at * (0.6 + 0.4 * std::fabs(at)))));
-        }
-        b.code_scale = float(3.0 * sigma / 125.0);
-        b.eps        = 1e-10F;
-    }
-    return b;
-}
-
-// x in the basis, FP64 but for the BF16 row between two rounds.
-std::vector<double> rotate(const Basis& b, std::vector<double> x) {
-    std::vector<double> y(x.size());
-    for (std::int32_t round = 0; round < b.rounds; ++round) {
-        const std::size_t table = std::size_t(round) * std::size_t(b.k);
-        for (std::size_t i = 0; i < x.size(); ++i) {
-            y[i] = x[std::size_t(b.permutation[table + i])] * b.signs[table + i];
-        }
-        for (std::size_t half = 1; half < std::size_t(b.block); half *= 2) {
-            for (std::size_t i = 0; i < y.size(); ++i) {
-                if ((i & half) != 0) { continue; }
-                const double left = y[i], right = y[i + half];
-                y[i]        = left + right;
-                y[i + half] = left - right;
-            }
-        }
-        for (auto& value : y) { value /= std::sqrt(double(b.block)); }
-        // A rotation returns the type of its input, so BF16 holds the row between two rounds.
-        if (round + 1 < b.rounds) {
-            for (auto& value : y) { value = bf16_to_f32(f32_to_bf16(float(value))); }
-        }
-        x = y;
-    }
-    return x;
-}
-
-// The fast transform of the oracle against the definition H[i][j] = (-1)^popcount(i & j).
-int transform_definition(std::mt19937& rng) {
-    const Basis b = make_basis(rng, 96, 32, 1, 0);
-    std::normal_distribution<double> normal;
-    std::vector<double> x(96);
-    for (auto& value : x) { value = normal(rng); }
-    const auto fast = rotate(b, x);
-    double worst    = 0;
-    for (std::size_t i = 0; i < 96; ++i) {
-        double sum = 0;
-        for (std::size_t j = 0; j < 32; ++j) {
-            const std::size_t from = i / 32 * 32 + j;
-            sum += x[std::size_t(b.permutation[from])] * b.signs[from] *
-                   ((std::popcount((i % 32) & j) & 1) ? -1.0 : 1.0);
-        }
-        worst = std::max(worst, std::fabs(sum / std::sqrt(32.0) - fast[i]));
-    }
-    if (worst < 1e-12) { return 0; }
-    std::cerr << "the oracle's Hadamard transform misses its definition by " << worst << '\n';
-    return 1;
-}
-
-struct Activation {
-    std::vector<double> rotated; // the unquantized input in the basis
-    std::vector<int> codes;
-    double scale = 0; // a code times this is the quantized value
-};
-
-Activation quantize(const Basis& b, const std::vector<double>& x) {
-    Activation a;
-    a.rotated = rotate(b, x);
-    a.codes.resize(x.size());
-    if (b.boundaries.empty()) {
-        double peak = 0;
-        for (const double v : a.rotated) { peak = std::max(peak, std::fabs(v)); }
-        a.scale = std::max(peak, 1e-12) / 127.0;
-        for (std::size_t i = 0; i < x.size(); ++i) {
-            a.codes[i] = int(std::nearbyint(a.rotated[i] / a.scale));
-        }
-        return a;
-    }
-    double squares = 0;
-    for (const double v : a.rotated) { squares += v * v; }
-    const double norm = std::sqrt(squares);
-    for (std::size_t i = 0; i < x.size(); ++i) {
-        const double unit = a.rotated[i] / (norm + b.eps);
-        std::size_t cell  = 0;
-        while (cell < b.boundaries.size() && unit > double(b.boundaries[cell])) { ++cell; }
-        a.codes[i] = b.codes[cell];
-    }
-    a.scale = norm * double(b.code_scale);
-    return a;
-}
-
-// --- a matrix and its oracle ---------------------------------------------------------------------
-
-struct Matrix {
-    std::int32_t n = 0, k = 0;
-    int bits = 0;
-    std::vector<std::uint8_t> payload; // tiles, then the norms at the geometry's offset
-    WeightGeometry geometry;
-    // Decoded on demand for the compared rows: value in codebook units.
-    std::vector<std::int32_t> rows;
-    std::vector<double> values; // [rows.size(), k]
-
-    double norm(std::int32_t row) const {
-        const std::uint8_t* at = payload.data() + geometry.scale_offset + 2 * std::size_t(row);
-        return bf16_to_f32(std::uint16_t(at[0] | at[1] << 8));
-    }
-};
-
-QType stq_format(int bits) {
-    return bits == 2   ? QType::STQ2_ROW_BF16
-           : bits == 3 ? QType::STQ3_ROW_BF16
-                       : QType::STQ4_ROW_BF16;
-}
-
-Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int bits,
-                   std::vector<std::int32_t> rows) {
-    Matrix m;
-    m.n        = n;
-    m.k        = k;
-    m.bits     = bits;
-    m.geometry = weight_geometry(stq_format(bits), QuantLayout::TrellisTiles,
-                                 std::vector<std::uint64_t>{std::uint64_t(n), std::uint64_t(k)});
-    m.payload.resize(m.geometry.bytes);
-    for (std::size_t i = 0; i + 4 <= m.geometry.code_bytes; i += 4) {
-        const std::uint32_t word = rng();
-        std::memcpy(m.payload.data() + i, &word, 4);
-    }
-    std::uniform_real_distribution<float> norm(0.4F, 2.5F);
-    for (std::int32_t row = 0; row < n; ++row) {
-        const std::uint16_t word = f32_to_bf16(norm(rng));
-        std::memcpy(m.payload.data() + m.geometry.scale_offset + 2 * std::size_t(row), &word, 2);
-    }
-    m.rows = std::move(rows);
-    m.values.resize(m.rows.size() * std::size_t(k));
-    for (std::size_t i = 0; i < m.rows.size(); ++i) {
-        const std::int32_t band = m.rows[i] / 16;
-        for (std::int32_t tile = 0; tile < k / 16; ++tile) {
-            const std::size_t at = (std::size_t(band) * std::size_t(k / 16) + std::size_t(tile)) *
-                                   std::size_t(32 * bits);
-            const auto decoded   = decode_tile(m.payload.data() + at, bits);
-            for (int j = 0; j < 16; ++j) {
-                m.values[i * std::size_t(k) + std::size_t(tile * 16 + j)] =
-                    decoded[std::size_t((m.rows[i] % 16) * 16 + j)];
-            }
-        }
-    }
-    return m;
-}
-
-// The rows an oracle compares: whole tiles at both ends and a spread of single rows.
-std::vector<std::int32_t> sample(std::int32_t n) {
-    std::vector<std::int32_t> rows;
-    for (std::int32_t row = 0; row < std::min(n, 16); ++row) { rows.push_back(row); }
-    for (std::int32_t i = 1; i < 12; ++i) {
-        const std::int32_t row = std::int32_t(std::int64_t(n) * i / 12) + i;
-        if (row > rows.back() && row < n - 16) { rows.push_back(row); }
-    }
-    for (std::int32_t row = std::max(n - 16, 16); row < n; ++row) { rows.push_back(row); }
-    return rows;
-}
-
-struct Products {
-    std::vector<double> format; // the format's own arithmetic, [columns][rows]
-    std::vector<double> exact;  // represented weights times the unquantized activation
-};
-
-Products oracle(const Matrix& m, const std::vector<Activation>& x) {
-    const Trellis t        = trellis(m.bits);
-    const std::size_t rows = m.rows.size(), k = std::size_t(m.k);
-    Products out{std::vector<double>(rows * x.size()), std::vector<double>(rows * x.size())};
-    std::vector<int> codes(m.values.size());
-    for (std::size_t i = 0; i < codes.size(); ++i) {
-        codes[i] = int(std::nearbyint(m.values[i] * t.int8));
-    }
-    for (std::size_t c = 0; c < x.size(); ++c) {
-        for (std::size_t r = 0; r < rows; ++r) {
-            std::int64_t sum = 0;
-            double exact     = 0;
-            for (std::size_t i = 0; i < k; ++i) {
-                sum += std::int64_t(codes[r * k + i]) * x[c].codes[i];
-                exact += m.values[r * k + i] * x[c].rotated[i];
-            }
-            const double row         = m.norm(m.rows[r]) * t.unit / std::sqrt(double(m.k));
-            out.format[c * rows + r] = double(sum) * x[c].scale / t.int8 * row;
-            out.exact[c * rows + r]  = exact * row;
-        }
-    }
-    return out;
-}
+using namespace ninfer::test::stq;
 
 // --- running the Ops -----------------------------------------------------------------------------
-
-// The tables of a basis on the device.
-struct DeviceBasis {
-    DeviceBuffer permutation, signs, boundaries, codes;
-    RpbhInput input;
-
-    explicit DeviceBasis(const Basis& b)
-        : permutation(to_device(b.permutation)), signs(to_device(b.signs)),
-          boundaries(to_device(b.boundaries.empty() ? std::vector<float>(1) : b.boundaries)),
-          codes(to_device(b.codes.empty() ? std::vector<std::int8_t>(1) : b.codes)) {
-        input.permutation = static_cast<const std::int32_t*>(permutation.p);
-        input.signs       = static_cast<const std::int8_t*>(signs.p);
-        input.rounds      = b.rounds;
-        input.block       = b.block;
-        if (!b.boundaries.empty()) {
-            input.boundaries = static_cast<const float*>(boundaries.p);
-            input.codes      = static_cast<const std::int8_t*>(codes.p);
-            input.levels     = std::int32_t(b.codes.size());
-            input.code_scale = b.code_scale;
-            input.eps        = b.eps;
-        }
-    }
-};
 
 // A matrix on the device behind the view a loaded model holds.
 struct DeviceMatrix {
@@ -457,15 +158,15 @@ constexpr std::int32_t kWidths[] = {1, 3, 8, 9, 16, 17, 33, 100, 256, 300, 512, 
 constexpr std::int32_t kColumns  = 600;
 
 int linear_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n,
-                int bits, double cell, double quantization) {
-    const Matrix m = make_matrix(rng, n, b.k, bits, sample(n));
+                int rate, double cell, double quantization) {
+    const Matrix m = make_matrix(rng, n, b.k, rate, sample(n));
     const Input x(rng, b, kColumns);
     const Products want = oracle(m, x.activations);
     const DeviceBasis basis(b);
     const DeviceMatrix device(m);
     const WeightView view = device.rows(0, n);
     ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
-    input.rpbh          = basis.input;
+    input.basis         = basis.input;
     const auto prepared = ops::prepare_linear_weight(input);
     int failures        = 0;
     std::vector<std::uint16_t> widest;
@@ -510,16 +211,16 @@ int linear_case(const std::string& label, std::mt19937& rng, const Basis& b, std
     return failures;
 }
 
-int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n, int bits,
+int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n, int rate,
              double cell, double quantization) {
-    const Matrix m = make_matrix(rng, n, b.k, bits, sample(n));
+    const Matrix m = make_matrix(rng, n, b.k, rate, sample(n));
     const Input x(rng, b, kColumns);
     const Products product = oracle(m, x.activations);
     const DeviceBasis basis(b);
     const DeviceMatrix device(m);
     const WeightView view = device.rows(0, n);
     ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
-    input.rpbh          = basis.input;
+    input.basis         = basis.input;
     const auto prepared = ops::prepare_linear_weight(input);
     std::vector<float> residual(std::size_t(n) * kColumns);
     fill_uniform(residual, rng(), -2.0F, 2.0F);
@@ -553,12 +254,12 @@ int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::i
 }
 
 int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n,
-                int bits, double cell, double quantization) {
+                int rate, double cell, double quantization) {
     // Gate rows, then up rows; the compared rows are the same of both halves.
     const auto half = sample(n);
     auto rows       = half;
     for (const std::int32_t row : half) { rows.push_back(n + row); }
-    const Matrix m = make_matrix(rng, 2 * n, b.k, bits, rows);
+    const Matrix m = make_matrix(rng, 2 * n, b.k, rate, rows);
     const Input x(rng, b, kColumns);
     const Products product = oracle(m, x.activations);
     const auto activate    = [&](const std::vector<double>& plane) {
@@ -578,7 +279,7 @@ int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std
     const WeightView gate_view = device.rows(0, n), up_view = device.rows(n, n);
     ops::WeightInput gate{gate_view, ops::LinearPolicy::AllowA8};
     ops::WeightInput up{up_view, ops::LinearPolicy::AllowA8};
-    gate.rpbh = up.rpbh = basis.input;
+    gate.basis = up.basis = basis.input;
     const auto prepared = ops::prepare_linear_swiglu_weight(gate, up);
     int failures        = 0;
     for (const std::int32_t t : kWidths) {
@@ -602,7 +303,7 @@ int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std
 // The inputs of a mixer: query and gate as two halves of one matrix, key and value of their own, or
 // one matrix of all GDN rows.
 int projection_case(const std::string& label, std::mt19937& rng, const Basis& b, bool attention,
-                    std::array<int, 3> bits, double cell, double quantization) {
+                    std::array<int, 3> rates, double cell, double quantization) {
     const Input x(rng, b, kColumns);
     const DeviceBasis basis(b);
 
@@ -625,7 +326,7 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     std::vector<DeviceMatrix> devices;
     std::vector<Products> products;
     for (std::size_t i = 0; i < heights.size(); ++i) {
-        matrices.push_back(make_matrix(rng, heights[i], b.k, bits[i], sample(heights[i])));
+        matrices.push_back(make_matrix(rng, heights[i], b.k, rates[i], sample(heights[i])));
         devices.emplace_back(matrices.back());
         products.push_back(oracle(matrices.back(), x.activations));
     }
@@ -636,7 +337,7 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     std::vector<ops::WeightInput> inputs;
     for (const WeightView& view : views) {
         inputs.push_back({view, ops::LinearPolicy::AllowA8});
-        inputs.back().rpbh = basis.input;
+        inputs.back().basis = basis.input;
     }
     const auto prepared =
         attention ? ops::prepare_attn_input_proj_weights(inputs[0], inputs[1], inputs[2], inputs[3])
@@ -703,6 +404,439 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     return failures;
 }
 
+// Matrices of one input in one call, of several widths and bases in a mixed order and more of one
+// width than a launch takes, each into its own rows of a wider output: the bits of each alone in
+// calls of sixteen columns, whose kernels are others. The widest call has more columns than share
+// one quantized input.
+int together_case() {
+    std::mt19937 rng(20261228);
+    constexpr std::int32_t k = 2048, kMost = 2050, kAbove = 16, kStride = 2560;
+    const std::array bases{make_basis(rng, k, 1024, 1, 0), make_basis(rng, k, 512, 2, 0)};
+    const std::array device_bases{DeviceBasis(bases[0]), DeviceBasis(bases[1])};
+
+    struct Part {
+        std::int32_t rows;
+        int rate, basis;
+        DType type;
+    };
+
+    constexpr DType kF = DType::FP32, kB = DType::BF16;
+    const std::vector<Part> parts{{2048, 80, 0, kB}, {256, 80, 0, kF},  {640, 64, 1, kB},
+                                  {1024, 80, 0, kB}, {512, 48, 0, kB},  {256, 80, 0, kB},
+                                  {640, 80, 0, kB},  {768, 80, 0, kF},  {512, 80, 0, kB},
+                                  {1536, 64, 1, kF}, {2048, 48, 0, kF}, {256, 80, 1, kB}};
+    std::vector<DeviceMatrix> matrices;
+    std::vector<WeightView> views;
+    std::vector<ops::SingleProjectionWeight> prepared;
+    matrices.reserve(parts.size());
+    for (const Part& part : parts) {
+        const Basis& b = bases[std::size_t(part.basis)];
+        matrices.emplace_back(make_matrix(rng, part.rows, k, part.rate, {0}));
+        views.push_back(matrices.back().rows(0, part.rows));
+        ops::WeightInput input{views.back(), ops::LinearPolicy::AllowA8};
+        input.basis = device_bases[std::size_t(&b - bases.data())].input;
+        prepared.push_back(ops::prepare_linear_weight(input));
+    }
+    const DeviceBuffer x = to_device_bf16(Input::make(rng, k, kMost));
+    const auto columns   = [&](std::int32_t first, std::int32_t count) {
+        return Tensor(static_cast<std::uint16_t*>(x.p) + std::int64_t(first) * k, kB, {k, count});
+    };
+    const auto capacity = [&](std::int32_t count) {
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            bytes = std::max(
+                bytes, ops::linear_workspace_capacity_bytes(prepared[i].weight.qtype, parts[i].rows,
+                                                            k, prepared[i].policy, 1, count) +
+                           std::size_t(parts[i].rows) * std::size_t(count) * 4 + 256);
+        }
+        return bytes;
+    };
+    std::vector<std::vector<std::uint8_t>> alone;
+    Workspace narrow(capacity(16));
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+        const DeviceBuffer out(row * kMost);
+        for (std::int32_t first = 0; first < kMost; first += 16) {
+            const std::int32_t count = std::min(16, kMost - first), from = first + count - 16;
+            Tensor y(static_cast<std::byte*>(out.p) + std::size_t(from) * row, parts[i].type,
+                     {parts[i].rows, 16});
+            ops::linear(columns(from, 16), prepared[i].weight, y, prepared[i].policy, narrow.arena,
+                        nullptr);
+        }
+        cuda_synchronize();
+        alone.push_back(from_device<std::uint8_t>(out.p, row * kMost));
+    }
+    int failures = 0;
+    for (const std::int32_t t : {1, 2, 5, 8, 9, 100, kMost}) {
+        const std::string at = "together T=" + std::to_string(t);
+        // Qwen4 batches its requests' columns where these say so.
+        if (!std::ranges::all_of(prepared, [&](const ops::SingleProjectionWeight& p) {
+                return ops::linear_columns_together(p.weight, t) &&
+                       ops::linear_columns_alone(p.weight, t);
+            })) {
+            std::cerr << at << ": an STQ matrix does not take its columns in one call\n";
+            ++failures;
+        }
+        std::vector<DeviceBuffer> outs;
+        std::vector<Tensor> y;
+        y.reserve(parts.size());
+        std::vector<ops::LinearInto> list;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t bytes =
+                std::size_t(kStride) * std::size_t(t) * (parts[i].type == kB ? 2 : 4);
+            outs.push_back(to_device(std::vector<std::uint8_t>(bytes, 0x5A)));
+            y.emplace_back(outs.back().p, parts[i].type,
+                           std::initializer_list<std::int32_t>{kStride, t});
+            list.push_back({&prepared[i].weight, &y.back(), prepared[i].policy, kAbove});
+        }
+        Workspace workspace(capacity(t));
+        ops::linear_together(columns(0, t), list, workspace.arena, nullptr);
+        cuda_synchronize();
+        failures += workspace.storage.verify_guards(at + " workspace");
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+            const std::size_t stride = kStride * width, above = kAbove * width;
+            auto want = std::vector<std::uint8_t>(stride * std::size_t(t), 0x5A);
+            for (std::size_t c = 0; c < std::size_t(t); ++c) {
+                std::copy_n(alone[i].begin() + std::ptrdiff_t(c * row), row,
+                            want.begin() + std::ptrdiff_t(c * stride + above));
+            }
+            if (from_device<std::uint8_t>(outs[i].p, want.size()) != want) {
+                std::cerr << at << ": matrix " << i << " differs from its rows alone\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
+// --- decoded rows (ops/linear/stq/orbit_rows.h)
+// ---------------------------------------------------
+
+// The weight of value `v` in units of the codebook, in the basis.
+double represented(const Matrix& m, std::size_t row, std::size_t input) {
+    return m.values[row * std::size_t(m.k) + input] * trellis(m.rate).unit * m.norm(m.rows[row]) /
+           std::sqrt(double(m.k));
+}
+
+// BF16 values against FP64 ones: one rounding, and the FP32 products before it.
+int same_rounding(const std::string& label, const std::vector<double>& got,
+                  const std::vector<double>& want, double slack) {
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        if (std::fabs(got[i] - want[i]) <= std::fabs(want[i]) * std::ldexp(1.0, -8) + slack) {
+            continue;
+        }
+        std::cerr << label << ": value " << i << " is " << got[i] << ", not " << want[i] << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+// The head matrices of Hy4-Flash: of each head's 448 rows its 192 key rows or its 256 value rows.
+int decoded_rows_case(std::mt19937& rng, int rate) {
+    constexpr std::int32_t kHeads = 3, kGroup = 448, kInputs = 512;
+    std::vector<std::int32_t> all(std::size_t(kHeads * kGroup));
+    std::iota(all.begin(), all.end(), 0);
+    const Matrix m = make_matrix(rng, kHeads * kGroup, kInputs, rate, all);
+    const DeviceMatrix device(m);
+    const Weight weight = native_weight(device.rows(0, m.n));
+    int failures        = 0;
+    for (const auto& [first, count] : {std::pair{0, 192}, std::pair{192, 256}, std::pair{5, 1}}) {
+        const std::string label =
+            "decoded rows at " + std::to_string(rate) + "/16 bits from " + std::to_string(first);
+        const std::size_t values = std::size_t(kHeads) * std::size_t(count) * kInputs;
+        GuardedDeviceBuffer out(values * 2);
+        ops::detail::orbit_decode_rows(weight, kGroup, first, count,
+                                       static_cast<__nv_bfloat16*>(out.data()), nullptr);
+        cuda_synchronize();
+        std::vector<double> want;
+        for (std::int32_t head = 0; head < kHeads; ++head) {
+            for (std::int32_t row = first; row < first + count; ++row) {
+                for (std::size_t k = 0; k < kInputs; ++k) {
+                    want.push_back(represented(m, std::size_t(head * kGroup + row), k));
+                }
+            }
+        }
+        failures += out.verify_guards(label) +
+                    same_rounding(label, from_device_bf16(out.data(), values), want, 0);
+    }
+    return failures;
+}
+
+// The kernels for Hadamard blocks beyond a device's shared memory, on every device. An FP32
+// transform may move a value over the edge of its code, by one code of INT8 or one cell.
+int long_block_case(std::mt19937& rng, const Basis& b) {
+    constexpr std::int32_t kColumns = 5;
+    const Input input(rng, b, kColumns);
+    const DeviceBasis basis(b);
+    const std::string label  = "long block " + std::to_string(b.k) + "/" + std::to_string(b.block) +
+                               " rounds " + std::to_string(b.rounds) + " levels " +
+                               std::to_string(b.codes.size());
+    const std::size_t values = std::size_t(kColumns) * std::size_t(b.k);
+    GuardedDeviceBuffer turned(values * 2), codes(values), scales(kColumns * sizeof(float));
+    const auto* x = static_cast<const __nv_bfloat16*>(input.device.p);
+    if (b.rounds == 2) {
+        ops::detail::orbit_rotate_long(x, basis.input, 0, b.k, kColumns,
+                                       static_cast<__nv_bfloat16*>(turned.data()), nullptr);
+        x = static_cast<const __nv_bfloat16*>(turned.data());
+    }
+    ops::detail::orbit_quantize_long(x, basis.input, b.k, kColumns,
+                                     static_cast<std::int8_t*>(codes.data()),
+                                     static_cast<float*>(scales.data()), nullptr);
+    cuda_synchronize();
+    int failures =
+        turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
+    const auto got        = from_device<std::int8_t>(codes.data(), values);
+    const auto got_scales = from_device<float>(scales.data(), kColumns);
+    // Codes in the order of the cells: how far apart two of them are.
+    const auto cell = [&](int code) {
+        return b.codes.empty() ? code : int(std::ranges::find(b.codes, code) - b.codes.begin());
+    };
+    std::size_t moved = 0;
+    int furthest      = 0;
+    double scale      = 0;
+    for (std::size_t c = 0; c < std::size_t(kColumns); ++c) {
+        const Activation& want = input.activations[c];
+        scale = std::max(scale, std::fabs(got_scales[c] * double(b.code_scale) / want.scale - 1.0));
+        for (std::size_t i = 0; i < std::size_t(b.k); ++i) {
+            const int off = std::abs(cell(got[c * std::size_t(b.k) + i]) - cell(want.codes[i]));
+            moved += off != 0;
+            furthest = std::max(furthest, off);
+        }
+    }
+    // Between two rounds BF16 rounds a tie either way, half a unit of 2^-8 of a value.
+    const double allowed = b.rounds == 2 ? 1e-2 : 1e-3;
+    std::cout << label << ": " << moved << " of " << values << " codes moved, scale off by "
+              << scale << '\n';
+    if (furthest > 1 || double(moved) > allowed * double(values) ||
+        scale > (b.rounds == 2 ? 1e-3 : 1e-6)) {
+        std::cerr << label << ": codes up to " << furthest << " apart\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int long_blocks(std::mt19937& rng) {
+    int failures = 0;
+    for (const auto& [k, block] : {std::pair{16384, 16384}, std::pair{32768, 16384},
+                                   std::pair{32768, 32768}, std::pair{24576, 8192}}) {
+        for (const int levels : {0, 16}) {
+            for (const int rounds : {1, 2}) {
+                failures += long_block_case(rng, make_basis(rng, k, block, rounds, levels));
+            }
+        }
+    }
+    return failures;
+}
+
+// A few long columns, whose parts several blocks turn: the codes and scales of the library's
+// kernel, which turns a column in one block, bit for bit, and those of the FP64 oracle. Every
+// fourth column is zero, or has an infinity or a NaN, which the oracle leaves out.
+int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns, bool shared_out) {
+    const Input input(rng, b, columns);
+    const DeviceBasis basis(b);
+    const std::string label = "long rows " + std::to_string(columns) + " x " + std::to_string(b.k) +
+                              "/" + std::to_string(b.block) + " rounds " + std::to_string(b.rounds);
+    const std::size_t k = std::size_t(b.k), values = std::size_t(columns) * k;
+    std::vector<float> x = input.values;
+    for (std::size_t c = 3; c < std::size_t(columns); c += 4) {
+        if (c % 3 == 0) {
+            std::fill_n(x.begin() + std::ptrdiff_t(c * k), k, 0.0F);
+        } else {
+            x[c * k + rng() % k] = c % 3 == 1 ? std::numeric_limits<float>::infinity()
+                                              : std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+    const DeviceBuffer d_x = to_device_bf16(x), rotated(values * 2);
+    GuardedDeviceBuffer turned(ops::detail::orbit_parts_bytes(b.k, columns)), codes(values),
+        scales(std::size_t(columns) * sizeof(float));
+    int failures = 0;
+    // Whether the device shares these columns out at all, asked of the last round alone.
+    if (ops::detail::orbit_quantize_parts(
+            static_cast<const __nv_bfloat16*>(d_x.p), basis.input, b.k, columns, turned.data(),
+            static_cast<std::int8_t*>(codes.data()), static_cast<float*>(scales.data()),
+            nullptr) != shared_out) {
+        std::cerr << label << ": " << (shared_out ? "not " : "") << "shared out\n";
+        ++failures;
+    }
+    cuda_synchronize();
+    std::vector<std::int8_t> got[2];
+    std::vector<std::uint32_t> got_scales[2]; // the words of the FP32 values
+    for (int i = 0; i < 2; ++i) {
+        codes.fill(0x80); // no code
+        scales.fill(0xa5);
+        ops::detail::orbit_quantize(
+            d_x.p, basis.input, b.k, columns, rotated.p, static_cast<std::int8_t*>(codes.data()),
+            static_cast<float*>(scales.data()), nullptr, i == 0 ? nullptr : turned.data());
+        cuda_synchronize();
+        failures +=
+            turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
+        got[i]        = from_device<std::int8_t>(codes.data(), values);
+        got_scales[i] = from_device<std::uint32_t>(scales.data(), std::size_t(columns));
+    }
+    if (got[0] != got[1] || got_scales[0] != got_scales[1]) {
+        std::cerr << label << ": the parts of a column have other codes than the whole\n";
+        ++failures;
+    }
+    std::size_t moved = 0, compared = 0;
+    int furthest = 0;
+    double scale = 0;
+    for (std::size_t c = 0; c < std::size_t(columns); ++c) {
+        if (c % 4 == 3) { continue; }
+        const Activation& want = input.activations[c];
+        scale                  = std::max(
+            scale, std::fabs(double(std::bit_cast<float>(got_scales[1][c])) / want.scale - 1));
+        for (std::size_t i = 0; i < k; ++i) {
+            const int off = std::abs(int(got[1][c * k + i]) - want.codes[i]);
+            moved += off != 0;
+            furthest = std::max(furthest, off);
+        }
+        compared += k;
+    }
+    // As in long_block_case: BF16 rounds a tie between two rounds either way.
+    if (furthest > 1 || double(moved) > (b.rounds == 2 ? 1e-2 : 1e-3) * double(compared) ||
+        scale > (b.rounds == 2 ? 1e-3 : 1e-6)) {
+        std::cerr << label << ": " << moved << " codes moved by up to " << furthest
+                  << ", scale off by " << scale << '\n';
+        ++failures;
+    }
+    return failures;
+}
+
+int long_rows(std::mt19937& rng) {
+    int failures = 0;
+    // 2,048 values keep a multiprocessor busy; more columns than that go to the library.
+    const std::int64_t held = std::int64_t(ops::detail::current_device_multiprocessors(1)) * 2048;
+    for (const auto& [k, block] : {std::pair{19968, 512}, std::pair{17408, 1024},
+                                   std::pair{12288, 4096}, std::pair{36864, 512}}) {
+        for (const int rounds : {1, 2}) {
+            const Basis b = make_basis(rng, k, block, rounds, 0);
+            const int fit = int(std::min<std::int64_t>(held / k, 16));
+            std::cout << "long rows of " << k << ": up to " << fit << " shared out\n";
+            std::vector<int> counts{1, 2, 3, fit, fit + 1};
+            std::sort(counts.begin(), counts.end());
+            counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+            for (const int columns : counts) {
+                if (columns > 0) { failures += long_rows_case(rng, b, columns, columns <= fit); }
+            }
+        }
+    }
+    return failures;
+}
+
+// Rows of a token table, turned back: the rotation of a result is the stored row.
+int table_case(std::mt19937& rng, int rate, const Basis& b) {
+    constexpr std::int32_t kRows = 160, kStride = 4;
+    const std::vector<std::int32_t> ids{0, 159, 17, 17, 96, 31};
+    const Matrix m = make_matrix(rng, kRows, b.k, rate, ids);
+    const DeviceMatrix device(m);
+    const DeviceBasis basis(b);
+    Weight weight = native_weight(device.rows(0, kRows));
+    weight.rpbh   = basis.input;
+    const std::string label =
+        "table rows of " + std::to_string(b.k) + " at " + std::to_string(rate) + "/16 bits";
+    const std::size_t stride = std::size_t(b.k) + kStride;
+    const std::vector<float> filled(ids.size() * stride, -7.0F);
+    const DeviceBuffer out = to_device(filled), d_ids = to_device(ids);
+    ops::detail::orbit_table_rows(weight, static_cast<const std::int32_t*>(d_ids.p),
+                                  std::int32_t(ids.size()), static_cast<float*>(out.p),
+                                  std::int64_t(stride), nullptr);
+    cuda_synchronize();
+    const auto values = from_device<float>(out.p, filled.size());
+    int failures      = 0;
+    if (b.k <= 8192 || basis.input.rounds == 1) { // the BF16 form gives the same rows
+        const DeviceBuffer words = to_device(std::vector<std::uint16_t>(filled.size(), 0x1234));
+        ops::detail::orbit_table_rows(
+            weight, static_cast<const std::int32_t*>(d_ids.p), std::int32_t(ids.size()),
+            static_cast<__nv_bfloat16*>(words.p), std::int64_t(stride), nullptr);
+        cuda_synchronize();
+        const auto held = from_device<std::uint16_t>(words.p, filled.size());
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            const std::uint16_t want =
+                i % stride < std::size_t(b.k) ? f32_to_bf16(values[i]) : std::uint16_t(0x1234);
+            if (held[i] != want) {
+                std::cerr << label << ": the BF16 row differs at value " << i << '\n';
+                return failures + 1;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto* at = values.data() + i * stride;
+        std::vector<double> want, got;
+        double size = 0;
+        for (std::size_t k = 0; k < std::size_t(b.k); ++k) {
+            want.push_back(represented(m, i, k));
+            size += want.back() * want.back();
+            if (bf16_to_f32(f32_to_bf16(at[k])) != at[k]) {
+                std::cerr << label << ": a value is no BF16 number\n";
+                return failures + 1;
+            }
+        }
+        // Each of the K values is rounded once, which the rotation spreads over all of them.
+        got                = rotate(b, std::vector<double>(at, at + b.k));
+        const double slack = std::ldexp(std::sqrt(size / double(b.k)), -6);
+        failures += same_rounding(label + ", row " + std::to_string(ids[i]), got, want, slack);
+        for (std::size_t k = std::size_t(b.k); k < stride; ++k) {
+            if (at[k] != -7.0F) {
+                std::cerr << label << ": wrote past a row\n";
+                return failures + 1;
+            }
+        }
+    }
+    return failures;
+}
+
+// The tile of OrbitQuant's description of the 5-bit width: byte k is (37 k + 11) % 256.
+int published_tile() {
+    Matrix m;
+    m.n = m.k  = 16;
+    m.rate     = 80;
+    m.geometry = weight_geometry(QType::STQ5_ROW_BF16, QuantLayout::TrellisTiles,
+                                 std::vector<std::uint64_t>{16, 16});
+    m.payload.resize(m.geometry.bytes);
+    for (std::size_t i = 0; i < 160; ++i) { m.payload[i] = std::uint8_t(37 * i + 11); }
+    const std::uint16_t four = f32_to_bf16(4.0F); // over sqrt(16)
+    for (std::size_t row = 0; row < 16; ++row) {
+        std::memcpy(m.payload.data() + m.geometry.scale_offset + 2 * row, &four, 2);
+    }
+    const double want[2][4] = {{-0.205810546875, 0.145263671875, 0.9443359375, -1.2060546875},
+                               {-0.278076171875, -0.07421875, -0.94140625, -1.0302734375}};
+    const auto decoded      = decode_tile(m.payload.data(), 80);
+    const DeviceMatrix device(m);
+    const DeviceBuffer out(256 * 2);
+    ops::detail::orbit_decode_rows(native_weight(device.rows(0, 16)), 16, 0, 16,
+                                   static_cast<__nv_bfloat16*>(out.p), nullptr);
+    cuda_synchronize();
+    const auto got = from_device_bf16(out.p, 256);
+    int failures   = 0;
+    for (const std::size_t at : {std::size_t(0), std::size_t(15 * 16 + 12)}) {
+        const double* values = want[at == 0 ? 0 : 1];
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (decoded[at + i] != values[i]) {
+                std::cerr << "the oracle misreads the published 5-bit tile\n";
+                ++failures;
+            }
+        }
+        failures += same_rounding(
+            "the published 5-bit tile",
+            {got.begin() + std::ptrdiff_t(at), got.begin() + std::ptrdiff_t(at + 4)},
+            {values[0] * 1.02, values[1] * 1.02, values[2] * 1.02, values[3] * 1.02}, 0);
+    }
+    return failures;
+}
+
+int decoded_rows(std::mt19937& rng) {
+    int failures = published_tile();
+    for (const Trellis& t : kTrellises) { failures += decoded_rows_case(rng, t.rate); }
+    failures += table_case(rng, 80, make_basis(rng, 3072, 1024, 1, 0));
+    failures += table_case(rng, 32, make_basis(rng, 1536, 512, 2, 0));
+    failures += table_case(rng, 102, make_basis(rng, 1536, 512, 1, 0));
+    // Wider than two copies of a row in 48 KiB of shared memory.
+    failures += table_case(rng, 80, make_basis(rng, 6656, 512, 2, 0));
+    failures += table_case(rng, 64, make_basis(rng, 12288, 4096, 1, 0));
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -712,18 +846,59 @@ int main() {
         if (cuda_unavailable()) { return failures ? 1 : 77; }
         // INT8 activations by absmax: a code is a 127th of the largest value.
         failures += linear_case("mixer output 5120x6144 4 bits", rng,
-                                make_basis(rng, 6144, 2048, 1, 0), 5120, 4, 2e-3, 0.05);
+                                make_basis(rng, 6144, 2048, 1, 0), 5120, 64, 2e-3, 0.05);
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
-                                17408, 4, 4e-3, 0.08);
+                                17408, 64, 4e-3, 0.08);
+        failures += together_case();
+        failures += decoded_rows(rng);
+        failures += long_blocks(rng);
+        // Hy4-Flash's matrices: the output of its 64 heads, whose rotation is one Hadamard block,
+        // and the pair of the dense block.
+        failures += linear_case("heads output 3072x16384 5 bits", rng,
+                                make_basis(rng, 16384, 16384, 1, 0), 3072, 80, 2e-3, 0.05);
+        failures += swiglu_case("gate_up 27648x3072 5 bits", rng, make_basis(rng, 3072, 1024, 1, 0),
+                                13824, 80, 4e-3, 0.08);
+        // The widths that run in the kernels of the experts. The BF16 row between two rounds may be
+        // rounded to the other side of a tie, and then an activation code differs by one. The fewer
+        // the inputs, the more one code moves: 1 / 127 of a peak of 4 deviations times a weight of
+        // 3 is 2.4e-3 of a sum over 1,536.
+        failures += linear_case("output 3088x1536 1.5 bits", rng, make_basis(rng, 1536, 512, 1, 0),
+                                3088, 24, 4e-3, 0.05);
+        failures += linear_case("output 1024x3072 1.75 bits", rng,
+                                make_basis(rng, 3072, 1024, 2, 0), 1024, 28, 2e-2, 0.05);
+        failures += swiglu_case("gate_up 4096x2560 2.5 bits", rng, make_basis(rng, 2560, 512, 1, 0),
+                                2048, 40, 4e-3, 0.08);
+        failures += add_case("down 2560x2048 1.75 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
+                             2560, 28, 1e-2, 0.2);
+        // 97 tiles of a row, which no kernel's group of tiles divides, at the widths with decoders
+        // of their own.
+        for (const int rate : {32, 48, 80}) {
+            failures += linear_case("output 1040x1552 at " + std::to_string(rate) + "/16 bits", rng,
+                                    make_basis(rng, 1552, 16, 2, 0), 1040, rate, 2e-2, 0.05);
+        }
+        // Widths that share one decoder.
+        failures += linear_case("output 1024x1536 1 bit", rng, make_basis(rng, 1536, 512, 1, 0),
+                                1024, 16, 4e-3, 0.05);
+        failures += linear_case("output 1024x1536 2.375 bits", rng,
+                                make_basis(rng, 1536, 512, 1, 0), 1024, 38, 4e-3, 0.05);
+        failures += swiglu_case("gate_up 4096x2560 3.5 bits", rng, make_basis(rng, 2560, 512, 1, 0),
+                                2048, 56, 4e-3, 0.08);
+        failures += add_case("down 2560x2048 6.625 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
+                             2560, 106, 1e-2, 0.2);
+        failures +=
+            projection_case("attention 5120 8/2/1.125 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
+                            true, {128, 32, 18}, 2e-3, 0.05);
         failures += projection_case("attention 5120 4/2/3 bits", rng,
-                                    make_basis(rng, 5120, 1024, 1, 0), true, {4, 2, 3}, 2e-3, 0.05);
+                                    make_basis(rng, 5120, 1024, 1, 0), true, {64, 32, 48}, 2e-3,
+                                    0.05);
         // Two rotations and a codebook of 16 cells.
         failures += projection_case("gdn 16384x5120 2 bits", rng, make_basis(rng, 5120, 256, 2, 16),
-                                    false, {2, 0, 0}, 2e-2, 0.4);
+                                    false, {32, 0, 0}, 2e-2, 0.4);
         // A column of 17,408 values is wider than the shared memory of a block on GPUs before
         // Ampere.
         failures += add_case("down 5120x17408 3 bits", rng, make_basis(rng, 17408, 1024, 1, 64),
-                             5120, 3, 1e-2, 0.2);
+                             5120, 48, 1e-2, 0.2);
+        failures += long_rows(rng);
         if (failures) { std::cerr << failures << " STQ product check(s) failed\n"; }
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

@@ -302,34 +302,46 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
     }
 }
 
-// Keep the last three raw projections, independent of prompt chunk boundaries.
-template <int Dim>
-__global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= Dim) { return; }
-    float u = get(past, c), v = get(past, c + Dim), w = get(past, c + 2 * Dim);
-    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
-    float d = get(weights, 4 * c + 2), e = get(weights, 4 * c + 3);
-    for (int t = 0; t < n; ++t) {
-        float z        = get(x, t * Dim + c);
-        float s        = a * u + b * v + d * w + e * z;
-        x[t * Dim + c] = __float2bfloat16_rn(s * sigmoid(s));
-        u              = v;
-        v              = w;
-        w              = z;
+// Keep the last three raw projections, independent of prompt chunk boundaries. A block takes 256
+// channels of the queries, the keys or the values: a launch for each would cost more than its work.
+// `trail` + t * stride: the three rows that token t + 1 convolves with, for every token but the
+// last.
+template <class G>
+__global__ void conv_kernel(Delta d, Weight q_conv, Weight k_conv, Weight v_conv, B* past, int n,
+                            B* trail, std::int64_t stride) {
+    constexpr int q = G::heads * key, k = 3 * q, v = 3 * G::heads * value;
+    static_assert(q % 256 == 0 && v % 256 == 0);
+    int c = blockIdx.x * 256 + threadIdx.x, dim = q, before = 0;
+    B* x           = d.q;
+    Weight weights = q_conv;
+    if (c >= q + k) {
+        c -= q + k, dim = v, before = 3 * (q + k);
+        x       = d.v;
+        weights = v_conv;
+    } else if (c >= q) {
+        c -= q, dim = k, before = 3 * q;
+        x       = d.k;
+        weights = k_conv;
     }
-    past[c]           = __float2bfloat16_rn(u);
-    past[c + Dim]     = __float2bfloat16_rn(v);
-    past[c + 2 * Dim] = __float2bfloat16_rn(w);
-}
-
-// Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
-__global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t stride, int dim) {
-    const int row = int(blockIdx.z) - 2 + int(blockIdx.y), i = blockIdx.x * 1024 + 4 * threadIdx.x;
-    if (i >= dim) { return; }
-    const B* from = row < 0 ? past + (row + 3) * dim : x + row * dim;
-    *reinterpret_cast<uint2*>(trail + blockIdx.z * stride + blockIdx.y * dim + i) =
-        *reinterpret_cast<const uint2*>(from + i);
+    past += before + c;
+    trail += before + c;
+    float u = get(past, 0), v0 = get(past, dim), w = get(past, 2 * dim);
+    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
+    float e = get(weights, 4 * c + 2), f = get(weights, 4 * c + 3);
+    for (int t = 0; t < n; ++t) {
+        float z        = get(x, t * dim + c);
+        float s        = a * u + b * v0 + e * w + f * z;
+        x[t * dim + c] = __float2bfloat16_rn(s * sigmoid(s));
+        u              = v0;
+        v0             = w;
+        w              = z;
+        B* to = t + 1 < n ? (stride ? trail + t * stride : nullptr) : past;
+        if (to) {
+            to[0]       = __float2bfloat16_rn(u);
+            to[dim]     = __float2bfloat16_rn(v0);
+            to[2 * dim] = __float2bfloat16_rn(w);
+        }
+    }
 }
 
 // Each warp owns one complete row of the transition matrix. Decay once per
@@ -444,9 +456,11 @@ __device__ void store_block(float x, unsigned char* codes, unsigned char* scales
 // index queries' 128s (one a head), which round in place. Rows of the index keys alone (`Index`)
 // leave the rounded keys and values in place, for the sealed store.
 template <class G, KvForm F>
-__global__ void store_kernel(Attention a, void* cache, const int* position, int shift) {
+__global__ void store_kernel(Attention a, Sequences rows, int shift) {
     int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
-    if (*position + t + shift < 0) { return; }
+    const int sequence    = rows.of(t);
+    const std::int64_t at = *rows.position[sequence] + t - rows.first[sequence] + shift;
+    if (at < 0) { return; }
     float s = 0.f;
     if (part >= 5) {
         int q      = (t * G::index_heads + part - 5) * 128 + i;
@@ -462,7 +476,7 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
             return;
         }
     }
-    const std::int64_t at = *position + t + shift;
+    void* cache = rows.cache[sequence];
     if constexpr (F == KvForm::Bf16) {
         static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
     } else {
@@ -489,15 +503,13 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
 }
 
 template <class G>
-void store(Attention a, void* cache, const int* position, int n, int parts, int shift,
-           cudaStream_t stream) {
+void store(Attention a, const Sequences& rows, int n, int parts, int shift, cudaStream_t stream) {
     if (a.form == KvForm::Index) {
-        store_kernel<G, KvForm::Index>
-            <<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+        store_kernel<G, KvForm::Index><<<dim3(n, parts), 128, 0, stream>>>(a, rows, shift);
         return;
     }
     with_form(a.form, [&](auto form) {
-        store_kernel<G, form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+        store_kernel<G, form()><<<dim3(n, parts), 128, 0, stream>>>(a, rows, shift);
     });
 }
 
@@ -675,12 +687,13 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
 }
 
 template <class G>
-__global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
+__global__ void pair_kernel(const int* ids, Weight embedding, Sequences rows, const B* current,
                             Weight norm_e, Weight norm_h, B* paired) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
-    int t         = blockIdx.x;
+    int t              = blockIdx.x;
+    const int sequence = rows.of(t);
     const B* emb  = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
-    const B* prev = t ? current + (t - 1) * hidden : prior;
+    const B* prev = t > rows.first[sequence] ? current + (t - 1) * hidden : rows.prior[sequence];
     const B* x    = blockIdx.y ? prev : emb;
     const B* norm = static_cast<const B*>(blockIdx.y ? norm_h : norm_e);
     float4 z[turns];
@@ -700,6 +713,17 @@ __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, co
         y[i]           = {pack(z[j].x * inv * w.x, z[j].y * inv * w.y),
                           pack(z[j].z * inv * w.z, z[j].w * inv * w.w)};
     }
+}
+
+template <class G>
+__global__ void prior_kernel(Sequences rows, const B* current, int n) {
+    constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
+    const int s    = blockIdx.x;
+    const int last = (s + 1 < rows.count ? rows.first[s + 1] : n) - 1;
+    const auto* x  = reinterpret_cast<const uint2*>(current + std::int64_t(last) * hidden);
+    auto* y        = reinterpret_cast<uint2*>(rows.prior[s]);
+#pragma unroll
+    for (int j = 0; j < turns; ++j) { y[j * T + threadIdx.x] = x[j * T + threadIdx.x]; }
 }
 
 template <class G>
@@ -726,16 +750,22 @@ __global__ void residual_kernel(const B* residual, const B* a, const B* b, Weigh
 } // namespace
 
 template <class G>
-void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
-                 Weight norm_h, B* paired, int n, cudaStream_t stream) {
-    pair_kernel<G><<<dim3(n, 2), G::threads, 0, stream>>>(ids, embedding, prior, current, norm_e,
-                                                         norm_h, paired);
+void draft_input(const int* ids, Weight embedding, const Sequences& rows, const B* current,
+                 Weight norm_e, Weight norm_h, B* paired, int n, cudaStream_t stream) {
+    pair_kernel<G><<<dim3(n, 2), G::threads, 0, stream>>>(ids, embedding, rows, current, norm_e,
+                                                          norm_h, paired);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <class G>
-void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream) {
-    store<G>(a, cache, position, n, 5, -1, stream);
+void draft_cache(Attention a, const Sequences& rows, int n, cudaStream_t stream) {
+    store<G>(a, rows, n, 5, -1, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void draft_prior(const Sequences& rows, const B* current, int n, cudaStream_t stream) {
+    prior_kernel<G><<<rows.count, G::threads, 0, stream>>>(rows, current, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -920,22 +950,11 @@ void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int 
     if (n >= span_tokens) {
         delta_spans<G>(l, d, conv, state, workspace, n, stream);
     } else {
-        if (trail.p && n > 1) {
-            int offset      = 0;
-            const auto keep = [&](const B* x, int dim) {
-                history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
-                    x, conv + offset,
-                    reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) + offset,
-                    std::int64_t(trail.stride / sizeof(B)), dim);
-                offset += 3 * dim;
-            };
-            keep(d.q, q);
-            keep(d.k, k);
-            keep(d.v, v);
-        }
-        conv_kernel<q><<<(q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
-        conv_kernel<k><<<(k + 255) / 256, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * q, n);
-        conv_kernel<v><<<(v + 255) / 256, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (q + k), n);
+        const bool keeps = trail.p && n > 1;
+        conv_kernel<G><<<(q + k + v) / 256, 256, 0, stream>>>(
+            d, l.q_conv, l.k_conv, l.v_conv, conv, n,
+            keeps ? reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) : conv,
+            keeps ? std::int64_t(trail.stride / sizeof(B)) : 0);
         delta_kernel<G>
             <<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
     }
@@ -1018,7 +1037,7 @@ template <class G>
 void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const int* position,
                    int limit, int rows, SealedLists lists, WorkspaceArena& workspace, int n,
                    cudaStream_t stream) {
-    store<G>(a, index, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
+    store<G>(a, Sequences{{index}, {position}}, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
     if (limit > index_top) { select_positions<G>(a, index, position, limit, rows, n, stream); }
     lists_kernel<<<n, 256, 0, stream>>>(a, position, lists);
     CUDA_CHECK(cudaGetLastError());
@@ -1056,7 +1075,7 @@ void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const i
 template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
-    store<G>(a, cache, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
+    store<G>(a, Sequences{{cache}, {position}}, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
         // A decode or draft check: a block a head would leave the card nearly idle.
@@ -1176,27 +1195,28 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-#define NINFER_MISTRAL5_KERNELS(G)                                                                \
-    template void draft_input<G>(const int*, Weight, const B*, const B*, Weight, Weight, B*, int, \
-                                 cudaStream_t);                                                   \
-    template void draft_cache<G>(Attention, void*, const int*, int, cudaStream_t);                \
-    template void residual_norm<G>(const B*, const B*, const B*, Weight, B*, B*, int,             \
-                                   cudaStream_t);                                                 \
-    template void embed<G>(const int*, Weight, float*, int, cudaStream_t);                        \
+#define NINFER_MISTRAL5_KERNELS(G)                                                                 \
+    template void draft_input<G>(const int*, Weight, const Sequences&, const B*, Weight, Weight,   \
+                                 B*, int, cudaStream_t);                                           \
+    template void draft_cache<G>(Attention, const Sequences&, int, cudaStream_t);                  \
+    template void draft_prior<G>(const Sequences&, const B*, int, cudaStream_t);                   \
+    template void residual_norm<G>(const B*, const B*, const B*, Weight, B*, B*, int,              \
+                                   cudaStream_t);                                                  \
+    template void embed<G>(const int*, Weight, float*, int, cudaStream_t);                         \
     template void connect<G>(float*, const Write&, std::initializer_list<Read>, int,               \
-                             cudaStream_t);                                                       \
-    template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
-                           const ExpertRouteBias&);                                               \
-    template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
-                         B*, B*, B*, void*, int, int, cudaStream_t, bool);                        \
-    template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
-                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
-    template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
-    template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
-    template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
-    template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \
-                                   SealedLists, WorkspaceArena&, int, cudaStream_t);              \
-    template void overlay<G>(float*, const B*, int, cudaStream_t);                                \
+                             cudaStream_t);                                                        \
+    template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,             \
+                           const ExpertRouteBias&);                                                \
+    template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*, B*, \
+                         B*, B*, void*, int, int, cudaStream_t, bool);                             \
+    template void expert_products<G>(const Layer&, const void* const*, int, const int*, const B*,  \
+                                     B*, B*, void*, int, int, cudaStream_t, bool);                 \
+    template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);    \
+    template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);      \
+    template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);    \
+    template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int,     \
+                                   int, SealedLists, WorkspaceArena&, int, cudaStream_t);          \
+    template void overlay<G>(float*, const B*, int, cudaStream_t);                                 \
     template void save_embeddings<G>(const float*, B*, int, cudaStream_t);
 NINFER_MISTRAL5_KERNELS(Nano)
 NINFER_MISTRAL5_KERNELS(Flash)

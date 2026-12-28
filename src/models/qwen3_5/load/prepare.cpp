@@ -8,8 +8,10 @@
 #include "ninfer/ops/linear.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -190,7 +192,8 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
 
 WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
                          const std::vector<std::string>& inputs, std::optional<QType> exact_format,
-                         std::size_t rank, const ParameterPiece& piece, const std::string& label) {
+                         std::optional<std::size_t> rank, const ParameterPiece& piece,
+                         const std::string& label) {
     const auto found = binder.reader().directory().bindings.find(name);
     if (found == binder.reader().directory().bindings.end()) {
         throw artifact::ArtifactError("missing logical parameter " + name);
@@ -245,6 +248,39 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
             }
         }
     }
+    // A row piece takes one selection of each object, however many parts of it the parameter has: the
+    // experts of one width are parts of one object with those of other widths between them.
+    struct Rows {
+        artifact::ObjectHandle object;
+        artifact::ObjectSelection selection;
+        std::uint64_t count = 0;
+    };
+
+    std::vector<Rows> row_selections;
+    std::map<std::size_t, std::size_t> newest;     // of an object, by its index
+    std::vector<std::array<std::uint64_t, 3>> run; // selection, its first row, rows; in logical order
+    const auto take_rows = [&](artifact::ObjectHandle object, std::uint64_t begin, std::uint64_t end) {
+        auto found = newest.find(object.index);
+        if (found == newest.end() ||
+            row_selections[found->second].selection.rows.back().second > begin) {
+            found = newest.insert_or_assign(object.index, row_selections.size()).first;
+            row_selections.push_back({object, {}, 0});
+            row_selections.back().selection.columns = {{0, columns}};
+        }
+        Rows& rows    = row_selections[found->second];
+        auto& taken   = rows.selection.rows;
+        if (!taken.empty() && taken.back().second == begin) {
+            taken.back().second = end;
+        } else {
+            taken.emplace_back(begin, end);
+        }
+        if (!run.empty() && run.back()[0] == found->second) {
+            run.back()[2] += end - begin;
+        } else {
+            run.push_back({found->second, rows.count, end - begin});
+        }
+        rows.count += end - begin;
+    };
     artifact::Binding binding;
     std::uint64_t logical   = 0; // the first logical row (matrix) or column (vector) of a part
     std::uint64_t picked    = 0; // rows (row piece) or columns of the piece
@@ -263,15 +299,17 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         }
         const std::uint64_t first = matrix ? part.begin / columns : part.begin;
         const std::uint64_t count = matrix ? (part.end - part.begin) / columns : part.end - part.begin;
-        artifact::ObjectSelection selection;
         if (piece.cut == ParameterPiece::Cut::Rows) {
             for (const auto& [begin, end] : piece.ranges) {
                 const std::uint64_t lo = std::max(begin, logical);
                 const std::uint64_t hi = std::min(end, logical + count);
-                if (lo < hi) { selection.rows.emplace_back(first + lo - logical, first + hi - logical); }
+                if (lo < hi) { take_rows(part.object, first + lo - logical, first + hi - logical); }
             }
-            if (!selection.rows.empty()) { selection.columns = {{0, columns}}; }
-        } else if (matrix) {
+            logical += count;
+            continue;
+        }
+        artifact::ObjectSelection selection;
+        if (matrix) {
             selection.rows    = {{first, first + count}};
             selection.columns = stored_piece.ranges;
         } else {
@@ -290,6 +328,14 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         binding.parts.push_back({handle, 0, elements});
         binding.elements += elements;
     }
+    std::vector<artifact::ObjectHandle> handles;
+    for (Rows& rows : row_selections) {
+        handles.push_back(binder.select_device(rows.object, std::move(rows.selection), rank));
+    }
+    for (const auto& [selection, begin, rows] : run) {
+        binding.parts.push_back({handles[selection], begin * columns, (begin + rows) * columns});
+        binding.elements += rows * columns;
+    }
     artifact::Shape piece_shape;
     if (piece.cut == ParameterPiece::Cut::Rows) {
         for (const auto& [begin, end] : piece.ranges) { picked += end - begin; }
@@ -302,12 +348,13 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         throw artifact::ArtifactError(name + ": a tensor-parallel piece leaves the parameter");
     }
     PendingWeight pending;
-    pending.reference = {label.empty() ? name + "@" + std::to_string(rank) : label,
-                         std::move(piece_shape),
-                         std::move(binding), artifact::Residency::Device};
+    pending.reference = {!label.empty() ? label
+                         : rank         ? name + "@" + std::to_string(*rank)
+                                        : name,
+                         std::move(piece_shape), std::move(binding), artifact::Residency::Device};
     add_uses(pending, name, inputs, piece.cut == ParameterPiece::Cut::Rows, false);
     for (WeightUse& use : pending.uses) {
-        // A rotated input turns in blocks of 1024 columns: a row piece reads the whole input and a
+        // A rotated input turns in blocks of columns: a row piece reads the whole input and a
         // column piece whole blocks of it, each with its own slice of the whole sign vector, which
         // the model copies to every rank that reads it (AuxiliaryReplicas).
         for (const auto& [role, signs] : binder.use(name, use.input).auxiliaries) {
@@ -315,23 +362,26 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
             const auto [begin, end] = piece.cut == ParameterPiece::Cut::Rows
                                           ? std::pair<std::uint64_t, std::uint64_t>{0, columns}
                                           : piece.ranges.front();
-            if (!matrix || piece.ranges.size() != 1 || begin % 1024 != 0 || end % 1024 != 0) {
+            const std::uint64_t block = signs_block(signs);
+            if (!matrix || piece.ranges.size() != 1 || begin % block != 0 || end % block != 0) {
                 throw std::invalid_argument(name + "@" + use.input +
-                                            ": a rotated input splits at whole 1024-column blocks");
+                                            ": a rotated input splits at whole blocks of " +
+                                            std::to_string(block) + " columns");
             }
             use.hadamard_signs = hadamard_signs(signs, columns, name + "@" + use.input);
             use.hadamard_begin = begin;
         }
         // A row piece reads the whole input and keeps the whole gather.
         if (gather && piece.cut == ParameterPiece::Cut::Columns) {
-            use.input_columns = gather_piece(*gather, stored_piece.ranges,
-                                             piece.ranges.front().first, rank, name + "@" + use.input);
+            use.input_columns =
+                gather_piece(*gather, stored_piece.ranges, piece.ranges.front().first,
+                             rank.value_or(0), name + "@" + use.input);
         }
     }
     for (const auto& part : pending.reference.binding.parts) {
         pending.source_objects.push_back(binder.object_id(part.object));
     }
-    pending.rank = rank;
+    pending.rank = rank.value_or(0);
     const WeightId id{weights.size()};
     weights.push_back(std::move(pending));
     return id;
@@ -542,7 +592,7 @@ std::vector<bool> Bindings::column_ends(const std::string& name, const artifact:
                 require_gguf_gather(binder, name, input);
                 gather = binding;
             }
-            if (role == "hadamard_signs") { unit = std::lcm<std::uint64_t>(unit, 1024); }
+            if (role == "hadamard_signs") { unit = std::lcm(unit, signs_block(binding)); }
             if (role == kRpbhPermutation) { refuse_rpbh_columns(name, input); }
         }
     }
@@ -697,6 +747,11 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             }
             result.activation_input_divisor = value;
         }
+        if (use.auxiliaries.contains("hadamard_signs") && result.rpbh) {
+            throw artifact::ArtifactError(name + "@" + input +
+                                          ": a matrix takes its input in one basis, Hadamard signs "
+                                          "or RPBH tables");
+        }
         if (stq != result.rpbh.has_value()) {
             throw artifact::ArtifactError(name + "@" + input +
                                           ": an STQ matrix requires an RPBH input basis, and no "
@@ -706,10 +761,17 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
     }
 }
 
+std::uint64_t Bindings::signs_block(const artifact::Binding& signs) const {
+    return hadamard_block(binder.reader().geometry(signs.parts.front().object).shape);
+}
+
 WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                                   const std::string& use) {
-    if (width == 0 || width % 1024 != 0) {
-        throw artifact::ArtifactError(use + ": Hadamard rotation needs a multiple of 1024 columns");
+    const std::uint64_t block = signs_block(binding);
+    if ((block != 512 && block != 1024 && block != 4096) || width == 0 || width % block != 0) {
+        throw artifact::ArtifactError(use + ": Hadamard blocks of " + std::to_string(block) +
+                                      " values do not divide " + std::to_string(width) +
+                                      " columns");
     }
     std::string key = std::to_string(width);
     for (const auto& part : binding.parts) {
@@ -719,8 +781,18 @@ WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_
     }
     if (const auto found = signs_.find(key); found != signs_.end()) { return found->second; }
     PendingWeight pending;
-    pending.reference = binder.binding("hadamard_signs/" + std::to_string(signs_.size()), binding,
-                                       {width}, artifact::Residency::Device, QType::BF16);
+    const bool blocks = binder.reader().geometry(binding.parts.front().object).shape.size() == 2;
+    pending.reference =
+        binder.binding("hadamard_signs/" + std::to_string(signs_.size()), binding,
+                       blocks ? artifact::Shape{width / block, block} : artifact::Shape{width},
+                       artifact::Residency::Device, QType::BF16);
+    // BF16 1 and -1 are the little-endian words 0x3F80 and 0xBF80.
+    const auto values = binder.values(pending.reference.binding, QType::BF16).data;
+    for (std::size_t i = 0; i + 1 < values.size(); i += 2) {
+        if (values[i] != std::byte{0x80} || (values[i + 1] & std::byte{0x7F}) != std::byte{0x3F}) {
+            throw artifact::ArtifactError(use + ": Hadamard signs must be 1 or -1");
+        }
+    }
     for (const auto& part : pending.reference.binding.parts) {
         pending.source_objects.push_back(
             artifact::object_id(binder.reader().directory().object(part.object)));
@@ -770,6 +842,19 @@ WeightId Bindings::rpbh_table(const artifact::Binding& binding, QType format,
     const auto object = binding.parts.front().object;
     const std::pair key{std::string(binder.object_id(object)), format};
     if (const auto found = tables_.find(key); found != tables_.end()) { return found->second; }
+    // Matrices that store equal tables of their own share the first one's: an input that several of
+    // them read is then turned and quantized once (RpbhInput's comparison).
+    const auto stored = binder.values(binding, format).data;
+    std::string content(reinterpret_cast<const char*>(stored.data()), stored.size());
+    for (const auto extent : binder.reader().geometry(object).shape) {
+        content += "|" + std::to_string(extent);
+    }
+    const auto [same, first] =
+        table_contents_.try_emplace({std::move(content), format}, WeightId{weights.size()});
+    if (!first) {
+        tables_.emplace(key, same->second);
+        return same->second;
+    }
     PendingWeight pending;
     pending.reference =
         binder.binding("rpbh/" + std::to_string(tables_.size()), binding,
@@ -779,6 +864,20 @@ WeightId Bindings::rpbh_table(const artifact::Binding& binding, QType format,
     weights.push_back(std::move(pending));
     tables_.emplace(key, id);
     return id;
+}
+
+std::optional<RpbhUse> Bindings::input_basis(const std::string& name, const std::string& input,
+                                             std::uint64_t width) {
+    const auto& use = binder.use(name, input);
+    if (!use.auxiliaries.contains(kRpbhPermutation)) { return std::nullopt; }
+    return rpbh(use, width, name + "@" + input);
+}
+
+std::optional<RpbhUse> Bindings::table_basis(const std::string& name, std::uint64_t width) {
+    if (!binder.reader().directory().uses.contains({name, "text/token_row"})) {
+        return std::nullopt;
+    }
+    return input_basis(name, "text/token_row", width);
 }
 
 RpbhUse Bindings::rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use) {

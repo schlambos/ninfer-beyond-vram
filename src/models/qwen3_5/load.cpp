@@ -531,7 +531,7 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
         // Expert parallelism: every rank routes, rank 0 holds the shared expert.
         const auto& moe   = std::get<MoeWeights>(block.ffn);
         const auto expert = [&](const DenseWeights& e) {
-            return bytes(e.gate) + bytes(e.up) + bytes(e.down);
+            return bytes(e.gate) + (e.up == e.gate ? 0 : bytes(e.up)) + bytes(e.down);
         };
         std::uint64_t experts = 0;
         for (const DenseWeights& e : moe.experts) { experts += expert(e); }
@@ -668,7 +668,7 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOpt
                                    static_cast<double>(sizes.divided)
                              : 0.0;
     }
-    return fill_shares(speed, capacity, sizing.automatic_kv);
+    return nonempty_shares(fill_shares(speed, capacity, sizing.automatic_kv));
 }
 
 std::optional<std::vector<double>>
@@ -695,7 +695,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
         rooms += room[rank];
     }
     LoadOptions candidate  = options;
-    candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+    candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
     const bool same = std::ranges::equal(
         candidate.tensor_split, options.tensor_split,
         [&](double a, double b) { return std::abs(a - b / total) <= 1e-9; });
@@ -743,7 +743,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     room[rank] = std::max(0.0, room[rank] - (lack[rank] / divided + 1.0 / 4096.0));
                 }
             }
-            candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+            candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
             placed                 = place(candidate);
             lack                   = lacking(placed);
         }
@@ -755,7 +755,8 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     middle[rank] = (short_room[rank] + fitting[rank]) / 2.0;
                 }
                 LoadOptions probe  = options;
-                probe.tensor_split = fill_shares(speed, middle, sizing.automatic_kv);
+                probe.tensor_split =
+                    nonempty_shares(fill_shares(speed, middle, sizing.automatic_kv));
                 RankBytes at       = place(probe);
                 if (fit(lacking(at))) {
                     fitting   = std::move(middle);
@@ -791,11 +792,9 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
             return out;
         };
         const auto normalized = [](std::vector<double> split) {
+            split      = nonempty_shares(std::move(split));
             double sum = 0.0;
-            for (double& share : split) {
-                share = std::max(0.0, share);
-                sum += share;
-            }
+            for (const double share : split) { sum += share; }
             for (double& share : split) { share /= sum; }
             return split;
         };
@@ -885,7 +884,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
-    const artifact::WeightValues weight_values = reader.weights();
+    const artifact::WeightSource weight_source = reader.weights();
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
@@ -920,6 +919,14 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             loading::vision_overlay_layout(*data->weights.vision, bound, backing.pinned_block());
     }
     AuxiliaryReplicas replicas(bound, device);
+    // The Uses of a layer's first STQ expert name the bases of all its experts.
+    for (const BlockWeights& layer : data->weights.text.layers) {
+        const auto* moe = std::get_if<MoeWeights>(&layer.ffn);
+        if (moe == nullptr || !moe->input_basis) { continue; }
+        for (const auto& basis : {*moe->input_basis, *moe->middle_basis}) {
+            replicas.add(bound, basis, bound[moe->router.index].rank, device);
+        }
+    }
     const bool dspine     = data->options.dspine();
     const auto draft_path = data->options.draft_model;
     auto model            = std::unique_ptr<Model>(
@@ -931,7 +938,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(
             draft_path, device, observer,
-            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_values);
+            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_source);
     }
     return model;
 }

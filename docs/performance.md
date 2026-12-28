@@ -19,7 +19,7 @@ The [measurement reports](#measurement-pages) cover other builds, power limits, 
 | Reference | Use this page to |
 |---|---|
 | [Qwen4 results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare expert placement, context length and drafting. See also the [release checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html). |
-| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5 by card, context and drafter. |
+| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5, and the smaller sizes, by card, context and drafter. |
 | [Qwen results](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html) | Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE. |
 | [Flash-Next and Edge0 results](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html) | Compare expert placements and prompt lengths. |
 | [Muse Glimmer results](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#measurements) | Choose a draft width for one request or compare 1 to 64 clients on eight GPUs. |
@@ -71,6 +71,7 @@ The table below also lists configurations from other reports.
 | A40 | 48 GB | `86` | 300 W | [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#measurements), [Looped Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#flash-next-measurements) |
 | RTX 3090 | 24 GB | `86` | 350 W baseline, 300 to 420 W across reports | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), [Reference tests](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) and the model reports above, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
+| RTX 3060 | 8 GB | `86` | 170 W | [Qwen3.5 9B](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | TITAN RTX | 24 GB | `75` | 280 W | [TITAN RTX](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) |
 | Quadro RTX 6000 | 24 GB | `75` | 250 W; 260 W boards for Mistral 5 Nano and Muse Glimmer | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
@@ -311,6 +312,27 @@ At 1,048,576 tokens Ternary Bonsai 2 and Qwen3.8-27B miss the code at 90% on bot
 `--rope-yarn` and with plain RoPE alike; both Bonsai 2.5 artifacts find all three. Up to the
 262,144-token window every card and KV format found all three codes
 ([needles](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html)).
+
+## Attention over quantized KV
+
+Attention of one layer over a cache of 61,440 tokens in the `fp8` and `k8v4` formats, 27 December
+2026, in microseconds. Each cell gives 16 query heads over 2 KV heads, then 24 over 4. The time of
+the kernels before them is in brackets.
+
+| Card | `fp8`, one token | `fp8`, 2,048-token prompt chunk | `k8v4`, one token | `k8v4`, 2,048-token prompt chunk |
+|---|---:|---:|---:|---:|
+| RTX 3060 | 280 (395) / 546 (787) | 128,744 (172,253) / 189,457 (256,746) | 311 (438) / 609 (864) | 133,986 (172,935) / 197,664 (256,102) |
+| RTX 3090 | 120 (157) / 200 (282) | 48,651 (64,256) / 69,712 (94,983) | 124 (173) / 220 (310) | 50,474 (64,132) / 72,331 (93,994) |
+| RTX 4090 | 82 (88) / 145 (154) | 17,514 (25,321) / 26,280 (38,024) | 73 (93) / 136 (159) | 19,569 (25,775) / 29,345 (38,845) |
+| RTX 5080 | 84 (102) / 201 (227) | 28,633 (36,768) / 40,916 (52,954) | 82 (115) / 188 (252) | 29,078 (36,838) / 41,679 (54,612) |
+
+- A decode or verification step of one to four tokens (one to five with 24 query heads) keeps its
+  key and value tiles in one buffer, so two blocks fit a multiprocessor. Turing measured slower with it and
+  keeps separate buffers.
+- A prompt chunk takes blocks of 64 query rows where they fill the multiprocessors, and of 32 where
+  they would leave some idle, as with 64 tokens on an RTX 3090. Turing has the 32-row form only.
+- `nvfp4` prompt chunks of 2,048 tokens take 15 to 23% less time on the RTX 30 and 40 series. Its
+  decode steps did not change.
 
 ## Measurement pages
 

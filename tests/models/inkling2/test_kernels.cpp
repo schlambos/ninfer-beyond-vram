@@ -55,8 +55,8 @@
 #include "models/inkling2/config.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
-#include "models/inkling2/situ.h"
 #include "ops/common/device_route.h"
+#include "ops/common/situ.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/dense_rows.h"
@@ -343,6 +343,24 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
     report(e.rel() < 2e-6, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(k_) + " over " +
                                std::to_string(n) + " row(s)" + (x_stride ? " strided" : "") + ": " +
                                num(e.rel()));
+}
+
+// The rows of a product of at most eight tokens have the same bits however many blocks run beside
+// theirs: more rows than multiprocessors load fewer steps ahead than a few rows do.
+void gemm_rows_case(int m, int n, int k_, int part, std::mt19937& rng) {
+    DeviceBuffer w = upload(normal(std::size_t(m) * k_, 0.05f, rng));
+    DeviceBuffer x = upload(normal(std::size_t(n) * k_, 1.0f, rng));
+    DeviceBuffer whole(std::size_t(n) * m * 4), parts(std::size_t(n) * m * 4);
+    k::gemm_f32(m, n, k_, as<float>(w), as<float>(x), as<float>(whole), nullptr, nullptr);
+    for (int r = 0; r < m; r += part) {
+        k::gemm_f32(std::min(part, m - r), n, k_, as<float>(w) + std::size_t(r) * k_, as<float>(x),
+                    as<float>(parts) + r, nullptr, nullptr, 0, m);
+    }
+    sync("gemm_f32 by parts");
+    report(same_bits(download<float>(whole, std::size_t(n) * m),
+                     download<float>(parts, std::size_t(n) * m)),
+           "gemm_f32 " + std::to_string(m) + "x" + std::to_string(k_) + " over " +
+               std::to_string(n) + " row(s) against its rows by " + std::to_string(part));
 }
 
 // control_down: the down products of 64 rows from the inputs' rows and control_inputs' scales,
@@ -1527,7 +1545,7 @@ void situ_case(std::mt19937& rng) {
         for (int r = 0; r < kWidth; ++r) {
             const float g = ops::silu_detail::mul(gu[std::size_t(p) * stride + r], scale[p]);
             const float u = ops::silu_detail::mul(gu[std::size_t(p) * stride + kWidth + r], scale[p]);
-            const bf16 host = __float2bfloat16(mi::situ(g, u, gate_cap, up_cap));
+            const bf16 host = __float2bfloat16(ops::situ(g, u, gate_cap, up_cap));
             const bf16 dev  = got[std::size_t(p) * kWidth + r];
             differ += std::memcmp(&host, &dev, 2) != 0 ? 1 : 0;
             const double exact = gate_cap * std::tanh(double(g) / gate_cap) * sigmoid(g) * up_cap *
@@ -2088,6 +2106,12 @@ int main() {
         }
         for (const int n : {1, 3, 8}) { gemm_case(320, n, kHidden, 0, 0, rng); }
         gemm_case(192, 5, 2 * kHidden, 2 * kHidden + 8, 200, rng);
+        {
+            std::mt19937 own(128); // beside the other inputs
+            for (const int rows : {128, 320}) {
+                for (int n = 1; n <= 8; ++n) { gemm_rows_case(rows, n, kHidden, 8, own); }
+            }
+        }
         gemm_case(256, 24, kHidden, 0, 0, rng);
         // Past eight rows: the sinks (24 of 32 outputs), the router, a whole chunk of the taps'
         // 32, the controllers' down and up, and strided rows.

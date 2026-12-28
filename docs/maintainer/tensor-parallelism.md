@@ -67,7 +67,8 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   a contiguous or row-scaled matrix, the group for ggml blocks, 128 for row-split groups, 64 for
   NVFP4; rows: NVFP4's 128-row scale tiles and its divisor rows), on whole tiles of the share's
   Linear route (`ops::linear_share_units`: T2 32 rows and 512 columns, FP8 64 and 512, NVFP4 128 and
-  256) and, for a Hadamard-rotated input, on whole 1024-column blocks of the rotation, and a
+  256) and, for a Hadamard-rotated input, on whole blocks of the rotation (1,024 columns in the
+  27B), and a
   projection whose stored columns are gathered (GSQ-RCO) must not cut a block the gather reads.
   `Bindings::column_ends` and
   `Bindings::row_ends` list those positions per tensor; the head ends every layer's GDN projections
@@ -297,7 +298,7 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   as one card's projections do): the GDN input projection as parts,
   one Linear per piece into the q/k/v and z planes; gate and up as two FP32 products that SwiGLU
   rounds once; the output and down projections as FP32 partials. A rotated share turns its whole
-  input, or its own 1024-column blocks of it, with its slice of the sign vector
+  input, or its own transform blocks of it, with its slice of the sign vector
   (`WeightUse::hadamard_begin`) in its own device's copy (`AuxiliaryReplicas`), so a rank reads no
   other card's memory. The native MoE models take expert parallelism (above). Refused:
   `--stage-layers` and `--vision-residency overlay` (as for pipeline stages). Ranks may share a
@@ -306,12 +307,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   record and fold keep the whole-layer geometries as template constants and take any other share's
   rows and heads at run time (`CausalConvSplitGeometry`, `ProjectedConvRows`, `FoldGeometryDynamic`);
   the op tests qualify halves, quarters and uneven shares (three key heads with nine value heads,
-  five with ten). Causal attention keeps the query heads per KV head of its two model geometries
-  (24 query heads over 4 KV heads, 16 over 2) as template constants and reads how many KV heads a
-  call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1) runs the model's kernels
+  five with ten). Causal attention keeps the query heads per KV head of its three model geometries
+  (24 query heads over 4 KV heads, 16 over 2, 16 over 4) as template constants and reads how many KV
+  heads a call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1; 12/3, 8/2 and 4/1) runs the model's kernels
   without instantiations of its own and takes the routes of its model's device-profile entry
   (`ModelQHeads`, `geometry.cuh`); KV append takes one to four heads. The op tests
-  (`--tensor-shares-only`) qualify the four shares against the oracle at decode, verification and
+  (`--tensor-shares-only`) qualify every share against the oracle at decode, verification and
   prompt widths, single and batched, over every storage.
 
 Measured on Qwen3.8-27B GSQ-RCO IQ3_S (2026-10-25, `scripts/pods/serve_ab.py`, greedy, four short
@@ -721,9 +722,8 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash (with device experts
-only) keep every layer on rank 0 and divide only the
-routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
+Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash keep every layer on rank 0
+and divide only the routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
 ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the family's built-in profile; the
@@ -739,14 +739,20 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then
   sends what the experts read (the q8_1 activation of a call of up to eight tokens, or the BF16 rows
-  of a wider one; DeepSeek also the guard's factors)
+  of a wider one; Hy4-Flash the BF16 rows of every call; DeepSeek and Hy4-Flash also the guard's factors)
   with the ids and weights to every other rank over a stage link. Each rank keeps the pairs routed to
   its own experts (`moe_keep_experts` over the rank's flags of the experts it holds; ids of other
   ranks' experts become -1, which `moe_sort_routes` leaves out), runs them on its own stream and workspace, and sends back their
   weighted sum as a 2^-32 fixed-point part (I64 [T][H]). Rank 0 runs its own part meanwhile, then
   the block's work that reads only the block's input (Gemma 4's dense MLP, Flint's and DeepSeek's
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
-  exchange's round trip to the other ranks and their experts take place behind that work. The
+  exchange's round trip to the other ranks and their experts take place behind that work, the
+  replies' copies to rank 0 included, which run on a stream of the exchange's own. Every stream of a
+  card shares a few work queues, and a decode graph that waits for host or disk experts needs one of
+  them for their copies. Nano's graphs, which also read weights ahead on two lanes, therefore keep few
+  branches open: rank 0's stream receives the replies at the end of the call, and each lane
+  (`WeightReadAhead`) rejoins it before its next launch instead of at the end of the pass.
+  Hy4-Flash's graphs receive the replies on rank 0's stream too. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more
@@ -762,15 +768,19 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 - **Residency.** Gemma 4, Flint, Inkling 2 and Mistral 5 Nano divide device-resident experts: each
   rank binds its experts' rows of every bank as a piece of its own (one row range per run of
   consecutive experts, with the matrix kernel's zero tail) and builds expert tables whose other
-  entries are null. DeepSeek-V4.1-Flash, and Mistral 5 Nano with its experts in
-  pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
+  entries are null; so does Hy4-Flash. DeepSeek-V4.1-Flash, and Mistral 5 Nano and Hy4-Flash with their
+  experts in pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
-  shares by each card's copy bandwidth within its free memory (`models::default_expert_split`).
-  DeepSeek and Nano size them once the deliveries are about to start, so that every rank's misses take the
+  shares by each card's copy bandwidth within its free memory (`models::default_expert_split`),
+  which leaves the first device 3 GiB for the requests' state, KV and workspace. When a start then
+  runs out of memory, or prompt chunks shrink while the other devices have room, the Engine measures
+  what the first device needs with a start that reads no weights and loads the model again with fewer
+  experts there (`Engine::construct`).
+  DeepSeek, Nano and Hy4-Flash size them once the deliveries are about to start, so that every rank's misses take the
   same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its share
   (its free memory beside the delivery's tables and the launch reserve, DeepSeek's 320 MiB with CUDA
-  graphs and 64 MiB without, Nano's 512 MiB; rank 0's beside the model, its caches and workspace) and its bus copies the rest
+  graphs and 64 MiB without, Nano's and Hy4-Flash's 512 MiB; rank 0's beside the model, its caches and workspace) and its bus copies the rest
   at `bus_r` (a pinned host copy measured at startup, `rank_host_copy_bandwidth`), so with `B` bytes
   of experts in all each rank takes `(room_r + t * bus_r) / B` with
   `t = (B - sum room) / sum bus`. Rank 0, which also holds the model, takes fewer experts; when the
@@ -783,7 +793,7 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   DeepSeek runs a prompt in spans as on one device
   ([prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)): the span's buffers stay on rank 0, every MoE
   call keeps a chunk's width, and each rank's delivery fills a block's bank once for all of the
-  span's chunks; so does Nano. Every rank's delivery takes its CPU share of a narrow call's
+  span's chunks; so do Nano and Hy4-Flash. Every rank's delivery takes its CPU share of a narrow call's
   misses as on one device (`ExpertCpuOptions`), each with a `CpuSpinPool` whose pinned threads
   start at its own `first_core`, so the pools take separate physical cores; the CPU's rows join
   the rank's part before the reply. Refused: Gemma 4's, Flint's and Inkling 2's host or disk

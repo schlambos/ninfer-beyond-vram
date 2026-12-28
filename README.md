@@ -27,16 +27,16 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 
 ## What's New
 
-- **2026-12-25** · Batched drafts for [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) and [Qwen3.5-core models](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#drafts-with-several-slots); faster [Muse Glimmer prompts](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fast-prefill), [Qwen4-35B-A3B copies](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns); [DeepSeek greetings](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#short-prompts-of-1214); [Mistral 5 GGUFs](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf); [Loyal Puli](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15), [Loyal 6GB](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf); [OrbitQuant packages](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#orbitquant-packages).
+- **2026-12-28** · [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html#drafting) with Fermion's own drafts; faster OrbitQuant STQ files: [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#orbitquant-stq); [Mistral 5 over two GPUs](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#pipeline-stages).
+- **2026-12-27** · [Hy4.1-flash](https://iamwavecut.github.io/ninfer-all/docs/models.html#hy41-flash) with [DFly2 drafts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model); [OrbitQuant STQ](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration) in every family, for [Muse](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq), [Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#orbitquant-stq), [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq); faster [copied text](https://iamwavecut.github.io/ninfer-all/docs/options.html#--lookup-draft-tokens), short prompts with [experts in RAM](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), [Windows MoE decode](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#cuda-graphs-with-experts-in-ram-or-files).
+- **2026-12-26** · [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html); [Hy4.1-flash with OrbitQuant experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts); [KV recall](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-recall); faster [4-bit GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products), [OrbitQuant products](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#orbitquant-checkpoints), [disk experts](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read) and prompts ([8 GB cards](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#prompt-spans-on-small-cards), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#measurements)); [multi-GPU drafts](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#drafts-over-several-gpus).
+- **2026-12-25** · small [Qwen3.5](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b), [Ternary Bonsai 2](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#ternary-bonsai-2-9b-4b-and-2b); multi-slot [drafts](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec); faster [Muse Glimmer prompts](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fast-prefill) and [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#measurements); [Mistral 5 GGUFs](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf); [Loyal Puli TQ1_G](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15), [Loyal 6GB](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-6gb); [OrbitQuant](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#orbitquant-packages); [TernaryNet's Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-ternarynets-ggufs).
 - **2026-12-24** · [DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m); [drafts by default](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) in more families; [whole-row drafts for tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table); faster [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#nvfp4-prompts-through-cublas) and [multi-GPU prompts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) and [GGUF experts](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated).
 - **2026-12-23** · [Every llama.cpp weight format](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats); [Gyro Coder](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs); [Muse Glimmer 1.5 30B for 12 GB cards](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s); faster [Muse Glimmer INT4](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#packed-int4).
 - **2026-12-22** · [Muse Glimmer 1.5 30B in 3 bits](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs); [DeepSeek-V4.1-Flash-1214 loops](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41); faster [Volta and Turing](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75) and [2- and 3-bit GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products).
 - **2026-12-21** · [OpenUncensored adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters); [Muse Glimmer LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer); faster [weight uploads on Linux](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html#device-uploads-from-the-file-cache).
 - **2026-12-20** · [Muse Glimmer INT4](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#packed-int4) and [longer copies](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#longer-copies); [AnyJev-compatible decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#anyjev-compatibility); [Mistral 5 LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5); faster [Muse Glimmer verification](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#nvfp4-projections).
 - **2026-12-19** · [Muse Glimmer 1.5 30B](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html); [drafts without `--spec`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec); [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill); [prompt log probabilities](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--prompt-logprobs); [shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches); faster [host](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) and [disk experts](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
-- **2026-12-18** · Mistral 5 Nano [tool calls](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation), [KV formats](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution), [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism) and [Uncensored v2](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#convert); [Mistral 5 Flash Uncensored](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#flash-422b-a24b).
-- **2026-12-17** · [Mistral 5 Nano Preview](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html); [Swift Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#swift-qwen4-35b-a3b); [version 4 artifacts](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#write-and-repack-v4); faster [disk experts](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read) and [model switches](https://iamwavecut.github.io/ninfer-all/docs/performance.html#weight-loading).
-- **2026-12-16** · Qwen4-35B-A3B in [NVIDIA's NVFP4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#nvidias-nvfp4) and [GSQ-RCO Q3_K and Q4_K_S](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-q3_k); [sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv); [memory plan](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan).
 - [Full changelog](./CHANGELOG)
 
 > [!IMPORTANT]
@@ -72,19 +72,24 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
 ```
 
-When the server is ready, send a chat request from a second terminal.
+When the server is ready, open its [chat page](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#webui) at `http://localhost:8080/`
+or send a request from a second terminal.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"bonsai2.5-27b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+Without Docker, `setup-chat` of the Linux or Windows package picks a model for your GPU, downloads it
+and opens the chat.
+
 [Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html) · [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html) · [Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
 
 ## Supported GPUs
 
 NInfer-all runs on [NVIDIA GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) from Pascal to consumer Blackwell.
-On an 8 GB GPU, [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#inkling-2-mini) and
+[Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#neutrino-2) fits whole on an 8 GB GPU.
+There, [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#inkling-2-mini) and
 [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#cards-of-8-to-12-gb) can keep their experts in RAM or on disk.
 
 <details>
@@ -107,15 +112,14 @@ recorded Debian system libraries. `--help` and `--version` do not load CUDA.
 <details>
 <summary><b>Which model fits my GPU?</b> — GPU, RAM and disk options</summary>
 
-![GPU memory examples for dense and MoE models. All seven MoE models shown support experts in RAM or on disk. The 8 GB Qwen4 example is an estimate.](docs/assets/gpu-memory.svg)
+![GPU memory examples for dense and MoE models. All seven MoE models shown support experts in RAM or on disk.](docs/assets/gpu-memory.svg)
 
 For a smaller GPU, [keep routed experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts).
 The GPU still needs space for the other weights, the context and working memory.
 The [examples by card](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#what-fits-by-memory) show specific configurations.
 
-- [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) has an estimated
-  8 GB option for one chat with experts in RAM or on disk. The host can keep all the
-  experts in 11.3 GiB of RAM.
+- [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) serves
+  one chat on an 8 GB GPU with its experts in 11.3 GiB of RAM or on disk.
 - [Ternary Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) is dense. On a 16 GB V100,
   start with PTQ1_0 and a 32,768-token context.
 - [DeepSeek-V4.1-Flash-1214](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#deepseek-v41-flash) has 107 GiB of routed experts in IQ1_M and 123 GiB in IQ2_XXS.
@@ -125,9 +129,9 @@ The [examples by card](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#wh
 
 ## Supported Models
 
-NInfer-all supports the Qwen3.5 family, including Qwen3.6, Qwen3.8 and Ternary Bonsai,
+NInfer-all supports the Qwen3.5 family from 0.8B up, including Qwen3.6, Qwen3.8 and Ternary Bonsai,
 as well as Flash-Next, Qwen4, Edge0, Gemma 4, Flint, [Mistral 5 Nano and Flash](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), DeepSeek-V4.1-Flash, Hy4-Flash,
-Inkling 2 Mini and [Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html). It also serves [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) for mouse control.
+Inkling 2 Mini, [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html) and [Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html). It also serves [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) for mouse control.
 
 [Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) · [Download catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) · [Model guides](https://iamwavecut.github.io/ninfer-all/docs/#model-artifacts)
 

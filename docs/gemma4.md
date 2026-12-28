@@ -8,7 +8,8 @@ and the dense 31B,
 [`google/gemma-4-31B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-gguf)
 ([below](#gemma-4-31b)). This guide describes the 26B-A4B; the 31B runs the same way except where
 its section says otherwise. It is its own model family next to Qwen3.5 and Flash-Next: its own executor
-(`src/models/gemma4`) and Engine core (`src/runtime/engine/gemma4_core`), sharing the Qwen3.5
+(`src/models/gemma4`), the Engine core it shares with other families
+(`src/runtime/engine/sequence_core`), and the Qwen3.5
 frontend for tokenization, chat templates, output parsing and the serving protocols.
 
 | Reference | Use this page to |
@@ -26,7 +27,7 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
 - **The weights stay the release's blocks.** Every matrix is the GGUF's Q4_0 (the tied token table
   Q6_K), imported row for row without requantization (13.4 GiB) and multiplied by the GGUF kernels:
   vector kernels for up to eight tokens and, for host or disk experts the device cache does not hold
-  entirely, for decode and verification calls of 9 to 64 while the CPU computes a share of the
+  entirely, for decode and verification calls and short prompts of 9 to 64 while the CPU computes a share of the
   misses (the default), otherwise where they are no slower ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)),
   integer matrix kernels for prompt chunks and other wider calls, the
   expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
@@ -145,6 +146,12 @@ on 4 bytes only; staged, they copy 4 bytes at a time. Experts need 16-byte align
 experts to the device. The values are those of the synchronous loop. On an RTX 3090 (350 W) a
 3,655-token prompt of the QAT release prefills at 7.61-7.62k instead of 6.43-6.51k tokens/s with
 the synchronous loop, and a 296-token prompt at 3.35k instead of 3.19k, with the same perplexity.
+
+On Ampere and newer the dense Q4_0 products in 128-column tiles are built under
+[ptxas' other schedule](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#ptxas-other-schedule),
+with the same bits. A 4,069-token prompt of the 31B's QAT release prefills at 1.68k instead of 1.63k
+tokens/s on an RTX 3090 (390 W), at 3.44-3.46k instead of 3.36-3.38k on an RTX 4090 (450 W) and at
+4.95-4.97k instead of 4.87-4.92k on an RTX 5090 (600 W), three runs of each build in turn.
 
 In decode and verification calls of two to eight tokens the experts of a mixed-format GGUF take the
 columns a pass that the card's profile names for each product
@@ -474,9 +481,8 @@ Three greedy requests at each width and two sampled requests slowed down. The la
 were 0.6%, 0.4% and 0.8% respectively.
 
 The target then runs the anchor and the drafts of every speculating request as decode rows of one
-pass: a request decoding alone takes the configured drafts, two or three decoding at once take one
-draft each, and four or more decode plainly (see the measurements below). The
-rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
+pass: a request decoding alone takes the configured drafts, several share the pass's eight rows
+([Drafts with several slots](#drafts-with-several-slots)). The rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
 draws each position as the request samples (greedy or the request's seeded sampler, penalties and
 grammars included), keeping drafts while they equal the draw; the first difference, or the token
 after the last draft, is the target's own draw. The output is therefore the one plain decoding
@@ -594,7 +600,8 @@ same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram
 Python function (287.0 against 308.5).
 
 26B-A4B drafts with its assistant by default with host or disk experts, and with device experts at
-`--max-concurrency 1` on one GPU: up to six tokens a round, which ends at the first draft at or
+up to `--max-concurrency 8`, on [several GPUs](#drafts-with-several-slots) too: up to six tokens a
+round, which ends at the first draft at or
 below probability 0.9 (`--draft-min-p`). Over ten requests of up to 512 tokens (code, summaries,
 reasoning, stories in Russian, JSON; greedy or sampled; INT8 KV, a context of 32,768, no context
 lookup, two runs each with the same texts, 2026-12-15) an RTX PRO 4500 Blackwell (200 W) decoded, by
@@ -634,15 +641,8 @@ context: the verification pass 8.0 ms against 4.7 ms for one token, the three dr
 Most of the verification's extra time is the routed experts: four tokens touch about three times
 as many experts as one, and their weights are read once per pass.
 
-With several requests decoding the verification's extra rows route to ever more experts, so the
-round drafts shrink as requests join (same streams as above, `--spec mtp`, tok/s together):
-
-| Streams | plain | with the assistant |
-|---|---:|---:|
-| 1 | 208.4 | 295.5 with three drafts, 291.8 with two |
-| 2 | 310.1 | 370.0 with one draft each (332.5 with two, 330.0 with three) |
-| 3 | 354.7 | 365.7 with one draft each |
-| 4 | 397.2 | 387.6 with one draft each, so four or more decode plainly |
+With several requests decoding the verification's extra rows route to ever more experts, so drafts
+gain less as requests join ([measurements](#drafts-with-several-slots)).
 
 ## Structured output
 
@@ -682,7 +682,8 @@ processor lays them out:
   whose sides are multiples of 48 pixels and whose 16 x 16 patches pool 3 x 3 into at most its
   budget of soft tokens: 70, 140, 280, 560 or 1120. An image takes 280 (`"detail": "low"` 70,
   `"detail": "high"` the `--vision-max-merged` bound, which is rounded down to a budget and defaults
-  to 1120); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
+  to 1120; where the memory leaves room for prompt chunks of 1024 or 512 tokens only, to 560 or
+  280); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
 - **Prompt.** An image becomes `<|image>`, its soft tokens and `<image|>`; a video one such run per
   frame (its tokens `<|video|>`), each after the frame's `mm:ss` timestamp.
 - **Tower.** The patch projection plus learned x and y position rows; 27 blocks (sandwich RMS norms,
@@ -733,7 +734,7 @@ dominate a small one. A follow-up turn over the same picture reuses it without e
 memory and `disk` in the artifact's files, read through the OS page cache. Both run the experts
 with the resident kernels and outputs (top-8 GeGLU, the 704-wide middle, the dense branch and the
 sandwich norms) on the GPU, except the share of decode and verification misses that CPU threads
-compute (the CPU share below). A 12 GB card runs the model this way; the GPU holds 1.7 GiB of other
+compute (the CPU share below). Cards of 8 and 12 GB run the model this way; the GPU holds 1.7 GiB of other
 weights instead of 13.7 GiB. Host experts the pinned block cannot hold (`--expert-host-mib`, or a
 host that cannot pin them all, such as Windows past about half its RAM) are copied from locked
 host memory while it holds them (`--expert-locked-mib`) and past that read from the artifact's files
@@ -767,18 +768,31 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
   chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
   normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
-  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
-  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
-  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
-  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
-  chunk; so they do where a span's other chunks would copy less than its rows displace from the
-  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
-  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
-  not between its chunks, and a request is cancelled and reports its progress at its end. A step
-  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
-  prompt pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a message checkpoint moves to a span's end
-  ([prefix reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Measured: [prompt spans with
-  host and disk experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
+  automatic cache it borrows them from the cache while it runs, up to all the memory the cache can
+  lend. The growing KV takes that memory first: where a long context leaves the cache less than a
+  span needs, the span runs as two halves of whole chunks, down to chunk by chunk. Beside a fixed
+  `--expert-cache-mib` the rows stay in the workspace, at most half the memory left. Where the cache
+  would hold every expert a chunk copies nothing, so prompts run chunk by chunk; so they do where a
+  span's other chunks would copy less than twice what its rows displace from the automatic cache,
+  which the span and then decode copy again. The startup log names the span (`prompt chunks of 2048
+  tokens block by block in spans of 16384 tokens`). A span is one prompt step: other requests decode
+  before and after it, not between its chunks, and a request is cancelled and reports its progress
+  at its end. A step that reaches an image or a video frame takes one chunk, a span runs alone (not
+  in a [shared prompt
+  pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a
+  message checkpoint moves to a span's end ([prefix
+  reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)).
+  Measured: [prompt spans with host and disk
+  experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
+- **Short prompts.** With the experts in RAM, where the CPU computes a share of the misses, a prompt
+  step of up to 64 tokens, such as the next message of a chat, does not use the layer banks: it runs
+  as a decode round of that many requests, on the experts it routes to alone. With
+  `--expert-cache-mib 3072` a prompt of 16 tokens answered after 63 ms instead of 136 and one of 64
+  after 119 instead of 237 on an RTX 3090 (PCIe 4.0 x16), after 50 instead of 68 and 94 instead of
+  116 on an RTX PRO 4500 Blackwell (PCIe 5.0 x16; medians of four texts, one request, December 27,
+  2026; "instead" is release 2026-12-26.21). The two routes round differently, so greedy texts can
+  part. Disk experts keep the layer banks: on the RTX 3090 a prompt of 64 tokens took 428 ms this way
+  against 410 with the banks, and one of 48 after 3,000 cached tokens 367 against 315.
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). Its slots form a pool for each size
@@ -788,13 +802,12 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   call does not route, by routes and age, and every four decode passes a round swaps in the warmest
   missing experts, copied behind the calls. A prompt chunk evicts nothing
   itself: it promotes its most routed experts from the bank into free slots by device copies, up to
-  each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
-  decode settles to, so the first decode call after it swaps in the experts the prompt calls for
-  and a long prompt does not flush decode's working set. A routing profile (`--expert-profile`,
+  each layer's share of its pool, and leaves the tier's counts to the decode, so a long prompt does
+  not flush decode's working set. A routing profile (`--expert-profile`,
   else the built-in one of the model family where the build has one) fills the slots at startup
   and seeds the counts. `0` keeps the banks only.
-- **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
-  bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
+- **CPU share.** Of the misses of a decode or verification call or a short prompt that neither the
+  cache nor the layer's bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
   rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end soonest
   by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by default,
   one usable CPU in eight staying free). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
@@ -803,9 +816,10 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   so outputs do not depend on the split. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
   Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
   products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
-  rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
-  when its experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix
-  kernel copies every miss.
+  rounds decide whether it enters. A call of 9 to 64 tokens (decode, verification or a
+  short prompt) has a CPU share when its experts take the vector kernels ([GGUF
+  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel copies every
+  miss.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts
@@ -821,8 +835,10 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   its warmest experts, moved by device copies into the slots that stay, and the others leave. A
   reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
   headroom for the next positions. Startup still checks that every sequence's whole context fits
-  beside the layer banks, so a context never runs out of memory: the cache can shrink to no slots.
-  An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
+  beside one layer bank, so a context never runs out of memory: where the slots hold less than the
+  next positions need, the second bank goes, and what it frees beyond them stays in slots. Prompt
+  chunks share the bank that stays until enough memory is free again for the cache to take the
+  second one back. An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
 
 On an RTX 4090 (450 W, PCIe 4.0 x16, CUDA 12.8) with the QAT artifact, host experts, four sequences
 of 131,072 positions and three drafts a round, 2026-10-20: commit `5ed86dff9`, which reserves every
@@ -928,6 +944,40 @@ decodes 61.8 tok/s after an 8,192-token prompt of the bench corpus (acceptance 0
 chat answers of 229 to 384 tokens decode at 42.1 to 42.2 tok/s plainly, 72.3 to 77.6 with one
 draft, 94.8 to 109.5 with two and 98.0 to 132.4 with three (acceptance 59% to 96%), each answer
 byte for byte the plain one. llama.cpp was not measured on the 31B.
+
+### Drafts with several slots
+
+One decoding request takes the full width of its drafts. Several share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests, two of three and one of four to seven. Eight requests and more
+run plain steps, and so do fewer while plain steps are faster.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), the QAT artifact with its experts on the GPU, a context of
+4,096 tokens, the mean of two runs, December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 232 / 333 | 352 / 453 | 426 / 540 | 508 / 589 | 607 / 631 | 676 / 672 |
+| Code | 233 / 413 | 363 / 536 | 456 / 626 | 543 / 668 | 671 / 705 | 744 / 740 |
+| Edits | 225 / 684 | 350 / 680 | 442 / 685 | 520 / 701 | 641 / 669 | 701 / 681 |
+
+Every prompt had the same answer in all rows. At temperature 1 one client decoded 309-685 tok/s
+against 224-231, two 431-669 against 349-361, three 521-666 against 423-454, four 578-694 against
+504-538 and six 623-696 against 601-665; eight lost up to 0.4% (one run).
+
+With the experts in host memory (`--expert-residency host`) two clients decoded chat at 407 tok/s and
+code at 490 against 311 and 324 without drafts, and three 498 and 582 against 390 and 414.
+
+The experts divided over several GPUs (`--devices 0,1 --tensor-parallel`) draft the same way. On two
+RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December
+26, 2026, four greedy requests of up to 256 tokens in turn decoded a chat at 313.8 tok/s, code at
+393.4, a file edit at 713.4 and a table at 533.3, against 196.3, 195.7, 188.5 and 196.4 without
+drafts, with the same answers. With eight slots and `--kv-dtype int8`, one, two, four and eight
+clients that each send three prompts got 391.4, 510.8, 586.8 and 731.4 tokens a second together,
+prompts included, against 190.8, 309.0, 469.1 and 737.4.
 
 ### Drafting by default
 

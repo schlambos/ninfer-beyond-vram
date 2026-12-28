@@ -189,6 +189,12 @@ void a_lookup_round_has_its_own_widths() {
     require(copy_drafts(speculative, 7, 3) == 3 && copy_drafts(speculative, 2, 3) == 2,
             "a copy's width within the Engine's");
     speculative.draft_tokens        = 2;
+    require(copy_width(7, 7, 7, 7, 14) == 14 && copy_width(14, 14, 14, 7, 14) == 14 &&
+                copy_width(7, 7, 7, 7, 31) == 15 && copy_width(15, 15, 15, 7, 31) == 31,
+            "a copy accepted whole widens the next");
+    require(copy_width(14, 14, 13, 7, 14) == 7 && copy_width(7, 7, 0, 7, 14) == 7,
+            "a refuted copy starts over");
+    require(copy_width(14, 5, 5, 7, 14) == 14, "a short copy keeps the width");
     speculative.lookup_draft_tokens = 5;
     require(is(lookup_widths(speculative, 7, 3, "test"), 5, 5) && copy_drafts(speculative, 5, 3) == 5,
             "the lookup's own width, apart from the drafter's");
@@ -544,16 +550,22 @@ void verification_fits_one_round() {
     }
 }
 
-// Requests that share a planned round take as many drafts as its rows hold for each of them, within
-// the caps of --batch-draft-tokens.
+// Requests that share a planned round take the least even share that lets the plan spend all of its
+// rows, within the caps of --batch-draft-tokens.
 void shared_rounds_fit_their_rows() {
-    for (unsigned n = 2; n <= 8; ++n) {
-        for (unsigned width = 0; width <= 15; ++width) {
-            const auto drafts = shared_round_drafts(n, width, 64);
-            require(drafts <= width && n * (drafts + 1) <= 64, "a shared round passed its rows");
-            require(drafts == width || n * (drafts + 2) > 64, "a shared round left room unused");
+    for (const unsigned rows : {8U, 64U}) {
+        for (unsigned n = 2; n <= 8; ++n) {
+            for (unsigned width = 0; width <= 15; ++width) {
+                const auto drafts = shared_round_drafts(n, width, rows);
+                require(drafts <= width && (drafts == width || n * (drafts + 1) >= rows),
+                        "a shared round left rows that no request may take");
+                require(drafts == 0 || n * drafts < rows, "a share could be smaller");
+            }
         }
     }
+    require(shared_round_drafts(3, 7, 8) == 2 && shared_round_drafts(5, 7, 8) == 1 &&
+                shared_round_drafts(8, 7, 8) == 0,
+            "eight rows were not shared out");
     require(shared_round_drafts(1, 15, 8) == 15, "a lone request keeps its own width");
     require(shared_round_drafts(8, 7, 7) == 0, "rows for fewer than the anchors took drafts");
     const std::array<std::uint32_t, 3> caps{4, 3, 0}; // two requests, three, four and more

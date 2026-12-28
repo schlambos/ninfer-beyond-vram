@@ -12,6 +12,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/paged_kv_page.h"
+#include "core/prompt_span.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/proposal_rows.h"
@@ -38,6 +39,7 @@
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/numerical_failure.h"
@@ -50,7 +52,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/prompt_scores.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -114,15 +116,21 @@ constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 // The shared-slot choice for partly pinned A3B experts keeps the same room beside the weights.
 constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
 
-// Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
-// them: what a context whose KV does not stream takes on the device.
-std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
-                            bool mtp) {
+// A request's sparse-attention states, the MTP block's with them.
+std::uint64_t attention_states(const models::qwen4_exp::TextConfig& text, bool mtp) {
     std::uint64_t states = mtp ? 1 : 0;
     for (std::uint32_t visit = 0; visit < text.visits(); ++visit) {
         states += text.layer_types[text.visit_layer(visit)] !=
                   models::qwen4_exp::MixerKind::GatedDeltaNet;
     }
+    return states;
+}
+
+// Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
+// them: what a context whose KV does not stream takes on the device.
+std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
+                            bool mtp) {
+    const std::uint64_t states = attention_states(text, mtp);
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint32_t resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
@@ -134,6 +142,30 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
         options.max_context / text.indexer_compress_ratio;
     return states * options.max_concurrency *
            (positions * text.num_key_value_heads * layout.physical_bytes_per_token_head() + keys);
+}
+
+// The pinned host memory a KV cache that streams from the start (--kv-resident, host and disk
+// experts) cannot do without: every position of all the requests, the pages --kv-page-budget keeps,
+// or one request's positions where the requests may share a context on one device (pool_fewer in
+// construct_qwen4_exp). `drafts` is the most a round verifies.
+std::uint64_t streamed_kv_bytes(const models::qwen4_exp::TextConfig& text,
+                                const EngineOptions& options, bool mtp, std::uint32_t drafts,
+                                std::size_t devices) {
+    const std::uint32_t resident = models::qwen4_exp::resident_positions(
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
+    const std::uint32_t width =
+        models::qwen4_exp::streamed_width(drafts == 0 ? 0 : drafts + 1, /*wide_exact=*/false);
+    if (models::qwen4_exp::streamed_slots(resident, options.max_context, width) == 0) { return 0; }
+    const std::uint64_t budget   = std::uint64_t(options.kv_page_budget_mib) << 20;
+    const bool shares            = devices == 1 && budget == 0 && !options.max_concurrency_auto;
+    const std::uint64_t requests = shares ? 1 : options.max_concurrency;
+    const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
+    const std::uint64_t positions = (std::uint64_t(options.max_context) + kPagedKVPageSize - 1) /
+                                    kPagedKVPageSize * kPagedKVPageSize;
+    const std::uint64_t bytes = attention_states(text, mtp) * requests * positions *
+                                text.num_key_value_heads * layout.physical_bytes_per_token_head();
+    return budget != 0 ? std::min(bytes, budget) : bytes;
 }
 
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
@@ -250,7 +282,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, overlays, weight_source(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
@@ -287,7 +319,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
-        speculative.backend == SpeculativeBackend::DSpark) {
+        speculative.backend == SpeculativeBackend::DSpark ||
+        speculative.backend == SpeculativeBackend::DFly2 ||
+        speculative.backend == SpeculativeBackend::Eagle3) {
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
@@ -474,6 +508,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
     load.expert_pinning    = models::expert_pinning(options);
+    load.expert_pinning.required_pins_bytes = streamed_kv_bytes(
+        text, options, mtp, std::max(drafts ? speculative.draft_tokens : 0U, lookup_drafts),
+        device.size());
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -569,6 +606,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_min_merged_tokens = options.vision_min_merged_tokens,
              .vision_adaptive_video    = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
              .steering                 = directions ? steering : nullptr,
@@ -614,9 +652,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.nvfp4_tc            = !options.nvfp4_w4a8_int;
     executor.expert_cache_bytes =
         options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
-    // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
-    // host experts served with them on Windows (#357).
-    executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
+    executor.cuda_graphs    = resolve_cuda_graphs(options);
     executor.sampled_drafts = !dmtp && options.gumbel_sampling;
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
@@ -859,7 +895,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                           "sequences fit: lower --max-concurrency or --max-context",
                           static_cast<unsigned long long>(all_ranks >> 20U),
                           static_cast<unsigned long long>(fit));
-            throw std::runtime_error(what);
+            throw DeviceMemoryExhausted(what);
         }
         (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
             all_ranks;
@@ -949,6 +985,13 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: released %.0f MiB of unused context memory until requests grow",
                            family.c_str(), double(growing) / 1048576.0);
+    }
+    if (const std::uint64_t pool = instance->executor->memory().borrowed_pool_bytes; pool != 0) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "%s: prompts take a prefill buffer of %.0f MiB a device (two with memory to spare) "
+            "from unused context memory while they run; without enough of it they run slower",
+            family.c_str(), double(pool) / 1048576.0);
     }
     const auto& ranks = instance->executor->memory().ranks;
     for (std::size_t r = 0; r < ranks.size(); ++r) {
@@ -1440,7 +1483,6 @@ struct Qwen4ExpCore::Impl {
     // the idle one leaves the device.
     static constexpr std::size_t kRestTokens      = 32;
     static constexpr auto kRestAfter              = std::chrono::seconds(10);
-    static constexpr auto kPinAheadGrace          = std::chrono::milliseconds(50);
     // --prefix-cache-file: the store written at a clean stop and read at startup.
     std::filesystem::path cache_file;
     std::string cache_identity;
@@ -1580,14 +1622,12 @@ struct Qwen4ExpCore::Impl {
                 device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            // The pages of two images of a whole context (where a prompt's turn closed and where
-            // its sequence ended, what a new request stores first), within a quarter of the
-            // budget, pinned now rather than while the request that displaces them waits. Without
-            // the memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve = pin_images_ahead
-                ? std::min<std::uint64_t>(
-                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
-                : 0;
+            // Pinned now rather than while the request that displaces them waits. Without the
+            // memory, the store pins its pages as it needs them.
+            const std::uint64_t reserve =
+                pin_images_ahead
+                    ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
+                    : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1792,7 +1832,7 @@ struct Qwen4ExpCore::Impl {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
                 if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
+                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
                     continue;
@@ -1821,17 +1861,12 @@ struct Qwen4ExpCore::Impl {
                 // can take as long as the whole prompt.
                 if (admit()) {
                     if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        // Each reusable sequence can displace a turn boundary and an endpoint.
-                        // Grow on demand, within the same quarter of the host budget as at startup.
-                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
-                            return slot.request && slot.request->reusable;
-                        });
-                        if (count > 1) {
-                            const auto image =
-                                Store::page_rounded(instance.executor->image_bytes(max_context));
-                            store.grow_reserve(std::min<std::uint64_t>(
-                                store.host_budget() / 4, 2 * count * image));
-                        }
+                        store.grow_for(std::ranges::count_if(slots,
+                                                             [](const Slot& slot) {
+                                                                 return slot.request &&
+                                                                        slot.request->reusable;
+                                                             }),
+                                       instance.executor->image_bytes(max_context));
                     }
                     publish_stats();
                 }
@@ -2644,13 +2679,6 @@ struct Qwen4ExpCore::Impl {
                              tokens);
     }
 
-    // A prompt step: the tokens it computes, and the shared frontier inside it whose state it
-    // keeps in the slot's snapshot as it passes (Executor::forward's cut; 0: none).
-    struct PromptStep {
-        std::uint32_t tokens = 0;
-        std::uint32_t cut    = 0;
-    };
-
     // Prompt tokens still to compute (prefills_before's `left`).
     [[nodiscard]] static std::uint32_t remaining_prompt_tokens(const Request& r) {
         const std::size_t n = r.prompt_tokens.size();
@@ -2741,50 +2769,34 @@ struct Qwen4ExpCore::Impl {
         }
         // A step ends where the context cache keeps the state: with host or disk experts every
         // step's wide pass copies the experts, so a prompt the cache does not keep runs whole.
-        // `after` is where the cache keeps the state next past the first frontier ahead.
-        std::uint32_t until = prompt_n, frontier = 0, after = prompt_n;
+        PromptStops stops{.until = prompt_n, .chunk = executor.options().prefill_chunk};
         if (reuse_prefixes && r.reusable) {
-            if (r.prefilled < r.anchor_at) { until = r.anchor_at; }
-            after = until;
-            for (std::size_t i = 0; i < r.shared_at.size(); ++i) {
-                if (r.shared_at[i] > r.prefilled) {
-                    frontier = r.shared_at[i];
-                    if (i + 1 < r.shared_at.size()) { after = std::min(after, r.shared_at[i + 1]); }
-                    break;
-                }
-            }
+            stops.kept = r.shared_at;
+            if (r.prefilled < r.anchor_at) { stops.until = r.anchor_at; }
         }
+        // A span passes a shared frontier and keeps the state there.
+        if (cuts && !r.branches) { stops.narrow = executor.narrow_prompt_tokens(); }
         // A media prompt prefills no further than its encoded media reach.
-        if (!r.media.empty() && r.media_ready > r.prefilled) {
-            until = std::min(until, r.media_ready);
-            after = std::min(after, until);
-        }
-        const std::uint32_t chunk_tokens = executor.options().prefill_chunk;
-        std::uint32_t step               = executor.prompt_step();
-        const bool peers_decoding =
-            std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
-                return other.request && other.request.get() != &r && other.request->decoding;
+        const bool waits_for_media =
+            !r.media.empty() && r.media_ready > r.prefilled && r.media_ready < stops.until;
+        if (waits_for_media) { stops.until = r.media_ready; }
+        const auto beside = [&](auto&& counts) {
+            return std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
+                return other.request && other.request.get() != &r && counts(*other.request);
             });
-        step = span_budget_tokens(peers_decoding);
-        if (frontier != 0 && frontier < until) {
-            // A span goes on past the frontier with the chunks the steps from there would run
-            // (to `after`, or whole chunks), so that the experts cross the bus once for both
-            // sides, and keeps the state at the frontier as it passes. Only where each side
-            // starts with a chunk wider than the narrow ones: a step of narrow chunks copies only
-            // the experts it misses, so passing the frontier saves no copy there, and a span
-            // that passed one into a narrow chunk measured slower than the two steps.
-            const std::uint32_t narrow = executor.narrow_prompt_tokens();
-            if (cuts && narrow != 0 && !r.branches && frontier - r.prefilled < step &&
-                frontier - r.prefilled > narrow) {
-                const std::uint32_t room = r.prefilled + step - frontier;
-                const std::uint32_t end  = after - frontier <= room
-                                               ? after
-                                               : frontier + room / chunk_tokens * chunk_tokens;
-                if (end - frontier > narrow) { return {end - r.prefilled, frontier}; }
-            }
-            until = frontier;
+        };
+        const std::uint32_t step =
+            span_budget_tokens(beside([](const Request& other) { return other.decoding; }));
+        // Another prompt's chunks fill what a short span leaves (packed_prefill_step), and a
+        // branched prompt's short last step takes the first branches along (opens_branches).
+        const bool filled = r.branches || (plain_prompt(r) && beside([](const Request& other) {
+                                               return !other.decoding && plain_prompt(other);
+                                           }));
+        if (instance.model->options().experts != ExpertResidency::Device && !waits_for_media &&
+            !filled) {
+            return even_prompt_step(stops, r.prefilled, step, executor.whole_layer_tokens());
         }
-        return {std::min(step, until > r.prefilled ? until - r.prefilled : 0U)};
+        return ninfer::prompt_step(stops, r.prefilled, step);
     }
 
     // Publishes a committed preview with the logprob records it released, which a streaming

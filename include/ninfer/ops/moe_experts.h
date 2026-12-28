@@ -77,10 +77,41 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
 inline constexpr std::int32_t kGgufMoeVectorPairs = 8;
 inline constexpr std::int32_t kGgufMoeSplitTokens = 64;
 
+// Set in the base pointer of an expert of a GGUF_T3_2 table whose blocks are GGUF_P5_1: the two
+// formats of one bank run in one product, each expert decoded as its own.
+inline constexpr std::uintptr_t kGgufP51Expert = 1;
+
+class StqExpertWidths; // ops/moe_experts/stq_rows.h
+
+/**
+ * Routed experts of an OrbitQuant calibration (GgufExpertTable::format an STQ type, `row_bytes`
+ * unread). An expert's gate rows and then its up rows are one matrix, which `gate` locates (`up` is
+ * unread), its down rows another. An entry of a table points at the matrix's 16 x 16 tiles; its
+ * rows' BF16 norms lie `norms` bytes behind them (device tables by expert, as
+ * GgufExpertTable::experts), and the experts may differ in width. Every call runs
+ * ops::stq_expert_rows, over m in the basis `input` and over the BF16 middle in the basis `middle`,
+ * each as INT8 with an FP32 scale a column; the SwiGLU, the weights and the fixed-point sum are the
+ * other formats'. A pair's rows have the same bits in every call. No expert_scales or signs, and a
+ * shared expert only in calls of the decode form that take it (moe_experts_stq_shared_supported);
+ * elsewhere the caller adds its own (moe_experts_add_scaled).
+ */
+struct StqMoeWeights {
+    const StqExpertWidths* gate_up   = nullptr;
+    const StqExpertWidths* down      = nullptr;
+    const void* const* gate_up_norms = nullptr;
+    const void* const* down_norms    = nullptr;
+    RpbhInput input, middle;
+    // The shared expert's STQ matrices, whole and on this device, for the decode form, which adds
+    // it as moe_experts_add_scaled does (moe_experts_stq_shared_supported); null elsewhere.
+    const Weight* shared_gate = nullptr;
+    const Weight* shared_up   = nullptr;
+    const Weight* shared_down = nullptr;
+};
+
 struct GgufExpertTable {
     QType format               = QType::GGUF_Q8_0;
     const void* const* experts = nullptr; // device array of expert base pointers
-    std::int64_t row_bytes     = 0;
+    std::int64_t row_bytes     = 0;     // (GGUF_T3_2: of a T3_2 expert; P5_1 rows are whole blocks)
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
     // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
     // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
@@ -114,10 +145,14 @@ struct GgufMoeWeights {
     // Agention's trellis experts: device FP32 +-1 [hidden] and [width], both or neither. The routed
     // gate and up rows then multiply H(input_signs * m) and the down rows H(middle_signs * middle),
     // each rounded to BF16, where H is the normalized Walsh-Hadamard transform of each 128
-    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is. The
-    // independent oracle rotates in FP64. No expert_scales.
-    const float* input_signs  = nullptr;
-    const float* middle_signs = nullptr;
+    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is.
+    // The independent oracle rotates in FP64. No expert_scales. TernaryNet's experts: middle_signs
+    // alone, with blocks of 512. The caller has rotated m, which every expert reads as it is, and
+    // the shared expert's down rows read its rotated middle as the routed ones do.
+    const float* input_signs    = nullptr;
+    const float* middle_signs   = nullptr;
+    std::int32_t rotation_block = 128;
+    const StqMoeWeights* stq    = nullptr; // of STQ routed tables
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -127,6 +162,10 @@ struct GgufMoeWeights {
                                                            std::int32_t tokens,
                                                            bool scaled = false, std::int32_t top = 0,
                                                            bool rotated = false);
+// The same of STQ experts with these bases.
+[[nodiscard]] std::size_t moe_experts_stq_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                                          std::int32_t tokens, std::int32_t top,
+                                                          const StqMoeWeights& stq);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -153,13 +192,16 @@ struct GgufMoeStage {
     // What the routed experts read: m and its activation, or its rotation's (input_signs).
     const void* routed        = nullptr;
     void* routed_activation   = nullptr;
+    const float* scales       = nullptr; // STQ experts: of routed_activation's columns
     unsigned long long* fixed = nullptr;
 };
 
 [[nodiscard]] GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
                                                   cudaStream_t stream, std::int32_t top = 0,
-                                                  const float* input_signs = nullptr,
-                                                  const Tensor* rotated = nullptr);
+                                                  const float* input_signs    = nullptr,
+                                                  const Tensor* rotated       = nullptr,
+                                                  std::int32_t rotation_block = 128,
+                                                  const StqMoeWeights* stq    = nullptr);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
@@ -229,9 +271,15 @@ struct GgufMoeDecode {
     // Open ran the shared expert's gate and up on the side stream; begin runs its down rows.
     bool shared_begun = false;
     bool read_ahead   = false; // the call's GgufMoeSide::read_ahead
+    // STQ experts (ops/moe_experts/stq_decode.h): the call's state and the shared expert's gate.
+    void* stq               = nullptr;
+    const float* stq_shared = nullptr;
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
+// Whether the decode form of these STQ experts also takes the shared expert of
+// StqMoeWeights::shared_gate, up and down; else the caller adds it (moe_experts_add_scaled).
+[[nodiscard]] bool moe_experts_stq_shared_supported(const GgufMoeWeights& banks);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
                                                                   std::int32_t tokens, std::int32_t top = 0,
                                                                   bool rotated = false);
@@ -299,7 +347,8 @@ void moe_experts_gguf_wide(const Tensor& m, const Tensor& ids, const Tensor& wei
  * out = H(signs * x) of each 128 consecutive values of BF16 [k, columns], rounded to BF16: what a
  * routed expert of GgufMoeWeights::input_signs reads, for a caller that also computes experts itself.
  */
-void moe_experts_rotate(const Tensor& x, const float* signs, Tensor& out, cudaStream_t stream);
+void moe_experts_rotate(const Tensor& x, const float* signs, std::int32_t block, Tensor& out,
+                        cudaStream_t stream);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,

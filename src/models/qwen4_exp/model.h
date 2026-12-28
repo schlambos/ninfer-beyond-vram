@@ -89,9 +89,25 @@ struct MoeWeights {
     std::optional<WeightId> input_signs, middle_signs;
     // Edge0's latent experts: then each expert's gate and up are [640, width], its down [width, 640].
     std::optional<LatentWeights> latent;
+    // STQ experts (ops::StqMoeWeights): the bases of the layer's inputs and of the experts'
+    // middles. An expert's gate and up rows are then one matrix, which `gate` holds; `up` names it
+    // again.
+    std::optional<qwen3_5::RpbhUse> input_basis, middle_basis;
     // One per expert; empty when the experts stay in the files, which `located` then describes.
     std::vector<WeightId> gate, up, down;
     std::vector<ExpertLocation> located_gate, located_up, located_down;
+
+    // Host or disk experts that live in device memory all the same: TernaryNet's experts whose gate
+    // and up are P5_1, which a T3_2 slot of the device cache cannot hold (753 of 10,240 in
+    // Qwen4-35B-A3B's 8.9 GB file). Each matrix is a piece of its own, apart from the bank that the
+    // moving experts' rows are read from.
+    // The downs of the experts that move mix both formats (P51Experts).
+    struct Fixed {
+        std::size_t expert = 0;
+        WeightId gate, up, down;
+    };
+
+    std::vector<Fixed> fixed;
     // The shared expert, or under tensor parallelism the rank's run of it (TensorShare).
     WeightId shared_gate, shared_up, shared_down;
 };
@@ -154,6 +170,7 @@ struct LoopWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of a token table's STQ rows
     HyperConnectionWeights final_mixer;
     std::vector<LayerWeights> layers;
     // The loop adapter, rank 0's copy; under tensor parallelism every later rank's in rank_loop
@@ -347,6 +364,10 @@ public:
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     // The use of a weight read by several inputs (the head, which the MTP block reads too).
     [[nodiscard]] ops::WeightInput input(WeightId id, std::string_view use) const;
+    // An STQ basis on `rank`'s device.
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const;
+    // `rank`'s token table for ops::embedding.
+    [[nodiscard]] Weight token_table(std::size_t rank) const;
 
     // The MTP block when the model was loaded with it.
     [[nodiscard]] const std::optional<MtpConfig>& mtp_config() const noexcept {

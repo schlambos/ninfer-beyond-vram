@@ -14,7 +14,7 @@
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 
 #include <algorithm>
 #include <chrono>
@@ -120,7 +120,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
     if (!options.lora_adapters.empty() && mg::has_ablation(reader)) {
         throw std::invalid_argument(
@@ -243,6 +243,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = media_bound,
+                                 .vision_min_merged_tokens = options.vision_min_merged_tokens,
                                  .thinking_budget_message  = options.thinking_budget_message,
                                  .steering                 = steering}),
         .executor = nullptr,
@@ -259,7 +260,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.image_blocks  = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs   = resolve_cuda_graphs(options, false);
+    executor.cuda_graphs      = resolve_cuda_graphs(options);
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookups.rows;
     executor.shared_rows      = shared_rows;

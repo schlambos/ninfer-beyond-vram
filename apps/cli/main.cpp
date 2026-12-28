@@ -435,6 +435,7 @@ int main(int argc, char** argv) {
         engine_options.max_context              = cli.max_context;
         engine_options.kv_capacity              = cli.kv_capacity;
         engine_options.kv_host_tier             = cli.kv_host_tier;
+        engine_options.kv_recall                = cli.kv_recall;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_page_budget_mib       = cli.kv_page_budget_mib;
         engine_options.kv_cache                 = cli.kv_cache;
@@ -446,6 +447,7 @@ int main(int argc, char** argv) {
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_min_merged_tokens = cli.vision_min_merged_tokens;
         engine_options.vision_adaptive_video           = cli.vision_adaptive_video;
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
@@ -456,6 +458,7 @@ int main(int argc, char** argv) {
         engine_options.embedding_residency      = cli.embedding_residency;
         engine_options.host_layers_from         = cli.host_layers_from;
         engine_options.tensor_residency         = cli.tensor_residency;
+        engine_options.model_io                 = cli.model_io;
         cli.steering.apply(engine_options);
         cli.prompt_routes.apply(engine_options);
         engine_options.mtp_experts_q4           = cli.mtp_experts_q4;

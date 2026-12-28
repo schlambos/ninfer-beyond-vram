@@ -14,7 +14,8 @@ namespace orbitquant::stq {
 using ParallelFor =
     std::function<void(std::int64_t count, const std::function<void(std::int64_t)>& body)>;
 
-// Bytes of a packed matrix. Throws std::invalid_argument unless bits is 2, 3 or 4 and both
+// Bytes of a packed matrix. `bits` is a width as in stq_format.h: 1 to 8, or an even number of bits
+// per 16 weights from 16 to 128. Throws std::invalid_argument for any other and unless both
 // dimensions are positive multiples of 16; encode and decode check the same.
 std::size_t packed_bytes(std::int64_t outputs, std::int64_t inputs, int bits);
 

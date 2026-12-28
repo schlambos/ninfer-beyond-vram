@@ -29,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::flint {
@@ -57,6 +58,9 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // Rows a round of several sequences may verify, anchors included, which the Engine divides
+    // among them (runtime::SharedRoundPlanner): at most 8; 0 for none.
+    std::uint32_t shared_rows = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -169,6 +173,10 @@ public:
     void warm_up();
     // Check after a stream completion and before output publication.
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     // Every route the decode and verification calls took through each expert layer's experts
     // since warm-up, the form a recorded routing profile takes.
@@ -227,6 +235,12 @@ public:
                 std::span<const std::uint32_t> widths = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    // The most rows of a round that several sequences share (ExecutorOptions::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 8;
+    // What verifying a round of (rows in all, seconds) took at startup, for the plan's first rounds
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    shared_round_seconds() const noexcept;
     // DSpine (ExecutorOptions::dspine): for each of `sequences` (distinct, at most 8), the greedy
     // drafts of the `k` (1..draft_tokens) positions after its anchor, the token it reads next,
     // and each draft's probability under the drafter, k a sequence in `drafts` and `confidence`;

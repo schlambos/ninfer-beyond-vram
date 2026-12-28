@@ -26,6 +26,12 @@ the state definitions and the int8 codebook in `ggml-common.h` and the lane deco
 NInfer keeps none of its encoders. The matrix tile loader (`ggml_cuda_mmq_load_tiles_tq`) and the Ampere and
 Pascal config entries, copied from IQ2_XXS's, are NInfer's. They run for routed experts only.
 
+TernaryNet's T3_2 and P5_1 (GGML types 67 and 64) come from [its llama.cpp](https://github.com/TernaryNet/llama.cpp),
+branch `qwen4`, under the same license: the block structs and the scale grid in `ggml-common.h`. The decoders in
+`ggml-cuda/ternary.cuh`, the matrix tile loader and the config entries are NInfer's. They run for routed experts only, and the
+kernels of T3_2 take a P5_1 expert where bit 0 of its pointer is set. NInfer keeps none of TernaryNet's encoders. Its U27_1 and
+U81_1 matrices become Q5_0 and Q8_0 blocks when they are converted.
+
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
 dequantizers through the bridge in `src/ops/linear/gguf/`, as a separate archive, and keeps only the
 headers that code includes. Products of up to eight tokens use NInfer's own kernel
@@ -42,6 +48,24 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 [`1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3`](https://github.com/ggml-org/llama.cpp/commit/1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3)
 (PR #30103). It synchronizes before reusing the shared combine tile when
 `nbatch_combine != DKQ/2`, including the Turing 512-wide 16/32-column configurations.
+For a span of more than 4,096 live key slots, NInfer uses a second instantiation of the
+tensor-core kernel. Each tile still computes its probability and value product in half precision.
+Across key tiles, the running numerator and its softmax rescaling use FP32. Similar keys can
+otherwise saturate the half sum or make it infinite before the final division. At head width 512
+with 64 query columns a tile (Ampere and later), each warp of this kernel takes 8 columns instead of
+16. The FP32 sums then take 128 registers of a thread instead of 256. With 16 columns the compiler
+kept them in memory, and the kernel took 4.5 times as long on an RTX 3060. Volta's warps always
+take 32 columns, so there the warps that share a tile's columns divide the channels instead of the
+keys (`ninfer_split_channels`): each multiplies its own channels by the
+weights of all the keys, which the warps exchange in shared memory, and adds the products to its FP32
+sums twice a tile. One call of 2,048 prompt rows over 65,536 keys takes 193 ms at width 512 and
+50 ms at width 128 on a Tesla V100 this way, against 1,374 and 61 ms with every channel in every
+warp. Before the
+half-precision exchange between warps, each partial sum with mass greater than one divides
+both numerator and denominator by that mass and adds its logarithm to the local maximum.
+This preserves the relative weight of the partial result in both the warp and stream-k reductions.
+The short-span kernel and Pascal's FP32 SIMT path keep their own accumulators.
+
 Outside the sparse form, the kernel's `KV_max` argument holds a window per query tile,
 `{first key block, block count}` (`FlashAttentionArgs::windows`, derived from the mask by
 `flash_attention_windows`): the tile runs that many key blocks from the first one, past the last
@@ -68,12 +92,17 @@ once` so the kernel header can include it). Rows that start on 4 bytes only, who
 not a whole number of 256-value steps (Gemma 4's 704- and 2112-wide rows in the 32-value formats),
 copy 4 bytes at a time (`cp_async_ca_4`); the copy width is the kernel's `async_tiles` argument, 0
 for the synchronous loop. Q6_K (210-byte blocks), Q3_K, Q2_K, IQ1_S, IQ2_*, IQ3_* and Q1_0 steps
-start on 2- or 4-byte boundaries and keep the synchronous loop, in which Q6_K's tiles of up to 64
-columns stage their activations alone on Ampere and Ada (`ggml_cuda_mmq_async_y_only`). The form needs `cp.async` (sm_80 and
+start on 2- or 4-byte boundaries and keep the synchronous loop, in which Q6_K's and Q3_K's tiles of
+up to 64 columns stage their activations alone on Ampere and Ada (`ggml_cuda_mmq_async_y_only`). The form needs `cp.async` (sm_80 and
 later builds), the format's step bytes of shared memory per row on top of the loop's own (Q4_K takes
 92.5 KiB at J = 128; Q8_0 fits the 99 KiB of an RTX 3090 only at J = 64 and narrower), and a row
 count that is a whole number of row tiles, since the copy has no row clamp. The bridge selects it
 per format through the `gguf_matrix/<format>` and `gguf_moe_matrix/<format>` device routes.
+
+`mul_mat_q` takes a `schedule` argument, a type that only lends the kernel its name: ptxas schedules a
+kernel named after `cutlass` another way. `ggml_cuda_mmq_two_schedules` lists the products that run
+faster under that name on Ampere and newer and slower on Turing, Q4_0's in 128-column tiles; the
+bridge chooses the name by architecture, and the kernel body is empty where its name is not launched.
 
 The synchronous loop has a form for the grid and K formats that starts each step's weight loads into
 registers while the previous step multiplies (`ggml_cuda_mmq_fetch`, `ggml_cuda_mmq_take` and

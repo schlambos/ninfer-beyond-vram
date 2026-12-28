@@ -5,6 +5,7 @@
 #include "core/paged_kv_view.h"
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
+#include "ops/moe_experts/stq_products.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -27,9 +28,9 @@ inline constexpr int cache_width = 256 + 256 + 128;
 // of two as the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes.
 // The MTP layer, whose keys and values are not rounded, keeps cache_width BF16 values.
 inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache_width * 2;
-// Calls of this many pairs or more group them by expert, of this many tokens or more run the
-// recurrent mixer in spans.
-inline constexpr int grouped_pairs = 160, span_tokens = 96;
+// Calls of this many pairs or more group them by expert (projection_tokens of ten routes do not),
+// of this many tokens or more run the recurrent mixer in spans.
+inline constexpr int grouped_pairs = 161, span_tokens = 96;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -138,6 +139,30 @@ void gguf_experts(const Layer& layer, const void* const* table, int count, const
                   cudaStream_t stream);
 template <class G>
 std::size_t gguf_workspace_bytes(int n, int routes);
+
+// A layer's STQ experts on one device, in the order of its table: the widths of their rows and the
+// bases of the two products' inputs.
+struct StqExperts {
+    ops::StqExpertWidths up, down;
+    RpbhInput up_basis, down_basis;
+};
+
+// The products of a call of a layer whose experts are STQ rows (Layer::stq, experts_stq.cu).
+// `table` lists the `count` experts' up norms, down norms, up tiles and down tiles; `workspace`
+// holds stq_workspace_bytes. The product row of a pair whose ID is -1 stays as it was.
+template <class G>
+void stq_experts(const StqExperts& bank, const void* const* table, int count, const int* ids,
+                 const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
+                 cudaStream_t stream);
+// Whether a call of n tokens is a decode call (ops/moe_experts/stq_products.h).
+template <class G>
+bool stq_decodes(const StqExperts& bank, int n, int routes);
+template <class G>
+void stq_decode_experts(const StqExperts& bank, const void* const* table, int count,
+                        const ops::StqProductPairs& pairs, const B* input, B* products,
+                        void* workspace, int n, int routes, cudaStream_t stream);
+template <class G>
+std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -203,12 +228,35 @@ struct Attention {
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
 };
 
+// The rows of a call whose fixed weights are read once for several sequences (project()).
+inline constexpr int projection_tokens = 16;
+
+// The sequences of a call's rows, one after another from row `first` on: a layer's cache, the
+// device cell with the position of the first row and, for the MTP block, the target's hidden state
+// before that row.
+struct Sequences {
+    void* cache[projection_tokens]{};
+    const int* position[projection_tokens]{};
+    B* prior[projection_tokens]{};
+    int first[projection_tokens]{};
+    int count = 1;
+
+    __host__ __device__ int of(int row) const {
+        int s = count - 1;
+        while (first[s] > row) { --s; }
+        return s;
+    }
+};
+
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
 template <class G>
-void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
-                 Weight norm_h, B* paired, int n, cudaStream_t stream);
+void draft_input(const int* ids, Weight embedding, const Sequences& rows, const B* current,
+                 Weight norm_e, Weight norm_h, B* paired, int n, cudaStream_t stream);
 template <class G>
-void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
+void draft_cache(Attention a, const Sequences& rows, int n, cudaStream_t stream);
+// Each sequence's last row of the n becomes its `prior`.
+template <class G>
+void draft_prior(const Sequences& rows, const B* current, int n, cudaStream_t stream);
 template <class G>
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream);
@@ -261,7 +309,7 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
 // check of a round's drafts (projection_tokens rows at most), takes the same number of them on a
 // card, so that a token's result is the same with any drafts and without. The calls attend_tiles
 // leaves take attention_pieces; merge_pieces makes the pieces' softmaxes one.
-inline constexpr int piece_tokens = 8;
+inline constexpr int piece_tokens = 16;
 template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
@@ -275,7 +323,7 @@ struct Projection {
     bool fp32 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 8;
+inline constexpr int projection_parts = 6;
 static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 

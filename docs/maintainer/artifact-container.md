@@ -263,7 +263,8 @@ Shared activation quantization must satisfy the intersection of permissions and 
 The optional `auxiliaries` map binds extra inputs by role.
 
 - `activation_input_divisor` is a positive finite FP32 scalar. A part can select one vector element.
-- `hadamard_signs` is a contiguous BF16 vector of K signs, each +1 or −1. K must be divisible by 1,024.
+- `hadamard_signs` holds K contiguous BF16 signs, each +1 or −1: `[K]` for transform blocks of 1,024 values,
+  `[K / block, block]` for blocks of 512 or 4,096. K must be a whole number of blocks.
   Apply the signs before the normalized Sylvester Walsh–Hadamard transform in each block. Reject unsupported input positions.
 - `input_columns` is a contiguous INT32 permutation of `0..K-1` for GGUF weights.
   Stored column c consumes input element `input_columns[c]`. Read in that order during activation quantization.
@@ -350,7 +351,9 @@ The binder checks parameter coverage and component dependencies. The Op checks a
 The converter and codec tests establish code, scale and padding correctness. A valid directory alone cannot establish kernel support.
 
 The [materializer](../../src/artifact/materializer.cpp) reads host data before device uploads.
-The direct I/O path combines aligned spans into 16 MiB blocks for eight workers. After all ranks finish
+It combines aligned spans into 16 MiB blocks for eight workers. Blocks are read past the system's file cache,
+or through it with `--model-io buffered` and for a file on a network share under Windows
+(`InputFile::read_block`). After all ranks finish
 uploading or clearing their arenas and release the staging slots, register the mapped and pinned
 blocks. Recheck the automatic pin budget before registering optional parts. Report completion
 only after the host and device weights are ready.
