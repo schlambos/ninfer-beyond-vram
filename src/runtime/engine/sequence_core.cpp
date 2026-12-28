@@ -355,11 +355,22 @@ struct SequenceCore<Instance>::Impl {
     //                               drafter's candidates before the draw
     //   NINFER_RAON_REJECT_PENALTY  (default on)  the target's presence/frequency penalties applied
     //                               to the drafter's candidates
+    //   NINFER_RAON_REJECT_SEEDED   (default off) 1: a request that fixes its seed takes part too.
+    //                               Off, such a request (resolved seed != 0; an omitted seed is 0)
+    //                               keeps the coupled draw, whose committed tokens are the target's
+    //                               own keyed draws whatever was drafted, so a fixed seed fixes the
+    //                               reply at any draft window; under rejection sampling which tokens
+    //                               come out depends on the windows the policy picked.
     static constexpr bool kRejection = requires(Instance& i) { i.executor->proposal_planes(); };
     bool raon_reject         = true;
     float raon_reject_temp   = 1.0F;
     bool raon_reject_filter  = true;
     bool raon_reject_penalty = true;
+    bool raon_reject_seeded  = false;
+    // Whether a row's drafts are drawn from the drafter's proposal and verified by rejection sampling.
+    [[nodiscard]] bool rejects(const ResolvedSamplingParameters& p) const noexcept {
+        return kRejection && raon_reject && p.temperature > 0.0F && (raon_reject_seeded || p.seed == 0);
+    }
     // The proposal serial of the drafter run `raon_block` came from, and of the run the model drafts
     // of the round being planned come from (0: none) with the first draft's step in its planes.
     std::uint64_t raon_block_serial  = 0;
@@ -3022,7 +3033,7 @@ struct SequenceCore<Instance>::Impl {
             std::vector<ops::SamplingConfig> samplers;
             for (const auto& request : rows) {
                 const SampleRow row = sample_row(*request);
-                if (kRejection && raon_reject && row.params->temperature > 0.0F) {
+                if (rejects(*row.params)) {
                     // The proposal the round's rejection-sampling verification takes: a draw of
                     // the drafter's law, under the target's filters and penalties.
                     samplers.push_back(runtime::proposal_sampling(
@@ -3102,6 +3113,7 @@ struct SequenceCore<Instance>::Impl {
         raon_reject_temp    = float(std::clamp(raon_env_long("NINFER_RAON_REJECT_TEMP", 100), 5L, 400L)) / 100.0F;
         raon_reject_filter  = raon_env_switch("NINFER_RAON_REJECT_FILTER", true);
         raon_reject_penalty = raon_env_switch("NINFER_RAON_REJECT_PENALTY", true);
+        raon_reject_seeded  = raon_env_switch("NINFER_RAON_REJECT_SEEDED", false);
         raon_log_every = std::uint32_t(std::max(0L, raon_env_long("NINFER_RAON_ROUND_LOG", 512)));
     }
 
@@ -3875,8 +3887,8 @@ struct SequenceCore<Instance>::Impl {
         const std::int32_t* proposal_ids = nullptr;
         const float* proposal_q          = nullptr;
         if constexpr (kRejection) {
-            if (raon_reject && !tree && b == 1 && k >= 1 && draft_extents[0] == k &&
-                model_prefix[0] >= k && rows[0].params->temperature > 0.0F) {
+            if (!tree && b == 1 && k >= 1 && draft_extents[0] == k && model_prefix[0] >= k &&
+                rejects(*rows[0].params)) {
                 const auto planes = instance.executor->proposal_planes();
                 if (round_plane_serial != 0 && planes.serial == round_plane_serial &&
                     planes.steps >= round_plane_offset + k) {
