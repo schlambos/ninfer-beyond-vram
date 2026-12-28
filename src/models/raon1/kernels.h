@@ -187,6 +187,21 @@ struct MlaAttentionArgs {
                                                          int splits);
 void mla_attention_bf16(const MlaAttentionArgs& args, cudaStream_t stream);
 
+// CTA schedule of the absorbed decode/verify MLA kernel at widths T = 2..8 (12 splits). mtiles[T]:
+// 16-row MMA tiles per CTA (4 = the original 64-row CTA, 2, 1); min_blocks[T]: CTAs per SM the
+// launch bounds cap registers for. Every choice computes bit-identical results (the key partition
+// and the per-row arithmetic do not depend on the tiling). Default from NINFER_RAON_MLA_WAVE
+// ("legacy", "auto", or "T=MxB[,T=MxB...]"); the setter is for tests and benchmarks and must run
+// before the first launch of the width (CUDA graphs bake the choice at capture). "auto" (default) is
+// 2x2 (two 32-row CTAs per SM) at T = 2, 4, 5 and the original 4x1 at T = 3, 6, 7, 8; "legacy" is 4x1
+// everywhere.
+struct MlaVerifySchedule {
+    std::int8_t mtiles[9];
+    std::int8_t min_blocks[9];
+};
+[[nodiscard]] MlaVerifySchedule mla_verify_schedule();
+void set_mla_verify_schedule(const MlaVerifySchedule& sch);
+
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
 
