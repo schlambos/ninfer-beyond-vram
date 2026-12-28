@@ -1384,6 +1384,14 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // retire() saves what the sequence holds as best-effort images, each as large as
+                // the prefix the prompt resumes from: without this guard they evict that very
+                // image (the oldest, never hit), and the prompt, which chose it, computes all its
+                // tokens again. With 1 GiB of host KV and ~400 MiB images (a 30K-43K context) the
+                // checkpoint of a document was always gone before its second question could use it.
+                // Ported from iamwavecut/ninfer-all@4fb7b77ed src/runtime/engine/qwen4_exp_core.cpp
+                // begin() (Apache-2.0), which holds the same guard across the same retire().
+                const auto guard = store.protect(image);
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens, media, r.lora_key)) {

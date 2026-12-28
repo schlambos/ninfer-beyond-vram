@@ -16,11 +16,13 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1113,6 +1115,181 @@ void check_identity(const std::filesystem::path& root) {
     }
 }
 
+// The warm follow-up fixture of Raon-1 Mini (a 42,963-token document, then another question about it,
+// then a multi-turn follow-up) in a 1 GiB host cache of ~400 MiB images, at 1/10 scale: a 16-page
+// cache, 6-page images, of which 4 pages are stable. Three whole images do not fit the cache, two do.
+// SequenceCore::begin() chooses the stored image the prompt resumes from, then retire() saves what the
+// sequence held (its turn-closure anchor and its endpoint) as best-effort images before the chosen
+// image is loaded: those saves are as large as the chosen image and, unguarded, evict it.
+namespace followup {
+
+constexpr std::uint32_t kPrompt = 4296, kCheckpoint = 4224, kDeparture = 4275, kAnchor = 4295;
+constexpr std::uint64_t kRow = 10000, kState = 3ULL << 20, kBlock = 400;
+
+std::uint64_t bytes(std::uint32_t position) { return kState + std::uint64_t(position) * kRow; }
+// The MLA rows of the whole blocks, which every image of the document repeats.
+std::uint64_t stable(std::uint32_t position) {
+    return std::uint64_t((std::max(position, 1U) - 1) / kBlock) * kBlock * kRow;
+}
+std::byte at(std::uint32_t position, std::uint64_t byte) {
+    return pattern(byte < stable(position) ? 77U : 1000U + position, byte);
+}
+
+struct Slot {
+    std::vector<TokenId> fed, anchor;
+    Store::Lineage lineage;
+    std::uint32_t floor = 0; // ImageFloors: the lowest position moved back to since the last image
+};
+
+std::vector<TokenId> tokens_of(std::uint32_t document, TokenId tail, std::uint32_t count,
+                               std::vector<TokenId> more = {}) {
+    std::vector<TokenId> out(document);
+    for (std::uint32_t i = 0; i < document; ++i) { out[i] = 1 + TokenId(i); }
+    for (std::uint32_t i = 0; i < count; ++i) { out.push_back(tail + TokenId(i)); }
+    out.insert(out.end(), more.begin(), more.end());
+    return out;
+}
+
+// store_image(): the executor's image of `tokens` from the sequence's state.
+void save(Store& store, Slot& slot, const std::vector<TokenId>& tokens, PrefixReusePath path) {
+    const auto position = static_cast<std::uint32_t>(tokens.size());
+    store.trim(slot.lineage, std::exchange(slot.floor, ~0U));
+    (void)store.put(tokens, {}, path, position, slot.lineage,
+                    [&](std::span<std::byte* const> host, std::size_t page, std::size_t first) {
+                        for (std::uint64_t i = first * page; i < bytes(position); ++i) {
+                            host[i / page][i % page] = at(position, i);
+                        }
+                        return Header{.position = position};
+                    });
+}
+
+// retire(): the anchor, then the endpoint unless the pair cannot fit the cache.
+void retire(Store& store, Slot& slot) {
+    const bool anchored = !slot.anchor.empty();
+    if (anchored) { save(store, slot, slot.anchor, PrefixReusePath::PrivateTurnClosure); }
+    if (slot.fed != slot.anchor) {
+        const auto rounded = [&](std::size_t n) { return Store::page_rounded(bytes(std::uint32_t(n))); };
+        if (anchored && store.index(slot.anchor, {}) &&
+            rounded(slot.anchor.size()) + rounded(slot.fed.size()) > store.host_budget()) {
+            return;
+        }
+        save(store, slot, slot.fed, PrefixReusePath::PrivateEndpoint);
+    }
+}
+
+// begin(): the longest stored prefix of the prompt, then (guarded or not) retire() and the load. The
+// tokens the request starts from: 0 for a cold prompt.
+std::uint32_t begin(Store& store, Slot& slot, const std::vector<TokenId>& prompt, bool guard) {
+    std::size_t best = 0;
+    std::uint32_t served = 0;
+    for (std::size_t i = 0; i < store.images().size(); ++i) {
+        const auto& held = store.images()[i].tokens;
+        if (!store.images()[i].pages.empty() && held.size() > served && held.size() < prompt.size() &&
+            std::equal(held.begin(), held.end(), prompt.begin())) {
+            best   = i;
+            served = std::uint32_t(held.size());
+        }
+    }
+    if (served != 0) {
+        const std::vector<TokenId> tokens = store.images()[best].tokens;
+        std::shared_ptr<const Store::Anchor> hold;
+        if (guard) { hold = store.protect(best); }
+        retire(store, slot);
+        const bool loaded = store
+                                .load(tokens, {}, slot.lineage,
+                                      [&](const Header& header, std::span<std::byte* const> host,
+                                          std::size_t page) {
+                                          check(header.position == tokens.size(), "header position");
+                                          bool same = true;
+                                          for (std::uint64_t i = 0; same && i < bytes(header.position); ++i) {
+                                              same = host[i / page][i % page] == at(header.position, i);
+                                          }
+                                          check(same, "a restored image holds the bytes it was saved from");
+                                      })
+                                .has_value();
+        if (loaded) {
+            slot.fed    = tokens;
+            slot.anchor = {};
+            slot.floor  = ~0U;
+            return served;
+        }
+    }
+    retire(store, slot);
+    slot = Slot{.lineage = {}, .floor = 0};
+    return 0;
+}
+
+// What one request does after begin(): saves the frontier images it passes, ends holding its prompt,
+// its turn-closure anchor and two output tokens.
+void run(Store& store, Slot& slot, const std::vector<TokenId>& prompt, std::uint32_t reused,
+         const std::vector<std::uint32_t>& frontiers, TokenId output) {
+    for (const std::uint32_t frontier : frontiers) {
+        if (frontier > reused) {
+            save(store, slot, {prompt.begin(), prompt.begin() + frontier},
+                 PrefixReusePath::PrivateLongAnchor);
+        }
+    }
+    slot.anchor = {prompt.begin(), prompt.begin() + kAnchor};
+    slot.fed    = prompt;
+    slot.fed.push_back(output);
+    slot.fed.push_back(output + 1);
+}
+
+struct Reuse {
+    std::uint32_t second = 0, multi_turn = 0;
+    std::uint64_t used_after = 0;
+};
+
+Reuse run_fixture(bool guard, bool sharing) {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget = 16 * kPage;
+    if (sharing) { options.stable_bytes = stable; }
+    store.configure(options, "test-raon-followup", bytes, {});
+    Slot slot;
+    // 1. The document and a question; the checkpoint lies before the question.
+    const auto first = tokens_of(kPrompt - 6, 10001, 6);
+    run(store, slot, first, begin(store, slot, first, guard), {kCheckpoint}, 30001);
+    // 2. Another question about the document.
+    const auto second = tokens_of(kPrompt - 6, 20001, 6);
+    Reuse out;
+    out.second = begin(store, slot, second, guard);
+    run(store, slot, second, out.second, {kCheckpoint, kDeparture}, 31001);
+    // 3. The first conversation continues: its prompt, then a reply the template renders otherwise.
+    const auto third = tokens_of(kPrompt - 6, 10001, 6, {40001, 40002, 40003, 40004});
+    out.multi_turn = begin(store, slot, third, guard);
+    run(store, slot, third, out.multi_turn, {kDeparture}, 32001);
+    out.used_after = store.host_used();
+    return out;
+}
+
+} // namespace followup
+
+void check_document_followups() {
+    using followup::run_fixture;
+    // As the live run: nothing is shared and nothing guards the image a prompt resumes from. The
+    // checkpoint is evicted by the previous request's own anchor and endpoint, and so is the
+    // departure image the second question left: both follow-ups compute every token.
+    const auto live = run_fixture(false, false);
+    check(live.second == 0 && live.multi_turn == 0,
+          "unguarded, unshared: the follow-ups find no image (the zero-reuse of the 43K fixture)");
+    // Guarding the chosen image through retire() is enough at this size.
+    const auto guarded = run_fixture(true, false);
+    check(guarded.second == followup::kCheckpoint,
+          "guarded: the second question resumes from the document's checkpoint");
+    check(guarded.multi_turn == followup::kDeparture,
+          "guarded: the follow-up resumes from the image the second question left");
+    // Sharing the stable pages leaves room for all four images of each request, with or without the guard.
+    for (const bool guard : {false, true}) {
+        const auto shared = run_fixture(guard, true);
+        check(shared.second == followup::kCheckpoint,
+              "shared pages: the second question resumes from the checkpoint");
+        check(shared.multi_turn == followup::kAnchor,
+              "shared pages: the follow-up resumes from the first conversation's turn closure");
+        check(shared.used_after <= 16 * kPage, "shared pages: inside the budget");
+    }
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -1135,6 +1312,7 @@ int main() {
         check_sharing(root);
         check_supersede_ancestor();
         check_identity(root);
+        check_document_followups();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;
