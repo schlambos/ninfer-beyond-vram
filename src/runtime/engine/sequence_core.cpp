@@ -25,6 +25,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/draft_carry.h"
 #include "runtime/contract/draft_policy.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
@@ -58,6 +59,8 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -327,6 +330,33 @@ struct SequenceCore<Instance>::Impl {
     // Adaptive block-draft width & plain-vs-draft gate (Basalt-Ada DraftPolicy) for Raon-1.
     std::optional<runtime::DraftPolicy> raon_policy;
     std::vector<float> raon_last_conf;
+    // Raon-1 round economics (WP6). The last block the drafter proposed, whole (before the policy
+    // cut it to a window): drafts the target's own tokens have confirmed in order leave the rest
+    // of the block valid proposals, so a later round verifies them without running the drafter
+    // (runtime/contract/draft_carry.h). A proposal is only ever a guess the verification checks, so
+    // which drafts a round takes never changes what it commits.
+    runtime::DraftBlock raon_block;
+    // NINFER_RAON_CARRY (default on): verify the leftover drafts of a block in place of drafting.
+    bool raon_carry = true;
+    // NINFER_RAON_ROUND_LOG=N (default 512; 0 off): a line of round counters and the policy's
+    // cost table to stderr every N Raon rounds.
+    std::uint32_t raon_log_every = 512;
+    double raon_draft_ms         = 0.0; // EMA of a drafter run, ms
+    struct RaonRoundClass {
+        std::uint64_t rounds = 0, tokens = 0;
+        double ms            = 0.0;
+        void add(std::uint64_t committed, double round_ms) {
+            ++rounds;
+            tokens += committed;
+            ms += round_ms;
+        }
+    };
+    struct RaonRoundStats {
+        RaonRoundClass plain, fresh, demoted, carried, lookup;
+        std::uint64_t declined = 0; // leftover drafts available, the drafter asked instead
+        double draft_ms        = 0.0;
+        std::uint64_t drafts   = 0;
+    } raon_round;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -444,6 +474,7 @@ struct SequenceCore<Instance>::Impl {
             if (model_drafts > 0 && draft_probes && draft_floor == 0.0F) {
                 raon_policy.emplace(int(model_drafts) + 1, 0.03, /*timed=*/true,
                                     /*off_card_share=*/0.85, /*stabilize_width=*/true);
+                configure_raon_policy();
             }
         }
         if (reuse_prefixes) {
@@ -2968,6 +2999,113 @@ struct SequenceCore<Instance>::Impl {
         return out;
     }
 
+    // The environment switches of the Raon-1 round economics and the regime gate's constants
+    // (NINFER_RAON_PAUSE_FIRST / _PAUSE_MOST / _PROBE_ROUNDS / _DRAFT_STRETCH / _PLAIN_STALE: the
+    // defaults are the policy's own; NINFER_RAON_CARRY, _CARRY_MARGIN, _ROUND_LOG).
+    static long raon_env_long(const char* name, long fallback) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || *v == '\0') { return fallback; }
+        char* end       = nullptr;
+        const long n    = std::strtol(v, &end, 10);
+        return end != v ? n : fallback;
+    }
+    static bool raon_env_switch(const char* name, bool fallback) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || *v == '\0') { return fallback; }
+        const std::string_view s(v);
+        return !(s == "0" || s == "off" || s == "false" || s == "no");
+    }
+    void configure_raon_policy() {
+        runtime::DraftPolicy::Regime regime = raon_policy->regime();
+        regime.probe_rounds  = int(std::max(2L, raon_env_long("NINFER_RAON_PROBE_ROUNDS", regime.probe_rounds)));
+        regime.draft_stretch = int(std::max(1L, raon_env_long("NINFER_RAON_DRAFT_STRETCH", regime.draft_stretch)));
+        regime.pause_first   = int(std::max(1L, raon_env_long("NINFER_RAON_PAUSE_FIRST", regime.pause_first)));
+        regime.pause_most    = int(std::max<long>(regime.pause_first, raon_env_long("NINFER_RAON_PAUSE_MOST", regime.pause_most)));
+        regime.plain_stale   = std::max(1L, raon_env_long("NINFER_RAON_PLAIN_STALE", regime.plain_stale));
+        // Percent: a carried round must beat plain stepping and a drafted round by this much.
+        regime.carry_margin  = double(std::clamp(raon_env_long("NINFER_RAON_CARRY_MARGIN",
+                                                               long(regime.carry_margin * 100.0 + 0.5)),
+                                                 -50L, 200L)) / 100.0;
+        raon_policy->set_regime(regime);
+        raon_carry     = raon_env_switch("NINFER_RAON_CARRY", true);
+        raon_log_every = std::uint32_t(std::max(0L, raon_env_long("NINFER_RAON_ROUND_LOG", 512)));
+    }
+
+    // The leftover of the last block the drafter proposed for `r`: its drafts after the ones the
+    // target's tokens since the block's anchor have confirmed, with the drafter's confidences in
+    // them. The anchor's position and token pin the block to the fed ledger, so a request that was
+    // rewound, restored or replaced finds nothing. False when the block is spent, missed, or not
+    // this request's.
+    bool raon_leftover(const Request& r, std::vector<TokenId>& tokens, std::vector<float>& confidence) const {
+        if (r.feed.size() != 1) { return false; }
+        const std::vector<TokenId>& fed = slots[r.slot].fed;
+        const std::size_t m = runtime::confirmed_drafts(raon_block, r.id, r.position, fed, r.feed.front());
+        if (m == 0) { return false; }
+        tokens.assign(raon_block.drafts.begin() + std::ptrdiff_t(m), raon_block.drafts.end());
+        confidence.assign(raon_block.confidence.begin() + std::ptrdiff_t(m), raon_block.confidence.end());
+        return true;
+    }
+
+    // One line of the Raon-1 round counters and the policy's cost table, every raon_log_every
+    // rounds: what the host_work counters of /stats cannot say of a round that drafts.
+    void raon_log_rounds() {
+        if (raon_log_every == 0 || !raon_policy) { return; }
+        const auto& s = raon_round;
+        const std::uint64_t rounds = s.plain.rounds + s.fresh.rounds + s.demoted.rounds +
+                                     s.carried.rounds + s.lookup.rounds;
+        if (rounds < raon_log_every) { return; }
+        const auto cls = [](const RaonRoundClass& k) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%llu (%.1f ms, %.2f tok)",
+                          static_cast<unsigned long long>(k.rounds),
+                          k.rounds ? k.ms / double(k.rounds) : 0.0,
+                          k.rounds ? double(k.tokens) / double(k.rounds) : 0.0);
+            return std::string(buf);
+        };
+        const runtime::DraftPolicy::Telemetry t = raon_policy->telemetry();
+        std::string costs;
+        for (int u = 1; u <= t.max_t; ++u) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%s%.1f%s", u > 1 ? " " : "", t.cost[u],
+                          t.measured[u] ? "" : "~");
+            costs += buf;
+        }
+        std::uint64_t tokens = s.plain.tokens + s.fresh.tokens + s.demoted.tokens +
+                               s.carried.tokens + s.lookup.tokens;
+        double ms = s.plain.ms + s.fresh.ms + s.demoted.ms + s.carried.ms + s.lookup.ms;
+        std::fprintf(stderr,
+                     "raon rounds %llu: %.2f tok/round %.1f ms/round | plain %s | drafted %s | "
+                     "demoted %s | carried %s (declined %llu) | lookup %s | drafter %.2f ms "
+                     "(%llu runs) | cost_ms[1..%d] %s scale %.3f | draft %.4f p %.4f tok/ms | "
+                     "%s left %d pause %d",
+                     static_cast<unsigned long long>(rounds), double(tokens) / double(rounds),
+                     ms / double(rounds), cls(s.plain).c_str(), cls(s.fresh).c_str(),
+                     cls(s.demoted).c_str(), cls(s.carried).c_str(),
+                     static_cast<unsigned long long>(s.declined), cls(s.lookup).c_str(),
+                     raon_draft_ms, static_cast<unsigned long long>(s.drafts), t.max_t,
+                     costs.c_str(), t.scale,
+                     t.draft_ms > 0 ? t.draft_tokens / t.draft_ms : 0.0,
+                     t.plain_ms > 0 ? 1.0 / t.plain_ms : 0.0,
+                     t.probing_plain ? "probing-plain" : t.drafting ? "drafting" : "plain", t.left,
+                     t.pause);
+        if constexpr (requires { instance.executor->round_counters(); }) {
+            const auto g = instance.executor->round_counters();
+            std::fprintf(stderr,
+                         " | graphs %llu captured (%.0f ms) %llu failed, commit %llu replayed %llu "
+                         "eager, drafter commits %llu deferred %llu flushes %llu columns",
+                         static_cast<unsigned long long>(g.graph_captures),
+                         double(g.graph_capture_ns) / 1e6,
+                         static_cast<unsigned long long>(g.graphs_failed),
+                         static_cast<unsigned long long>(g.commit_replays),
+                         static_cast<unsigned long long>(g.commit_eager),
+                         static_cast<unsigned long long>(g.drafter_deferred),
+                         static_cast<unsigned long long>(g.drafter_flushes),
+                         static_cast<unsigned long long>(g.drafter_flush_columns));
+        }
+        std::fputc('\n', stderr);
+        raon_round = RaonRoundStats{};
+    }
+
     // One step of every decoding request. Those whose context or drafter proposes a continuation
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
@@ -2998,6 +3136,8 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         std::vector<std::shared_ptr<Request>> deferred;
+        std::shared_ptr<Request> raon_lookup_req; // a lookup round of the Raon-1 policy's request
+        std::size_t raon_lookup_gen0 = 0;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
@@ -3033,6 +3173,12 @@ struct SequenceCore<Instance>::Impl {
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     model_prefix.push_back(0);
+                    if constexpr (std::is_same_v<Instance, Raon1Instance>) {
+                        if (raon_policy.has_value() && decoding == 1) {
+                            raon_lookup_req  = request;
+                            raon_lookup_gen0 = request->generated.size();
+                        }
+                    }
                     continue;
                 }
                 if (steps > 0 && request->position + steps + 1 <= max_context) {
@@ -3053,6 +3199,8 @@ struct SequenceCore<Instance>::Impl {
                                drafting.size() == 1;
         bool raon_plain_round   = false;
         bool raon_drafted_round = false;
+        bool raon_carried       = false; // the round verifies a block's leftover, no drafter run
+        double raon_draft_seconds = 0.0; // this round's drafter run
         int raon_chosen_t       = 1;
         std::size_t raon_gen0   = 0;
         std::shared_ptr<Request> raon_req;
@@ -3126,12 +3274,57 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
             }
-            if (!tree) { drafted = drafter_proposals(drafting, window, raon_lone ? &raon_last_conf : nullptr); }
-            if (raon_lone && !tree && !drafted.empty() && raon_last_conf.size() >= window) {
+            if (!tree && raon_lone && raon_carry) {
+                // The block the drafter last proposed may have drafts left that the target's own
+                // tokens have confirmed up to: verified as they are when that beats both plain
+                // stepping and asking the drafter again.
+                std::vector<TokenId> left;
+                std::vector<float> left_conf;
+                if (raon_leftover(*raon_req, left, left_conf)) {
+                    const auto rem  = raon_req->output.model_token_budget_remaining(
+                        raon_req->budget->remaining());
+                    const int max_n = int(std::min<std::size_t>(left.size(), rem > 0 ? rem - 1 : 0));
+                    const auto pick =
+                        max_n > 0 ? raon_policy->carry_window(left_conf.data(), max_n, raon_draft_ms)
+                                  : runtime::DraftPolicy::Carry{};
+                    if (pick.use) {
+                        raon_last_conf = std::move(left_conf);
+                        drafted.emplace_back(std::move(left));
+                        raon_carried  = true;
+                        raon_chosen_t = pick.t;
+                    } else {
+                        ++raon_round.declined;
+                    }
+                }
+            }
+            if (!tree && !raon_carried) {
+                const auto t_draft = Clock::now();
+                drafted            = drafter_proposals(drafting, window, raon_lone ? &raon_last_conf : nullptr);
+                const auto t_done  = Clock::now();
+                // The call is the drafter's graph and the wait for its drafts.
+                decode_device_wait_ns += elapsed_ns(t_draft, t_done);
+                if (raon_lone) {
+                    raon_draft_seconds = seconds(t_draft, t_done);
+                    const double ms    = raon_draft_seconds * 1e3;
+                    raon_draft_ms      = raon_draft_ms > 0.0 ? raon_draft_ms + 0.2 * (ms - raon_draft_ms) : ms;
+                    raon_round.draft_ms += ms;
+                    ++raon_round.drafts;
+                }
+            }
+            if (raon_lone && !tree && !drafted.empty() && raon_last_conf.size() >= drafted.front().size() &&
+                (raon_carried || raon_last_conf.size() >= window)) {
                 raon_drafted_round = true;
-                const auto rem     = raon_req->output.model_token_budget_remaining(raon_req->budget->remaining());
-                const int max_n    = int(std::min<std::size_t>(window, rem > 0 ? rem - 1 : 0));
-                raon_chosen_t      = max_n > 0 ? raon_policy->window(raon_last_conf.data(), max_n) : 1;
+                if (!raon_carried) {
+                    // The whole block, for the rounds after this one to take what is left of.
+                    raon_block = runtime::DraftBlock{.request         = raon_req->id,
+                                                     .anchor_position = raon_req->position,
+                                                     .anchor_token    = raon_req->feed.front(),
+                                                     .drafts          = drafted.front(),
+                                                     .confidence      = raon_last_conf};
+                    const auto rem  = raon_req->output.model_token_budget_remaining(raon_req->budget->remaining());
+                    const int max_n = int(std::min<std::size_t>(window, rem > 0 ? rem - 1 : 0));
+                    raon_chosen_t   = max_n > 0 ? raon_policy->window(raon_last_conf.data(), max_n) : 1;
+                }
                 if (raon_chosen_t <= 1) {
                     // Best expected tok/ms is 1-token verify (skip multi-token MoE fan-out!).
                     batch.push_back(raon_req);
@@ -3227,6 +3420,22 @@ struct SequenceCore<Instance>::Impl {
                 return;
             }
             ++decode_sync_fallback_steps;
+            // A plain-regime step of the Raon-1 policy leaves the drafter's commit of its position
+            // for the flush before the next draft: no draft comes soon to read it.
+            struct Deferral {
+                Instance& instance;
+                bool on;
+                Deferral(Instance& i, bool enable) : instance(i), on(enable) {
+                    if constexpr (requires { instance.executor->defer_drafter_commits(true); }) {
+                        if (on) { instance.executor->defer_drafter_commits(true); }
+                    }
+                }
+                ~Deferral() {
+                    if constexpr (requires { instance.executor->defer_drafter_commits(false); }) {
+                        if (on) { instance.executor->defer_drafter_commits(false); }
+                    }
+                }
+            } deferral(instance, raon_plain_round);
             plain_step(batch);
         }
         if (!speculative.empty()) {
@@ -3260,17 +3469,36 @@ struct SequenceCore<Instance>::Impl {
             if (raon_plain_round) {
                 raon_policy->observe_cost(1, round_ms);
                 raon_policy->observe_round(/*verified=*/false, /*drafted=*/false, 1, 1, round_ms);
+                raon_round.plain.add(std::uint64_t(committed), round_ms);
             } else if (raon_drafted_round) {
                 if (raon_chosen_t <= 1) {
                     raon_policy->observe_cost(1, round_ms);
                     raon_policy->observe_round(/*verified=*/true, /*drafted=*/true, 1, 1, round_ms);
+                    raon_round.demoted.add(std::uint64_t(committed), round_ms);
                 } else {
                     const int accepted = std::clamp(committed - 1, 0, raon_chosen_t - 1);
-                    raon_policy->observe_window(raon_last_conf.data(), raon_chosen_t, accepted, round_ms);
-                    raon_policy->observe_round(/*verified=*/true, /*drafted=*/true, raon_chosen_t,
-                                               std::max(1, committed), round_ms);
+                    // Every width's measured cost carries a drafter run; a round that ran none is
+                    // priced with the usual run added, and is not a sample of what drafting yields
+                    // (the regime gate's rate stays that of rounds that draft).
+                    raon_policy->observe_window(raon_last_conf.data(), raon_chosen_t, accepted,
+                                                raon_carried ? round_ms + raon_draft_ms : round_ms);
+                    if (raon_carried) {
+                        raon_round.carried.add(std::uint64_t(committed), round_ms);
+                    } else {
+                        raon_policy->observe_round(/*verified=*/true, /*drafted=*/true,
+                                                   raon_chosen_t, std::max(1, committed), round_ms);
+                        raon_round.fresh.add(std::uint64_t(committed), round_ms);
+                    }
                 }
             }
+        }
+        if (raon_lookup_req && step_seconds > 0.0) {
+            const std::size_t now_generated = raon_lookup_req->generated.size();
+            raon_round.lookup.add(now_generated > raon_lookup_gen0 ? now_generated - raon_lookup_gen0 : 1,
+                                  step_seconds * 1e3);
+        }
+        if constexpr (std::is_same_v<Instance, Raon1Instance>) {
+            if (raon_policy.has_value()) { raon_log_rounds(); }
         }
         if (gate_sampling && step_seconds > 0) {
             const auto gate_after = instance.executor->expert_stats();
@@ -3541,6 +3769,9 @@ struct SequenceCore<Instance>::Impl {
 
         const cudaStream_t stream = executor.head_stream();
         NINFER_CUDA_STAGE("verify.target");
+        // The round's host time after the verification is launched, up to its wait, is the
+        // sampling's launch; the wait is the verification's and the sampling's device time.
+        const auto t_sample0 = Clock::now();
         std::vector<SampleRow> rows;
         for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
@@ -3652,7 +3883,10 @@ struct SequenceCore<Instance>::Impl {
             CUDA_CHECK(cudaMemcpyAsync(host, targets.data, tokens.size() * sizeof(TokenId),
                                        cudaMemcpyDeviceToHost, stream));
             NINFER_CUDA_STAGE("verify.sample");
+            const auto t_wait0 = Clock::now();
+            decode_sample_launch_ns += elapsed_ns(t_sample0, t_wait0);
             CUDA_CHECK(ninfer::wait_for_stream(stream));
+            decode_device_wait_ns += elapsed_ns(t_wait0, Clock::now());
             // Follow only visited targets. Reorder the feed ledger to the same path as KV.
             std::array<std::int32_t, 32> choices{};
             std::copy_n(host, tokens.size(), choices.begin());
@@ -3682,7 +3916,10 @@ struct SequenceCore<Instance>::Impl {
             CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                        stream));
             NINFER_CUDA_STAGE("verify.sample");
+            const auto t_wait0 = Clock::now();
+            decode_sample_launch_ns += elapsed_ns(t_sample0, t_wait0);
             CUDA_CHECK(ninfer::wait_for_stream(stream));
+            decode_device_wait_ns += elapsed_ns(t_wait0, Clock::now());
         }
         instance.executor->check_experts();
 
@@ -3751,8 +3988,10 @@ struct SequenceCore<Instance>::Impl {
                 failed[j] = 1;
             } else {
                 try {
+                    const auto t_accept0 = Clock::now();
                     taken = accept(request, run_tokens, records, false,
                                    Draws{.logits = &logits, .column = std::size_t(starts[j])});
+                    decode_accept_ns += elapsed_ns(t_accept0, Clock::now());
                 } catch (...) {
                     fail(request, std::current_exception());
                     failed[j] = 1;
