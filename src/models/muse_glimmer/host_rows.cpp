@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/host_rows.h"
 #include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/ffn_codec.h"
 
 #include "core/device_wait.h"
 #include "core/graph_branch.h"
@@ -359,6 +360,148 @@ int HostRows::add(std::span<const Weight* const> parts) {
     return int(jobs_.size() - 1);
 }
 
+void HostRows::pack_ffn(int tag, bool gate_up, bool entropy, bool compact_gates) {
+    // Reuse the completed Split134 census and panel metadata. Codes come
+    // directly from stored GGUF order, without a CPU tile round trip.
+    const auto& job = jobs_.at(std::size_t(tag));
+    if (job.tiled.size() != job.parts.size()) { return; }
+    for (std::size_t part = 0; part < job.parts.size(); ++part) {
+        const auto& view = job.tiled[part];
+        if (view.layout != ops::Q4KTiledLayout::Split134) { continue; }
+        const std::size_t blocks = std::size_t(view.rows) * view.blocks;
+        if (!blocks || blocks % 16 || blocks > 0xffffff) { continue; }
+        const auto* src   = part_host(tag, part);
+        const auto symbol = [](unsigned v) { return ((v >> 2) & 3) | ((v >> 4) & 12); };
+        const auto groups = blocks / 16;
+        std::vector<unsigned> start(groups + 1);
+        const auto parallel = [&](auto fn) {
+            const std::size_t pieces = std::size_t(pool_->threads()) * 4;
+            pool_->run(
+                pieces,
+                [&](std::size_t i) {
+                    for (auto g = groups * i / pieces; g < groups * (i + 1) / pieces; ++g) {
+                        fn(g);
+                    }
+                },
+                [] {}, false);
+        };
+        std::size_t bytes = 134 * blocks;
+        if (entropy) {
+            parallel([&](std::size_t g) {
+                unsigned n = 0;
+                for (auto i = g * 16; i < g * 16 + 16; ++i) {
+                    for (int j = 0; j < 128; ++j) {
+                        n += codec::book.length[symbol(src[i * 144 + 16 + j])];
+                    }
+                }
+                start[g + 1] = (n + 31) / 32;
+            });
+            start[0] = unsigned((70 * blocks + 4 * groups + 4 * blocks) / 4);
+            std::partial_sum(start.begin(), start.end(), start.begin());
+            bytes = (std::size_t(start.back()) + 1) * 4; // final lookahead word
+            if (bytes >= blocks * 144) { continue; }
+        }
+        bytes = (bytes + 255) & ~std::size_t(255);
+        Transport packed{PinnedHostBuffer(bytes), int(blocks), entropy,
+                         compact_gates && gate_up && part == 0 && job.parts.size() == 2};
+        auto* dst   = static_cast<std::uint8_t*>(packed.data.data());
+        auto* codes = dst + 6 * blocks;
+        if (entropy) { std::memset(dst + 4 * start.back(), 0, bytes - 4 * start.back()); }
+        parallel([&](std::size_t g) {
+            for (auto i = g * 16; i < g * 16 + 16; ++i) {
+                // Invert q4k_tiled_repack_range's eight-row panel permutation.
+                constexpr auto panel = ops::Q4KTiledMatrix::panel;
+                const auto row       = i / view.blocks;
+                const auto b =
+                    view.panelled
+                        ? (row / panel * view.blocks + i % view.blocks) * panel + row % panel
+                        : i;
+                const auto* meta = view.meta + 6 * b;
+                std::memcpy(dst + 4 * i, meta, 4);
+                std::memcpy(dst + 4 * blocks + 2 * i, meta + 4, 2);
+                const auto* qs = src + i * 144 + 16;
+                if (!entropy) {
+                    std::memcpy(codes + i * 128, qs, 128);
+                    continue;
+                }
+                for (int j = 0; j < 64; ++j) {
+                    const auto lo     = [](unsigned v) { return (v & 3) | ((v >> 2) & 12); };
+                    codes[i * 64 + j] = std::uint8_t(lo(qs[j * 2]) | (lo(qs[j * 2 + 1]) << 4));
+                }
+            }
+            if (!entropy) { return; }
+            auto* index       = reinterpret_cast<unsigned*>(codes + 64 * blocks);
+            auto* offsets     = reinterpret_cast<std::uint16_t*>(index + groups);
+            index[g]          = start[g];
+            auto* out         = reinterpret_cast<unsigned*>(dst) + start[g];
+            std::uint64_t acc = 0;
+            unsigned n = 0, pos = 0;
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                offsets[g * 32 + lane] = std::uint16_t(pos);
+                for (auto i = g * 16; i < g * 16 + 16; ++i) {
+                    const auto* q = src + 144 * i + 16 + 4 * lane;
+                    for (int j = 0; j < 4; ++j) {
+                        const auto id  = symbol(q[j]);
+                        const auto len = codec::book.length[id];
+                        acc            = (acc << len) | codec::book.code[id];
+                        n += len;
+                        pos += len;
+                    }
+                    if (n >= 32) {
+                        n -= 32;
+                        *out++ = unsigned(acc >> n);
+                    }
+                }
+            }
+            if (n) { *out = unsigned(acc << (32 - n)); }
+        });
+        transport_.emplace(src, std::move(packed));
+    }
+}
+
+void HostRows::verify_transport(cudaStream_t stream) const {
+    // Exercise the actual device inverse over every encoded byte, independently
+    // of which KV pages happen to be lent at this prompt length.
+    std::size_t largest = 0, raw = 0, compact = 0;
+    for (const auto& [_, v] : transport_) {
+        largest = std::max(largest, std::size_t(v.blocks) * 144);
+    }
+    if (!largest) { throw std::runtime_error("no compact FFN matrices"); }
+    DeviceBuffer in(largest), out(largest);
+    PinnedHostBuffer check(largest);
+    cudaEvent_t e[4];
+    for (auto& event : e) { CUDA_CHECK(cudaEventCreate(&event)); }
+    float ms[3]{};
+    for (const auto& [src, v] : transport_) {
+        const auto bytes = std::size_t(v.blocks) * 144;
+        CUDA_CHECK(cudaEventRecord(e[0], stream));
+        CUDA_CHECK(cudaMemcpyAsync(in.p, src, bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(e[1], stream));
+        CUDA_CHECK(
+            cudaMemcpyAsync(in.p, v.data.data(), v.data.size(), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(e[2], stream));
+        kernels::restore_ffn(in.p, out.p, v.blocks, v.entropy, stream);
+        CUDA_CHECK(cudaEventRecord(e[3], stream));
+        CUDA_CHECK(cudaMemcpyAsync(check.data(), out.p, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (int j = 0; j < 3; ++j) {
+            float t = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&t, e[j], e[j + 1]));
+            ms[j] += t;
+        }
+        if (std::memcmp(src, check.data(), bytes)) {
+            throw std::runtime_error("FFN restore mismatch");
+        }
+        raw += bytes;
+        compact += v.data.size();
+    }
+    for (auto event : e) { CUDA_CHECK(cudaEventDestroy(event)); }
+    std::fprintf(stderr,
+                 "FFN restore: %zu matrices %zu blocks byte-identical, %zu -> %zu bytes; "
+                 "raw %.3f ms compact %.3f ms restore %.3f ms\n",
+                 transport_.size(), raw / 144, raw, compact, ms[0], ms[1], ms[2]);
+}
+
 void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaStream_t stream,
                        WorkspaceArena* workspace, const std::function<void()>* beside) {
     const Job& job = jobs_.at(std::size_t(tag));
@@ -367,6 +510,13 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                                     std::to_string(options_.max_tokens));
     }
     check();
+    const auto resident_data = [&](std::size_t i) -> const void* {
+        if (const auto* v = transport(job.parts[i].data, true)) {
+            kernels::restore_ffn(job.resident[i], restore_space_, v->blocks, v->entropy, stream);
+            return restore_space_;
+        }
+        return job.resident[i];
+    };
     if (job.split && job.cpu_rows == 0 && workspace != nullptr &&
         t <= ops::gguf::kWideVectorColumns) {
         // Every row of this projection is the GPU's, from the card's own memory: the product runs
@@ -378,7 +528,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         for (std::size_t i = 0; i < job.parts.size(); ++i) {
             heads[i]   = job.mapped[i];
             heads[i].n = job.gpu_rows[i];
-            if (job.resident[i] != nullptr) { heads[i].qdata = job.resident[i]; }
+            if (job.resident[i] != nullptr) { heads[i].qdata = resident_data(i); }
             ops::detail::GgufProduct p;
             p.weight   = &heads[i];
             p.row      = job.offsets[i];
@@ -429,7 +579,7 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
             p.f32      = out;
             p.f32_rows = job.rows;
             if (job.resident[i] != nullptr) {
-                heads[i].qdata = job.resident[i];
+                heads[i].qdata = resident_data(i);
                 device_resident += std::uint64_t(job.parts[i].row_bytes) *
                                    std::uint64_t(job.resident_rows[i]);
                 resident.push_back(p);

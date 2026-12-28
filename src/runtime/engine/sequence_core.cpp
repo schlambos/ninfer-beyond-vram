@@ -4467,33 +4467,59 @@ struct SequenceCore<Instance>::Impl {
                 };
                 int node = 0;
                 const int n_nodes = int(tokens.size());
-                for (;;) {
-                    path[count] = node;
-                    std::int32_t chosen = choices[node];
-                    int next = node + 1;
-                    while (next < n_nodes &&
-                           (tree->parent[next] != node || tree->token[next] != chosen)) {
-                        ++next;
+                // Gemini exact-suffix DP + Mistral depth-normalized regret.
+                // Use only the verified prefix; children always follow their parents.
+                static const float regret = [] {
+                    const char* v = std::getenv("NINFER_SPEC_SUFFIX_REGRET");
+                    return v ? std::max(0.0F, float(std::atof(v))) : 0.0F;
+                }();
+                std::array<int, 32> exact_next{}, gain{}, first_child{}, sibling{};
+                int depth = 0;
+                for (int c = n_nodes - 1; c > 0; --c) {
+                    const int u    = tree->parent[c];
+                    sibling[c]     = first_child[u];
+                    first_child[u] = c;
+                    depth          = std::max(depth, int(tree->depth[c]));
+                    if (choices[u] == tree->token[c]) {
+                        exact_next[u] = c;
+                        gain[u]       = 1 + gain[c];
                     }
+                }
+                for (;;) {
+                    path[count]         = node;
+                    std::int32_t chosen = choices[node];
+                    int next            = exact_next[node];
                     // Check every prefix: the output policy can stop inside this run.
                     const auto steps = request.tree_taken + count + 1;
-                    if (next == n_nodes && (changes + 1) * 100 <= steps * (100 - min_top1)) {
+                    if (!next && first_child[node] &&
+                        (changes + 1) * 100 <= steps * (100 - min_top1)) {
                         // Exact top-1 missed; check if any drafted child is within lenient_delta
                         // of target top-1 logit (i.e. p(child)/p(top1) >= exp(-lenient_delta)).
                         const float l_top = bf16_val(node, chosen);
                         if (std::isfinite(l_top)) {
                             int best_child = -1;
-                            float best_l = -1e30F;
-                            for (int c = node + 1; c < n_nodes; ++c) {
-                                if (tree->parent[c] != node) { continue; }
+                            float best_l   = -1e30F;
+                            const float limit =
+                                regret > 0 ? std::min(lenient_delta,
+                                                      regret * float(depth - tree->depth[node]))
+                                           : lenient_delta;
+                            for (int c = first_child[node]; c; c = sibling[c]) {
                                 const float lc = bf16_val(node, tree->token[c]);
-                                if (std::isfinite(lc) && (l_top - lc) <= lenient_delta && lc > best_l) {
-                                    best_l = lc;
+                                if (!std::isfinite(lc) || lc <= -1e30F || l_top - lc > limit) {
+                                    continue;
+                                }
+                                // A bridge gains one plus its already confirmed exact suffix.
+                                // Allow a one-token gain only on a near tie.
+                                if (regret > 0 && !gain[c] && l_top - lc > 0.35F) { continue; }
+                                if (best_child < 0 || (regret > 0 && gain[c] != gain[best_child]
+                                                           ? gain[c] > gain[best_child]
+                                                           : lc > best_l)) {
+                                    best_l     = lc;
                                     best_child = c;
                                 }
                             }
                             if (best_child >= 0) {
-                                chosen = tree->token[best_child];
+                                chosen         = tree->token[best_child];
                                 next = best_child;
                                 changed[count] = true;
                                 ++changes;
@@ -4501,7 +4527,7 @@ struct SequenceCore<Instance>::Impl {
                         }
                     }
                     host[count++] = chosen;
-                    if (next == n_nodes) { break; }
+                    if (!next) { break; }
                     node = next;
                 }
             } else {
