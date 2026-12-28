@@ -532,6 +532,42 @@ ihc_pre_norm_apply_split_kernel(const float* __restrict__ h, const float* __rest
     }
 }
 
+// Multi-CTA iHC pre-norm apply + bit-exact planar Q8_1 activation write (8 CTAs/token, 8 warps/CTA).
+// Each warp owns a contiguous 32-element Q8_1 block (requires hidden % (kIhcNormSplit * 32) == 0).
+__global__ void __launch_bounds__(256)
+ihc_pre_norm_apply_split_q8_1_kernel(const float* __restrict__ h, const float* __restrict__ pre,
+                                     const float* __restrict__ w, const float* __restrict__ sq_in,
+                                     int tokens, int streams, int hidden, float rms_eps,
+                                     __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32,
+                                     std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                     bool transposed) {
+    const int sp = blockIdx.x;
+    const int t  = blockIdx.y;
+    if (t >= tokens) { return; }
+    float sq_sum = 0.0F;
+#pragma unroll
+    for (int k = 0; k < kIhcNormSplit; ++k) { sq_sum += sq_in[t * kIhcNormSplit + k]; }
+    const float inv_rms = rsqrtf(sq_sum / float(hidden) + rms_eps);
+    float pr[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) { pr[s] = (s < streams) ? pre[t * streams + s] : 0.0F; }
+    const int c0        = (hidden * sp) / kIhcNormSplit;
+    const int c1        = (hidden * (sp + 1)) / kIhcNormSplit;
+    const float* ht     = h + std::int64_t(t) * streams * hidden;
+    float* o32          = out_f32 ? (out_f32 + std::int64_t(t) * hidden) : nullptr;
+    __nv_bfloat16* ob16 = out ? (out + std::int64_t(t) * hidden) : nullptr;
+    for (int i = c0 + threadIdx.x; i < c1; i += blockDim.x) {
+        float y = 0.0F;
+        for (int s = 0; s < streams; ++s) { y = fmaf(pr[s], ht[std::int64_t(s) * hidden + i], y); }
+        const float v          = y * inv_rms * w[i];
+        const __nv_bfloat16 bv = __float2bfloat16(v);
+        if (o32 != nullptr) { o32[i] = v; }
+        if (ob16 != nullptr) { ob16[i] = bv; }
+        ops::gguf::quantize_q8_1_value<true>(__bfloat162float(bv), i, t, qs, ds, hidden,
+                                             transposed);
+    }
+}
+
 // Multi-CTA float4 fused add(a, b) + RMSNorm + iHC post update (8 CTAs/token).
 __global__ void __launch_bounds__(128)
 moe_post_sq_split_kernel(const float* __restrict__ a, const float* __restrict__ b,
@@ -700,6 +736,30 @@ __global__ void rms_rows_kernel(const float* __restrict__ x, std::int64_t x_stri
         const float v = row[i] * inv_rms * w[i];
         if (out != nullptr) { out[std::int64_t(t) * n + i] = __float2bfloat16(v); }
         if (out_f32 != nullptr) { out_f32[std::int64_t(t) * n + i] = v; }
+    }
+}
+
+__global__ void rms_rows_q8_1_kernel(const float* __restrict__ x, std::int64_t x_stride, int n,
+                                     int tokens, const float* __restrict__ w, float eps,
+                                     __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32,
+                                     std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                     bool transposed) {
+    const int t = blockIdx.x;
+    if (t >= tokens) { return; }
+    const float* row = x + std::int64_t(t) * x_stride;
+    float sq         = 0.0F;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        sq += v * v;
+    }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(n) + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v          = row[i] * inv_rms * w[i];
+        const __nv_bfloat16 bv = __float2bfloat16(v);
+        if (out != nullptr) { out[std::int64_t(t) * n + i] = bv; }
+        if (out_f32 != nullptr) { out_f32[std::int64_t(t) * n + i] = v; }
+        ops::gguf::quantize_q8_1_value<true>(__bfloat162float(bv), i, t, qs, ds, n, transposed);
     }
 }
 
@@ -1508,6 +1568,32 @@ __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, in
     if (out_bf16 != nullptr) { out_bf16[idx] = __float2bfloat16(val); }
 }
 
+__global__ void moe_combine_replace_q8_1_kernel(
+    float* __restrict__ y, int tokens, int width, const float* __restrict__ rows,
+    const float* __restrict__ weights, int top_k, const unsigned long long* __restrict__ fixed,
+    std::int8_t* __restrict__ qs, half2* __restrict__ ds, bool transposed,
+    __nv_bfloat16* __restrict__ out_bf16) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= tokens || i >= width) { return; }
+    const std::int64_t idx = std::int64_t(t) * width + i;
+    float val;
+    if (fixed != nullptr) {
+        val = static_cast<float>(static_cast<double>(static_cast<long long>(fixed[idx])) *
+                                 (1.0 / 4294967296.0));
+    } else {
+        float acc = 0.0F;
+        for (int k = 0; k < top_k; ++k) {
+            acc += weights[t * top_k + k] * rows[std::int64_t(t * top_k + k) * width + i];
+        }
+        val = acc;
+    }
+    const __nv_bfloat16 bv = __float2bfloat16(val);
+    if (y != nullptr) { y[idx] = val; }
+    if (out_bf16 != nullptr) { out_bf16[idx] = bv; }
+    ops::gguf::quantize_q8_1_value<true>(__bfloat162float(bv), i, t, qs, ds, width, transposed);
+}
+
 __global__ void add_fixed_kernel(unsigned long long* __restrict__ sums,
                                  const unsigned long long* __restrict__ products,
                                  const std::int32_t* __restrict__ flag, std::int64_t n) {
@@ -2108,12 +2194,16 @@ ihc_splitk_reduce_sq_split_kernel(const float* __restrict__ h, const float* __re
 
 void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
                       __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
-                      float* guard_scale) {
+                      float* guard_scale, void* q8_out, bool q8_transposed) {
     static const bool fuse = []() {
         const char* e = std::getenv("NINFER_HY4_FUSE_IHC");
         return !(e && e[0] == '0');
     }();
-    if (fuse && mix_args.tokens <= kIhcMaxSplitTokens && mix_args.streams <= 4 &&
+    const bool want_q8 =
+        (q8_out != nullptr && guard_scale == nullptr && mix_args.tokens <= kIhcMaxSplitTokens &&
+         mix_args.streams <= 4 && (mix_args.hidden % (kIhcNormSplit * 32)) == 0 &&
+         (!q8_transposed || (mix_args.hidden & 127) == 0));
+    if ((fuse || want_q8) && mix_args.tokens <= kIhcMaxSplitTokens && mix_args.streams <= 4 &&
         ((mix_args.streams * mix_args.hidden) & 3) == 0) {
         const int m = 2 * mix_args.streams;
         const int k = mix_args.streams * mix_args.hidden;
@@ -2127,7 +2217,7 @@ void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float nor
                 mix_args.tokens, mix_args.streams, mix_args.hidden, mix_args.rms_eps,
                 mix_args.hc_eps, mix_args.hc_mag, norm_eps, mix_args.pre, mix_args.post, out,
                 out_f32, guard_scale);
-        } else if (mix_args.tokens <= 16 && (mix_args.hidden & 3) == 0) {
+        } else if (mix_args.tokens <= kIhcMaxSplitTokens && (mix_args.hidden & 3) == 0) {
             float* sq_buf = mix_args.scratch +
                             std::size_t(mix_args.tokens) * std::size_t(m + 1) * kIhcSplitK;
             dim3 ngrid(kIhcNormSplit, mix_args.tokens);
@@ -2135,9 +2225,20 @@ void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float nor
                 mix_args.h, mix_args.scratch, mix_args.scale, mix_args.base, mix_args.tokens,
                 mix_args.streams, mix_args.hidden, mix_args.rms_eps, mix_args.hc_eps,
                 mix_args.hc_mag, mix_args.pre, mix_args.post, sq_buf);
-            ihc_pre_norm_apply_split_kernel<<<ngrid, 128, 0, stream>>>(
-                mix_args.h, mix_args.pre, norm_w, sq_buf, mix_args.tokens, mix_args.streams,
-                mix_args.hidden, norm_eps, out, out_f32);
+            if (want_q8) {
+                auto* base = static_cast<std::byte*>(q8_out);
+                auto* qs   = reinterpret_cast<std::int8_t*>(base);
+                auto* ds   = reinterpret_cast<half2*>(
+                    base + ops::gguf::vector_activation_scales_offset(mix_args.hidden,
+                                                                      mix_args.tokens));
+                ihc_pre_norm_apply_split_q8_1_kernel<<<ngrid, 256, 0, stream>>>(
+                    mix_args.h, mix_args.pre, norm_w, sq_buf, mix_args.tokens, mix_args.streams,
+                    mix_args.hidden, norm_eps, out, out_f32, qs, ds, q8_transposed);
+            } else {
+                ihc_pre_norm_apply_split_kernel<<<ngrid, 128, 0, stream>>>(
+                    mix_args.h, mix_args.pre, norm_w, sq_buf, mix_args.tokens, mix_args.streams,
+                    mix_args.hidden, norm_eps, out, out_f32);
+            }
         } else {
             ihc_splitk_reduce_pre_norm_kernel<false><<<mix_args.tokens, 256, 0, stream>>>(
                 mix_args.h, mix_args.scratch, mix_args.scale, mix_args.base, norm_w,
@@ -2150,21 +2251,38 @@ void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float nor
     }
     ihc_mix_split(mix_args, stream);
     ihc_pre_norm(mix_args.h, mix_args.pre, norm_w, mix_args.tokens, mix_args.streams,
-                 mix_args.hidden, norm_eps, out, out_f32, stream, guard_scale, mix_args.scratch);
+                 mix_args.hidden, norm_eps, out, out_f32, stream, guard_scale, mix_args.scratch,
+                 q8_out, q8_transposed);
 }
 
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
                   int hidden, float rms_eps, __nv_bfloat16* out, float* out_f32,
-                  cudaStream_t stream, float* guard_scale, float* scratch) {
+                  cudaStream_t stream, float* guard_scale, float* scratch, void* q8_out,
+                  bool q8_transposed) {
+    const bool want_q8 =
+        (q8_out != nullptr && guard_scale == nullptr && scratch != nullptr &&
+         tokens <= kIhcMaxSplitTokens && streams <= 4 &&
+         (hidden % (kIhcNormSplit * 32)) == 0 && (!q8_transposed || (hidden & 127) == 0));
     if (guard_scale != nullptr) {
         ihc_pre_norm_kernel<true><<<tokens, 256, 0, stream>>>(
             h, pre, w, tokens, streams, hidden, rms_eps, out, out_f32, guard_scale);
-    } else if (scratch != nullptr && tokens <= 16 && streams <= 4 && (hidden & 3) == 0) {
+    } else if (scratch != nullptr && tokens <= kIhcMaxSplitTokens && streams <= 4 &&
+               (hidden & 3) == 0) {
         dim3 ngrid(kIhcNormSplit, tokens);
         ihc_pre_norm_sq_split_kernel<<<ngrid, 128, 0, stream>>>(h, pre, tokens, streams, hidden,
                                                                 scratch);
-        ihc_pre_norm_apply_split_kernel<<<ngrid, 128, 0, stream>>>(
-            h, pre, w, scratch, tokens, streams, hidden, rms_eps, out, out_f32);
+        if (want_q8) {
+            auto* base = static_cast<std::byte*>(q8_out);
+            auto* qs   = reinterpret_cast<std::int8_t*>(base);
+            auto* ds   = reinterpret_cast<half2*>(
+                base + ops::gguf::vector_activation_scales_offset(hidden, tokens));
+            ihc_pre_norm_apply_split_q8_1_kernel<<<ngrid, 256, 0, stream>>>(
+                h, pre, w, scratch, tokens, streams, hidden, rms_eps, out, out_f32, qs, ds,
+                q8_transposed);
+        } else {
+            ihc_pre_norm_apply_split_kernel<<<ngrid, 128, 0, stream>>>(
+                h, pre, w, scratch, tokens, streams, hidden, rms_eps, out, out_f32);
+        }
     } else {
         ihc_pre_norm_kernel<false><<<tokens, 256, 0, stream>>>(
             h, pre, w, tokens, streams, hidden, rms_eps, out, out_f32, nullptr);
@@ -2200,6 +2318,19 @@ void ihc_post(float* h, const float* y, const float* post, int tokens, int strea
 void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const float* w, float eps,
               __nv_bfloat16* out, float* out_f32, cudaStream_t stream) {
     rms_rows_kernel<<<tokens, 256, 0, stream>>>(x, x_stride, n, tokens, w, eps, out, out_f32);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void rms_rows_q8_1(const float* x, std::int64_t x_stride, int n, int tokens, const float* w,
+                   float eps, __nv_bfloat16* out, float* out_f32, void* q8_out, bool transposed,
+                   cudaStream_t stream) {
+    if (tokens <= 0 || n <= 0) { return; }
+    auto* base = static_cast<std::byte*>(q8_out);
+    auto* qs   = reinterpret_cast<std::int8_t*>(base);
+    auto* ds   = reinterpret_cast<half2*>(
+        base + ops::gguf::vector_activation_scales_offset(n, tokens));
+    rms_rows_q8_1_kernel<<<tokens, 256, 0, stream>>>(x, x_stride, n, tokens, w, eps, out, out_f32,
+                                                     qs, ds, transposed);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2858,6 +2989,119 @@ __global__ void gemv_f32_fused_route_kernel(int m, int n, int k, const float* __
     }
 }
 
+// Fast fused 1-warp-per-row float4 FP32 router GEMV + exact sigmoid+bias top-k selection.
+// 8 warps/block (256 threads/block -> 64 blocks for m=512 instead of 512), zero GEMV __syncthreads,
+// exact 1.0F / (1.0F + expf(-x)) sigmoid_f, and exact warp_route_rank/candidate_route_rank
+// epilogue on the winning last block. Supports n = 1..24 in chunks of 8 tokens (single pass for T<=8).
+template <int kMaxTc>
+__global__ void __launch_bounds__(256) gemv_f32_warp_route_kernel(
+    int m, int n, int k, const float* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ logits, const float* __restrict__ bias, int top_k, float scale,
+    std::int32_t* __restrict__ ids, float* __restrict__ weights,
+    unsigned int* __restrict__ done_counter, ExpertRouteBias held) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row  = int(blockIdx.x) * 8 + warp;
+    if (row < m) {
+        const int k4      = k >> 2;
+        const float4* wr4 = reinterpret_cast<const float4*>(w + std::int64_t(row) * k);
+        for (int t0 = 0; t0 < n; t0 += kMaxTc) {
+            const int tc = min(kMaxTc, n - t0);
+            float acc[kMaxTc];
+#pragma unroll
+            for (int lt = 0; lt < kMaxTc; ++lt) { acc[lt] = 0.0F; }
+            for (int i = lane; i < k4; i += 32) {
+                const float4 wv = __ldg(wr4 + i);
+#pragma unroll
+                for (int lt = 0; lt < kMaxTc; ++lt) {
+                    if (lt < tc) {
+                        const float4 xv = __ldg(
+                            reinterpret_cast<const float4*>(x + std::int64_t(t0 + lt) * k) + i);
+                        acc[lt] = fmaf(wv.x, xv.x, acc[lt]);
+                        acc[lt] = fmaf(wv.y, xv.y, acc[lt]);
+                        acc[lt] = fmaf(wv.z, xv.z, acc[lt]);
+                        acc[lt] = fmaf(wv.w, xv.w, acc[lt]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int lt = 0; lt < kMaxTc; ++lt) {
+                if (lt < tc) {
+                    const float s = warp_sum(acc[lt]);
+                    if (lane == 0) { logits[std::int64_t(t0 + lt) * m + row] = s; }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = atomicAdd(done_counter, 1u);
+        const int last          = (prev + 1u == gridDim.x);
+        if (last) {
+            *done_counter = 0u;
+            __threadfence();
+        }
+        s_is_last = last;
+    }
+    __syncthreads();
+    if (!s_is_last) { return; }
+
+    extern __shared__ float s_values[];
+    const int ngroup     = (m + 255) >> 8;
+    const int nwarps_tot = (m + 31) >> 5;
+    const int candidates = nwarps_tot * top_k;
+    int* s_ids           = reinterpret_cast<int*>(s_values + candidates);
+    float* s_scores      = s_values + 2 * candidates;
+    int* s_chosen        = reinterpret_cast<int*>(s_scores + top_k);
+
+    for (int t = 0; t < n; ++t) {
+        float my_score[4];
+        float my_value[4];
+        int my_place[4];
+        for (int g = 0; g < ngroup; ++g) {
+            const int e     = (g << 8) + tid;
+            const bool real = e < m;
+            const float sc  = real ? sigmoid_f(__ldcg(logits + std::int64_t(t) * m + e)) : 0.0F;
+            const float val = real ? ops::route_order(sc + (bias != nullptr ? bias[e] : 0.0F) +
+                                                      expert_route_bonus(held, e))
+                                   : -INFINITY;
+            const int place = ops::warp_route_rank(val);
+            my_score[g]     = sc;
+            my_value[g]     = val;
+            my_place[g]     = place;
+            const int gw    = (g << 3) + warp;
+            if (gw < nwarps_tot && place < top_k) {
+                s_values[gw * top_k + place] = val;
+                s_ids[gw * top_k + place]    = e;
+            }
+        }
+        __syncthreads();
+        for (int g = 0; g < ngroup; ++g) {
+            const int e     = (g << 8) + tid;
+            const bool real = e < m;
+            if (real && my_place[g] < top_k) {
+                const int rank =
+                    ops::candidate_route_rank(s_values, s_ids, candidates, my_value[g], e);
+                if (rank < top_k) {
+                    s_scores[rank] = my_score[g];
+                    s_chosen[rank] = e;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < top_k) {
+            float sum = 0.0F;
+            for (int j = 0; j < top_k; ++j) { sum += s_scores[j]; }
+            ids[t * top_k + tid]     = s_chosen[tid];
+            weights[t * top_k + tid] = s_scores[tid] * (scale / fmaxf(sum, 1e-20F));
+        }
+        __syncthreads();
+    }
+}
+
 void gemv_f32_route(int m, int n, int k, const float* w, const float* x, float* logits,
                     const float* bias, int top_k, float scale, std::int32_t* ids, float* weights,
                     unsigned int* done_counter, cudaStream_t stream,
@@ -2867,7 +3111,7 @@ void gemv_f32_route(int m, int n, int k, const float* w, const float* x, float* 
         const char* e = std::getenv("NINFER_HY4_T5_ROUTER");
         return e && e[0] == '0';
     }();
-    if (serial || done_counter == nullptr || n > kGemvRows || m > kMaxRoutedExperts ||
+    if (serial || done_counter == nullptr || n > 24 || m > kMaxRoutedExperts ||
         top_k > kMaxExpertsPerToken || top_k > m) {
         gemm_f32(m, n, k, w, x, logits, stream);
         route_sigmoid_bias(logits, bias, n, m, top_k, scale, ids, weights, stream, held);
@@ -2876,6 +3120,23 @@ void gemv_f32_route(int m, int n, int k, const float* w, const float* x, float* 
     const int nwarps_tot    = (m + 31) >> 5;
     const int candidates    = nwarps_tot * top_k;
     const std::size_t shmem = std::size_t(candidates + top_k) * 2 * sizeof(float);
+    if ((k & 3) == 0) {
+        const int blocks = (m + 7) >> 3;
+        if (n <= 4) {
+            gemv_f32_warp_route_kernel<4><<<blocks, 256, shmem, stream>>>(
+                m, n, k, w, x, logits, bias, top_k, scale, ids, weights, done_counter, held);
+        } else {
+            gemv_f32_warp_route_kernel<8><<<blocks, 256, shmem, stream>>>(
+                m, n, k, w, x, logits, bias, top_k, scale, ids, weights, done_counter, held);
+        }
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (n > kGemvRows) {
+        gemm_f32(m, n, k, w, x, logits, stream);
+        route_sigmoid_bias(logits, bias, n, m, top_k, scale, ids, weights, stream, held);
+        return;
+    }
     gemv_f32_fused_route_kernel<<<m, 256, shmem, stream>>>(
         m, n, k, w, x, logits, bias, top_k, scale, ids, weights, done_counter, held);
     NINFER_CUDA_CHECK(cudaGetLastError());
@@ -2969,6 +3230,21 @@ void moe_combine_replace(float* y, int tokens, int width, const float* rows, con
     const std::int64_t total = std::int64_t(tokens) * width;
     moe_combine_replace_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
         y, tokens, width, rows, weights, top_k, fixed, out_bf16);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_combine_replace_q8_1(float* y, int tokens, int width, const float* rows,
+                              const float* weights, int top_k, const unsigned long long* fixed,
+                              void* q8_out, bool transposed, cudaStream_t stream,
+                              __nv_bfloat16* out_bf16) {
+    if (tokens <= 0 || width <= 0) { return; }
+    auto* base = static_cast<std::byte*>(q8_out);
+    auto* qs   = reinterpret_cast<std::int8_t*>(base);
+    auto* ds   = reinterpret_cast<half2*>(
+        base + ops::gguf::vector_activation_scales_offset(width, tokens));
+    dim3 grid((width + 255) / 256, tokens);
+    moe_combine_replace_q8_1_kernel<<<grid, 256, 0, stream>>>(
+        y, tokens, width, rows, weights, top_k, fixed, qs, ds, transposed, out_bf16);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
