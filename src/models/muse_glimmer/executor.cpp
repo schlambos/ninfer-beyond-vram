@@ -4259,7 +4259,7 @@ struct Executor::Impl {
                 std::span<const std::uint32_t> widths = {}, const dspine::ProposalTree* tree = nullptr) {
         const int n = int(sequences.size());
         if (tree && (!options.draft_tree || n != 1 || sequences.front() != 0 ||
-                     options.sequences != 1 || tokens.size() > 32 || kv.quantized() ||
+                     options.sequences != 1 || tokens.size() > 32 ||
                      kv.sealed() || model.ranks() != 1)) {
             throw std::invalid_argument("invalid Muse tree verification");
         }
