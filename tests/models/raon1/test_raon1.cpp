@@ -1389,6 +1389,7 @@ void test_rda_chain_grouped_branch_vs_serial(cudaStream_t stream) {
     gguf::set_dense_q6k_schedule(nullptr);
     std::printf("[PASS] test_rda_chain_grouped_branch_vs_serial (T 1,2,3,5,8 x schedules: q/k/v/g/beta/state/out/gated memcmp-identical, graph replayed 3x)\n");
 }
+void run_raon1_wp4_tests(cudaStream_t stream); // test_raon1_wp4.cpp
 
 int main() {
     int dev_count = 0;
@@ -1417,6 +1418,7 @@ int main() {
     test_rda_conv3_bit_exact(stream);
     test_rda_recurrence_smem_small_bit_exact(stream);
     test_rda_chain_grouped_branch_vs_serial(stream);
+    run_raon1_wp4_tests(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");

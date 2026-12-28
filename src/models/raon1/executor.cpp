@@ -320,6 +320,18 @@ struct Executor::Impl {
     mutable std::mutex expert_stats_mutex;
     bool kv_grows = false;
     DeviceBuffer d_cpu_input_buf;
+    // WP4: scratch of the multi-CTA hc_pre_norm (partials [8][18] FP32, arrival counters [8], zero between
+    // launches), the persistent q8_1 activations the fused hc kernel writes (attention input, MoE input
+    // when no CPU-expert input buffer exists), and the layer-boundary hc_post left for the next layer's
+    // first fused kernel.
+    DeviceBuffer d_hc_partials, d_hc_counters, d_attn_q8, d_ffn_q8;
+    struct PendingHc {
+        bool valid = false;
+        kernels::HcPostInputs in;
+    } pending_hc;
+    kernels::HcFusedWork hc_work() const {
+        return {static_cast<float*>(d_hc_partials.p), static_cast<unsigned int*>(d_hc_counters.p), 0};
+    }
 
     // Optional DFlash2 drafter runtime
     std::unique_ptr<dspine::Runtime> spine;
@@ -624,6 +636,11 @@ struct Executor::Impl {
         d_norm_bf16     = alloc_ws(std::size_t(max_T) * H * 2);
         d_norm_f32      = alloc_ws(std::size_t(max_T) * H * 4);
         d_sub_out       = alloc_ws(std::size_t(max_T) * H * 4);
+        d_hc_partials   = alloc_ws(std::size_t(kernels::kHcFusedMaxTokens) * 18 * 4);
+        d_hc_counters   = alloc_ws(std::size_t(kernels::kHcFusedMaxTokens) * 2 * 4); // hc [0, 8), router [8]
+        d_hc_counters.fill(0);
+        d_attn_q8       = alloc_ws(gguf::vector_activation_bytes(H, kernels::kHcFusedMaxTokens));
+        d_ffn_q8        = alloc_ws(gguf::vector_activation_bytes(H, kernels::kHcFusedMaxTokens));
         d_rda_conv_tmp  = alloc_ws(std::size_t(3) * 3 * rda_d * 4);
         d_gguf_fixup    = alloc_ws(std::max<std::size_t>(gguf::matrix_fixup_capacity_bytes(), 256));
         d_final_bf16    = alloc_ws(std::size_t(logits_cap) * H * 2);
@@ -928,7 +945,7 @@ struct Executor::Impl {
     // - Non-MMQ GGUF weights (rows % 128 != 0 or k % 512 != 0, e.g. shared_gate/up/down 1088,
     //   mla_q_a 576): FP16-TC (13.41 TFLOP/s) with overflow check.
     void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out,
-                     int* ovf_flag = nullptr) {
+                     int* ovf_flag = nullptr, const void* x_q8 = nullptr) {
         auto sc = phase_arena->scope();
         if (m.is_bf16) {
             if (sm75_fp16_tc && T > 8 && ovf_flag != nullptr &&
@@ -952,6 +969,11 @@ struct Executor::Impl {
             return;
         }
         if (T <= gguf::vector_columns(m.ggml)) {
+            // x_q8: the planar q8_1 of x already written by the fused hc kernel (same bytes as below).
+            if (x_q8 != nullptr && !gguf::vector_activation_transposed(m.ggml, T)) {
+                project_f32_q8(m, x_q8, T, out);
+                return;
+            }
             void* act = phase_arena->alloc_bytes(gguf::vector_activation_bytes(m.k, T)).data;
             gguf::quantize_vector_activation(x, m.k, T, nullptr, act, stream,
                                              gguf::vector_activation_transposed(m.ggml, T));
@@ -993,7 +1015,8 @@ struct Executor::Impl {
     void run_rda_attention_chunk(const PreparedLayer& pl, std::uint32_t seq, int T,
                                  const __nv_bfloat16* cur_bf16, float* sub_out, bool is_prefill,
                                  bool is_verify, int mid_ckpt_offset = -1,
-                                 const RdaFp16Weights* rda_f16 = nullptr) {
+                                 const RdaFp16Weights* rda_f16 = nullptr,
+                                 const void* pre_q8 = nullptr) {
         const int H      = int(cfg.hidden_size);
         const int rda_d  = int(cfg.rda_dim());
         const int rda_h  = int(cfg.rda_num_heads);
@@ -1029,8 +1052,12 @@ struct Executor::Impl {
         void* cur_mat = nullptr;
         if (!wide && !pl.rda_q.is_bf16 && T <= gguf::vector_columns(pl.rda_q.ggml) &&
             !gguf::vector_activation_transposed(pl.rda_q.ggml, T)) {
-            cur_q8 = phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data;
-            gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, cur_q8, stream, false);
+            if (pre_q8 != nullptr) {
+                cur_q8 = const_cast<void*>(pre_q8); // written by the fused hc_pre_norm kernel
+            } else {
+                cur_q8 = phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data;
+                gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, cur_q8, stream, false);
+            }
         } else if (wide && !pl.rda_q.is_bf16 && gguf::has_matrix_kernel(pl.rda_q.ggml) &&
                    (pl.rda_q.rows % 128 == 0) && (H % 512 == 0)) {
             cur_mat = phase_arena->alloc_bytes(gguf::matrix_activation_bytes(H, T)).data;
@@ -1304,8 +1331,19 @@ struct Executor::Impl {
                       phase_arena->alloc_bytes(std::size_t(T) * H * 8).data)
                 : nullptr;
 
-        const auto project = [&](const std::int32_t* active_ids, unsigned long long* dst_fixed) {
+        // WP4 reorder (narrow vector path): zeroing the gate-up buffer of the missing pass does not depend on
+        // the host's answer, so it runs before the wait (the GPU is idle then) in a buffer of its own
+        // instead of after it. (The missing route sort cannot move: the service rewrites the missing id
+        // list, dropping the experts the CPU took, before it publishes `prepared`.)
+        const bool pre_zero_missing = split != nullptr && !use_mat_gu && !use_mat_dn &&
+                                      kernels::wp4_enabled(kernels::kWp4Reorder);
+        float* d_moe_gu2 = pre_zero_missing ? static_cast<float*>(phase_arena->alloc_bytes(
+                                                  std::size_t(pairs) * 2 * W_moe * 4).data)
+                                            : nullptr;
+        const auto project = [&](const std::int32_t* active_ids, unsigned long long* dst_fixed,
+                                 float* gu_buf = nullptr, bool gu_zeroed = false) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, d_moe_route, stream);
+            if (gu_buf == nullptr) { gu_buf = d_moe_gu; }
             if (use_mat_gu) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, H, false);
                 gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, d_moe_act,
@@ -1313,10 +1351,12 @@ struct Executor::Impl {
                 gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true,
                                          d_moe_act, d_moe_gu, stream);
             } else {
-                check_cuda(cudaMemsetAsync(d_moe_gu, 0, std::size_t(pairs) * 2 * W_moe * 4, stream),
-                           "zero moe_gu");
+                if (!gu_zeroed) {
+                    check_cuda(cudaMemsetAsync(gu_buf, 0, std::size_t(pairs) * 2 * W_moe * 4, stream),
+                               "zero moe_gu");
+                }
                 gguf::MoeOutput mo;
-                mo.f32          = d_moe_gu;
+                mo.f32          = gu_buf;
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
                 gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T, mo,
                                          chunk, stream);
@@ -1331,7 +1371,7 @@ struct Executor::Impl {
                 gguf::moe_weighted_rows(d_moe_dn, active_ids, weights, T, K, H, dst_fixed, stream);
             } else {
                 // Fused float4 warp-shuffle SiTU -> BF16 round -> Q8_1 (zero BF16 intermediate!).
-                kernels::situ_q8(d_moe_gu, pairs, W_moe, cfg.situ_beta, cfg.situ_linear_beta,
+                kernels::situ_q8(gu_buf, pairs, W_moe, cfg.situ_beta, cfg.situ_linear_beta,
                                  dn_act, stream);
                 gguf::MoeOutput mo;
                 mo.weighted     = dst_fixed;
@@ -1344,11 +1384,17 @@ struct Executor::Impl {
 
         if (split) {
             project(split->cached_ids, fixed_sums);
+            if (pre_zero_missing) {
+                check_cuda(cudaMemsetAsync(d_moe_gu2, 0, std::size_t(pairs) * 2 * W_moe * 4, stream),
+                           "zero moe_gu (missing)");
+            }
             delivery->await(stream);
             if (use_mat_dn) {
                 project(split->missing_ids, fixed_tmp);
                 const unsigned long long* part = fixed_tmp;
                 gguf::add_fixed_parts(fixed_sums, &part, 1, std::int64_t(T) * H, stream);
+            } else if (pre_zero_missing) {
+                project(split->missing_ids, fixed_sums, d_moe_gu2, true);
             } else {
                 project(split->missing_ids, fixed_sums);
             }
@@ -1408,7 +1454,7 @@ struct Executor::Impl {
 
     bool run_layer_step(std::uint32_t seq, std::uint32_t il, int T, int logit_rows,
                         bool is_prefill, bool is_verify, int splits_override, bool store_tap,
-                        int base_pos_hint = -1) {
+                        int base_pos_hint = -1, bool defer_post = false) {
         const int H        = int(cfg.hidden_size);
         const int n_h      = int(cfg.num_attention_heads);
         const int q_lora   = int(cfg.q_lora_rank);
@@ -1423,15 +1469,40 @@ struct Executor::Impl {
         const bool offload = delivery != nullptr;
         const bool wide    = T > 8;
         const auto& pl     = layers[il];
+        // WP4: fused hc_post / MoE tail / multi-CTA hc_pre_norm (+ q8_1) for decode and verify widths.
+        const bool hc_fused = !wide && kernels::hc_fused_supported(T, H);
+        // The layer-boundary hc_post rides in the next layer's first fused kernel unless something reads h
+        // in between (the DFlash2 taps) or this is the last layer.
+        const bool can_defer =
+            hc_fused && defer_post && kernels::wp4_enabled(kernels::kWp4Defer) &&
+            il + 1 < cfg.num_hidden_layers && !(store_tap && spine && spine_tap_after[il] >= 0);
+        const bool reorder = kernels::wp4_enabled(kernels::kWp4Reorder);
+        kernels::HcPostInputs layer_out; // this layer's sub-block output: given (dense) or the MoE tail
 
 
-            // 2a. Attention mHC pre + input_norm
-            kernels::hc_pre_norm(h_ptr, pl.hc_attn_fn, pl.hc_attn_scale, pl.hc_attn_base,
-                                 pl.input_norm, T, H, cfg.mhc_eps, cfg.rms_norm_eps,
-                                 cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
-                                 static_cast<float*>(d_hc_comb.p),
-                                 static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                 static_cast<float*>(d_norm_f32.p), stream);
+            // 2a. Attention mHC pre + input_norm (with the previous layer's deferred hc_post / MoE tail
+            //     and the q8_1 activation of its output when fused)
+            const void* attn_q8 = nullptr;
+            if (hc_fused) {
+                kernels::hc_pre_norm_fused(pending_hc.valid ? &pending_hc.in : nullptr, h_ptr,
+                                           pl.hc_attn_fn, pl.hc_attn_scale, pl.hc_attn_base,
+                                           pl.input_norm, T, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                           cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
+                                           static_cast<float*>(d_hc_comb.p),
+                                           static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                           static_cast<float*>(d_norm_f32.p), d_attn_q8.p, hc_work(),
+                                           stream);
+                attn_q8 = d_attn_q8.p;
+            } else {
+                if (pending_hc.valid) { throw std::logic_error("raon1: pending hc_post without fused hc kernels"); }
+                kernels::hc_pre_norm(h_ptr, pl.hc_attn_fn, pl.hc_attn_scale, pl.hc_attn_base,
+                                     pl.input_norm, T, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                     cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
+                                     static_cast<float*>(d_hc_comb.p),
+                                     static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                     static_cast<float*>(d_norm_f32.p), stream);
+            }
+            pending_hc.valid = false;
             const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
             const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
 
@@ -1441,7 +1512,7 @@ struct Executor::Impl {
                 auto sc    = phase_arena->scope();
                 auto* kva  = static_cast<float*>(
                     phase_arena->alloc_bytes(std::size_t(T) * (kv_lora + qk_e) * 4).data);
-                project_f32(pl.mla_kv_a_mqa, cur_bf16, T, kva);
+                project_f32(pl.mla_kv_a_mqa, cur_bf16, T, kva, nullptr, attn_q8);
                 kernels::kv_norm_append_bf16(kva, pl.mla_kv_a_norm, T, kv_lora, qk_e,
                                              cfg.mla_latent_norm_eps, d_pos, nullptr, int(seq),
                                              mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
@@ -1451,7 +1522,7 @@ struct Executor::Impl {
             // 2b. Attention: RDA (18 layers) or NoPE Gated MLA (7 layers)
             if (!pl.is_mla) {
                 run_rda_attention_chunk(pl, seq, T, cur_bf16, static_cast<float*>(d_sub_out.p),
-                                        is_prefill, is_verify);
+                                        is_prefill, is_verify, -1, nullptr, attn_q8);
             } else {
                 // NoPE Gated MLA
                 auto sc        = phase_arena->scope();
@@ -1474,21 +1545,27 @@ struct Executor::Impl {
                                        !gguf::vector_activation_transposed(pl.mla_q_a.ggml, T);
                 ninfer::GraphBranch kv_branch, gate_branch;
                 const auto append_kv = [&]() {
-                    project_f32(pl.mla_kv_a_mqa, cur_bf16, T, m_kva);
+                    project_f32(pl.mla_kv_a_mqa, cur_bf16, T, m_kva, nullptr, attn_q8);
                     kernels::kv_norm_append_bf16(m_kva, pl.mla_kv_a_norm, T, kv_lora, qk_e,
                                                  cfg.mla_latent_norm_eps, d_pos, nullptr, int(seq),
                                                  mla_kv[pl.mla_idx].ptr, mla_kv_seq_stride, stream);
                 };
-                void* mla_q8 = gate_side ? phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data
-                                         : nullptr;
+                // WP4: when the fused hc kernel already wrote the planar Q8_1 of cur_bf16 (attn_q8), q_a and
+                // the gate product read it; otherwise the gate side quantizes cur_bf16 once for both.
+                void* mla_q8_buf = (gate_side && attn_q8 == nullptr)
+                                       ? phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data
+                                       : nullptr;
+                const void* mla_q8 = attn_q8 != nullptr ? attn_q8 : static_cast<const void*>(mla_q8_buf);
                 if (kv_side) { kv_branch.fork(stream, ninfer::capture_dependencies(stream), append_kv); }
                 if (gate_side) {
-                    gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, mla_q8, stream, false);
+                    if (mla_q8_buf != nullptr) {
+                        gguf::quantize_vector_activation(cur_bf16, H, T, nullptr, mla_q8_buf, stream, false);
+                    }
                     gate_branch.fork(stream, ninfer::capture_dependencies(stream),
                                      [&]() { project_f32_q8(pl.mla_gate, mla_q8, T, m_gate); });
                     project_f32_q8(pl.mla_q_a, mla_q8, T, m_qa);
                 } else {
-                    project_f32(pl.mla_q_a, cur_bf16, T, m_qa);
+                    project_f32(pl.mla_q_a, cur_bf16, T, m_qa, nullptr, attn_q8);
                 }
                 kernels::rms_rows(m_qa, q_lora, q_lora, T, pl.mla_q_a_norm, cfg.mla_latent_norm_eps,
                                   m_qa16, nullptr, stream);
@@ -1541,7 +1618,7 @@ struct Executor::Impl {
                             stream);
                     }
                     if (!read_overflow()) {
-                        project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                        project_f32(pl.mla_gate, cur_bf16, T, m_gate, nullptr, attn_q8);
                         kernels::mla_gate_mul_head_major(o_hm, 0, T, T, n_h, v_dim, m_gate,
                                                          m_g16, stream);
                         project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
@@ -1584,24 +1661,45 @@ struct Executor::Impl {
                     if (gate_side) {
                         gate_branch.join(stream);
                     } else {
-                        project_f32(pl.mla_gate, cur_bf16, T, m_gate);
+                        project_f32(pl.mla_gate, cur_bf16, T, m_gate, nullptr, attn_q8);
                     }
                     kernels::mla_gate_mul(m_v, m_gate, T, n_h * v_dim, m_g16, stream);
                     project_f32(pl.mla_output, m_g16, T, static_cast<float*>(d_sub_out.p));
                 }
             }
 
-            // 2c. Attention mHC post update
-            kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
-                                     static_cast<const float*>(d_hc_post.p),
-                                     static_cast<const float*>(d_hc_comb.p), T, H, stream);
+            // 2c/2d. Attention mHC post update + FFN mHC pre + ffn_norm. Fused: one kernel that also writes
+            //        the q8_1 activation the MoE (CPU experts, shared experts, GPU experts) reads.
+            void* ffn_q8 = nullptr;
+            if (hc_fused) {
+                if (!pl.is_dense && T <= gguf::vector_columns(pl.exp_gu_ggml) &&
+                    !gguf::vector_activation_transposed(pl.exp_gu_ggml, T)) {
+                    ffn_q8 = d_cpu_input_buf.p ? d_cpu_input_buf.p : d_ffn_q8.p;
+                }
+                kernels::HcPostInputs attn_out;
+                attn_out.sub_out = static_cast<const float*>(d_sub_out.p);
+                kernels::hc_pre_norm_fused(&attn_out, h_ptr, pl.hc_ffn_fn, pl.hc_ffn_scale,
+                                           pl.hc_ffn_base, pl.ffn_norm, T, H, cfg.mhc_eps,
+                                           cfg.rms_norm_eps, cfg.mhc_magnitude,
+                                           static_cast<float*>(d_hc_post.p),
+                                           static_cast<float*>(d_hc_comb.p),
+                                           static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                           static_cast<float*>(d_norm_f32.p), ffn_q8, hc_work(),
+                                           stream);
+            } else {
+                // 2c. Attention mHC post update
+                kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                         static_cast<const float*>(d_hc_post.p),
+                                         static_cast<const float*>(d_hc_comb.p), T, H, stream);
 
-            // 2d. FFN mHC pre + ffn_norm
-            kernels::hc_pre_norm(h_ptr, pl.hc_ffn_fn, pl.hc_ffn_scale, pl.hc_ffn_base, pl.ffn_norm,
-                                 T, H, cfg.mhc_eps, cfg.rms_norm_eps, cfg.mhc_magnitude,
-                                 static_cast<float*>(d_hc_post.p), static_cast<float*>(d_hc_comb.p),
-                                 static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                 static_cast<float*>(d_norm_f32.p), stream);
+                // 2d. FFN mHC pre + ffn_norm
+                kernels::hc_pre_norm(h_ptr, pl.hc_ffn_fn, pl.hc_ffn_scale, pl.hc_ffn_base,
+                                     pl.ffn_norm, T, H, cfg.mhc_eps, cfg.rms_norm_eps,
+                                     cfg.mhc_magnitude, static_cast<float*>(d_hc_post.p),
+                                     static_cast<float*>(d_hc_comb.p),
+                                     static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                                     static_cast<float*>(d_norm_f32.p), stream);
+            }
 
             // 2e. Dense SiTU MLP (layer 0) or MoE + Shared + Effort Steering (layers 1..24)
             if (pl.is_dense) {
@@ -1614,6 +1712,7 @@ struct Executor::Impl {
                 kernels::situ_dense(m_gate, m_up, T, int(cfg.intermediate_size), cfg.situ_beta,
                                     cfg.situ_linear_beta, m_mid16, stream);
                 project_f32(pl.mlp_down, m_mid16, T, static_cast<float*>(d_sub_out.p));
+                layer_out.sub_out = static_cast<const float*>(d_sub_out.p);
             } else {
                 auto sc       = phase_arena->scope();
                 const int pairs = T * K;
@@ -1626,26 +1725,43 @@ struct Executor::Impl {
                 auto* sh_mid  = static_cast<__nv_bfloat16*>(phase_arena->alloc_bytes(std::size_t(T) * cfg.shared_intermediate() * 2).data);
                 auto* sh_out  = static_cast<float*>(phase_arena->alloc_bytes(std::size_t(T) * H * 4).data);
 
-                kernels::gemm_f32(E, T, H, pl.router, cur_f32, r_lg, stream);
                 ExpertRouteBias held_bias{};
                 if (offload && options.expert_route_bias != 0.0F &&
                     (!is_prefill || options.expert_route_bias_prompts)) {
                     held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
                                                      options.expert_route_bias);
                 }
-                kernels::route_sigmoid_bias(r_lg, pl.router_bias, T, E, K,
-                                            cfg.routed_scaling_factor, e_ids, e_wt, stream,
-                                            held_bias);
-                check_cuda(cudaMemsetAsync(fixed_s, 0, std::size_t(T) * H * 8, stream),
-                           "zero moe_fixed");
+                if (kernels::router_gemv_route_supported(E, T, H, K)) {
+                    // router GEMV + route selection in one launch (the same arithmetic as the two below)
+                    kernels::router_gemv_route(E, T, H, pl.router, cur_f32, r_lg, pl.router_bias, K,
+                                               cfg.routed_scaling_factor, e_ids, e_wt,
+                                               static_cast<unsigned int*>(d_hc_counters.p) +
+                                                   kernels::kHcFusedMaxTokens,
+                                               stream, held_bias);
+                } else {
+                    kernels::gemm_f32(E, T, H, pl.router, cur_f32, r_lg, stream);
+                    kernels::route_sigmoid_bias(r_lg, pl.router_bias, T, E, K,
+                                                cfg.routed_scaling_factor, e_ids, e_wt, stream,
+                                                held_bias);
+                }
+                // The zeroing of the fixed-point sums is only needed before the expert kernels, so with
+                // WP4 reorder it moves behind the publish (off the pre-publish critical path).
+                const auto zero_fixed = [&]() {
+                    check_cuda(cudaMemsetAsync(fixed_s, 0, std::size_t(T) * H * 8, stream),
+                               "zero moe_fixed");
+                };
+                if (!reorder) { zero_fixed(); }
 
                 // Quantize cur_bf16 ONCE into fixed d_cpu_input_buf for narrow steps:
                 // shared by CPU workers, shared_gate, shared_up, cached_ids, and missing_ids!
+                // (With the fused hc kernel the q8_1 is already in place: ffn_q8.)
                 void* prequant_act = nullptr;
                 const bool use_cpu_q8 =
                     !wide && T <= gguf::vector_columns(pl.exp_gu_ggml) &&
                     !gguf::vector_activation_transposed(pl.exp_gu_ggml, T);
-                if (use_cpu_q8) {
+                if (use_cpu_q8 && ffn_q8 != nullptr) {
+                    prequant_act = ffn_q8;
+                } else if (use_cpu_q8) {
                     void* dst_q8 = d_cpu_input_buf.p
                                        ? d_cpu_input_buf.p
                                        : phase_arena->alloc_bytes(gguf::vector_activation_bytes(H, T)).data;
@@ -1685,36 +1801,63 @@ struct Executor::Impl {
                     ExpertDelivery::Call call{};
                     call = delivery->begin(std::size_t(pl.moe_idx), e_ids,
                                            std::uint32_t(pairs), stream, cpu_in);
+                    if (reorder) { zero_fixed(); }
                     run_shared();
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
                     run_experts_gpu(pl, tables, e_ids, e_wt, cur_bf16, prequant_act, T, wide,
                                     fixed_s, &call);
                     if (call.products != nullptr) {
-                        kernels::add_fixed(fixed_s, static_cast<const std::int64_t*>(call.products),
-                                           call.cpu, std::int64_t(T) * H, stream);
+                        if (hc_fused) {
+                            // folded into the fused tail kernel (add_fixed's statement, same flag)
+                            layer_out.products = static_cast<const unsigned long long*>(call.products);
+                            layer_out.cpu_flag = call.cpu;
+                        } else {
+                            kernels::add_fixed(fixed_s, static_cast<const std::int64_t*>(call.products),
+                                               call.cpu, std::int64_t(T) * H, stream);
+                        }
                     }
                 } else {
+                    if (reorder) { zero_fixed(); }
                     run_shared();
                     run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p), e_ids,
                                     e_wt, cur_bf16, prequant_act, T, wide, fixed_s, nullptr);
                 }
 
-                kernels::moe_combine_replace(static_cast<float*>(d_sub_out.p), T, H, fixed_s,
-                                             stream);
-                kernels::add_f32(static_cast<float*>(d_sub_out.p), sh_out, std::int64_t(T) * H,
-                                 stream);
+                if (hc_fused) {
+                    // combine_replace + add_f32 + effort steer + hc_post run inside the next fused kernel
+                    layer_out.fixed  = fixed_s;
+                    layer_out.shared = sh_out;
+                    layer_out.steer  = pl.effort_steer;
+                    layer_out.alphas = static_cast<const float*>(d_effort_alphas.p);
+                } else {
+                    kernels::moe_combine_replace(static_cast<float*>(d_sub_out.p), T, H, fixed_s,
+                                                 stream);
+                    kernels::add_f32(static_cast<float*>(d_sub_out.p), sh_out, std::int64_t(T) * H,
+                                     stream);
 
-                if (pl.effort_steer != nullptr) {
-                    kernels::add_effort_steer(static_cast<float*>(d_sub_out.p), pl.effort_steer,
-                                              static_cast<const float*>(d_effort_alphas.p), T, H,
-                                              stream);
+                    if (pl.effort_steer != nullptr) {
+                        kernels::add_effort_steer(static_cast<float*>(d_sub_out.p), pl.effort_steer,
+                                                  static_cast<const float*>(d_effort_alphas.p), T, H,
+                                                  stream);
+                    }
                 }
             }
 
             // 2f. FFN mHC post update
-            kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
-                                     static_cast<const float*>(d_hc_post.p),
-                                     static_cast<const float*>(d_hc_comb.p), T, H, stream);
+            if (hc_fused) {
+                if (can_defer) {
+                    // applied by the next layer's first fused kernel (nothing reads h before it)
+                    pending_hc.in    = layer_out;
+                    pending_hc.valid = true;
+                } else {
+                    kernels::hc_post_tail(layer_out, h_ptr, static_cast<const float*>(d_hc_post.p),
+                                          static_cast<const float*>(d_hc_comb.p), T, H, stream);
+                }
+            } else {
+                kernels::hc_post_inplace(h_ptr, static_cast<const float*>(d_sub_out.p),
+                                         static_cast<const float*>(d_hc_post.p),
+                                         static_cast<const float*>(d_hc_comb.p), T, H, stream);
+            }
 
             // 2g. DFlash2 4-stream tap after layers [1, 6, 11, 16, 21]
             if (store_tap && spine && spine_tap_after[il] >= 0) {
@@ -3119,11 +3262,17 @@ struct Executor::Impl {
                                   std::int64_t(4) * H, stream);
         }
         kernels::expand_streams(h_ptr, T, 4, H, stream);
+        pending_hc.valid = false; // a step that threw leaves nothing for this one
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             if (!run_layer_step(seq, il, T, logit_rows, is_prefill, is_verify, splits_override,
-                                /*store_tap=*/true, base_pos)) {
+                                /*store_tap=*/true, base_pos, /*defer_post=*/true)) {
                 break;
             }
+        }
+        if (pending_hc.valid) { // not reachable for the last layer; kept so h is never left half-updated
+            kernels::hc_post_tail(pending_hc.in, h_ptr, static_cast<const float*>(d_hc_post.p),
+                                  static_cast<const float*>(d_hc_comb.p), T, H, stream);
+            pending_hc.valid = false;
         }
         run_final_head(T, logit_rows, logit_dst_row);
     }

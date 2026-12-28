@@ -7,6 +7,7 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/softmax_attention/common/bf16_attention.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -507,6 +508,583 @@ __global__ void hc_post_inplace_kernel(float* __restrict__ h, const float* __res
             ht[3 * hidden + d] = sv * p3 + x0 * c30 + x1 * c31 + x2 * c32 + x3 * c33;
         }
     }
+}
+
+// --- WP4: fused hc_post (+ MoE tail) + multi-CTA hc_pre_norm (+ Q8_1 epilogue) ---------------------
+// One launch replaces, for a decode / verify step of up to four tokens (hidden 2560; wider steps run the
+// prologue fused and hc_pre_norm_kernel unchanged, see hc_pre_norm_fused):
+//   add_fixed + moe_combine_replace + add_f32 + add_effort_steer + hc_post_inplace + hc_pre_norm
+//   + quantize_vector_activation
+// with the same float operations in the same order, so every output is bit-identical:
+//  * the tail terms (2^-32 fixed sum + optional CPU products, shared output, effort steer) are computed
+//    per element with the statements of the kernels they replace, then fed to the hc_post statements
+//    (FMUL + four FFMA in stream order, written with explicit intrinsics after the SASS of
+//    hc_post_inplace_kernel);
+//  * hc_pre_norm_kernel's 256 "virtual threads" keep their exact accumulation (element i = v + 256 j,
+//    j ascending, fmaf chains as written) and its warp_sum + sequential 8-warp reduction, but the 17
+//    mix rows are split over CTAs of one token (rows_per_cta rows each; CTA 0 also takes the sum of
+//    squares): one SM's L2 port, not DRAM, is what bounds the 388 KB scan (10 us with everything in L2,
+//    measured), so one CTA per token is the slow shape. The last CTA to arrive (atomic counter,
+//    self-resetting) gathers the 18 totals, runs the Helmert chart / sigmoids / collapse + RMSNorm exactly
+//    as before and writes h, post, comb;
+//  * the planar q8_1 activation of norm_bf16 (what gguf::quantize_vector_activation writes) is produced in
+//    the same kernel from shared memory, one lane per 32-value block: the block maximum (exact in any order),
+//    the block sum as the butterfly's own tree (quantize_q8_1_value adds lane l and l ^ 16, then ^ 8, ^ 4,
+//    ^ 2, ^ 1, every lane ending with the same bits) and ops::gguf::q8_1_scale / q8_1_round's arithmetic.
+// Every CTA of a token reads h / post / comb / the tail inputs before it arrives and only the last CTA writes
+// h, post, comb, so the in-place update is race free.
+// Pattern: hc_post + hc_pre fusion (pending write + read) after iamwavecut/ninfer-all@60c6a287b:
+// src/ops/hyper_connection/hyper_connection.cu (Apache-2.0) and krafton-ai/llama.cpp@c7997d43a:
+// ggml/src/ggml-cuda/raon-hc-fuse.cu (MIT), whose raon_hc_* kernels Raon's own hc kernels derive from;
+// the arithmetic is Raon's (unchanged). The q8_1 values are ops/linear/gguf/q8_1_value.cuh's.
+constexpr int kHcHidden  = 2560;
+constexpr int kHcCols    = 4 * kHcHidden; // 10240
+constexpr int kHcRows    = 17;
+constexpr int kHcThreads = 256;
+constexpr int kHcIters   = kHcCols / 4 / kHcThreads; // 10 float4 per virtual thread
+static_assert(kHcCols % (4 * kHcThreads) == 0 && kHcIters == 10);
+
+struct HcFusedArgs {
+    float* h;
+    const __nv_bfloat16* fn;
+    const float* scale;
+    const float* base;
+    const float* norm_w;
+    float mhc_eps, rms_eps, post_mag;
+    float* post;
+    float* comb;
+    __nv_bfloat16* norm_bf16;
+    float* norm_f32;
+    ops::gguf::Q8Sink q8;
+    // prologue inputs
+    const float* sub_out;                    // Mode 1
+    const unsigned long long* fixed;         // Mode 2: 2^-32 fixed-point sums
+    const unsigned long long* products;      // optional CPU expert products
+    const std::int32_t* cpu_flag;
+    const float* shared;
+    const float* steer;
+    const float* alphas;
+    float* partials;                         // [T][18]
+    unsigned int* counters;                  // [T], zero between launches
+    int tokens;
+    int rows_per_cta;
+};
+
+// ops::gguf::quantize_q8_1_value for N values of one lane (one 32-value block each) with the N shuffle
+// chains issued together so their latencies overlap (the idea of quantize_q8_1_pairs in q8_1_value.cuh,
+// for single values): the same operations per value in the same order, hence the same bytes. Value n of
+// the lane is element `first + 256 n` of column `column` (k values a column); every lane of the warp takes
+// part.
+template <int N>
+__device__ __forceinline__ void hc_quantize_lockstep(const float (&x)[N], int first, int column,
+                                                     std::int8_t* __restrict__ qs,
+                                                     half2* __restrict__ ds, int k, int stride) {
+    float amax[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) { amax[n] = fabsf(x[n]); }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            amax[n] = fmaxf(amax[n], __shfl_xor_sync(0xffffffffu, amax[n], offset, 32));
+        }
+    }
+    float sum[N];
+    std::int8_t q[N];
+    float d[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        d[n] = ops::gguf::q8_1_scale(amax[n]);
+        std::int8_t unused;
+        ops::gguf::q8_1_round<true>(x[n], x[n], amax[n], d[n], q[n], unused);
+        sum[n] = x[n];
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) { sum[n] += __shfl_xor_sync(0xffffffffu, sum[n], offset, 32); }
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int i = first + stride * n;
+        qs[std::int64_t(column) * k + i] = q[n];
+        if (i % 32 == 0) { ds[std::int64_t(column) * (k / 32) + i / 32] = make_half2(d[n], sum[n]); }
+    }
+}
+
+// The new h of the four streams for float4 column i, from the old four and the sub-block output sv:
+// hc_post_inplace_kernel's statements.
+__device__ __forceinline__ void hc_post_mix(const float4 x0, const float4 x1, const float4 x2,
+                                            const float4 x3, const float4 sv, const float* pt,
+                                            const float* ct, float4& n0, float4& n1, float4& n2,
+                                            float4& n3) {
+    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+    const float c00 = ct[0], c01 = ct[4], c02 = ct[8],  c03 = ct[12];
+    const float c10 = ct[1], c11 = ct[5], c12 = ct[9],  c13 = ct[13];
+    const float c20 = ct[2], c21 = ct[6], c22 = ct[10], c23 = ct[14];
+    const float c30 = ct[3], c31 = ct[7], c32 = ct[11], c33 = ct[15];
+    // sv * p, then x0..x3 FMAs in stream order: the SASS of hc_post_inplace_kernel (FMUL, 4 FFMA). Written
+    // with explicit intrinsics so no fusion choice can differ between the two kernels.
+    const auto mix = [](float sv, float p, float x0, float c0, float x1, float c1, float x2, float c2,
+                        float x3, float c3) {
+        float acc = __fmul_rn(sv, p);
+        acc       = __fmaf_rn(x0, c0, acc);
+        acc       = __fmaf_rn(x1, c1, acc);
+        acc       = __fmaf_rn(x2, c2, acc);
+        return __fmaf_rn(x3, c3, acc);
+    };
+    n0 = make_float4(mix(sv.x, p0, x0.x, c00, x1.x, c01, x2.x, c02, x3.x, c03),
+                     mix(sv.y, p0, x0.y, c00, x1.y, c01, x2.y, c02, x3.y, c03),
+                     mix(sv.z, p0, x0.z, c00, x1.z, c01, x2.z, c02, x3.z, c03),
+                     mix(sv.w, p0, x0.w, c00, x1.w, c01, x2.w, c02, x3.w, c03));
+    n1 = make_float4(mix(sv.x, p1, x0.x, c10, x1.x, c11, x2.x, c12, x3.x, c13),
+                     mix(sv.y, p1, x0.y, c10, x1.y, c11, x2.y, c12, x3.y, c13),
+                     mix(sv.z, p1, x0.z, c10, x1.z, c11, x2.z, c12, x3.z, c13),
+                     mix(sv.w, p1, x0.w, c10, x1.w, c11, x2.w, c12, x3.w, c13));
+    n2 = make_float4(mix(sv.x, p2, x0.x, c20, x1.x, c21, x2.x, c22, x3.x, c23),
+                     mix(sv.y, p2, x0.y, c20, x1.y, c21, x2.y, c22, x3.y, c23),
+                     mix(sv.z, p2, x0.z, c20, x1.z, c21, x2.z, c22, x3.z, c23),
+                     mix(sv.w, p2, x0.w, c20, x1.w, c21, x2.w, c22, x3.w, c23));
+    n3 = make_float4(mix(sv.x, p3, x0.x, c30, x1.x, c31, x2.x, c32, x3.x, c33),
+                     mix(sv.y, p3, x0.y, c30, x1.y, c31, x2.y, c32, x3.y, c33),
+                     mix(sv.z, p3, x0.z, c30, x1.z, c31, x2.z, c32, x3.z, c33),
+                     mix(sv.w, p3, x0.w, c30, x1.w, c31, x2.w, c32, x3.w, c33));
+}
+
+// The MoE tail of four consecutive elements (float4 column i of token t): add_fixed (CPU products when
+// flagged) -> moe_combine_replace -> add_f32 (shared) -> add_effort_steer, the statements of those
+// kernels per element, with 16-byte loads. Split in two so a caller can issue every load of several
+// columns before any arithmetic (each load is a full L2 round trip).
+struct HcTailRaw {
+    ulonglong2 u0, u1, q0, q1;
+    float4 sh, st;
+};
+__device__ __forceinline__ void hc_tail_load(const HcFusedArgs& a, int t, int i, bool add_cpu,
+                                             HcTailRaw& r) {
+    const std::int64_t base = std::int64_t(t) * kHcHidden + 4 * i;
+    const auto* fx          = reinterpret_cast<const ulonglong2*>(a.fixed + base);
+    r.u0 = fx[0];
+    r.u1 = fx[1];
+    if (add_cpu) {
+        const auto* pr = reinterpret_cast<const ulonglong2*>(a.products + base);
+        r.q0 = pr[0];
+        r.q1 = pr[1];
+    }
+    r.sh = *reinterpret_cast<const float4*>(a.shared + base);
+    if (a.steer != nullptr) {
+        // scalar loads: the steer vector is a weight blob with no 16-byte alignment guarantee
+        r.st = make_float4(a.steer[4 * i], a.steer[4 * i + 1], a.steer[4 * i + 2], a.steer[4 * i + 3]);
+    }
+}
+__device__ __forceinline__ float4 hc_tail_finish(const HcFusedArgs& a, bool add_cpu, float alpha,
+                                                 const HcTailRaw& r) {
+    ulonglong2 u0 = r.u0, u1 = r.u1;
+    if (add_cpu) {
+        u0.x += r.q0.x; u0.y += r.q0.y; u1.x += r.q1.x; u1.y += r.q1.y;
+    }
+    const auto cvt = [](unsigned long long u) {
+        return static_cast<float>(static_cast<double>(static_cast<std::int64_t>(u)) *
+                                  (1.0 / 4294967296.0));
+    };
+    float4 y = make_float4(cvt(u0.x), cvt(u0.y), cvt(u1.x), cvt(u1.y));
+    y.x += r.sh.x; y.y += r.sh.y; y.z += r.sh.z; y.w += r.sh.w;
+    if (a.steer != nullptr && alpha != 0.0F) {
+        y.x = fmaf(alpha, r.st.x, y.x); y.y = fmaf(alpha, r.st.y, y.y);
+        y.z = fmaf(alpha, r.st.z, y.z); y.w = fmaf(alpha, r.st.w, y.w);
+    }
+    return y;
+}
+
+// One float4 column of the prologue, loaded: the old four streams and the sub-block output (or its raw tail
+// terms).
+template <int Mode>
+struct HcColumn {
+    float4 x0, x1, x2, x3, sv;
+    HcTailRaw raw;
+};
+template <int Mode>
+__device__ __forceinline__ void hc_column_load(const HcFusedArgs& a, int t, int i, bool add_cpu,
+                                               HcColumn<Mode>& c) {
+    const float* ht = a.h + std::int64_t(t) * kHcCols;
+    c.x0 = reinterpret_cast<const float4*>(ht)[i];
+    c.x1 = reinterpret_cast<const float4*>(ht + kHcHidden)[i];
+    c.x2 = reinterpret_cast<const float4*>(ht + 2 * kHcHidden)[i];
+    c.x3 = reinterpret_cast<const float4*>(ht + 3 * kHcHidden)[i];
+    if constexpr (Mode == 1) {
+        c.sv = reinterpret_cast<const float4*>(a.sub_out + std::int64_t(t) * kHcHidden)[i];
+    } else {
+        hc_tail_load(a, t, i, add_cpu, c.raw);
+    }
+}
+template <int Mode>
+__device__ __forceinline__ void hc_column_mix(const HcFusedArgs& a, const HcColumn<Mode>& c,
+                                              const float* pt, const float* ct, bool add_cpu,
+                                              float alpha, float4& n0, float4& n1, float4& n2,
+                                              float4& n3) {
+    float4 sv;
+    if constexpr (Mode == 1) { sv = c.sv; } else { sv = hc_tail_finish(a, add_cpu, alpha, c.raw); }
+    hc_post_mix(c.x0, c.x1, c.x2, c.x3, sv, pt, ct, n0, n1, n2, n3);
+}
+
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+
+// Mode 0: no prologue (h as is); 1: hc_post with a given sub-block output; 2: hc_post with the MoE tail.
+// The new h of the whole token into shared memory (the same bytes in every CTA of the token).
+template <int Mode>
+__device__ __forceinline__ void hc_prologue(const HcFusedArgs& a, int t, float4* __restrict__ hs4,
+                                            int tid) {
+    constexpr int kH4 = kHcHidden / 4;
+    if constexpr (Mode == 0) {
+        const float4* g4 = reinterpret_cast<const float4*>(a.h + std::int64_t(t) * kHcCols);
+        float4 v[kHcIters];
+#pragma unroll
+        for (int j = 0; j < kHcIters; ++j) { v[j] = g4[tid + kHcThreads * j]; }
+#pragma unroll
+        for (int j = 0; j < kHcIters; ++j) { hs4[tid + kHcThreads * j] = v[j]; }
+    } else {
+        const float* pt = a.post + std::int64_t(t) * 4;
+        const float* ct = a.comb + std::int64_t(t) * 16;
+        bool add_cpu = false;
+        float alpha  = 0.0F;
+        if constexpr (Mode == 2) {
+            add_cpu = a.products != nullptr && (a.cpu_flag == nullptr || *a.cpu_flag != 0);
+            alpha   = a.alphas != nullptr ? a.alphas[t] : 0.0F;
+        }
+        constexpr int kSlots = (kH4 + kHcThreads - 1) / kHcThreads; // 3
+        HcColumn<Mode> col[kSlots];
+#pragma unroll
+        for (int k = 0; k < kSlots; ++k) {
+            const int i = tid + kHcThreads * k;
+            if (i < kH4) { hc_column_load<Mode>(a, t, i, add_cpu, col[k]); }
+        }
+#pragma unroll
+        for (int k = 0; k < kSlots; ++k) {
+            const int i = tid + kHcThreads * k;
+            if (i < kH4) {
+                float4 n0, n1, n2, n3;
+                hc_column_mix<Mode>(a, col[k], pt, ct, add_cpu, alpha, n0, n1, n2, n3);
+                hs4[i]           = n0;
+                hs4[kH4 + i]     = n1;
+                hs4[2 * kH4 + i] = n2;
+                hs4[3 * kH4 + i] = n3;
+            }
+        }
+    }
+}
+
+template <int Mode, int R>
+__global__ void __launch_bounds__(kHcThreads) hc_fused_kernel(HcFusedArgs a) {
+    __shared__ __align__(16) float hs[kHcCols];
+    __shared__ float s_red[R + 1][8];
+    __shared__ float s_tot[18];
+    __shared__ float s_sb[21];
+    __shared__ float s_mix[17];
+    __shared__ float s_pre[4];
+    __shared__ float s_z[9];
+    __shared__ float s_r[12];
+    __shared__ float s_rt[12];
+    __shared__ float s_e[16];
+    __shared__ float s_neg[16];
+    __shared__ float s_rms_inv;
+    __shared__ float s_norm[8];
+    __shared__ float s_amax[80];
+    __shared__ float s_dq[80];
+    __shared__ float s_rq[80];
+    __shared__ int s_slow; // a q8_1 block with 0 < max < 2^-112 exists (never for real activations)
+    __shared__ bool s_last;
+    const int t    = int(blockIdx.y);
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    auto* hs4      = reinterpret_cast<float4*>(hs);
+
+    // 0. L2 prefetches (one warp issues them, so the others go straight to phase A): this CTA's mix rows of fn,
+    //    and, from CTA 0, the norm weights and chart constants the last CTA will need. Plain loads here would
+    //    sit in front of phase A's loads in the SM's miss queue and delay them by a DRAM round trip.
+    const int m0    = int(blockIdx.x) * R;
+    const int nrows = min(R, kHcRows - m0);
+    if (warp == 7) {
+        const char* rowp = reinterpret_cast<const char*>(a.fn + std::int64_t(m0) * kHcCols);
+        for (int l = lane; l < nrows * (kHcCols * 2 / 128); l += 32) { prefetch_l2(rowp + l * 128); }
+        if (blockIdx.x == 0) {
+            for (int l = lane; l < kHcHidden * 4 / 128; l += 32) {
+                prefetch_l2(reinterpret_cast<const char*>(a.norm_w) + l * 128);
+            }
+            if (lane == 0) {
+                prefetch_l2(a.scale);
+                prefetch_l2(a.base);
+                prefetch_l2(a.base + 16);
+            }
+        }
+    }
+    if (tid == 0) { s_slow = 0; }
+
+    // A. new h (prologue) or h itself into shared memory; the same bytes every CTA of the token computes.
+    hc_prologue<Mode>(a, t, hs4, tid);
+    __syncthreads();
+
+    // B. this CTA's mix rows (and, for CTA 0, the sum of squares) over h in hc_pre_norm_kernel's order.
+    const bool do_sq = blockIdx.x == 0;
+    float sq = 0.0F;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) { acc[r] = 0.0F; }
+    uint2 fv[kHcIters][R]; // every fn load first (one L2 round trip), then the FMAs
+#pragma unroll
+    for (int j = 0; j < kHcIters; ++j) {
+        const int col = (tid + kHcThreads * j) << 2;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            fv[j][r] = (r < nrows)
+                           ? *reinterpret_cast<const uint2*>(a.fn + std::int64_t(m0 + r) * kHcCols + col)
+                           : make_uint2(0U, 0U);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kHcIters; ++j) {
+        const int i     = tid + kHcThreads * j;
+        const float4 hv = hs4[i];
+        if (do_sq) { sq = fmaf(hv.x, hv.x, fmaf(hv.y, hv.y, fmaf(hv.z, hv.z, fmaf(hv.w, hv.w, sq)))); }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < nrows) {
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&fv[j][r].x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&fv[j][r].y));
+                acc[r] = fmaf(f0.x, hv.x, fmaf(f0.y, hv.y, fmaf(f1.x, hv.z, fmaf(f1.y, hv.w, acc[r]))));
+            }
+        }
+    }
+    if (do_sq) {
+        sq = warp_sum(sq);
+        if (lane == 0) { s_red[R][warp] = sq; }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r < nrows) {
+            const float vm = warp_sum(acc[r]);
+            if (lane == 0) { s_red[r][warp] = vm; }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float* part = a.partials + std::int64_t(t) * 18;
+        if (do_sq) {
+            float tot = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { tot += s_red[R][w]; }
+            part[0] = tot;
+        }
+        for (int r = 0; r < nrows; ++r) {
+            float tot = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { tot += s_red[r][w]; }
+            part[1 + m0 + r] = tot;
+        }
+        __threadfence();
+        const unsigned int prev = atomicAdd(a.counters + t, 1U);
+        s_last = prev == gridDim.x - 1U;
+    }
+    __syncthreads();
+    if (!s_last) { return; }
+    __threadfence();
+    // The last CTA: the partials come from L2 (one round trip), while the new h goes out.
+    float ld_part = 0.0F;
+    if (tid < 18) { ld_part = __ldcg(a.partials + std::int64_t(t) * 18 + tid); }
+    float ld_sb = 0.0F;
+    if (tid >= 32 && tid < 32 + 21) { ld_sb = tid < 32 + 4 ? a.scale[tid - 32] : a.base[tid - 32 - 4]; }
+    float nw[kHcHidden / kHcThreads];
+#pragma unroll
+    for (int j = 0; j < kHcHidden / kHcThreads; ++j) { nw[j] = a.norm_w[tid + kHcThreads * j]; }
+    if (tid == 0) { a.counters[t] = 0U; } // every CTA of this token has arrived
+    if (tid < 18) { s_tot[tid] = ld_part; }
+    if (tid >= 32 && tid < 32 + 21) { s_sb[tid - 32] = ld_sb; }
+    __syncthreads();
+    // The new h goes out from warps 1-7 while warp 0 computes the chart below (the store path of one SM takes
+    // ~1300 cycles for 40 KB, which would otherwise sit in front of the barrier). Every other CTA of this token
+    // has finished reading the old h (they arrived), and this CTA's shared copy is not touched until block_sum.
+    if constexpr (Mode != 0) {
+        if (warp != 0) {
+            auto* g4 = reinterpret_cast<float4*>(a.h + std::int64_t(t) * kHcCols);
+            for (int i = tid - 32; i < kHcCols / 4; i += kHcThreads - 32) { g4[i] = hs4[i]; }
+        }
+    }
+
+    // C. Helmert chart etc. from the 18 totals (hc_pre_norm_kernel), one warp, no block barriers.
+    const int ncols = kHcCols;
+    const float* scale = s_sb;      // [4]
+    const float* base  = s_sb + 4;  // [17]
+    if (warp == 0) {
+        if (tid == 0) {
+            const float rms = sqrtf(s_tot[0] / float(ncols) + a.mhc_eps);
+            s_rms_inv       = 1.0F / rms;
+        }
+        __syncwarp();
+        if (tid < 17) { s_mix[tid] = s_tot[tid + 1] * s_rms_inv; }
+        __syncwarp();
+        if (tid < 4) {
+            s_pre[tid] = sigmoid_f(s_mix[tid] * scale[0] + base[tid]);
+            a.post[std::int64_t(t) * 4 + tid] =
+                a.post_mag * sigmoid_f(s_mix[4 + tid] * scale[1] + base[4 + tid]);
+        }
+        if (tid < 9) { s_z[tid] = s_mix[8 + tid] * scale[2] + base[8 + tid]; }
+        __syncwarp();
+        if (tid < 12) {
+            const int m = tid % 4, n = tid / 4;
+            s_r[tid] = fmaf(kHelmert[2 + m * 3], s_z[2 + n * 3],
+                            fmaf(kHelmert[1 + m * 3], s_z[1 + n * 3],
+                                 fmaf(kHelmert[0 + m * 3], s_z[0 + n * 3], 0.0F)));
+        }
+        __syncwarp();
+        if (tid < 12) {
+            const int i0 = tid % 3, i1 = tid / 3;
+            s_rt[tid] = s_r[i1 + i0 * 4];
+        }
+        __syncwarp();
+        if (tid < 16) {
+            const int m = tid % 4, n = tid / 4;
+            const float ev = fmaf(kHelmert[2 + m * 3], s_rt[2 + n * 3],
+                                  fmaf(kHelmert[1 + m * 3], s_rt[1 + n * 3],
+                                       fmaf(kHelmert[0 + m * 3], s_rt[0 + n * 3], 0.0F)));
+            s_e[tid]          = ev;
+            const float chart = (m == n ? 0.625F : 0.125F);
+            s_neg[tid]        = -(ev / chart);
+        }
+        __syncwarp();
+        if (tid < 16) {
+            float rho = 0.0F;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) { rho = fmaxf(rho, s_neg[i]); }
+            rho += 1.0F;
+            const int m       = tid % 4, n = tid / 4;
+            const float chart = (m == n ? 0.625F : 0.125F);
+            const float ident = (m == n ? 1.0F : 0.0F);
+            const float phi   = s_e[tid] / rho + chart;
+            const float gamma = sigmoid_f(scale[3]);
+            a.comb[std::int64_t(t) * 16 + tid] = ident + gamma * (phi - ident);
+        }
+    }
+    __syncthreads();
+
+    // D. Stream collapse + RMSNorm over hidden (virtual thread tid: d = tid + 256 j).
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    float vv[kHcHidden / kHcThreads];
+    float local_sq = 0.0F;
+#pragma unroll
+    for (int j = 0; j < kHcHidden / kHcThreads; ++j) {
+        const int d = tid + kHcThreads * j;
+        // hc_pre_norm_kernel's SASS: FMUL(p1, h1), FFMA(p0, h0, .), FFMA(p2, h2, .), FFMA(p3, h3, .)
+        float v = __fmul_rn(p1, hs[kHcHidden + d]);
+        v       = __fmaf_rn(p0, hs[d], v);
+        v       = __fmaf_rn(p2, hs[2 * kHcHidden + d], v);
+        v       = __fmaf_rn(p3, hs[3 * kHcHidden + d], v);
+        vv[j]    = v;
+        local_sq = fmaf(v, v, local_sq);
+    }
+    const float tot_sq = block_sum(local_sq, s_norm);
+    const float inv    = rsqrtf(tot_sq / float(kHcHidden) + a.rms_eps);
+    // D3a: the outputs; the bf16-rounded values (what quantize_vector_activation reads) go to shared memory
+    // (h is dead after D1: every thread has passed block_sum's barriers), one 32-value q8_1 block a row of 33.
+    float* xs = hs;
+#pragma unroll
+    for (int j = 0; j < kHcHidden / kHcThreads; ++j) {
+        const int d   = tid + kHcThreads * j;
+        const float y = vv[j] * inv * nw[j];
+        const __nv_bfloat16 yb = __float2bfloat16(y);
+        if (a.norm_bf16) { a.norm_bf16[std::int64_t(t) * kHcHidden + d] = yb; }
+        if (a.norm_f32) { a.norm_f32[std::int64_t(t) * kHcHidden + d] = y; }
+        xs[(j * 8 + warp) * 33 + lane] = __bfloat162float(yb);
+    }
+    if (a.q8.qs != nullptr) {
+        if (a.q8.transposed) { __trap(); } // not used on this path (PTQ1_0 lane form)
+        __syncthreads();
+        // D3b: the 80 blocks' max and sum, one lane each, from shared memory (no shuffles). The maximum is exact
+        // in any order; the sum is quantize_q8_1_value's xor butterfly written as the tree it computes
+        // (offsets 16, 8, 4, 2, 1: x[l] + x[l + 16], then + the lane 8 on, ...), every lane ending with the same
+        // bits.
+        if (tid < 80) {
+            const float* blk = xs + tid * 33;
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 32; ++i) { v[i] = blk[i]; }
+            float amax = fabsf(v[0]);
+#pragma unroll
+            for (int i = 1; i < 32; ++i) { amax = fmaxf(amax, fabsf(v[i])); }
+            float s16[16], s8[8], s4[4];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) { s16[i] = v[i] + v[i + 16]; }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { s8[i] = s16[i] + s16[i + 8]; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { s4[i] = s8[i] + s8[i + 4]; }
+            const float s2a = s4[0] + s4[2], s2b = s4[1] + s4[3];
+            const float bsum = s2a + s2b;
+            // The block's scale d = q8_1_scale(amax) and r = 1 / d (q8_1_round's reciprocal) once a block, so the
+            // 32 values' loop below has neither a reciprocal (a subroutine call) nor a branch in it; the block's
+            // (d, sum) pair is stored here.
+            const float dq = ops::gguf::q8_1_scale(amax);
+            s_amax[tid] = amax;
+            s_dq[tid]   = dq;
+            s_rq[tid]   = __frcp_rn(dq);
+            a.q8.ds[std::int64_t(t) * (kHcHidden / 32) + tid] = make_half2(dq, bsum);
+            if (amax != 0.0F && amax < 0x1p-112f) { atomicOr(&s_slow, 1); }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < kHcHidden / kHcThreads; ++j) {
+            const int b      = j * 8 + warp;
+            const int d_idx  = tid + kHcThreads * j;
+            const float amax = s_amax[b];
+            const float dq   = s_dq[b];
+            const float r    = s_rq[b];
+            const float x    = xs[b * 33 + lane];
+            // ops::gguf::q8_1_round<true> for one value (x0 = x1 = x), the fast case; a zero block gives 0.
+            const float p = __fmul_rn(x, r);
+            const float f = roundf(__fmaf_rn(__fmaf_rn(-p, dq, x), r, p));
+            const std::int8_t q = amax == 0.0F ? std::int8_t(0) : static_cast<std::int8_t>(f);
+            a.q8.qs[std::int64_t(t) * kHcHidden + d_idx] = q;
+        }
+        if (s_slow != 0) { // blocks with 0 < amax < 2^-112 divide, as q8_1_round does: redo those values
+#pragma unroll 1
+            for (int j = 0; j < kHcHidden / kHcThreads; ++j) {
+                const int b      = j * 8 + warp;
+                const float amax = s_amax[b];
+                if (amax != 0.0F && amax < 0x1p-112f) {
+                    const float x = xs[b * 33 + lane];
+                    a.q8.qs[std::int64_t(t) * kHcHidden + tid + kHcThreads * j] =
+                        static_cast<std::int8_t>(roundf(x / s_dq[b]));
+                }
+            }
+        }
+    }
+}
+
+// h <- hc_post(h, tail or sub_out) with no norm after it (tap layers, the last layer): the prologue of
+// the fused kernel on its own, five CTAs of 128 columns each per token.
+template <int Mode>
+__global__ void __launch_bounds__(128) hc_post_tail_kernel(HcFusedArgs a) {
+    constexpr int kH4 = kHcHidden / 4;
+    const int t = int(blockIdx.y);
+    float* ht   = a.h + std::int64_t(t) * kHcCols;
+    const int i = int(blockIdx.x) * 128 + int(threadIdx.x);
+    if (i >= kH4) { return; }
+    const float* pt = a.post + std::int64_t(t) * 4;
+    const float* ct = a.comb + std::int64_t(t) * 16;
+    bool add_cpu = false;
+    float alpha  = 0.0F;
+    if constexpr (Mode == 2) {
+        add_cpu = a.products != nullptr && (a.cpu_flag == nullptr || *a.cpu_flag != 0);
+        alpha   = a.alphas != nullptr ? a.alphas[t] : 0.0F;
+    }
+    HcColumn<Mode> col;
+    hc_column_load<Mode>(a, t, i, add_cpu, col);
+    float4 n0, n1, n2, n3;
+    hc_column_mix<Mode>(a, col, pt, ct, add_cpu, alpha, n0, n1, n2, n3);
+    reinterpret_cast<float4*>(ht)[i]                 = n0;
+    reinterpret_cast<float4*>(ht + kHcHidden)[i]     = n1;
+    reinterpret_cast<float4*>(ht + 2 * kHcHidden)[i] = n2;
+    reinterpret_cast<float4*>(ht + 3 * kHcHidden)[i] = n3;
 }
 
 __global__ void hc_final_norm_kernel(const float* __restrict__ h, const float* __restrict__ norm_w,
@@ -3145,6 +3723,224 @@ __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
     }
 }
 
+// --- WP4: warp-per-token router -------------------------------------------------------------------
+// Same selection and weights as route_sigmoid_bias_kernel above, bit for bit, by one warp per token
+// instead of one thread: lane l scores experts l, l + 32, ... (sigmoid_f, the bias and the held-expert
+// bonus added in the same order), then top_k rounds of "the lanes' best heads" pick the winner by
+// (score descending, expert index ascending) with NaN scores never a candidate, exactly the total
+// order the sequential insertion list realises. The weights are the winners' unbiased scores summed
+// in rank order from 0.0f (same additions), divided by max(sum, 1e-20f) and multiplied by `scale`.
+// Fewer than top_k candidates leave the id at its rank and the weight at (0 / denom) * scale as before.
+// Pattern and key mapping adapted from iamwavecut/ninfer-all@60c6a287b:src/ops/moe_route/moe_route.cu
+// (select_token / order_key / warp_best, Apache-2.0); the scoring is Raon's.
+__device__ __forceinline__ unsigned int route_order_key(float value) {
+    // A score as an unsigned key in score order, both zeros one key (they tie in the float compare
+    // of the reference kernel). Never 0 for a number: -inf maps to 0x007fffff.
+    const unsigned int u = __float_as_uint(value == 0.0F ? 0.0F : value);
+    return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+}
+
+// One token's routing by the calling warp (all 32 lanes). `row` holds the token's logits; they are read
+// with ld.cg because the fused router GEMV's last CTA reads rows other CTAs wrote.
+template <int PerLane>
+__device__ __forceinline__ void route_token_warp(const float* __restrict__ row,
+                                                 const float* __restrict__ bias, int experts,
+                                                 int top_k, float scale, int lane,
+                                                 std::int32_t* __restrict__ ids_t,
+                                                 float* __restrict__ weights_t,
+                                                 const ExpertRouteBias& held) {
+    unsigned int key[PerLane]; // 0 = no candidate
+    float sc[PerLane];
+#pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        const int e = lane + 32 * i;
+        key[i]      = 0u;
+        sc[i]       = 0.0F;
+        if (e < experts) {
+            const float s   = sigmoid_f(__ldcg(row + e));
+            const float b   = bias ? bias[e] : 0.0F;
+            const float hb  = expert_route_bonus(held, e);
+            const float sel = s + b + hb;
+            sc[i]           = s;
+            if (sel == sel) { key[i] = route_order_key(sel); } // NaN-safe
+        }
+    }
+    int my_id   = -1; // lane r keeps rank r
+    float my_sc = 0.0F;
+#pragma unroll 1
+    for (int r = 0; r < top_k; ++r) {
+        // The lane's best head: the largest key, the lowest expert (= lowest i) among equals.
+        unsigned int top = key[0];
+        int li           = 0;
+#pragma unroll
+        for (int i = 1; i < PerLane; ++i) {
+            if (key[i] > top) {
+                top = key[i];
+                li  = i;
+            }
+        }
+        int win = lane + 32 * li;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const unsigned int other = __shfl_xor_sync(0xffffffffu, top, offset);
+            const int other_win      = __shfl_xor_sync(0xffffffffu, win, offset);
+            if (other > top || (other == top && other_win < win)) {
+                top = other;
+                win = other_win;
+            }
+        }
+        const int owner = win & 31, slot = win >> 5;
+        float w_sc      = 0.0F;
+#pragma unroll
+        for (int i = 0; i < PerLane; ++i) {
+            if (i == slot) { w_sc = sc[i]; }
+        }
+        w_sc = __shfl_sync(0xffffffffu, w_sc, owner);
+        if (top != 0u) {
+            if (lane == owner) {
+#pragma unroll
+                for (int i = 0; i < PerLane; ++i) {
+                    if (i == slot) { key[i] = 0u; }
+                }
+            }
+            if (lane == r) {
+                my_id = win;
+                my_sc = w_sc;
+            }
+        }
+    }
+    float sum = 0.0F;
+    for (int r = 0; r < top_k; ++r) { sum += __shfl_sync(0xffffffffu, my_sc, r); }
+    const float denom = fmaxf(sum, 1e-20F);
+    if (lane < top_k) {
+        ids_t[lane]     = my_id >= 0 ? my_id : lane;
+        weights_t[lane] = (my_sc / denom) * scale;
+    }
+}
+
+template <int PerLane>
+__global__ void __launch_bounds__(128)
+    route_sigmoid_bias_warp_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                   int tokens, int experts, int top_k, float scale,
+                                   std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                   ExpertRouteBias held) {
+    const int lane = threadIdx.x & 31;
+    const int t    = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (t >= tokens) { return; } // whole warps only
+    route_token_warp<PerLane>(logits + std::int64_t(t) * experts, bias, experts, top_k, scale, lane,
+                              ids + t * top_k, weights + t * top_k, held);
+}
+
+// The router GEMV (gemv_f32_kernel's arithmetic, one CTA a logit row) with the route selection folded in:
+// the last CTA to finish (atomic counter, self-resetting) routes every token with one warp each. One
+// launch instead of two on the pre-publish critical path.
+// gemv_f32_kernel runs 256 threads a CTA, which at 128 rows is 4 CTAs a SM and a second wave of 8 CTAs; this
+// kernel runs 128 physical threads that each play two of its 256 "virtual" threads (v = p and p + 128),
+// so every per-thread accumulation (elements v + 256 j in ascending j, the same fused statements) and
+// every reduction step (warp_sum over the 32 lanes of virtual warp w, then the eight warp totals through
+// warp_sum) is the original's, and all 128 CTAs are resident at once.
+template <int PerLane>
+__global__ void __launch_bounds__(128)
+    gemv_f32_route_kernel(int m, int n, int k, const float* __restrict__ w,
+                          const float* __restrict__ x, float* __restrict__ out,
+                          const float* __restrict__ bias, int top_k, float scale,
+                          std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                          ExpertRouteBias held, unsigned int* __restrict__ counter) {
+    const int row = blockIdx.x;
+    const float* wr = w + std::int64_t(row) * k;
+    float acc_lo[kGemvMaxN], acc_hi[kGemvMaxN]; // virtual threads p and p + 128
+#pragma unroll
+    for (int t = 0; t < kGemvMaxN; ++t) { acc_lo[t] = 0.0F; acc_hi[t] = 0.0F; }
+    const int k4      = k >> 2;
+    const float4* wr4 = reinterpret_cast<const float4*>(wr);
+    // Every weight load (and token 0's input) is issued before the first FMA: the loop of gemv_f32_kernel
+    // pays one L2 round trip per iteration, this pays one. Per virtual thread the elements are still
+    // v + 256 j in ascending j with the same statement.
+    constexpr int kIter = 3; // ceil(640 / 256); k4 <= 768 (hidden <= 3072) takes this path
+    if (k4 <= 256 * kIter) {
+        float4 wl[kIter], wh[kIter], xl[kIter], xh[kIter];
+#pragma unroll
+        for (int j = 0; j < kIter; ++j) {
+            const int il = int(threadIdx.x) + 256 * j, ih = il + 128;
+            if (il < k4) { wl[j] = wr4[il]; xl[j] = reinterpret_cast<const float4*>(x)[il]; }
+            if (ih < k4) { wh[j] = wr4[ih]; xh[j] = reinterpret_cast<const float4*>(x)[ih]; }
+        }
+#pragma unroll
+        for (int j = 0; j < kIter; ++j) {
+            const int il = int(threadIdx.x) + 256 * j, ih = il + 128;
+            if (il < k4) { acc_lo[0] += wl[j].x * xl[j].x + wl[j].y * xl[j].y + wl[j].z * xl[j].z + wl[j].w * xl[j].w; }
+            if (ih < k4) { acc_hi[0] += wh[j].x * xh[j].x + wh[j].y * xh[j].y + wh[j].z * xh[j].z + wh[j].w * xh[j].w; }
+        }
+#pragma unroll
+        for (int t = 1; t < kGemvMaxN; ++t) {
+            if (t < n) {
+#pragma unroll
+                for (int j = 0; j < kIter; ++j) {
+                    const int il = int(threadIdx.x) + 256 * j, ih = il + 128;
+                    if (il < k4) {
+                        const float4 xv = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[il];
+                        acc_lo[t] += wl[j].x * xv.x + wl[j].y * xv.y + wl[j].z * xv.z + wl[j].w * xv.w;
+                    }
+                    if (ih < k4) {
+                        const float4 xv = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[ih];
+                        acc_hi[t] += wh[j].x * xv.x + wh[j].y * xv.y + wh[j].z * xv.z + wh[j].w * xv.w;
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float* acc = half == 0 ? acc_lo : acc_hi;
+            for (int i = int(threadIdx.x) + 128 * half; i < k4; i += 256) {
+                const float4 wv = wr4[i];
+#pragma unroll
+                for (int t = 0; t < kGemvMaxN; ++t) {
+                    if (t < n) {
+                        const float4 xv = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[i];
+                        acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                    }
+                }
+            }
+        }
+    }
+    // (k is a multiple of 4 on the routed shape; the scalar tail of gemv_f32_kernel does not exist here.)
+    __shared__ float smem[8];
+    __shared__ bool s_last;
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+#pragma unroll
+    for (int t = 0; t < kGemvMaxN; ++t) {
+        if (t >= n) { break; }
+        const float lo = warp_sum(acc_lo[t]); // virtual warp `warp`
+        const float hi = warp_sum(acc_hi[t]); // virtual warp 4 + `warp`
+        if (lane == 0) {
+            smem[warp]     = lo;
+            smem[4 + warp] = hi;
+        }
+        __syncthreads();
+        float total = 0.0F;
+        if (warp == 0) {
+            total = lane < 8 ? smem[lane] : 0.0F;
+            total = warp_sum(total);
+            if (lane == 0) { out[std::int64_t(t) * m + row] = total; }
+        }
+        __syncthreads(); // smem is reused by the next token
+    }
+    if (threadIdx.x == 0) {
+        __threadfence();
+        s_last = atomicAdd(counter, 1U) == gridDim.x - 1U;
+    }
+    __syncthreads();
+    if (!s_last) { return; }
+    __threadfence();
+    if (threadIdx.x == 0) { *counter = 0U; }
+    for (int t = warp; t < n; t += 4) {
+        route_token_warp<PerLane>(out + std::int64_t(t) * m, bias, m, top_k, scale, lane,
+                                  ids + t * top_k, weights + t * top_k, held);
+    }
+}
+
 __global__ void moe_combine_replace_kernel(float* __restrict__ y,
                                            const unsigned long long* __restrict__ fixed,
                                            std::int64_t n) {
@@ -3417,6 +4213,117 @@ void hc_post_inplace(float* h, const float* sub_out, const float* post, const fl
                      int tokens, int hidden, cudaStream_t stream) {
     if (tokens <= 0 || hidden <= 0) { return; }
     hc_post_inplace_kernel<<<tokens, 256, 0, stream>>>(h, sub_out, post, comb, tokens, hidden);
+    RAON_CUDA_CHECK(cudaGetLastError());
+}
+
+bool hc_fused_supported(int tokens, int hidden) {
+    return wp4_enabled(kWp4HcFuse) && hidden == kHcHidden && tokens >= 1 && tokens <= kHcFusedMaxTokens;
+}
+
+namespace {
+
+int hc_rows_per_cta(int tokens) {
+    static const int forced = [] {
+        const char* v = std::getenv("NINFER_RAON_HC_ROWS");
+        return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+    }();
+    if (forced >= 1) { return forced; }
+    // One SM's L2 port bounds the mix-row scan, so spread the 17 rows of a token over as many CTAs as
+    // keep the grid within the 30 SMs (measured best per token count).
+    if (tokens <= 1) { return 1; }
+    if (tokens <= 3) { return 2; }
+    return 3;
+}
+
+int hc_mc_max_tokens() {
+    static const int v = [] {
+        const char* e = std::getenv("NINFER_RAON_HC_MC_MAX_T");
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 4;
+    }();
+    return v;
+}
+
+HcFusedArgs hc_fused_args(const HcPostInputs* post, float* h, const __nv_bfloat16* fn,
+                          const float* scale, const float* base, const float* norm_w, int tokens,
+                          float mhc_eps, float rms_eps, float post_mag, float* post_io,
+                          float* comb_io, __nv_bfloat16* norm_bf16, float* norm_f32, void* q8_out,
+                          const HcFusedWork& work) {
+    HcFusedArgs a{};
+    a.h = h; a.fn = fn; a.scale = scale; a.base = base; a.norm_w = norm_w;
+    a.mhc_eps = mhc_eps; a.rms_eps = rms_eps; a.post_mag = post_mag;
+    a.post = post_io; a.comb = comb_io; a.norm_bf16 = norm_bf16; a.norm_f32 = norm_f32;
+    a.q8 = ops::gguf::make_q8_sink(q8_out, kHcHidden, tokens, false);
+    if (post != nullptr) {
+        a.sub_out = post->sub_out; a.fixed = post->fixed; a.products = post->products;
+        a.cpu_flag = post->cpu_flag; a.shared = post->shared; a.steer = post->steer;
+        a.alphas = post->alphas;
+    }
+    a.partials = work.partials; a.counters = work.counters;
+    a.tokens = tokens;
+    int rows = work.rows_per_cta >= 1 ? work.rows_per_cta : hc_rows_per_cta(tokens);
+    a.rows_per_cta = rows <= 1 ? 1 : (rows == 2 ? 2 : 3); // instantiated: 1, 2, 3
+    return a;
+}
+
+} // namespace
+
+void hc_pre_norm_fused(const HcPostInputs* post, float* h, const __nv_bfloat16* fn,
+                       const float* scale, const float* base, const float* norm_w, int tokens,
+                       int hidden, float mhc_eps, float rms_eps, float post_mag, float* post_io,
+                       float* comb_io, __nv_bfloat16* norm_bf16, float* norm_f32, void* q8_out,
+                       const HcFusedWork& work, cudaStream_t stream) {
+    if (!hc_fused_supported(tokens, hidden)) {
+        throw std::invalid_argument("raon1 hc_pre_norm_fused: unsupported shape");
+    }
+    if (tokens > hc_mc_max_tokens()) {
+        // Wide verify: no SM headroom for a CTA-per-row-group scan (measured: no faster than the single-CTA
+        // kernel), so keep hc_pre_norm_kernel but still fold the prologue (hc_post / MoE tail) into one kernel
+        // and quantize with the ggml kernel. Same bytes either way.
+        if (post != nullptr) { hc_post_tail(*post, h, post_io, comb_io, tokens, hidden, stream); }
+        hc_pre_norm(h, fn, scale, base, norm_w, tokens, hidden, mhc_eps, rms_eps, post_mag, post_io,
+                    comb_io, norm_bf16, norm_f32, stream);
+        if (q8_out != nullptr) {
+            if (norm_bf16 == nullptr) { throw std::invalid_argument("raon1 hc_pre_norm_fused: q8 needs norm_bf16"); }
+            ops::gguf::quantize_vector_activation(norm_bf16, hidden, tokens, nullptr, q8_out, stream,
+                                                  false);
+        }
+        return;
+    }
+    const HcFusedArgs a = hc_fused_args(post, h, fn, scale, base, norm_w, tokens, mhc_eps, rms_eps,
+                                        post_mag, post_io, comb_io, norm_bf16, norm_f32, q8_out, work);
+    const dim3 grid((kHcRows + a.rows_per_cta - 1) / a.rows_per_cta, unsigned(tokens));
+    const int mode = post == nullptr ? 0 : (post->sub_out != nullptr ? 1 : 2);
+#define WP4_HC_LAUNCH(M, RR) hc_fused_kernel<M, RR><<<grid, kHcThreads, 0, stream>>>(a)
+#define WP4_HC_BY_ROWS(M)                                                                          \
+    switch (a.rows_per_cta) {                                                                      \
+    case 1: WP4_HC_LAUNCH(M, 1); break;                                                            \
+    case 2: WP4_HC_LAUNCH(M, 2); break;                                                            \
+    default: WP4_HC_LAUNCH(M, 3); break;                                                           \
+    }
+    if (mode == 0) { WP4_HC_BY_ROWS(0) }
+    else if (mode == 1) { WP4_HC_BY_ROWS(1) }
+    else { WP4_HC_BY_ROWS(2) }
+#undef WP4_HC_BY_ROWS
+#undef WP4_HC_LAUNCH
+    RAON_CUDA_CHECK(cudaGetLastError());
+}
+
+void hc_post_tail(const HcPostInputs& post, float* h, const float* post_in, const float* comb_in,
+                  int tokens, int hidden, cudaStream_t stream) {
+    if (!hc_fused_supported(tokens, hidden)) {
+        throw std::invalid_argument("raon1 hc_post_tail: unsupported shape");
+    }
+    HcFusedArgs a{};
+    a.h = h; a.post = const_cast<float*>(post_in); a.comb = const_cast<float*>(comb_in);
+    a.sub_out = post.sub_out; a.fixed = post.fixed; a.products = post.products;
+    a.cpu_flag = post.cpu_flag; a.shared = post.shared; a.steer = post.steer; a.alphas = post.alphas;
+    a.tokens = tokens;
+    const dim3 grid((kHcHidden / 4 + 127) / 128, unsigned(tokens));
+    if (post.sub_out != nullptr) {
+        hc_post_tail_kernel<1><<<grid, 128, 0, stream>>>(a);
+    } else {
+        hc_post_tail_kernel<2><<<grid, 128, 0, stream>>>(a);
+    }
     RAON_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3817,12 +4724,74 @@ void situ_matrix(const float* gu, int pairs, int width, float gate_cap, float up
                                            SituMiddle{gu, width, gate_cap, up_cap}, out, stream);
 }
 
+bool wp4_enabled(unsigned bit) {
+    static const unsigned mask = [] {
+        const char* v = std::getenv("NINFER_RAON_WP4");
+        return v != nullptr && v[0] != '\0' ? unsigned(std::strtoul(v, nullptr, 0)) : 0xFFFFFFFFu;
+    }();
+    return (mask & bit) != 0;
+}
+
+void route_sigmoid_bias_reference(const float* logits, const float* bias, int tokens, int experts,
+                                  int top_k, float scale, std::int32_t* ids, float* weights,
+                                  cudaStream_t stream, const ExpertRouteBias& held) {
+    if (tokens <= 0) { return; }
+    route_sigmoid_bias_kernel<<<tokens, 32, 0, stream>>>(logits, bias, experts, top_k, scale, ids,
+                                                         weights, held);
+    RAON_CUDA_CHECK(cudaGetLastError());
+}
+
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held) {
     if (tokens <= 0) { return; }
-    route_sigmoid_bias_kernel<<<tokens, 32, 0, stream>>>(logits, bias, experts, top_k, scale, ids,
-                                                         weights, held);
+    if (wp4_enabled(kWp4Route) && top_k >= 1 && top_k <= 16 && experts >= 1 && experts <= 512) {
+        // Up to eight tokens (a decode or verify step): one warp a CTA so the tokens spread over SMs.
+        const int warps = tokens <= 8 ? 1 : 4;
+        const int grid  = (tokens + warps - 1) / warps;
+        if (experts <= 128) {
+            route_sigmoid_bias_warp_kernel<4><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        } else if (experts <= 256) {
+            route_sigmoid_bias_warp_kernel<8><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        } else {
+            route_sigmoid_bias_warp_kernel<16><<<grid, 32 * warps, 0, stream>>>(
+                logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+        }
+        RAON_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    route_sigmoid_bias_reference(logits, bias, tokens, experts, top_k, scale, ids, weights, stream,
+                                 held);
+}
+
+bool router_gemv_route_supported(int experts, int tokens, int hidden, int top_k) {
+    return wp4_enabled(kWp4RouterFuse) && wp4_enabled(kWp4Route) && tokens >= 1 &&
+           tokens <= kGemvMaxN && experts >= 1 && experts <= 512 && top_k >= 1 && top_k <= 16 &&
+           hidden > 0 && hidden % 4 == 0;
+}
+
+void router_gemv_route(int experts, int tokens, int hidden, const float* w, const float* x,
+                       float* logits, const float* bias, int top_k, float scale, std::int32_t* ids,
+                       float* weights, unsigned int* counter, cudaStream_t stream,
+                       const ExpertRouteBias& held) {
+    if (!router_gemv_route_supported(experts, tokens, hidden, top_k)) {
+        throw std::invalid_argument("raon1 router_gemv_route: unsupported shape");
+    }
+    if (experts <= 128) {
+        gemv_f32_route_kernel<4><<<experts, 128, 0, stream>>>(experts, tokens, hidden, w, x, logits,
+                                                              bias, top_k, scale, ids, weights, held,
+                                                              counter);
+    } else if (experts <= 256) {
+        gemv_f32_route_kernel<8><<<experts, 128, 0, stream>>>(experts, tokens, hidden, w, x, logits,
+                                                              bias, top_k, scale, ids, weights, held,
+                                                              counter);
+    } else {
+        gemv_f32_route_kernel<16><<<experts, 128, 0, stream>>>(experts, tokens, hidden, w, x, logits,
+                                                               bias, top_k, scale, ids, weights, held,
+                                                               counter);
+    }
     RAON_CUDA_CHECK(cudaGetLastError());
 }
 
