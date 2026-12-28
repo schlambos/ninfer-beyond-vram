@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <utility>
 
 namespace ninfer {
 
@@ -99,6 +100,13 @@ public:
               const std::function<void(const QueuedReadResult&)>& completed,
               const std::function<void(std::size_t)>& submitted);
     [[nodiscard]] const char* backend() const noexcept;
+    // Register pre-allocated host memory regions with Linux io_uring (IORING_REGISTER_BUFFERS)
+    // so O_DIRECT reads inside those regions issue IORING_OP_READ_FIXED without per-I/O page
+    // pinning (adapted from V3sr/chonk.cpp 98632185a). Gracefully returns false on unsupported
+    // platforms or tight RLIMIT_MEMLOCK and falls back to IORING_OP_READ.
+    bool register_buffers(std::span<const std::pair<void*, std::size_t>> regions);
+    [[nodiscard]] bool using_fixed_buffers() const noexcept;
+    [[nodiscard]] bool using_sqpoll() const noexcept;
 
 private:
     struct Impl;

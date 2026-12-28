@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ninfer {
@@ -80,7 +81,18 @@ public:
                                            bool bypass_gate = false);
     [[nodiscard]] std::uint8_t* stage_buf(std::int32_t slot, std::size_t blob_idx) noexcept;
     void stage_commit(std::int32_t slot, bool force_main = false) noexcept;
+    // Commit a staged slot and atomically hold 1 prefetch pin on it (thread-safe for zero-copy
+    // direct-to-HostTier NVMe lookahead without pf_mem_base or CPU memcpy).
+    void stage_commit_pinned(std::int32_t slot, bool force_main = false) noexcept;
+    // Touch a known pinned/resident slot on hit (promotes SLRU probationary -> protected).
+    void touch_hit(std::int32_t slot, bool count_stats = true) noexcept;
     void stage_abort(std::int32_t slot) noexcept;
+
+    // Switch SLRU protected fraction between narrow (default 70%) and wide-Q (default 50%)
+    // to prevent probationary thrashing at Q>=12.
+    void set_wide_slru_mode(bool wide_q) noexcept;
+    // Contiguous pinned slab (base, bytes) list for io_uring IORING_REGISTER_BUFFERS.
+    [[nodiscard]] std::vector<std::pair<void*, std::size_t>> registered_regions() const;
 
     void release_to_vram(std::size_t layer, std::int32_t expert) noexcept;
     void clear() noexcept;
