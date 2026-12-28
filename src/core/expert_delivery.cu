@@ -761,6 +761,7 @@ struct ExpertDelivery::Impl {
         bool          joined = false;
         std::byte*    join_dst[2]{nullptr, nullptr};
         bool          join_force_main = false;
+        bool          join_admit_host = true;
         bool          join_fallback_needed = false;
     };
     std::unique_ptr<AsyncPfSlot[]> async_pf_slots;
@@ -5947,7 +5948,7 @@ struct ExpertDelivery::Impl {
                     if (k < async_pf_map.size() && async_pf_map[k] == s) { async_pf_map[k] = -1; }
                 }
                 if (ps.hslot >= 0) {
-                    if (!ps.failed) {
+                    if (!ps.failed && ps.join_admit_host) {
                         host_cache->stage_commit(ps.hslot, ps.join_force_main);
                     } else {
                         host_cache->stage_abort(ps.hslot);
@@ -6344,7 +6345,33 @@ struct ExpertDelivery::Impl {
         }
     }
 
-    void flush_unified_async_demand(cudaStream_t stream, ExpertDeliveryStats& delta) {
+    void run_joined_async_fallbacks(cudaStream_t stream, ExpertDeliveryStats* delta_out) {
+        if (!unified_async_io || !async_pf_slots) { return; }
+        for (const std::int16_t s : serve_async_joined_slots) {
+            if (s < 0 || std::size_t(s) >= kAsyncPfSlots) { continue; }
+            auto& ps = async_pf_slots[std::size_t(s)];
+            if (!ps.join_fallback_needed) { continue; }
+            ps.join_fallback_needed = false;
+            const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
+            for (std::uint32_t b = 0; b < ps.nb; ++b) {
+                const auto& ex = blobs[b].extents[0];
+                CUDA_CHECK(ninfer::wait_for_event(copied[half]));
+                auto* sb = static_cast<std::uint8_t*>(staging->data()) + half * half_bytes;
+                FileRead fr{ex.file, ex.offset, {sb, std::size_t(ex.bytes)}};
+                files->read(std::span<const FileRead>(&fr, 1));
+                transfer(stream, ps.join_dst[b], sb, std::size_t(ex.bytes),
+                         cudaMemcpyHostToDevice);
+                record(copied[half], stream);
+                half = 1 - half;
+                if (delta_out) {
+                    delta_out->read_bytes += ex.bytes;
+                    delta_out->copied_bytes += ex.bytes;
+                }
+            }
+        }
+    }
+
+    void flush_unified_async_demand(cudaStream_t stream, ExpertDeliveryStats* delta_out) {
         // Unified persistent async io_uring demand + piggybacked L+1/L+2/L+3 prefetch path:
         // submits Layer L demand ops (group 0) + background prefetch ops (group 1) on the single
         // service-thread cold_queue, fires sub-piece H2D immediately as each piece (demand OR
@@ -6585,28 +6612,7 @@ struct ExpertDelivery::Impl {
                                 std::to_string(first_demand_err) + ")");
         }
 
-        // Lossless fallback if any joined in-flight prefetch hit an I/O error: read via
-        // synchronous FileReadPool into staging without disturbing live kAsyncGroupPf SQEs!
-        for (const std::int16_t s : serve_async_joined_slots) {
-            if (s < 0 || std::size_t(s) >= kAsyncPfSlots) { continue; }
-            auto& ps = async_pf_slots[std::size_t(s)];
-            if (!ps.join_fallback_needed) { continue; }
-            ps.join_fallback_needed = false;
-            const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
-            for (std::uint32_t b = 0; b < ps.nb; ++b) {
-                const auto& ex = blobs[b].extents[0];
-                CUDA_CHECK(ninfer::wait_for_event(copied[half]));
-                auto* sb = static_cast<std::uint8_t*>(staging->data()) + half * half_bytes;
-                FileRead fr{ex.file, ex.offset, {sb, std::size_t(ex.bytes)}};
-                files->read(std::span<const FileRead>(&fr, 1));
-                transfer(stream, ps.join_dst[b], sb, std::size_t(ex.bytes),
-                         cudaMemcpyHostToDevice);
-                record(copied[half], stream);
-                half = 1 - half;
-                delta.read_bytes += ex.bytes;
-                delta.copied_bytes += ex.bytes;
-            }
-        }
+        run_joined_async_fallbacks(stream, delta_out);
     }
 
     void poll_gpu_lookahead() {
@@ -6791,6 +6797,7 @@ struct ExpertDelivery::Impl {
                         ps.used = true;
                         ps.joined = true;
                         ps.join_force_main = force_host_main;
+                        ps.join_admit_host = admit_host;
                         ps.join_fallback_needed = false;
                         for (std::size_t b = 0; b < blobs.size(); ++b) {
                             ps.join_dst[b] = target_fn(b);
@@ -7451,7 +7458,32 @@ struct ExpertDelivery::Impl {
     // With `share`, the CPU share's reads join this submission after the staged ones: they overlap
     // the copies' reads instead of starting when the last copy is queued, and share_read_us takes
     // their part of its time by bytes.
-    void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
+    void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr,
+                     ExpertDeliveryStats* delta_out = nullptr) {
+        const bool use_unified =
+            unified_async_io && cold_demand && !direct && !xport_enabled &&
+            share == nullptr && cold_queue != nullptr;
+        if (use_unified) {
+            if (!batch_reads.empty() || !serve_async_joined_slots.empty()) {
+                flush_unified_async_demand(stream, delta_out);
+            }
+            return;
+        }
+        if (unified_async_io && cold_queue &&
+            (cold_queue->async_inflight() > 0 || !serve_async_joined_slots.empty())) {
+            // Non-unified path (e.g. share != nullptr CPU overlap or wide): drain live async
+            // prefetch ops WITH handle_async_pf_completion(..., stream) BEFORE cold_queue->read()
+            // so drain_async({}) is never called with live kAsyncGroupPf ops!
+            auto pf_drain_cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+                if ((tag & kAsyncTagPfBit) != 0) {
+                    handle_async_pf_completion(tag, res, stream);
+                }
+            };
+            if (cold_queue->async_inflight() > 0) {
+                cold_queue->drain_async(pf_drain_cb);
+            }
+            run_joined_async_fallbacks(stream, delta_out);
+        }
         if (batch_reads.empty() && direct_reads.empty()) { return; }
         const bool used_staging = (staging_cursor > 0 || direct != nullptr);
         if (used_staging) { CUDA_CHECK(ninfer::wait_for_event(copied[half])); }
@@ -8097,19 +8129,16 @@ struct ExpertDelivery::Impl {
             }
         }
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
-        const bool use_unified_demand =
+        const bool ram_only_unified =
             unified_async_io && cold_demand && !direct && !xport_enabled &&
-            share_reads == nullptr && cold_queue != nullptr;
-        if (use_unified_demand) {
-            if (!batch_reads.empty() || !serve_async_joined_slots.empty()) {
-                flush_unified_async_demand(stream, delta);
-            } else {
-                // Zero-SSD RAM-only layer (~35% of decode layers): pump L+1/L+2/L+3 prefetches
-                // asynchronously into cold_queue while GPU executes RAM H2D copies!
-                pump_unified_async_pf(int(call_layer), /*allow_submit=*/true, 4U);
-            }
+            share_reads == nullptr && cold_queue != nullptr &&
+            batch_reads.empty() && serve_async_joined_slots.empty();
+        if (ram_only_unified) {
+            // Zero-SSD RAM-only layer (~35% of decode layers): pump L+1/L+2/L+3 prefetches
+            // asynchronously into cold_queue while GPU executes RAM H2D copies!
+            pump_unified_async_pf(int(call_layer), /*allow_submit=*/true, 4U);
         } else {
-            flush_reads(stream, direct ? nullptr : share_reads);
+            flush_reads(stream, direct ? nullptr : share_reads, &delta);
         }
         if (!serve_pf_waits.empty()) {
             // Ready-first 2-pass poll over serve_pf_waits: launch batched H2D for every
