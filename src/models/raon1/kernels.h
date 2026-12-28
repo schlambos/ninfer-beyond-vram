@@ -77,6 +77,45 @@ void hc_pre_norm(const float* h, const __nv_bfloat16* fn, const float* scale, co
 void hc_post_inplace(float* h, const float* sub_out, const float* post, const float* comb,
                      int tokens, int hidden, cudaStream_t stream);
 
+// ---- WP4 fused kernels (bit-identical to the separate kernels they replace) ----------------------
+// Scratch of the multi-CTA hc_pre_norm: partials [kHcFusedMaxTokens][18] FP32 (any contents) and
+// counters [kHcFusedMaxTokens] unsigned, zero at first use (the kernel leaves them zero).
+inline constexpr int kHcFusedMaxTokens = 8;
+struct HcFusedWork {
+    float* partials          = nullptr;
+    unsigned int* counters   = nullptr;
+    int rows_per_cta         = 0; // 1..6 mix rows a CTA scans (tests sweep it); 0 = by token count
+};
+// The sub-block output a hc_post applies: either `sub_out` [T][H] FP32, or (sub_out == nullptr) the MoE
+// tail: y = float(double(int64(fixed (+ products when *cpu_flag != 0))) * 2^-32) + shared, then
+// fmaf(alphas[t], steer[d], y) when steer != nullptr and alphas[t] != 0 -- exactly add_fixed,
+// moe_combine_replace, add_f32 and add_effort_steer in that order. `fixed` is only read.
+struct HcPostInputs {
+    const float* sub_out                  = nullptr;
+    const unsigned long long* fixed       = nullptr;
+    const unsigned long long* products    = nullptr;
+    const std::int32_t* cpu_flag          = nullptr;
+    const float* shared                   = nullptr;
+    const float* steer                    = nullptr;
+    const float* alphas                   = nullptr;
+};
+// True when the fused kernels may run: NINFER_RAON_WP4 bit 2, 1..8 tokens, hidden 2560.
+bool hc_fused_supported(int tokens, int hidden);
+// h <- hc_post(h, post, comb, sub-block output) when `post` is given (post_io / comb_io are read for it),
+// then hc_pre_norm of the new h (post_io / comb_io, norm_bf16 and norm_f32 written as hc_pre_norm does),
+// and, when q8_out is not null, the planar q8_1 activation of norm_bf16 (gguf::vector_activation_bytes(
+// hidden, tokens) bytes) as gguf::quantize_vector_activation writes it. With post == nullptr it is
+// hc_pre_norm (+ quantize).
+void hc_pre_norm_fused(const HcPostInputs* post, float* h, const __nv_bfloat16* fn,
+                       const float* scale, const float* base, const float* norm_w, int tokens,
+                       int hidden, float mhc_eps, float rms_eps, float post_mag, float* post_io,
+                       float* comb_io, __nv_bfloat16* norm_bf16, float* norm_f32, void* q8_out,
+                       const HcFusedWork& work, cudaStream_t stream);
+// h <- hc_post(h, post_in, comb_in, sub-block output) alone (the layers whose output is tapped, the
+// last layer): the same statements as hc_post_inplace after the tail kernels.
+void hc_post_tail(const HcPostInputs& post, float* h, const float* post_in, const float* comb_in,
+                  int tokens, int hidden, cudaStream_t stream);
+
 // Final collapse: mean_s h[t][s] -> RMSNorm(output_norm, rms_eps) -> BF16 [T][H].
 void hc_final_norm(const float* h, const float* output_norm, int tokens, int hidden, float rms_eps,
                    __nv_bfloat16* out_bf16, cudaStream_t stream);
@@ -221,9 +260,13 @@ void scatter_add_weighted_f32(float* dst, const float* src, const std::int32_t* 
 
 // WP4 per-layer latency kernels. NINFER_RAON_WP4 is a bit mask read once (default: all on):
 //   1 warp-per-token router, 2 fused hc_post/tail + multi-CTA hc_pre_norm (+Q8 epilogue),
-//   4 cross-layer deferred tail/hc_post, 8 pre-publish reorder (memset after publish, missing-route
-//   sort before the wait). 0 restores the one-thread router and the separate tail/hc kernels.
-enum Wp4Bits : unsigned { kWp4Route = 1U, kWp4HcFuse = 2U, kWp4Defer = 4U, kWp4Reorder = 8U };
+//   4 cross-layer deferred tail/hc_post, 8 pre-publish reorder (fixed-sum memset after the publish,
+//   missing-pass gate-up zeroing before the wait),
+//   16 router GEMV + route selection in one launch. 0 restores the one-thread router and the separate
+//   tail/hc kernels.
+enum Wp4Bits : unsigned {
+    kWp4Route = 1U, kWp4HcFuse = 2U, kWp4Defer = 4U, kWp4Reorder = 8U, kWp4RouterFuse = 16U
+};
 bool wp4_enabled(unsigned bit);
 
 // Sigmoid+bias top-k route. Dispatches to the warp-per-token kernel (bit-identical outputs) unless
@@ -236,6 +279,15 @@ void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int 
 void route_sigmoid_bias_reference(const float* logits, const float* bias, int tokens, int experts,
                                   int top_k, float scale, std::int32_t* ids, float* weights,
                                   cudaStream_t stream, const ExpertRouteBias& held = {});
+
+// Router GEMV (out[t][e] = sum_k w[e][k] x[t][k], gemm_f32's arithmetic) and the route selection in one
+// launch: logits, ids [tokens][top_k] and weights come out as gemm_f32 followed by route_sigmoid_bias
+// produce them. `counter` is one unsigned word, zero between launches (left zero by the kernel).
+bool router_gemv_route_supported(int experts, int tokens, int hidden, int top_k);
+void router_gemv_route(int experts, int tokens, int hidden, const float* w, const float* x,
+                       float* logits, const float* bias, int top_k, float scale, std::int32_t* ids,
+                       float* weights, unsigned int* counter, cudaStream_t stream,
+                       const ExpertRouteBias& held = {});
 
 void moe_combine_replace(float* y, int tokens, int width, const unsigned long long* fixed,
                          cudaStream_t stream);
