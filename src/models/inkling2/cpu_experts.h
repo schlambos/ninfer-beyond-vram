@@ -35,9 +35,14 @@ public:
     // to eight, a wider decode call's in groups of eight.
     static constexpr int kMaxTokens = ops::kMaximumDecodeRows;
 
-    // Each layer's gate_up scales by expert (empty: 1), and SiTU's caps.
+    // Each layer's gate_up scales by expert (empty: 1), and SiTU's caps. `max_tokens` (default
+    // kMaxTokens) is the widest call the products take: Raon-1's prompt calls run the CPU share on
+    // the vector columns up to it (the per-expert jobs size their own columns, so only the call's
+    // input and product buffers grow with it).
     CpuExperts(std::vector<CpuExpertLayer> layers, std::vector<std::vector<float>> gate_up_scales,
-               int hidden, int width, int top_k, float gate_cap, float up_cap);
+               int hidden, int width, int top_k, float gate_cap, float up_cap,
+               int max_tokens = kMaxTokens);
+    [[nodiscard]] int max_tokens() const noexcept { return max_tokens_; }
 
     // Whether the CPU computes this layer's products.
     [[nodiscard]] static bool computes(const CpuExpertLayer& layer, int hidden, int width) noexcept;
@@ -66,7 +71,7 @@ private:
 
     std::vector<CpuExpertLayer> layers_;
     std::vector<std::vector<float>> gate_up_scales_;
-    int hidden_ = 0, width_ = 0, top_k_ = 0;
+    int hidden_ = 0, width_ = 0, top_k_ = 0, max_tokens_ = kMaxTokens;
     float gate_cap_ = 0, up_cap_ = 0;
     ops::GgufCpuBackend backend_;
     std::vector<Job> jobs_;
