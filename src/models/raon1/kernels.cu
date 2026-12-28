@@ -2342,6 +2342,11 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
     constexpr int PVKs     = Bc / 16;
     constexpr float kLog2E = 1.4426950408889634074F;
 
+    // 16-byte KV loads a thread has in flight before its first staging store (Turing copies
+    // synchronously, so serial load-use rounds expose the full DRAM latency each; batching after
+    // ninfer-all@60c6a287b small_t_sm75.cuh kStageBatch).
+    constexpr int kStageBatch = 3;
+
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* s_kv  = reinterpret_cast<__half*>(smem_raw);
     float* s_part = reinterpret_cast<float*>(smem_raw + Bc * kLat * sizeof(__half));
@@ -2411,6 +2416,16 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
             q_reg[k][1] = q_reg[k][3] = 0u;
         }
     }
+    if constexpr (Br < kGroupRows) {
+        // The 64-row CTA voted on every Q element of its group for the exact-FP32 fallback; the CTAs
+        // of a smaller tiling also scan their siblings' rows so that the decision stays the same.
+        const int g_end = min(group_base + kGroupRows, total_rows);
+        for (int r = group_base; r < g_end; ++r) {
+            if (r >= row_base && r < row_base + Br) { continue; }
+            const unsigned* qw = reinterpret_cast<const unsigned*>(a.q_packed + std::int64_t(r) * kLat);
+            for (int i = tid; i < kLat / 2; i += Threads) { q_ok = q_ok && bf16x2_fits_f16(qw[i]); }
+        }
+    }
     if (__syncthreads_and(q_ok ? 1 : 0) == 0) {
         mla_decode_exact_fp32_fallback<MTiles>(a.q_packed, kv_sq, a.positions, a.tokens, a.splits,
                                                a.scale, a.partial, row_base, total_rows, split,
@@ -2431,21 +2446,43 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
     const int pv_r_in_tile      = b_rin + (((lane >> 3) & 1) << 3);
     const int pv_c_in_tile      = (lane >> 4) << 3;
     const int sp_mt_off         = mt * 4 * 16 * Bc;
+    // XOR the n8-block index of a row with a function of the row so that a half-warp of LDS.64 / STS
+    // touches 32 distinct banks (Bc = 16: rows alternate 0/16 banks, XOR with bit 1 of gid; Bc = 32:
+    // every row starts at bank 0, XOR with gid & 3). A pure permutation of the exchange buffer.
+    const int sp_x              = (Bc == 16) ? ((gid >> 1) & 1) : (gid & 3);
 
     for (int p0 = k0_split; p0 < k1_split; p0 += Bc) {
         const int cnt = min(Bc, k1_split - p0);
         bool kv_ok    = true;
-        for (int vi = tid; vi < Bc * 72; vi += Threads) {
-            const int b = vi / 72, vcol = vi - b * 72, d0 = vcol * 8;
-            auto* dst = &s_kv[b * kLat + swz8(b, d0)];
-            if (b < cnt) {
-                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
-                    kv_sq + std::int64_t(p0 + b) * kLat) + vcol);
-                // Also used by Turing causal attention (bcf2c9c5b7). Preserve
-                // the per-CTA overflow vote even when a previous vector overflowed.
-                kv_ok = ops::store_bf16x8_as_half(dst, raw) && kv_ok;
-            } else {
-                ops::store_vec(dst, make_uint4(0, 0, 0, 0));
+        // Stage the tile: every 16-byte load of a batch is issued before its first store.
+        constexpr int kItems = (Bc * 72 + Threads - 1) / Threads;
+#pragma unroll
+        for (int kb = 0; kb < kItems; kb += kStageBatch) {
+            uint4 raw[kStageBatch];
+#pragma unroll
+            for (int j = 0; j < kStageBatch; ++j) {
+                const int vi = tid + (kb + j) * Threads;
+                const int b  = vi / 72, vcol = vi - b * 72;
+                raw[j]       = make_uint4(0, 0, 0, 0);
+                if (kb + j < kItems && vi < Bc * 72 && b < cnt) {
+                    raw[j] = __ldg(reinterpret_cast<const uint4*>(
+                                       kv_sq + std::int64_t(p0 + b) * kLat) + vcol);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < kStageBatch; ++j) {
+                const int vi = tid + (kb + j) * Threads;
+                if (kb + j < kItems && vi < Bc * 72) {
+                    const int b = vi / 72, vcol = vi - b * 72, d0 = vcol * 8;
+                    auto* dst = &s_kv[b * kLat + swz8(b, d0)];
+                    if (b < cnt) {
+                        // Also used by Turing causal attention (bcf2c9c5b7). Preserve the per-CTA
+                        // overflow vote even when a previous vector overflowed.
+                        kv_ok = ops::store_bf16x8_as_half(dst, raw[j]) && kv_ok;
+                    } else {
+                        ops::store_vec(dst, make_uint4(0, 0, 0, 0));
+                    }
+                }
             }
         }
         if (__syncthreads_and(kv_ok ? 1 : 0) == 0) {
@@ -2483,10 +2520,11 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
         }
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
-            s_part[sp_mt_off + ((w_sub * 16 + gid) * Bc) + nt * 8 + 2 * lid + 0]     = score[nt][0];
-            s_part[sp_mt_off + ((w_sub * 16 + gid) * Bc) + nt * 8 + 2 * lid + 1]     = score[nt][1];
-            s_part[sp_mt_off + ((w_sub * 16 + gid + 8) * Bc) + nt * 8 + 2 * lid + 0] = score[nt][2];
-            s_part[sp_mt_off + ((w_sub * 16 + gid + 8) * Bc) + nt * 8 + 2 * lid + 1] = score[nt][3];
+            const int pc = ((nt ^ sp_x) * 8) + 2 * lid;
+            s_part[sp_mt_off + ((w_sub * 16 + gid) * Bc) + pc + 0]     = score[nt][0];
+            s_part[sp_mt_off + ((w_sub * 16 + gid) * Bc) + pc + 1]     = score[nt][1];
+            s_part[sp_mt_off + ((w_sub * 16 + gid + 8) * Bc) + pc + 0] = score[nt][2];
+            s_part[sp_mt_off + ((w_sub * 16 + gid + 8) * Bc) + pc + 1] = score[nt][3];
         }
         __syncthreads();
 
@@ -2495,15 +2533,16 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
             const int c0 = nt * 8 + 2 * lid, c1 = c0 + 1;
+            const int pq0 = ((nt ^ sp_x) * 8) + 2 * lid, pq1 = pq0 + 1;
             const int b0 = sp_mt_off + gid * Bc, b1 = sp_mt_off + (gid + 8) * Bc;
-            float s00 = s_part[b0 + c0] + s_part[b0 + 16 * Bc + c0] + s_part[b0 + 32 * Bc + c0] +
-                        s_part[b0 + 48 * Bc + c0];
-            float s01 = s_part[b0 + c1] + s_part[b0 + 16 * Bc + c1] + s_part[b0 + 32 * Bc + c1] +
-                        s_part[b0 + 48 * Bc + c1];
-            float s10 = s_part[b1 + c0] + s_part[b1 + 16 * Bc + c0] + s_part[b1 + 32 * Bc + c0] +
-                        s_part[b1 + 48 * Bc + c0];
-            float s11 = s_part[b1 + c1] + s_part[b1 + 16 * Bc + c1] + s_part[b1 + 32 * Bc + c1] +
-                        s_part[b1 + 48 * Bc + c1];
+            float s00 = s_part[b0 + pq0] + s_part[b0 + 16 * Bc + pq0] + s_part[b0 + 32 * Bc + pq0] +
+                        s_part[b0 + 48 * Bc + pq0];
+            float s01 = s_part[b0 + pq1] + s_part[b0 + 16 * Bc + pq1] + s_part[b0 + 32 * Bc + pq1] +
+                        s_part[b0 + 48 * Bc + pq1];
+            float s10 = s_part[b1 + pq0] + s_part[b1 + 16 * Bc + pq0] + s_part[b1 + 32 * Bc + pq0] +
+                        s_part[b1 + 48 * Bc + pq0];
+            float s11 = s_part[b1 + pq1] + s_part[b1 + 16 * Bc + pq1] + s_part[b1 + 32 * Bc + pq1] +
+                        s_part[b1 + 48 * Bc + pq1];
             if (!full_tile) {
                 s00 = (c0 < cnt && p0 + c0 <= qabs0) ? s00 : -CUDART_INF_F;
                 s01 = (c1 < cnt && p0 + c1 <= qabs0) ? s01 : -CUDART_INF_F;
@@ -3123,6 +3162,7 @@ __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in, float* 
 // waves, optionally two per SM. Per-row arithmetic is independent of MTiles: Bc = 16, the 4-way
 // K split, 12 splits and the split key ranges (kGroupRows in the kernel) are all unchanged.
 // Wave-fill policy after ninfer-all@e630ec624 small_t.cpp float_partial_ctas_per_sm (Apache-2.0).
+
 MlaVerifySchedule parse_mla_verify_schedule() {
     MlaVerifySchedule sch{};
     for (int t = 0; t < 9; ++t) {
@@ -3130,14 +3170,12 @@ MlaVerifySchedule parse_mla_verify_schedule() {
         sch.min_blocks[t] = 1;
     }
     // Default ("auto"), from the standalone sweep on the RTX 2060 (32K and 129K context, T = 2..8, all
-    // schedules bit-identical): two 2-tile CTAs per SM at every width but T = 3, where the original
-    // 4-tile CTA is 0.6% (32K) to 3% (129K) faster (24 CTAs already fit one wave and 4 tiles share
-    // one KV staging).
-    for (int t = 2; t <= 8; ++t) {
-        if (t != 3) {
-            sch.mtiles[t]     = 2;
-            sch.min_blocks[t] = 2;
-        }
+    // schedules bit-identical): two 2-tile CTAs per SM where the 4-tile tiling leaves a partial wave
+    // or padding (T = 2, 4, 5: 24, 36, 48 CTAs of 30 SMs), the 4-tile CTA elsewhere (T = 3, 6, 7, 8:
+    // 2-6% faster, one KV staging per 4 tiles).
+    for (int t : {2, 4, 5}) {
+        sch.mtiles[t]     = 2;
+        sch.min_blocks[t] = 2;
     }
     const char* env = std::getenv("NINFER_RAON_MLA_WAVE");
     if (env == nullptr || std::string(env) == "auto") { return sch; }
@@ -3148,17 +3186,12 @@ MlaVerifySchedule parse_mla_verify_schedule() {
         }
         return sch;
     }
-    // "T=MxB[,T=MxB...]" on top of "auto", e.g. "4=2x2,5=4x1"
+    // "T=MxB[,T=MxB...]" on top of "auto", e.g. "4=2x2,5=4x1"; MxB in {4x1, 2x1, 2x2}.
     const char* p = env;
     while (*p != '\0') {
         int t = 0, m = 0, b = 0, used = 0;
-        if (std::sscanf(p, "%d=%dx%d%n", &t, &m, &b, &used) == 3 && t >= 2 && t <= 8) {
-            const bool known = (m == 4 && b == 1) || (m == 2 && (b == 1 || b == 2)) ||
-                               (m == 1 && b >= 1 && b <= 3);
-            if (!known) {
-                throw std::runtime_error(std::string("raon1: NINFER_RAON_MLA_WAVE: unsupported ") +
-                                         std::to_string(m) + "x" + std::to_string(b));
-            }
+        if (std::sscanf(p, "%d=%dx%d%n", &t, &m, &b, &used) == 3 && t >= 2 && t <= 8 &&
+            ((m == 4 && b == 1) || (m == 2 && (b == 1 || b == 2)))) {
             sch.mtiles[t]     = std::int8_t(m);
             sch.min_blocks[t] = std::int8_t(b);
             p += used;
@@ -3188,16 +3221,10 @@ void launch_mla_verify(const MlaAttentionArgs& args, int th_total, cudaStream_t 
     const int t     = args.tokens;
     const int m     = (t >= 2 && t <= 8) ? sch.mtiles[t] : 4;
     const int b     = (t >= 2 && t <= 8) ? sch.min_blocks[t] : 1;
-    if (m == 2 && b == 1) {
-        launch_mla_verify_tiles<2, 1>(args, th_total, stream);
-    } else if (m == 2 && b == 2) {
+    if (m == 2 && b == 2) {
         launch_mla_verify_tiles<2, 2>(args, th_total, stream);
-    } else if (m == 1 && b == 1) {
-        launch_mla_verify_tiles<1, 1>(args, th_total, stream);
-    } else if (m == 1 && b == 2) {
-        launch_mla_verify_tiles<1, 2>(args, th_total, stream);
-    } else if (m == 1 && b == 3) {
-        launch_mla_verify_tiles<1, 3>(args, th_total, stream);
+    } else if (m == 2 && b == 1) {
+        launch_mla_verify_tiles<2, 1>(args, th_total, stream);
     } else {
         launch_mla_verify_tiles<4, 1>(args, th_total, stream);
     }

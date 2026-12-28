@@ -193,7 +193,8 @@ void mla_attention_bf16(const MlaAttentionArgs& args, cudaStream_t stream);
 // and the per-row arithmetic do not depend on the tiling). Default from NINFER_RAON_MLA_WAVE
 // ("legacy", "auto", or "T=MxB[,T=MxB...]"); the setter is for tests and benchmarks and must run
 // before the first launch of the width (CUDA graphs bake the choice at capture). "auto" (default) is
-// 2x2 (two 32-row CTAs per SM) at T = 2, 4..8 and the original 4x1 at T = 3; "legacy" is 4x1 everywhere.
+// 2x2 (two 32-row CTAs per SM) at T = 2, 4, 5 and the original 4x1 at T = 3, 6, 7, 8; "legacy" is 4x1
+// everywhere.
 struct MlaVerifySchedule {
     std::int8_t mtiles[9];
     std::int8_t min_blocks[9];

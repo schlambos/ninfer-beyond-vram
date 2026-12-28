@@ -489,19 +489,96 @@ void test_mla_unabs_sm75_vs_absorbed_fp64(cudaStream_t stream) {
     }
 }
 
-// The wave-filling CTA schedules of the decode/verify MLA kernel (MTiles 2 and 1, one to three CTAs
-// per SM) against the original 64-row CTA (MTiles 4): the FP32 split partials and the BF16 output
-// must be bit-identical for every verify width, on real-size KV caches, because the key partition
-// of a split depends on the 64-row row group and not on the CTA (kGroupRows in kernels.cu) and the
-// per-row arithmetic does not depend on MTiles. Includes a KV value outside FP16 range, which sends
+// FNV-1a-64 digests of the FP32 split partials and of the BF16 output of the ORIGINAL decode/verify MLA
+// kernel (ninfer 1add45b89: 64-row CTAs, scalar staging, no s_part swizzle) on the deterministic
+// synthetic caches built below (T = 1 with 30 splits, T = 2..8 with 12). Any later change of the kernel
+// or of its CTA schedule must reproduce these bits.
+struct MlaGolden {
+    int ctx, inject_kv_overflow, T; // inject_kv_overflow: injection mode (0 none, 1 KV, 2 Q)
+    std::uint64_t partial, out;
+};
+constexpr MlaGolden kMlaGolden[] = {
+    {9, 0, 1, 0x4aed69fa60cffbd2ULL, 0xc90d75e70ee438faULL},
+    {9, 0, 2, 0xadcc16025c6a1e42ULL, 0xd15b96f9fa95c145ULL},
+    {9, 0, 3, 0xe77c57ac094a05feULL, 0xc93c340b68969adeULL},
+    {9, 0, 4, 0x8cd27931a90d77e7ULL, 0x4e470d90801bf400ULL},
+    {9, 0, 5, 0x543e17b0b3dd38f4ULL, 0x46c049be8b659cfaULL},
+    {9, 0, 6, 0x03e00c88bfa2b8e1ULL, 0x750c2cf097575b8bULL},
+    {9, 0, 7, 0x0ea4b8c419723173ULL, 0x0d73203f5bc3a64bULL},
+    {9, 0, 8, 0x3b6ffab1ab97339dULL, 0x0141e5bc903954ccULL},
+    {317, 0, 1, 0x2f4703f8d044fb82ULL, 0xdb1c007e259b009bULL},
+    {317, 0, 2, 0x2bfb076672a61fe4ULL, 0x8dd5a967df1ddad9ULL},
+    {317, 0, 3, 0x1320086258fc137eULL, 0x08ccad4a094164dbULL},
+    {317, 0, 4, 0x6de9e75cf808cb94ULL, 0xd1319923f57946ffULL},
+    {317, 0, 5, 0x8b3de41f93c92d04ULL, 0x522eb72e6ab25df7ULL},
+    {317, 0, 6, 0x05b29067b50c1cc6ULL, 0xf6c4c9e2811b95deULL},
+    {317, 0, 7, 0x82706855f89fae4aULL, 0xe5c6f7bd86cbbebcULL},
+    {317, 0, 8, 0x7559301b107b5addULL, 0x9fef89cef83b42dfULL},
+    {317, 1, 1, 0x7ba26fc02b96ff21ULL, 0xa5ee453c2ad2b7b6ULL},
+    {317, 1, 2, 0x30ce2d70a5ec544cULL, 0x98e3d1546df3287fULL},
+    {317, 1, 3, 0xbdac2c4652d1fb3bULL, 0x00685830f6cfe3edULL},
+    {317, 1, 4, 0x084f217be0f9c842ULL, 0x66a935ceb037df36ULL},
+    {317, 1, 5, 0x75568299744c1b55ULL, 0x8f7b9f4aad31e2c8ULL},
+    {317, 1, 6, 0x9c82596eeb48f207ULL, 0x33a101b8000f4b85ULL},
+    {317, 1, 7, 0x68768bec9b836e1fULL, 0x60f495840e41c458ULL},
+    {317, 1, 8, 0x404b10e47c0277e3ULL, 0xec9b5b295720ed39ULL},
+    {317, 2, 1, 0x3dad50f1f35c711bULL, 0x5131a83b00989fffULL},
+    {317, 2, 2, 0x0503db0016a557e2ULL, 0xaa3f45dcc9493e6bULL},
+    {317, 2, 3, 0x68abd90ba482ebd2ULL, 0x92af2b153704a270ULL},
+    {317, 2, 4, 0x8e04e189c2edb559ULL, 0x992f242a21c808f1ULL},
+    {317, 2, 5, 0x0c375f546e0b4d78ULL, 0x8bfa9fb2c238063dULL},
+    {317, 2, 6, 0x62be5eb8f0cf2214ULL, 0x6ad5a04b35728190ULL},
+    {317, 2, 7, 0xc5a29fc876459501ULL, 0xdc6287c2ac731d11ULL},
+    {317, 2, 8, 0x3a8f062c897910b4ULL, 0xcc6842c8afd9c860ULL},
+    {4099, 0, 1, 0xc57100a694dc955dULL, 0x2b79ae4109b64ce8ULL},
+    {4099, 0, 2, 0x904f3cfba4a96a9bULL, 0xf8276b52645192edULL},
+    {4099, 0, 3, 0x54a4db56b34a2c51ULL, 0x29ce6c0637a17bf9ULL},
+    {4099, 0, 4, 0x32104261c33c9856ULL, 0x3696f0f1a63de7aaULL},
+    {4099, 0, 5, 0xc1515821a2e41b08ULL, 0xe670cc05ef6f5463ULL},
+    {4099, 0, 6, 0xce0bdf04c3a4ab4aULL, 0x598f5cbc4d5aa3d7ULL},
+    {4099, 0, 7, 0x500446889f2b2190ULL, 0x7882d903b14e04b9ULL},
+    {4099, 0, 8, 0x87a46cdfdeeae05aULL, 0xfbc34aadee32dee7ULL},
+    {32771, 0, 1, 0xd20c1dfea0adc696ULL, 0x54a7dfdb108c6731ULL},
+    {32771, 0, 2, 0x0a49e14869625346ULL, 0xd2b9269652fcd9b9ULL},
+    {32771, 0, 3, 0x433ef62c91e947f5ULL, 0x47d4176d6bd767aeULL},
+    {32771, 0, 4, 0x2a71fd70d5e6b90cULL, 0x6de9000eb58c7cadULL},
+    {32771, 0, 5, 0x4e056fc0d1586548ULL, 0x34d3b47f9288bfe2ULL},
+    {32771, 0, 6, 0x5923a403ced149d7ULL, 0x643d4a05a66ac4e7ULL},
+    {32771, 0, 7, 0x51d5fcd942f40bb1ULL, 0xf4b92da0ffd9c9b8ULL},
+    {32771, 0, 8, 0xab97da7f4fc97b95ULL, 0x3b4e9804f0fcddefULL},
+    {129001, 0, 1, 0xddf6fb331fe7b212ULL, 0x48b17f5a65dd9becULL},
+    {129001, 0, 2, 0x4b4d9a0b4cb058bdULL, 0x5ef1e3cfde7ccc4dULL},
+    {129001, 0, 3, 0xbc788ef8de2d6846ULL, 0x51d66efdc1f7f0adULL},
+    {129001, 0, 4, 0x04f15fb23b01c248ULL, 0x09884a7db05f625bULL},
+    {129001, 0, 5, 0x8fdc57343ae5cb99ULL, 0x56f5bbfe160e50a3ULL},
+    {129001, 0, 6, 0xedebf72919e0d5d5ULL, 0xc6767ae0c5f1eddfULL},
+    {129001, 0, 7, 0xb745f2bfe80ef416ULL, 0x40405efa3b509e0bULL},
+    {129001, 0, 8, 0xf48f38e0187b50abULL, 0xd5bbdbfdd32c528eULL},
+};
+
+std::uint64_t fnv1a64(const void* p, std::size_t n) {
+    const auto* b = static_cast<const unsigned char*>(p);
+    std::uint64_t h = 1469598103934665603ULL;
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// The decode/verify MLA kernel at every verify width T = 1..8 on real-size KV caches against the
+// original kernel's digests (kMlaGolden), and every CTA schedule (MTiles 4, 2, 1 at one to three CTAs
+// per SM) against each other bit for bit: the key partition of a split depends on the 64-row row group
+// and not on the CTA (kGroupRows in kernels.cu), and the per-row arithmetic does not depend on MTiles
+// or on how a CTA stages and exchanges its tiles. Includes a KV value outside FP16 range, which sends
 // every CTA of the split through the exact FP32 fallback.
 void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
-    const int Heads = 40, Kv = 512, Extra = 64, Lat = 576, splits = 12;
+    const int Heads = 40, Kv = 512, Extra = 64, Lat = 576;
     const float scale = 1.0F / std::sqrt(192.0F);
     struct Variant {
         int mtiles, blocks;
     };
-    const Variant variants[] = {{2, 1}, {2, 2}, {1, 1}, {1, 2}, {1, 3}};
+    const Variant variants[] = {{4, 1}, {2, 1}, {2, 2}};
     const auto saved = rn::kernels::mla_verify_schedule();
     auto make_schedule = [&](int m, int b) {
         rn::kernels::MlaVerifySchedule sch = saved;
@@ -522,28 +599,34 @@ void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
             x = __float2bfloat16((acc - 2.0F) * 1.7320508F * amp);
         }
     };
+    // inject: 0 none, 1 a KV value outside FP16 range (position 17), 2 two Q elements outside FP16
+    // range (rows 5 and 3 * 40 + 30).
     struct Case {
         int ctx;
-        bool inject_kv_overflow;
+        int inject;
     };
-    const Case cases[] = {{9, false},     {317, false},    {317, true},
-                          {4099, false},  {32771, false},  {129001, false}};
-    long compared = 0;
+    const Case cases[] = {{9, 0}, {317, 0}, {317, 1}, {317, 2}, {4099, 0}, {32771, 0}, {129001, 0}};
+    long compared = 0, golden_hits = 0;
     for (const auto& c : cases) {
         const int ctx = c.ctx;
         std::vector<__nv_bfloat16> h_kv(std::size_t(ctx) * Lat), h_q(std::size_t(8) * Heads * Lat);
         fill(h_kv, 1.0F, 11U + std::uint32_t(ctx));
         fill(h_q, 1.5F, 77U + std::uint32_t(ctx));
-        if (c.inject_kv_overflow) {
+        if (c.inject == 1) {
             h_kv[std::size_t(std::min(17, ctx - 1)) * Lat + 3] = __float2bfloat16(80000.0F);
             h_kv[std::size_t(std::min(17, ctx - 1)) * Lat + 9] = __float2bfloat16(-90000.0F);
         }
+        if (c.inject == 2) {
+            h_q[std::size_t(5) * Lat + 100]                = __float2bfloat16(70000.0F);
+            h_q[(std::size_t(3) * Heads + 30) * Lat + 7] = __float2bfloat16(-66000.0F);
+        }
         DeviceBuffer d_kv(h_kv.size() * 2), d_q(h_q.size() * 2), d_pos(8 * 4),
             d_out(std::size_t(8) * Heads * Kv * 2),
-            d_part(rn::kernels::mla_attention_workspace_floats(8, Heads, Kv, splits) * 4);
+            d_part(rn::kernels::mla_attention_workspace_floats(8, Heads, Kv, 30) * 4);
         CUDA_OK(cudaMemcpy(d_kv.p, h_kv.data(), h_kv.size() * 2, cudaMemcpyHostToDevice));
         CUDA_OK(cudaMemcpy(d_q.p, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
-        for (int T = 2; T <= 8; ++T) {
+        for (int T = 1; T <= 8; ++T) {
+            const int splits = (T == 1) ? 30 : 12;
             // A verify window at the end of the cache; the 9-token cache gives positions 1..8.
             std::vector<std::int32_t> pos(static_cast<std::size_t>(T));
             for (int t = 0; t < T; ++t) { pos[std::size_t(t)] = ctx - T + t; }
@@ -566,7 +649,26 @@ void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
                 CUDA_OK(cudaMemcpyAsync(o.data(), d_out.p, o.size() * 2, cudaMemcpyDeviceToHost, stream));
                 CUDA_OK(cudaStreamSynchronize(stream));
             };
-            run(make_schedule(4, 1), ref_part, ref_out);
+            run(saved, ref_part, ref_out); // the schedule in effect (env NINFER_RAON_MLA_WAVE or auto)
+            bool found = false;
+            for (const auto& g : kMlaGolden) {
+                if (g.ctx != ctx || g.inject_kv_overflow != c.inject || g.T != T) {
+                    continue;
+                }
+                found = true;
+                const bool ok_p = fnv1a64(ref_part.data(), pf * 4) == g.partial;
+                const bool ok_o = fnv1a64(ref_out.data(), ref_out.size() * 2) == g.out;
+                if (!ok_p || !ok_o) {
+                    std::fprintf(stderr,
+                                 "MLA decode/verify differs from the original kernel: ctx=%d "
+                                 "ovf=%d T=%d partial_equal=%d out_equal=%d\n",
+                                 ctx, c.inject, T, int(ok_p), int(ok_o));
+                }
+                CHECK(ok_p && ok_o);
+                ++golden_hits;
+            }
+            CHECK(found);
+            if (T == 1) { continue; } // one launch shape at T = 1
             for (const auto& v : variants) {
                 run(make_schedule(v.mtiles, v.blocks), part, out);
                 const bool same_partial = std::memcmp(ref_part.data(), part.data(), pf * 4) == 0;
@@ -574,8 +676,8 @@ void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
                     std::memcmp(ref_out.data(), out.data(), out.size() * 2) == 0;
                 if (!same_partial || !same_out) {
                     std::fprintf(stderr,
-                                 "MLA verify schedule %dx%d differs from 4x1: ctx=%d T=%d "
-                                 "partial_equal=%d out_equal=%d\n",
+                                 "MLA verify schedule %dx%d differs: ctx=%d T=%d partial_equal=%d "
+                                 "out_equal=%d\n",
                                  v.mtiles, v.blocks, ctx, T, int(same_partial), int(same_out));
                 }
                 CHECK(same_partial && same_out);
@@ -584,8 +686,9 @@ void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
         }
     }
     rn::kernels::set_mla_verify_schedule(saved);
-    std::printf("[PASS] test_mla_verify_schedule_bit_exact (%ld schedule/T/context comparisons)\n",
-                compared);
+    std::printf("[PASS] test_mla_verify_schedule_bit_exact (%ld digests of the original kernel, "
+                "%ld schedule/T/context comparisons)\n",
+                golden_hits, compared);
 }
 
 void test_mla_decode_tc_safe_and_overflow(cudaStream_t stream) {

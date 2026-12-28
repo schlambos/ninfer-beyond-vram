@@ -3008,7 +3008,10 @@ struct Executor::Impl {
 
     static std::pair<int, std::uint32_t> mla_splits_for(std::uint32_t, int T) noexcept {
         // 1 CTA = (token-tile, split) across all 40 heads: on Turing sm_75 (30 SMs),
-        // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses MT4 Bc=16 with 12 splits.
+        // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses Bc=16 with 12 splits; the rows
+        // of a verify call are cut into 16/32/64-row CTAs by the schedule in kernels.cu
+        // (mla_verify_schedule: wave filling, bit-exact for any tiling), never by changing the split
+        // count, which would reorder the FP32 merge.
         // Splits depends ONLY on T (zero position buckets -> no CUDA graph duplication).
         if (T <= 1) { return {30, 0U}; }
         if (T <= 8) { return {12, 0U}; }
