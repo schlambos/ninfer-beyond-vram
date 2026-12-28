@@ -3,6 +3,7 @@
 #include "core/file_read_queue_ring.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -499,11 +500,33 @@ struct FileReadQueue::Impl {
     std::vector<std::size_t> order;
     RingOps ops;
 
-    Impl(bool direct_io, std::size_t depth) : direct(direct_io), slots(depth) {
-        for (auto& slot : slots) { slot.done = true; }
+    struct AsyncMeta {
+        bool active = false;
+        std::uint32_t group = 0;
+        std::uint64_t user_tag = 0;
+        std::uint8_t* dest_ptr = nullptr;
+        std::size_t dest_len = 0;
+    };
+
+    std::vector<AsyncMeta> async_meta_;
+    std::vector<std::size_t> async_free_slots_;
+    std::size_t async_active_count_ = 0;
+    std::array<std::size_t, 8> async_group_counts_{};
+    std::size_t async_group_overflow_ = 0;
+
+    Impl(bool direct_io, std::size_t depth)
+        : direct(direct_io), slots(depth), async_meta_(depth) {
+        async_free_slots_.reserve(depth);
+        for (std::size_t i = depth; i > 0; --i) {
+            slots[i - 1].done = true;
+            async_free_slots_.push_back(i - 1);
+        }
     }
 
     ~Impl() {
+        if (async_active_count_ > 0) {
+            try { drain_async({}); } catch (...) {}
+        }
         if (ops.destroy) { ops.destroy(ops.ctx); ops.ctx = nullptr; }
     }
 
@@ -588,6 +611,7 @@ struct FileReadQueue::Impl {
         if (ops.ctx == nullptr) { return; }
         auto* ring = static_cast<IoUring*>(ops.ctx);
         if (ring->single_issuer && current_tid() != ring->ring_tid) {
+            if (async_active_count_ > 0) { drain_async({}); }
             if (!ring->setup_ring_for_current_thread()) {
                 throw FileReadError("file read queue: cannot rebind io_uring ring to worker thread");
             }
@@ -689,6 +713,7 @@ struct FileReadQueue::Impl {
               const std::function<void(const QueuedReadResult&)>& completed,
               const std::function<void(std::size_t)>& submitted) {
         if (reads.empty()) { return; }
+        if (async_active_count_ > 0) { drain_async({}); }
         rebind_if_needed();
         std::size_t max_bounce = 0;
         for (const auto& read : reads) {
@@ -1219,6 +1244,284 @@ struct FileReadQueue::Impl {
     unsigned enter_failures_ = 0;
     std::uint64_t late_completions_ = 0;
     static constexpr unsigned kMaxEnterFailures = 1024;
+
+    // -----------------------------------------------------------------------
+    // Persistent multi-group async io_uring path (Wave 3)
+    // -----------------------------------------------------------------------
+    [[nodiscard]] bool async_supported() const noexcept {
+#if defined(__linux__) && !defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+        return ops.ctx != nullptr && ops.supports_submit_and_wait;
+#else
+        return false;
+#endif
+    }
+
+    [[nodiscard]] std::size_t async_group_inflight(std::uint32_t group) const noexcept {
+        return group < async_group_counts_.size() ? async_group_counts_[group] : async_group_overflow_;
+    }
+
+    void async_inc_group(std::uint32_t group) noexcept {
+        if (group < async_group_counts_.size()) { ++async_group_counts_[group]; }
+        else { ++async_group_overflow_; }
+        ++async_active_count_;
+    }
+
+    void async_dec_group(std::uint32_t group) noexcept {
+        if (group < async_group_counts_.size()) {
+            if (async_group_counts_[group] > 0) { --async_group_counts_[group]; }
+        } else {
+            if (async_group_overflow_ > 0) { --async_group_overflow_; }
+        }
+        if (async_active_count_ > 0) { --async_active_count_; }
+    }
+
+    QueuedReadResult build_async_result(std::size_t s, const AsyncMeta& meta) const noexcept {
+        const auto& slot = slots[s];
+        QueuedReadResult r;
+        r.index = 0;
+        r.destination_bytes = slot.dest_bytes;
+        r.requested_bytes = slot.dest_bytes;
+        r.aligned_bytes = slot.aligned_bytes;
+        r.bytes_read = slot.have;
+        r.error = slot.error;
+        r.attempts = slot.attempts;
+        r.direct = slot.direct;
+        r.fate = slot.fate;
+        r.accepted_ops = slot.accepted_ops;
+        r.completed_ops = slot.completed_ops;
+        r.cancelled_ops = slot.cancelled_ops;
+        r.never_submitted_ops = slot.never_submitted_ops;
+        r.late_ops = slot.late_ops;
+        r.kernel_owns_buffer = slot.kernel_owns;
+        if (slot.dest_bytes == 0) {
+            r.padding_complete = slot.error == 0;
+        } else if (slot.direct) {
+            r.padding_complete = slot.error == 0 && slot.have >= slot.aligned_bytes;
+        } else {
+            r.padding_complete = slot.error == 0 && slot.have >= slot.dest_bytes;
+        }
+        (void)meta;
+        return r;
+    }
+
+    void async_settle_accepted() {
+        const std::uint64_t consumed = ops.consumed(ops.ctx);
+        while (!pending_.empty() && consumed_count_ < consumed) {
+            const PendingSubmission entry = pending_.front();
+            pending_.pop_front();
+            ++consumed_count_;
+            insert_outstanding_tag(entry.slot, entry.tag);
+            auto& slot = slots[entry.slot];
+            if (entry.cancel) { continue; }
+            ++slot.accepted_ops;
+            ++slot.outstanding;
+            slot.kernel_owns = true;
+        }
+    }
+
+    void async_complete_slot(std::size_t s, const FileReadQueue::AsyncCompleteFn& on_done) {
+        auto& slot = slots[s];
+        auto& meta = async_meta_[s];
+        if (!meta.active) { return; }
+        if (slot.error == 0 && slot.needs_copy && meta.dest_ptr != nullptr && meta.dest_len > 0) {
+            std::memcpy(meta.dest_ptr, slot.data + slot.prefix, meta.dest_len);
+        }
+        const QueuedReadResult r = build_async_result(s, meta);
+        const std::uint64_t user_tag = meta.user_tag;
+        const std::uint32_t group = meta.group;
+        meta.active = false;
+        meta.dest_ptr = nullptr;
+        meta.dest_len = 0;
+        slot.active = false;
+        slot.finished = true;
+        async_dec_group(group);
+        if (!slot.quarantined) { async_free_slots_.push_back(s); }
+        if (on_done) { on_done(user_tag, r); }
+    }
+
+    int async_flush_pending(bool wait, const FileReadQueue::AsyncCompleteFn& on_done) {
+        const std::uint64_t consumed = ops.consumed(ops.ctx);
+        const std::uint64_t submitted_total = consumed_count_ + pending_.size();
+        const unsigned to_submit = static_cast<unsigned>(
+            submitted_total > consumed ? (submitted_total - consumed) : 0);
+        const bool have_cqe = ops.has_cqe(ops.ctx);
+        const bool do_wait = wait && !have_cqe && (outstanding_count_ > 0 || to_submit > 0);
+        if (to_submit == 0 && !do_wait) { return 0; }
+        const unsigned min_complete = do_wait ? 1U : 0U;
+        const int error = ops.enter(ops.ctx, to_submit, min_complete, do_wait);
+        async_settle_accepted();
+        if (error != 0 && error != EINTR) {
+            std::vector<std::size_t> failed_slots;
+            for (const auto& entry : pending_) {
+                if (entry.cancel) { continue; }
+                auto& slot = slots[entry.slot];
+                ++slot.never_submitted_ops;
+                if (slot.outstanding == 0 && !slot.done) {
+                    slot.error = error;
+                    slot.fate = QueuedReadFate::NeverSubmitted;
+                    slot.done = true;
+                    failed_slots.push_back(entry.slot);
+                }
+            }
+            pending_.clear();
+            if (ops.rollback) { ops.rollback(ops.ctx); }
+            consumed_count_ = ops.consumed(ops.ctx);
+            for (const std::size_t fs : failed_slots) {
+                async_complete_slot(fs, on_done);
+            }
+        }
+        return error;
+    }
+
+    std::size_t reap_async_cqes(const FileReadQueue::AsyncCompleteFn& on_done) {
+        std::size_t completed_n = 0;
+        bool need_resubmit = false;
+        std::uint64_t tag = 0;
+        std::int64_t res = 0;
+        while (ops.poll(ops.ctx, &tag, &res)) {
+            const std::size_t idx = tag_slot(tag);
+            const bool is_cancel = tag_is_cancel(tag);
+            if (!erase_outstanding_tag(idx, tag)) {
+                ++late_completions_;
+                continue;
+            }
+            if (idx >= slots.size() || is_cancel) { continue; }
+            auto& slot = slots[idx];
+            if (!async_meta_[idx].active) {
+                ++slot.late_ops;
+                continue;
+            }
+            ++slot.completed_ops;
+            if (slot.outstanding > 0) { --slot.outstanding; }
+            if (slot.outstanding == 0) { slot.kernel_owns = false; }
+            if (res <= 0) {
+                slot.error = res < 0 ? static_cast<int>(-res) : -1;
+                slot.fate = slot.error == ECANCELED ? QueuedReadFate::Cancelled
+                                                    : QueuedReadFate::Failed;
+                slot.done = true;
+            } else {
+                slot.have += static_cast<std::size_t>(res);
+                if (slot.have >= slot.needed) {
+                    slot.fate = QueuedReadFate::Completed;
+                    slot.done = true;
+                } else if (direct && (slot.have % kAlignment) != 0) {
+                    slot.error = -1;
+                    slot.fate = QueuedReadFate::Failed;
+                    slot.done = true;
+                } else if (slot.outstanding == 0) {
+                    if (!enqueue(idx, slot.file)) {
+                        ++slot.never_submitted_ops;
+                        slot.error = EAGAIN;
+                        slot.fate = QueuedReadFate::NeverSubmitted;
+                        slot.done = true;
+                    } else {
+                        need_resubmit = true;
+                    }
+                }
+            }
+            if (slot.done && slot.outstanding == 0) {
+                ++completed_n;
+                async_complete_slot(idx, on_done);
+            }
+        }
+        if (need_resubmit && !pending_.empty()) {
+            (void)async_flush_pending(/*wait=*/false, on_done);
+        }
+        return completed_n;
+    }
+
+    std::size_t submit_async(std::span<const FileReadQueue::AsyncReadOp> reqs,
+                             const FileReadQueue::AsyncCompleteFn& on_done) {
+        if (reqs.empty() || !async_supported()) { return 0; }
+        if (async_active_count_ == 0) {
+            rebind_if_needed();
+            pending_.clear();
+            clear_outstanding_tags();
+            consumed_count_ = ops.consumed(ops.ctx);
+        }
+        std::size_t accepted = 0;
+        for (const auto& op : reqs) {
+            const auto& r = op.read;
+            if (r.file >= paths.size() || r.destination.size() > (1U << 30) ||
+                r.offset > std::uint64_t(std::numeric_limits<std::int64_t>::max()) -
+                               r.destination.size() - kAlignment) {
+                throw std::invalid_argument("file read queue: invalid async file, offset or range");
+            }
+            if (direct && r.direct_buf != nullptr && !r.destination.empty()) {
+                const std::size_t pfx = r.offset % kAlignment;
+                const std::size_t req = (pfx + r.destination.size() + kAlignment - 1) & ~(kAlignment - 1);
+                if ((reinterpret_cast<std::uintptr_t>(r.direct_buf) % kAlignment) != 0 ||
+                    r.direct_cap < req) {
+                    throw std::invalid_argument("file read queue: async direct_buf misaligned or too small");
+                }
+            }
+            if (async_free_slots_.empty()) { break; }
+            const std::size_t s = async_free_slots_.back();
+            async_free_slots_.pop_back();
+            prepare_one(s, 0, r);
+            if (slots[s].done) {
+                AsyncMeta m{};
+                m.group = op.group;
+                m.user_tag = op.user_tag;
+                const QueuedReadResult res = build_async_result(s, m);
+                async_free_slots_.push_back(s);
+                ++accepted;
+                if (on_done) { on_done(op.user_tag, res); }
+                continue;
+            }
+            if (pending_.size() >= slots.size() / 2 && !pending_.empty()) {
+                (void)async_flush_pending(/*wait=*/false, on_done);
+            }
+            if (!enqueue(s, r.file)) {
+                (void)async_flush_pending(/*wait=*/false, on_done);
+                if (!enqueue(s, r.file)) {
+                    async_free_slots_.push_back(s);
+                    break;
+                }
+            }
+            slots[s].active = true;
+            async_meta_[s] = AsyncMeta{true, op.group, op.user_tag,
+                                       r.destination.data(), r.destination.size()};
+            async_inc_group(op.group);
+            ++accepted;
+        }
+        if (!pending_.empty()) {
+            (void)async_flush_pending(/*wait=*/false, on_done);
+        }
+        return accepted;
+    }
+
+    std::size_t poll_async(const FileReadQueue::AsyncCompleteFn& on_done) {
+        if (!async_supported()) { return 0; }
+        if (!pending_.empty()) { (void)async_flush_pending(/*wait=*/false, on_done); }
+        return reap_async_cqes(on_done);
+    }
+
+    void wait_async_until(const std::function<bool()>& done,
+                          const FileReadQueue::AsyncCompleteFn& on_done) {
+        if (!async_supported()) { return; }
+        if (!pending_.empty()) { (void)async_flush_pending(/*wait=*/false, on_done); }
+        reap_async_cqes(on_done);
+        while ((!done || !done()) && async_active_count_ > 0) {
+            if (ops.has_cqe(ops.ctx)) {
+                reap_async_cqes(on_done);
+                continue;
+            }
+            const int err = async_flush_pending(/*wait=*/true, on_done);
+            reap_async_cqes(on_done);
+            if (err != 0 && err != EINTR && outstanding_count_ == 0 && pending_.empty()) {
+                break;
+            }
+        }
+    }
+
+    void wait_async_group(std::uint32_t group, const FileReadQueue::AsyncCompleteFn& on_done) {
+        wait_async_until([&]() { return async_group_inflight(group) == 0; }, on_done);
+    }
+
+    void drain_async(const FileReadQueue::AsyncCompleteFn& on_done) {
+        wait_async_until([&]() { return async_active_count_ == 0; }, on_done);
+    }
 };
 
 std::unique_ptr<FileReadQueue> FileReadQueue::open(
@@ -1286,6 +1589,36 @@ bool FileReadQueue::using_sqpoll() const noexcept {
 #else
     return false;
 #endif
+}
+
+bool FileReadQueue::async_supported() const noexcept {
+    return impl_ && impl_->async_supported();
+}
+std::size_t FileReadQueue::async_inflight() const noexcept {
+    return impl_ ? impl_->async_active_count_ : 0;
+}
+std::size_t FileReadQueue::async_group_inflight(std::uint32_t group) const noexcept {
+    return impl_ ? impl_->async_group_inflight(group) : 0;
+}
+std::size_t FileReadQueue::async_capacity() const noexcept {
+    return impl_ ? impl_->slots.size() : 0;
+}
+std::size_t FileReadQueue::submit_async(std::span<const AsyncReadOp> ops,
+                                        const AsyncCompleteFn& on_done) {
+    return impl_ ? impl_->submit_async(ops, on_done) : 0;
+}
+std::size_t FileReadQueue::poll_async(const AsyncCompleteFn& on_done) {
+    return impl_ ? impl_->poll_async(on_done) : 0;
+}
+void FileReadQueue::wait_async_until(const std::function<bool()>& done,
+                                     const AsyncCompleteFn& on_done) {
+    if (impl_) { impl_->wait_async_until(done, on_done); }
+}
+void FileReadQueue::wait_async_group(std::uint32_t group, const AsyncCompleteFn& on_done) {
+    if (impl_) { impl_->wait_async_group(group, on_done); }
+}
+void FileReadQueue::drain_async(const AsyncCompleteFn& on_done) {
+    if (impl_) { impl_->drain_async(on_done); }
 }
 
 } // namespace ninfer
