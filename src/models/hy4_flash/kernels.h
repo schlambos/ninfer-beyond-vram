@@ -40,7 +40,8 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream);
+                                cudaStream_t stream, bool b_by_input = false,
+                                std::int64_t b_head_stride = 0);
 
 // Direct Q8_0 batched-head GEMV for T=1..8 decode: reads Q8_0 weights once without
 // materializing a BF16 copy into d_dequant (eliminating slice_dequantize_kernel + cuBLAS
@@ -86,7 +87,7 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
 // f16-sum guard_scale).
 void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, int streams,
                   int hidden, float rms_eps, __nv_bfloat16* out, float* out_f32,
-                  cudaStream_t stream, float* guard_scale = nullptr);
+                  cudaStream_t stream, float* guard_scale = nullptr, float* scratch = nullptr);
 // Fused ihc_mix_split (when T <= 8) + ihc_pre_norm: runs ihc_mix_splitk_kernel then a single
 // fused ihc_splitk_reduce + ihc_pre_norm kernel (84 fewer launches/round, bit-exact FP32).
 void ihc_mix_pre_norm(const IhcMixArgs& mix_args, const float* norm_w, float norm_eps,
@@ -307,7 +308,7 @@ void add_f32(float* dst, const float* src, std::int64_t n, cudaStream_t stream);
 // Adapted from chonk.cpp hy4-ops.cu (hy4_ihc_post_fused_f32_kernel, MIT).
 void moe_post_ihc_fused(float* h, const float* a, const float* b, const float* norm_w,
                         const float* post, int tokens, int streams, int hidden, float eps,
-                        cudaStream_t stream);
+                        cudaStream_t stream, float* scratch = nullptr);
 
 
 // F16-sum activation guard & unscale (matches deepseek_v41).
@@ -351,11 +352,12 @@ struct Dfly21MlaArgs {
     int anchor_pos               = 0;       // dense history length when *vis_count == 0
     const std::int32_t* vis_pos  = nullptr; // [top_k] target indexer picks at anchor_pos - 1
     const std::int32_t* vis_count = nullptr; // [1] (0 => dense 0..anchor_pos-1, >0 => sparse)
-    const __half* draft_k        = nullptr; // [K][kv_lora + qk_rope]
+    const __half* draft_k        = nullptr; // [draft_k_offset + K][kv_lora + qk_rope]
     bool causal                  = true;
     const float* sinks           = nullptr; // [heads], nullable
     float scale                  = 0.0625F;
     __nv_bfloat16* out           = nullptr; // [K][heads][kv_lora]
+    int draft_k_offset           = 0;       // chained block-2 offset into draft_k
 };
 void dfly21_mla_attention(const Dfly21MlaArgs& args, cudaStream_t stream);
 
