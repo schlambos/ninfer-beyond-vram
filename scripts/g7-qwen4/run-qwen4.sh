@@ -7,7 +7,7 @@ exec /home/matt/ninfer-lab/bin-qwen4-ud35/ninfer-serve \
   --ngram-table $M/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
   --ngram-residency disk \
   --model-id Qwen4-35B-A3B \
-  --host 127.0.0.1 --port 8080 \
+  --host 192.168.0.100 --port 8080 \
   --max-context 262144 --max-concurrency 1 \
   --kv-dtype int8 \
   --expert-residency host --embedding-residency host --expert-cache-mib auto \

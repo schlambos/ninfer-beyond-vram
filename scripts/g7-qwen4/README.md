@@ -10,8 +10,8 @@ deployment and the measurement tools.
 
 The three files `run-qwen4.sh`, `device-profiles.json` and `ninfer-qwen4.service`
 are copies from `/home/matt/ninfer-lab/config/qwen4/`. The installed systemd
-unit matches this copy. It runs `bin-qwen4-ud35/ninfer-serve` on loopback,
-port 8080, with the model ID `Qwen4-35B-A3B`. The profile was calibrated at
+unit matches this copy. It runs `bin-qwen4-ud35/ninfer-serve` on
+`192.168.0.100:8080`, with the model ID `Qwen4-35B-A3B`. The profile was calibrated at
 `b687f484d` and used by both final builds. `run-gsq.sh` is the preserved
 pre-UD launcher, separate from the service.
 
