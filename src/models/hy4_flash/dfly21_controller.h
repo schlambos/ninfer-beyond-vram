@@ -383,20 +383,23 @@ struct T5ControllerConfig {
     // Struct default false keeps legacy synthetic unit tests (test_t5_controller.cpp) exact;
     // enabled by default in serving via t5_controller_config_from_env() (NINFER_DFLY_T5_ANALYTICAL=1).
     bool use_analytical_cost     = false;
-    double analytical_base_ms    = 18.0;
+    bool analytical_bw_adapt     = false;
+    double analytical_base_ms    = 15.0;
     double analytical_row_ms     = 0.70;
     double analytical_ram_ms     = 0.14;
     double analytical_gamma_ram  = 0.78;
     double analytical_gamma_cold = 0.95;
-    double analytical_bw_base    = 5.5;
-    double analytical_bw_sat     = 10.0;
+    double analytical_bw_base    = 7.0;
+    double analytical_bw_sat     = 10.8;
+    double analytical_bw_min     = 5.0;
+    double analytical_bw_max     = 11.0;
     double analytical_bw_n_half  = 5.0;
     double analytical_expert_mb  = 4.28;
     int analytical_moe_layers    = 41;
     double analytical_prior_ram  = 35.0;
     double analytical_prior_file = 55.0;
-    double analytical_draft_base = 1.60;
-    double analytical_draft_step = 0.14;
+    double analytical_draft_base = 1.20;
+    double analytical_draft_step = 0.10;
 };
 
 inline T5ControllerConfig t5_controller_config_from_env() {
@@ -450,20 +453,23 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.collapse_guard_hist   = parse_float("NINFER_DFLY_T5_COLLAPSE_H", 0.70F, 0.0F, 1.0F);
     cfg.collapse_guard_p      = parse_float("NINFER_DFLY_T5_COLLAPSE_P", 0.55F, 0.0F, 1.0F);
     cfg.use_analytical_cost   = parse_bool("NINFER_DFLY_T5_ANALYTICAL", true);
-    cfg.analytical_base_ms    = double(parse_float("NINFER_DFLY_T5_BASE_MS", 18.0F, 1.0F, 200.0F));
+    cfg.analytical_bw_adapt   = parse_bool("NINFER_DFLY_T5_BW_ADAPT", true);
+    cfg.analytical_base_ms    = double(parse_float("NINFER_DFLY_T5_BASE_MS", 15.0F, 1.0F, 200.0F));
     cfg.analytical_row_ms     = double(parse_float("NINFER_DFLY_T5_ROW_MS", 0.70F, 0.0F, 50.0F));
     cfg.analytical_ram_ms     = double(parse_float("NINFER_DFLY_T5_RAM_MS", 0.14F, 0.0F, 2.0F));
     cfg.analytical_gamma_ram  = double(parse_float("NINFER_DFLY_T5_GAMMA_RAM", 0.78F, 0.50F, 0.95F));
     cfg.analytical_gamma_cold = double(parse_float("NINFER_DFLY_T5_GAMMA_COLD", 0.95F, 0.75F, 0.98F));
-    cfg.analytical_bw_base    = double(parse_float("NINFER_DFLY_T5_BW_BASE", 5.5F, 0.5F, 50.0F));
-    cfg.analytical_bw_sat     = double(parse_float("NINFER_DFLY_T5_BW_SAT", 10.0F, 0.5F, 50.0F));
+    cfg.analytical_bw_base    = double(parse_float("NINFER_DFLY_T5_BW_BASE", 7.0F, 0.5F, 50.0F));
+    cfg.analytical_bw_sat     = double(parse_float("NINFER_DFLY_T5_BW_SAT", 10.8F, 0.5F, 50.0F));
+    cfg.analytical_bw_min     = double(parse_float("NINFER_DFLY_T5_BW_MIN", 5.0F, 0.5F, 50.0F));
+    cfg.analytical_bw_max     = double(parse_float("NINFER_DFLY_T5_BW_MAX", 11.0F, 0.5F, 50.0F));
     cfg.analytical_bw_n_half  = double(parse_float("NINFER_DFLY_T5_BW_NHALF", 5.0F, 0.1F, 100.0F));
     cfg.analytical_expert_mb  = double(parse_float("NINFER_DFLY_T5_EXP_MB", 4.28F, 0.5F, 32.0F));
     cfg.analytical_moe_layers = parse_int("NINFER_DFLY_T5_MOE_LAYERS", 41, 1, 256);
     cfg.analytical_prior_ram  = double(parse_float("NINFER_DFLY_T5_PRIOR_RAM", 35.0F, 0.0F, 2000.0F));
     cfg.analytical_prior_file = double(parse_float("NINFER_DFLY_T5_PRIOR_FILE", 55.0F, 0.0F, 2000.0F));
-    cfg.analytical_draft_base = double(parse_float("NINFER_DFLY_T5_DRAFT_BASE_MS", 1.60F, 0.0F, 20.0F));
-    cfg.analytical_draft_step = double(parse_float("NINFER_DFLY_T5_DRAFT_STEP_MS", 0.14F, 0.0F, 5.0F));
+    cfg.analytical_draft_base = double(parse_float("NINFER_DFLY_T5_DRAFT_BASE_MS", 1.20F, 0.0F, 20.0F));
+    cfg.analytical_draft_step = double(parse_float("NINFER_DFLY_T5_DRAFT_STEP_MS", 0.10F, 0.0F, 5.0F));
     return cfg;
 }
 
@@ -492,9 +498,14 @@ public:
                 const double f_miss =
                     file_row * std::pow(double(rows), cfg_.analytical_gamma_cold);
                 const double n_per_layer = f_miss / layers;
-                const double bw = cfg_.analytical_bw_base +
-                                  (bw_hi - cfg_.analytical_bw_base) *
-                                      (n_per_layer / (n_per_layer + cfg_.analytical_bw_n_half));
+                double bw = cfg_.analytical_bw_base +
+                            (bw_hi - cfg_.analytical_bw_base) *
+                                (n_per_layer / (n_per_layer + cfg_.analytical_bw_n_half));
+                if (cfg_.analytical_bw_adapt && obs_bw_n_ >= 4.0) {
+                    const double lo = std::max(0.5, cfg_.analytical_bw_min);
+                    const double hi = std::max(lo, cfg_.analytical_bw_max);
+                    bw = std::clamp(bw * std::clamp(obs_bw_scale_, 0.70, 1.50), lo, hi);
+                }
                 const double file_ms = cfg_.analytical_expert_mb / std::max(0.1, bw);
                 const double c = cfg_.analytical_base_ms +
                                  cfg_.analytical_row_ms * double(rows - 1) +
@@ -738,9 +749,13 @@ public:
                                          : dfly_probs[j];
                     if (!(fp >= cfg_.floor[std::min(j, 2)])) { break; }
                 }
-                c *= double(dfly_probs
-                                ? t5_chance(hist[j], calibrated_p(j, dfly_probs[j], greedy, req_cal))
-                                : hist[j]);
+                const double df_p = double(
+                    dfly_probs
+                        ? t5_chance(hist[j], calibrated_p(j, dfly_probs[j], greedy, req_cal))
+                        : hist[j]);
+                // When an exact prompt copy confirms all DFly tokens verbatim and copy survival is
+                // high (>= 0.92), DFly's local uncertainty underestimates true prefix survival.
+                c *= (cp >= 0.92) ? std::max(df_p, cp) : df_p;
             } else {
                 c *= cp;
             }
@@ -774,7 +789,29 @@ public:
     // drafter's ms and drafts (0 when it did not run), and its demand counters.
     void observe(int rows, double verify_ms, double draft_ms, int drafts, const T5RoundDemand& d) noexcept {
         demand_.observe(rows, d, cfg_.analytical_gamma_ram, cfg_.analytical_gamma_cold);
-        if (cfg_.use_analytical_cost) { return; }
+        if (cfg_.use_analytical_cost) {
+            if (cfg_.analytical_bw_adapt && d.valid && d.file_misses >= 25.0 &&
+                std::isfinite(verify_ms) && verify_ms > 20.0 && verify_ms < 5000.0) {
+                const double non_ssd_ms = cfg_.analytical_base_ms +
+                                          cfg_.analytical_row_ms * double(std::max(0, rows - 1)) +
+                                          d.ram_misses * cfg_.analytical_ram_ms;
+                const double ssd_ms = verify_ms - non_ssd_ms;
+                if (ssd_ms >= 15.0) {
+                    const double layers = double(std::max(1, cfg_.analytical_moe_layers));
+                    const double bw_hi  = std::max(cfg_.analytical_bw_base, cfg_.analytical_bw_sat);
+                    const double n_pl   = d.file_misses / layers;
+                    const double pred_bw =
+                        cfg_.analytical_bw_base +
+                        (bw_hi - cfg_.analytical_bw_base) *
+                            (n_pl / (n_pl + cfg_.analytical_bw_n_half));
+                    const double meas_bw = (d.file_misses * cfg_.analytical_expert_mb) / ssd_ms;
+                    const double ratio   = std::clamp(meas_bw / std::max(0.5, pred_bw), 0.65, 1.50);
+                    obs_bw_scale_ += 0.03 * (ratio - obs_bw_scale_);
+                    obs_bw_n_ = std::min(obs_bw_n_ + 1.0, 1e6);
+                }
+            }
+            return;
+        }
         cost_.observe(rows, verify_ms, d, cfg_.cost_winsor_lo, cfg_.cost_winsor_hi);
         if (drafts > 0 && std::isfinite(draft_ms) && draft_ms > 0.0 && draft_ms < 1e3) {
             const double x = double(drafts);
@@ -813,6 +850,7 @@ private:
     double cost_plain_ = 1.0;
     double draft_base_ms_ = kPriorDraftBase, draft_step_ms_ = kPriorDraftStep;
     double dw_ = 0.0, dx_ = 0.0, dy_ = 0.0, dxx_ = 0.0, dxy_ = 0.0;
+    double obs_bw_scale_ = 1.0, obs_bw_n_ = 0.0;
     T5RequestCal fallback_cal_;
 };
 
