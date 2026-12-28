@@ -11,6 +11,7 @@
 // and the tanh-approximated GELU (ops/common/silu.h) against FP64, and the BF16 middles of every
 // backend, DeepSeek-V4.1's clamped one included.
 #include "core/cpu_spin_pool.h"
+#include "models/inkling2/situ.h"
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -867,6 +868,186 @@ void check_extreme_dots() {
     }
 }
 
+// Q6_K's raw 6-bit codes against the extreme activations: every code 0 (the weight -32) and 63 (31)
+// at the largest activation codes (+-127), the dots at the limits of maddubs' int16 sums (32,004 for
+// four products), with the factors' scales at their largest and smallest: one token and two, every
+// vector backend giving the scalar products' bits (the one-token rows form each slice's codes as
+// it dots them, the others a group's).
+void check_extreme_q6k(std::mt19937& rng) {
+    const int k = 2560, rows = 8;
+    const auto format = QType::GGUF_Q6_K;
+    const std::int64_t row_bytes = std::int64_t(k / 256) * 210;
+    std::vector<std::uint16_t> x(std::size_t(3) * k);
+    for (int i = 0; i < k; ++i) {
+        x[i]         = bf16(1.0F);
+        x[k + i]     = bf16(-1.0F);
+        x[2 * k + i] = bf16(i % 2 ? 1.0F : -1.0F);
+    }
+    for (const int pattern : {0, 1, 2, 3}) {
+        std::vector<std::uint8_t> bytes(std::size_t(rows) * std::size_t(row_bytes));
+        for (std::size_t b = 0; b < bytes.size() / 210; ++b) {
+            std::uint8_t* p = bytes.data() + b * 210;
+            for (int i = 0; i < 208; ++i) {
+                p[i] = pattern == 0 ? 0x00 : pattern == 1 ? 0xFF : static_cast<std::uint8_t>(rng());
+            }
+            // Scales -128 or 127 (and random for the last pattern), d = 1.
+            for (int i = 192; i < 208; ++i) {
+                p[i] = pattern == 0 ? 0x80 : pattern == 1 ? 0x7F : static_cast<std::uint8_t>(rng());
+            }
+            p[208] = 0x00;
+            p[209] = 0x3C;
+        }
+        const GgufCpuMatrix w{format, bytes.data(), row_bytes, rows, k};
+        for (const int tokens : {1, 2, 3}) {
+            for (const int first : {0, 1, 2}) {
+                if (tokens > 1 && first != 0) { continue; }
+                GgufCpuActivation a(16, k);
+                a.prepare_bf16(format, x.data() + std::size_t(first) * k, k, tokens);
+                std::vector<float> scalar(std::size_t(tokens) * rows);
+                gguf_cpu_rows(w, a, 0, rows, scalar.data(), rows, GgufCpuBackend::Scalar);
+                for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2,
+                                           GgufCpuBackend::AvxVnni, GgufCpuBackend::Avx512Vnni}) {
+                    if (!gguf_cpu_backend_available(backend)) { continue; }
+                    std::vector<float> y(scalar.size());
+                    gguf_cpu_rows(w, a, 0, rows, y.data(), rows, backend);
+                    for (std::size_t i = 0; i < y.size(); ++i) {
+                        require(std::bit_cast<std::uint32_t>(y[i]) == std::bit_cast<std::uint32_t>(scalar[i]),
+                                std::string(gguf_cpu_backend_name(backend)) + ": a Q6_K extreme dot differs");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "Q6_K extreme dots equal the scalar products\n";
+}
+
+// SiTU's BF16 middle (gguf_cpu_situ_bf16) against situ.h's scalar form, word for word: the values at
+// the tanh branch's edge, around zero, the exponential's limits and special values, in every pairing
+// of gate and up values, then random ones of several magnitudes, at lengths that leave a partial
+// vector, for Raon's caps (4, 25) and others, with the expert scale at 1 and not.
+void check_situ(std::mt19937& rng) {
+    namespace mi = ninfer::models::inkling2;
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> edge = {0.0F, -0.0F, 1e-45F, -1e-45F, 1e-38F, 1e-30F, -1e-30F, 1e-3F, -1e-3F,
+                               0.5F, -0.5F, 1.0F, -1.0F, 2.0F, -2.0F, 4.0F, -4.0F, 25.0F, -25.0F,
+                               87.0F, -87.0F, 87.3365479F, -87.3365479F, 88.0F, -88.0F, 88.7228394F,
+                               -88.7228394F, 100.0F, -100.0F, 3e38F, -3e38F, inf, -inf, nan, -nan,
+                               std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::max()};
+    // The branch edge 0.625 of tanh at the caps' multiples, and 44.4 (e^(2|x|) overflows).
+    for (const float cap : {4.0F, 25.0F, 7.0F}) {
+        for (const float edge_x : {0.625F, 44.3614F, 44.3615F}) {
+            for (const float v : {edge_x * cap, std::nextafter(edge_x * cap, 0.0F),
+                                  std::nextafter(edge_x * cap, inf)}) {
+                edge.push_back(v);
+                edge.push_back(-v);
+            }
+        }
+    }
+    const auto reference = [](float g, float u, float scale, float gate_cap, float up_cap) {
+        return gguf_cpu_detail::float_to_bf16(mi::situ(silu_detail::mul(g, scale), silu_detail::mul(u, scale),
+                                                       gate_cap, up_cap));
+    };
+    for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                               GgufCpuBackend::Avx512Vnni}) {
+        if (!gguf_cpu_backend_available(backend)) { continue; }
+        std::size_t checked = 0;
+        for (const auto& [gate_cap, up_cap] : {std::pair{4.0F, 25.0F}, std::pair{7.0F, 30.0F}}) {
+            for (const float scale : {1.0F, 0.37F, 3.0F}) {
+                std::vector<float> gate, up;
+                for (const float g : edge) {
+                    for (const float u : edge) {
+                        gate.push_back(g);
+                        up.push_back(u);
+                    }
+                }
+                std::normal_distribution<float> small(0.0F, 2.0F), large(0.0F, 40.0F);
+                std::uniform_real_distribution<float> wide(-100.0F, 100.0F);
+                for (int i = 0; i < 60000; ++i) {
+                    gate.push_back(i % 3 == 0 ? small(rng) : i % 3 == 1 ? large(rng) : wide(rng));
+                    up.push_back(i % 3 == 0 ? large(rng) : i % 3 == 1 ? wide(rng) : small(rng));
+                }
+                // Every length from the whole array down to a few values short, so the tail shows.
+                for (const std::size_t trim : {std::size_t(0), std::size_t(1), std::size_t(3), std::size_t(7)}) {
+                    const std::size_t count = gate.size() - trim;
+                    std::vector<std::uint16_t> y(count + 8, 0xABCD);
+                    const bool vector = gguf_cpu_situ_bf16(gate.data(), up.data(), count, scale, gate_cap, up_cap,
+                                                            y.data(), backend);
+                    require(vector == gguf_cpu_backend_avx2(backend), "the vector SiTU's availability differs");
+                    if (!vector) { continue; }
+                    for (std::size_t i = 0; i < count; ++i) {
+                        require(y[i] == reference(gate[i], up[i], scale, gate_cap, up_cap),
+                                "the vector SiTU's word differs from situ.h's");
+                    }
+                    for (std::size_t i = count; i < y.size(); ++i) {
+                        require(y[i] == 0xABCD, "the vector SiTU wrote past its count");
+                    }
+                    checked += count;
+                }
+            }
+        }
+        if (checked != 0) {
+            std::cout << gguf_cpu_backend_name(backend) << " SiTU middle: " << checked << " words equal situ.h's\n";
+        }
+    }
+}
+
+// gguf_cpu_fixed_accumulate against fixed_point.cuh's documented form, __double2ll_rn(fmin(fmax(
+// double(value) double(weight) 2^32, -4e18), 4e18)) (llrint is round to nearest even too), added
+// modulo 2^64, as the CPU experts' caller adds it: the vector run first, then four values the scalar
+// way, and so on. Ordinary values must take the vector run; zeros, subnormals, ties, the range's
+// edge at 2^50, infinities and NaNs must come out as the reference's, however they are taken.
+void check_fixed_accumulate(std::mt19937& rng) {
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const auto reference = [](float value, float weight) {
+        const double p = std::fmin(std::fmax(double(value) * double(weight) * 4294967296.0, -4e18), 4e18);
+        return static_cast<std::uint64_t>(std::llrint(p));
+    };
+    std::vector<float> special = {0.0F, -0.0F, 1e-45F, -1e-45F, 1e-30F, 1.1920929e-7F, 0.5F, -0.5F, 1.0F,
+                                  -1.0F, 2.0F, 262143.0F, 262144.0F, 262145.0F, -262144.0F, 1e10F, -1e10F,
+                                  3e38F, -3e38F, inf, -inf, nan, std::ldexp(1.0F, -33), -std::ldexp(1.0F, -33),
+                                  std::ldexp(3.0F, -34), std::ldexp(1.0F, -32), std::ldexp(1.5F, -32)};
+    std::normal_distribution<float> normal(0.0F, 30.0F);
+    std::size_t vector_values = 0, all_values = 0;
+    for (const float weight : {0.173F, -0.4F, 1.0F, 0.0F, -0.0F, 1e-3F, 3e5F, 1e-40F, inf, nan, 2.0F}) {
+        for (const int mix : {0, 1, 2}) {
+            std::vector<float> row;
+            for (int i = 0; i < 1000 + mix * 3; ++i) {
+                // mix 0: ordinary; 1: ordinary with specials scattered; 2: specials only (and a tail).
+                const bool pick = mix == 2 || (mix == 1 && i % 37 == 0);
+                row.push_back(pick ? special[std::size_t(rng()) % special.size()] : normal(rng));
+            }
+            std::vector<std::uint64_t> expected(row.size()), got(row.size());
+            for (auto& v : expected) { v = rng(); }
+            got = expected;
+            for (std::size_t i = 0; i < row.size(); ++i) { expected[i] += reference(row[i], weight); }
+            for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx, GgufCpuBackend::Avx2,
+                                       GgufCpuBackend::AvxVnni, GgufCpuBackend::Avx512Vnni}) {
+                if (!gguf_cpu_backend_available(backend)) { continue; }
+                std::vector<std::uint64_t> sum = got;
+                std::size_t r = 0;
+                while (r < row.size()) {
+                    const std::size_t done = gguf_cpu_fixed_accumulate(sum.data() + r, row.data() + r, row.size() - r,
+                                                                       weight, backend);
+                    require(done % 4 == 0 && done <= row.size() - r, "the vector run is not whole blocks");
+                    if (backend == GgufCpuBackend::Avx2) { vector_values += done; }
+                    r += done;
+                    for (const std::size_t stop = std::min(row.size(), r + 4); r < stop; ++r) {
+                        sum[r] += reference(row[r], weight);
+                    }
+                }
+                require(sum == expected, "the fixed-point sums differ from the reference");
+            }
+            all_values += row.size();
+        }
+    }
+    std::cout << "fixed-point sums: equal to the reference; the vector run took " << vector_values << " of "
+              << all_values << " values\n";
+    // Ordinary values must not all fall back to the scalar form.
+    if (gguf_cpu_backend_available(GgufCpuBackend::Avx2)) {
+        require(vector_values > all_values / 4, "the vector fixed-point run took too few values");
+    }
+}
+
 void check_silu(std::mt19937& rng) {
     // Within four units of FP64 (the exponential's polynomial, the sum and the quotient); where
     // e^-x passes the float range silu is a zero of x's sign.
@@ -991,7 +1172,10 @@ int main() {
     try {
         std::mt19937 rng(20261009);
         check_silu(rng);
+        check_situ(rng);
+        check_fixed_accumulate(rng);
         check_extreme_dots();
+        check_extreme_q6k(rng);
         check_q8_reduction(1024, 2048);
         check_q8_reduction(2048, 512);
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
@@ -1028,6 +1212,17 @@ int main() {
             const Matrix gate_up = make(format, 1408, 2816, rng);
             for (const int tokens : {1, 2, 3, 8, 9, 17, 33}) { check(gate_up, tokens, rng); }
             require(gguf_cpu_supported(format), "a K-quant is not supported");
+        }
+        // Raon-1 Mini's experts: [gate; up] Q6_K rows of 2560 values (ten blocks; 2176 rows in the
+        // model) and down Q8_0 rows of 1088 (34 slices: the last group holds two), the one-token rows
+        // and the wider calls' (Q6_K's raw codes and the Q8_0 one-token rows).
+        {
+            const Matrix gate_up = make(QType::GGUF_Q6_K, 192, 2560, rng);
+            const Matrix down    = make(QType::GGUF_Q8_0, 320, 1088, rng);
+            for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17}) {
+                check(gate_up, tokens, rng);
+                check(down, tokens, rng);
+            }
         }
         // The i-quants hold the gate and up projections (k = 2560, ten 256-value blocks).
         for (const QType format : {QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
