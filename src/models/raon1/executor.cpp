@@ -815,15 +815,23 @@ struct Executor::Impl {
                 dopts.cpu.pace_rounds        = options.expert_pace_rounds;
                 if (!options.expert_cache_bytes &&
                     model.expert_residency() == ExpertResidency::Host && options.sequences == 1) {
-                    // Ported from AW1 / inkling2 host-expert tier & cost-aware async promotion defaults.
-                    if (dopts.cpu.promote_misses == 0) { dopts.cpu.promote_misses = 2; }
-                    if (dopts.cpu.bg_fills_per_token == 0) { dopts.cpu.bg_fills_per_token = 1; }
-                    dopts.cpu.bg_fill_max_bytes = 16ULL << 20;
-                    dopts.cpu.pace_rounds       = true;
-                    dopts.tier.cost_aware       = true;
-                    dopts.tier.decay            = 0.95F;
-                    dopts.tier.gain_ratio       = 1.5F;
-                    dopts.tier.min_gain         = 2.0F;
+                    // Auto mode's expert-cache policy. The AW1 / inkling2 block this replaces (cost-
+                    // aware GreedyDual tier, CPU-miss promotion, rounds dripped between layers) is
+                    // the NINFER_RAON_TIER=legacy preset: on this host it churned 12.5-14 swaps a
+                    // pass for no hits (core/expert_tier.h, ExpertAutoPolicy). The default is the
+                    // quiet policy; NINFER_RAON_TIER="key=value,..." overrides it for a sweep.
+                    const ExpertAutoPolicy policy = expert_auto_policy_from_env("NINFER_RAON_TIER");
+                    dopts.tier                    = policy.tier;
+                    dopts.cpu.promote_misses      = policy.promote_misses;
+                    dopts.cpu.bg_fills_per_token  = policy.bg_fills_per_token;
+                    dopts.cpu.bg_fill_max_bytes   = policy.bg_fill_max_bytes;
+                    dopts.cpu.pace_rounds         = policy.pace_rounds;
+                    dopts.cpu.eot_only_rounds     = policy.eot_only;
+                    dopts.cpu.eot_round_bytes     = policy.eot_round_bytes;
+                    dopts.cpu.eot_gap_fraction    = double(policy.eot_gap_fraction);
+                    dopts.cpu.round_queue_max     = policy.round_queue_max;
+                    std::fprintf(stderr, "raon1: expert cache auto policy: %s\n",
+                                 describe_expert_auto_policy(policy).c_str());
                 }
                 if (options.expert_dma_share) {
                     dopts.cpu.share   = 1.0 - double(*options.expert_dma_share);
