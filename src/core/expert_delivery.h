@@ -624,7 +624,8 @@ public:
     void drain();
     // `replace` is set only by the engine after its participant reap has established that the
     // previous bracket has no live owner; it authorizes retiring that stale bracket on a new open.
-    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false);
+    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false,
+                      std::uint32_t reused = 0, std::uint32_t total = 0);
     // A speculative verification round: open it before the round's first begin(), and report the
     // columns each request row committed once the verifier has decided. Until spec_commit() the
     // round's routes are journaled, not learned; a round that is never committed learns nothing.

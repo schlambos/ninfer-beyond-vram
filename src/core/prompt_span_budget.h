@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include "core/prompt_steps.h"
 
 namespace ninfer::hy4_span {
 
@@ -316,8 +317,16 @@ private:
             sweep(off, n);
             return;
         case SpanChoice::Split:
-            for (std::size_t at = 0; at < n; at += plan.take) {
-                run(off + at, std::min(plan.take, n - at), true);
+            for (std::size_t at = 0; at < n;) {
+                const std::size_t rem = n - at;
+                const std::size_t step_n =
+                    rem > plan.take
+                        ? std::size_t(ninfer::balanced_prompt_step(
+                              std::uint32_t(rem), std::uint32_t(plan.take), false,
+                              std::uint32_t(std::max<std::size_t>(chunk_, 128U))))
+                        : rem;
+                run(off + at, step_n, true);
+                at += step_n;
             }
             return;
         case SpanChoice::Direct:
@@ -327,10 +336,16 @@ private:
     }
 
     void direct(std::size_t off, std::size_t n) {
-        for (std::size_t at = 0; at < n; at += chunk_ ? chunk_ : n) {
-            const std::size_t take = chunk_ ? std::min(chunk_, n - at) : n;
-            const Piece piece      = piece_of(off + at, take, total_, logits_);
+        for (std::size_t at = 0; at < n;) {
+            const std::size_t rem = n - at;
+            const std::size_t take =
+                (chunk_ && rem > chunk_)
+                    ? std::size_t(ninfer::balanced_prompt_step(
+                          std::uint32_t(rem), std::uint32_t(chunk_), false, 64U))
+                    : rem;
+            const Piece piece = piece_of(off + at, take, total_, logits_);
             env_.chunk(piece.off, piece.size, piece.rows, piece.dst);
+            at += take;
         }
     }
 

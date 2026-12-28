@@ -1159,6 +1159,11 @@ struct ExpertDelivery::Impl {
     bool settle_pending         = false;
     std::atomic<bool> prompting{false};
     std::atomic<std::uint64_t> prompt_owner_{0};
+    // Capy-flash continuation-aware residency + MRU saved lent/shrink restore
+    // (ported/adapted from capy-flash v0.21.0 9a871e94 m5_experts.h/.cpp & qwen4_experts.h).
+    bool prompt_is_continuation = false;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_lent_profile;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_shrink_profile;
     std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
@@ -4842,6 +4847,23 @@ struct ExpertDelivery::Impl {
     void reclaim_bank(int k, ExpertDeliveryStats& delta) {
         const auto lo = std::int32_t(std::size_t(k) * per_bank);
         const auto hi = std::int32_t(std::size_t(k + 1) * per_bank);
+        if (!options.fxs) {
+            struct LentRec { double sc; std::size_t li; std::int32_t e; };
+            std::vector<LentRec> rec;
+            rec.reserve(per_bank);
+            for (std::uint32_t i = 0; i < per_bank; ++i) {
+                const auto l = lo + std::int32_t(i);
+                const auto& slot = lent_slots[std::size_t(l)];
+                if (slot.layer < 0) { continue; }
+                const auto li = std::size_t(slot.layer);
+                const double sc = double(tier ? tier->count(li, slot.expert) : 0.0F) * 100.0 +
+                                  double(slot.used) * 1e-6;
+                rec.push_back({sc, li, slot.expert});
+            }
+            std::stable_sort(rec.begin(), rec.end(),
+                             [](const LentRec& a, const LentRec& b) { return a.sc > b.sc; });
+            for (const auto& r : rec) { saved_lent_profile.emplace_back(r.li, r.e); }
+        }
         if (options.fxs) {
             fxs_free_lent.erase(
                 std::remove_if(fxs_free_lent.begin(), fxs_free_lent.end(),
@@ -11401,7 +11423,8 @@ void ExpertDelivery::drain() {
     impl_->quiesce();
     impl_->check();
 }
-void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace) {
+void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace,
+                                  std::uint32_t reused, std::uint32_t total) {
     auto& p = *impl_;
     const bool isolate =
         p.tier && p.tier->options().prompt_policy == ExpertTierOptions::PromptPolicy::Isolate;
@@ -11453,12 +11476,17 @@ void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace
         }
         p.prompting = true;
         p.prompt_owner_.store(owner, std::memory_order_release);
+        p.prompt_is_continuation = (total > 0U && double(reused) >= 0.5 * double(total));
+        p.saved_lent_profile.clear();
+        p.saved_shrink_profile.clear();
         if (isolate) {
             p.settle_pending = false;
             p.tier->begin_prompt();
         }
         for (auto& layer : p.layers) {
-            std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+            if (!p.prompt_is_continuation) {
+                std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+            }
             layer.last_prompt.clear();
         }
         return;
@@ -11483,7 +11511,10 @@ void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace
         } else {
             for (std::size_t l = 0; l < p.layers.size(); ++l) {
                 auto& histogram = p.layers[l].last_prompt;
-                if (!histogram.empty()) {
+                // On continuations (>=50% KV reuse), preserve the warm decode cache instead of
+                // settling prompt routing counts over it; on new conversations apply deferred
+                // prompt counts once at prompt end (capy-flash 9a871e94).
+                if (!p.prompt_is_continuation && !histogram.empty()) {
                     p.tier->prompt(l, histogram, float(p.options.top_k));
                     p.settle_pending = true;
                 }
@@ -11492,7 +11523,84 @@ void ExpertDelivery::prompt_phase(bool active, std::uint64_t owner, bool replace
         }
         if (p.options.fxs) {
             p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+        } else if (!p.released && !p.all_resident && p.per_bank > 0) {
+            // Immediately return un-lent banks and refill free lent/persistent slots from RAM-only
+            // experts (saved MRU profile on continuations, hottest tier counts on new prompts).
+            bool any_changed = false;
+            for (std::size_t b = 0; b < p.banks.size(); ++b) {
+                if (!p.bank_lent[b]) {
+                    p.lend_bank(int(b), /*lock_mutex=*/false);
+                    any_changed = true;
+                }
+            }
+            if (any_changed) { p.quiet_passes = 2; }
+            std::vector<std::int32_t> free_lent;
+            for (std::size_t b = 0; b < p.bank_lent.size(); ++b) {
+                if (!p.bank_lent[b]) { continue; }
+                for (std::uint32_t i = 0; i < p.per_bank; ++i) {
+                    const auto l = std::int32_t(b * p.per_bank + i);
+                    if (p.lent_slots[std::size_t(l)].layer < 0) { free_lent.push_back(l); }
+                }
+            }
+            if (!free_lent.empty()) {
+                std::vector<std::pair<std::size_t, std::int32_t>> order;
+                if (p.prompt_is_continuation) {
+                    order = p.saved_lent_profile;
+                }
+                struct HotRam { float c; std::size_t li; std::int32_t e; };
+                std::vector<HotRam> hots;
+                for (std::size_t li = 0; li < p.layers.size(); ++li) {
+                    const auto E = std::int32_t(p.layers[li].source.experts.size());
+                    for (std::int32_t e = 0; e < E; ++e) {
+                        if (p.layers[li].slot_of[std::size_t(e)] >= 0 ||
+                            p.layers[li].lent_of[std::size_t(e)] >= 0) { continue; }
+                        if (!p.expert_in_host_ram(li, e)) { continue; }
+                        const float c = p.tier ? p.tier->count(li, e) : 0.0F;
+                        if (c > 0.0F) { hots.push_back({c, li, e}); }
+                    }
+                }
+                std::stable_sort(hots.begin(), hots.end(),
+                                 [](const HotRam& a, const HotRam& b) { return a.c > b.c; });
+                for (const auto& h : hots) { order.emplace_back(h.li, h.e); }
+
+                ExpertDeliveryStats rdelta;
+                std::size_t cursor = 0;
+                const bool saved_wide = p.call_wide;
+                const bool saved_xport = p.call_prompt_transport;
+                p.call_wide = false;
+                p.call_prompt_transport = false;
+                for (const auto& [li, e] : order) {
+                    if (cursor >= free_lent.size()) { break; }
+                    if (li >= p.layers.size() || e < 0 ||
+                        std::size_t(e) >= p.layers[li].slot_of.size()) { continue; }
+                    if (p.layers[li].slot_of[std::size_t(e)] >= 0 ||
+                        p.layers[li].lent_of[std::size_t(e)] >= 0) { continue; }
+                    if (!p.expert_in_host_ram(li, e)) { continue; }
+                    p.admit_lent(free_lent[cursor++], li, e, rdelta);
+                    any_changed = true;
+                    if (p.pieces.size() >= 128) {
+                        p.flush_pieces(rdelta, p.copies);
+                    }
+                }
+                if (!p.pieces.empty() || !p.zeroes.empty()) {
+                    p.flush_pieces(rdelta, p.copies);
+                }
+                p.call_wide = saved_wide;
+                p.call_prompt_transport = saved_xport;
+                p.counters = p.counters + rdelta;
+            }
+            if (any_changed) {
+                if (p.ranges_dirty) {
+                    p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(),
+                               p.host_ranges->size(), cudaMemcpyHostToDevice);
+                    p.ranges_dirty = false;
+                }
+                p.upload_tables();
+                p.finish(p.copies);
+            }
         }
+        p.saved_lent_profile.clear();
+        p.saved_shrink_profile.clear();
     } catch (...) {
         std::lock_guard lock(p.mutex);
         p.prompting = false;

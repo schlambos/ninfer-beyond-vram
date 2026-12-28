@@ -165,7 +165,8 @@ public:
     // The columns each verification row committed. Until this is called the round's routes are
     // journaled, not learned; a round that is never reported learns nothing.
     void spec_commit(std::span<const std::uint32_t> committed);
-    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false);
+    void prompt_phase(bool active, std::uint64_t owner = 0, bool replace = false,
+                      std::uint32_t reused = 0, std::uint32_t total = 0);
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);
 
     [[nodiscard]] SequenceSnapshot snapshot(std::uint32_t sequence);

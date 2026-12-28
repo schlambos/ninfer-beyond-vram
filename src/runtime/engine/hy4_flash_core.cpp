@@ -7,6 +7,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/prompt_steps.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/host_copy.h"
@@ -1609,7 +1610,9 @@ struct Hy4FlashCore::Impl {
             // prompt_bracket_reap() established that no live participant owns the previous
             // bracket, so replacement is authorized; an unapproved owner change still throws.
             try {
-                instance.executor->prompt_phase(true, owner, /*replace=*/true);
+                instance.executor->prompt_phase(
+                    true, owner, /*replace=*/true, r.reused,
+                    static_cast<std::uint32_t>(r.prompt_tokens.size()));
             } catch (...) {
                 active_prompt_bracket = 0;
                 try { instance.executor->prompt_phase(false, owner); } catch (...) {}
@@ -1638,7 +1641,9 @@ struct Hy4FlashCore::Impl {
         // Same-owner continuation is a no-op in ExpertDelivery; a new owner starts a fresh
         // transient generation instead of inheriting an abandoned bracket.
         try {
-            instance.executor->prompt_phase(true, request->prompt_bracket);
+            instance.executor->prompt_phase(
+                true, request->prompt_bracket, false, request->reused,
+                static_cast<std::uint32_t>(request->prompt_tokens.size()));
         } catch (...) {
             prompt_bracket_leave(request);
             throw;
@@ -2103,7 +2108,9 @@ struct Hy4FlashCore::Impl {
                 break;
             }
         }
-        return std::min(instance.executor->prompt_step(), until - r.prefilled);
+        const std::uint32_t remaining = until - r.prefilled;
+        const std::uint32_t step      = instance.executor->prompt_step();
+        return remaining > step ? balanced_prompt_step(remaining, step, false, 128U) : remaining;
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured

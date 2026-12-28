@@ -5126,8 +5126,9 @@ std::string Executor::expert_cpu_description() const {
     return impl_->delivery ? impl_->delivery->cpu_description() : std::string{};
 }
 
-void Executor::prompt_phase(bool active, std::uint64_t owner, bool replace) {
-    if (impl_->delivery) { impl_->delivery->prompt_phase(active, owner, replace); }
+void Executor::prompt_phase(bool active, std::uint64_t owner, bool replace,
+                            std::uint32_t reused, std::uint32_t total) {
+    if (impl_->delivery) { impl_->delivery->prompt_phase(active, owner, replace, reused, total); }
 }
 
 void Executor::spec_commit(std::span<const std::uint32_t> committed) {
