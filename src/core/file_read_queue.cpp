@@ -221,7 +221,7 @@ struct IoUring {
         close_ring();
         io_uring_params params{};
         const char* sqp_env = std::getenv("NINFER_IO_SQPOLL");
-        const bool want_sqpoll = (sqp_env && sqp_env[0] == 1 && sqp_env[1] == 0);
+        const bool want_sqpoll = (sqp_env && sqp_env[0] == '1' && sqp_env[1] == '\0');
         unsigned sqpoll_cpu = 4;
         if (const char* ce = std::getenv("NINFER_IO_SQPOLL_CPU"); ce && ce[0]) {
             const long v = std::strtol(ce, nullptr, 10);
