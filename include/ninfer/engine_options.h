@@ -781,6 +781,9 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // Mistral 5 Nano: the cross-tokenizer Engram graft sidecar (--engram-graft PATH).
+    // Empty: off, and nothing of the graft is constructed, allocated or called.
+    std::string engram_graft;
     // MiB of one device pool that holds every sequence's context-sized KV (the full-attention or
     // compressed rows) of the families with a core of their own: a request is granted the pages
     // of its prompt, output and drafts at admission and waits in the queue while they are not

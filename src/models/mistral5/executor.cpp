@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/engram_graft.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -251,6 +252,9 @@ struct Core : Products {
     // Routed experts a token: the trained ten, or --experts-per-token's.
     const int routes = options.experts_per_token ? int(options.experts_per_token) : selected;
     Memory memory;
+    // --engram-graft: the donor table, both tokenizers and the adapter weights. Null without
+    // the flag, and every grafted path below is skipped when it is null.
+    std::unique_ptr<EngramGraft> graft;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset. Each pipeline
@@ -719,6 +723,17 @@ struct Core : Products {
         };
         reserve(handle_workspace, 8U << 20);
         use_stream(stream);
+        if (!options.engram_graft.empty()) {
+            if (pipeline) {
+                throw std::invalid_argument("Mistral 5: --engram-graft runs on one device only");
+            }
+            graft = std::make_unique<EngramGraft>(options.engram_graft, model, options.sequences,
+                                                  blas.handle);
+            std::fprintf(stderr,
+                         "Mistral 5: Engram graft, %.1f MiB VRAM, %.1f MiB host, %d slot(s)\n",
+                         double(graft->device_bytes()) / 1048576.0,
+                         double(graft->host_bytes()) / 1048576.0, graft->meta().n_slots);
+        }
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         if (options.fast_prefill && integer_dense()) {
             std::int64_t most = 0;
@@ -1259,6 +1274,7 @@ struct Core : Products {
         image_floors.lower(slot, 0);
         sequence.held_at.reset();
         sequence.hold_wanted.reset();
+        if (graft) { graft->reset(slot); }
         CUDA_CHECK(cudaMemsetAsync(sequence.recurrence.p, 0, sequence.recurrence.bytes, stream));
         if (next) { next->reset_sequence(slot, keep_pages); }
     }
@@ -2957,6 +2973,14 @@ struct Core : Products {
         if (layers) {
             for (std::size_t layer_index = stage_begin; layer_index < stage_end; ++layer_index) {
                 const Layer& l = model.layers[layer_index];
+                if (graft) {
+                    const int slot = graft->slot_for_layer(int(layer_index));
+                    if (slot >= 0) {
+                        // Flush the previous layer's pending residual write before the graft.
+                        if (pending.connection) { connect(residual, {}, n); }
+                        graft->apply(slot, residual, n, 1e-5F, stream);
+                    }
+                }
                 decoded.clear();
                 decoded_end = 0;
                 rounded.clear();
@@ -3407,9 +3431,15 @@ struct Core : Products {
         const int n = int(input.size());
         const auto call = std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}};
         bool graphed    = false;
+        if (graft) {
+            graft->observe(slot, input, seq.position);
+            const std::array<EngramSeg, 1> segs{
+                EngramSeg{slot, 0, n, 0, std::int64_t(seq.position)}};
+            graft->begin_call(input, segs);
+        }
         if (slot < graphs.size() && !first && rows == input.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
-            seq.next_image == seq.items.size()) {
+            seq.next_image == seq.items.size() && (!graft || !next)) {
             if (next) {
                 auto& family =
                     seq.steered ? graphs[slot].pipeline_steered : graphs[slot].pipeline_plain;
@@ -3420,10 +3450,12 @@ struct Core : Products {
                 }
             } else {
                 auto& family = seq.steered ? graphs[slot].steered : graphs[slot].plain;
-                if (std::size_t(n) <= family.size() && family[n - 1].ready()) {
+                if (std::size_t(n) <= family.size() && family[n - 1].ready() &&
+                    (!graft || graft->prepare_graph(stream))) {
                     settle_experts();
                     family[n - 1].launch(stream);
                     graphed = true;
+                    if (graft) { graft->note_launch(stream); }
                 }
             }
         }
@@ -3441,6 +3473,7 @@ struct Core : Products {
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
+        if (graft) { graft->end_call(); }
         give_back(borrowed);
         if (!next) { sealed_by(seq, seq.position, std::uint32_t(n)); }
         seq.position += std::uint32_t(input.size());
@@ -3490,7 +3523,8 @@ struct Core : Products {
             // A mixed width, another slot or a call with adapter scales runs as usual.
             DecodeGraphExecutable* pair  = nullptr;
             PipelineGraph* pipeline_pair = nullptr;
-            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
+            if (count == 2 && !row && !graft && slots[0] < graphs.size() &&
+                slots[1] == (slots[0] ^ 1U) &&
                 !parts[0].sequence->steered && !parts[1].sequence->steered) {
                 auto& g = graphs[slots[0]];
                 if (!verifies) {
@@ -3514,11 +3548,27 @@ struct Core : Products {
                 settle_experts();
                 pair->launch(stream);
             } else {
+                if (graft) {
+                    std::vector<EngramSeg> segs;
+                    segs.reserve(static_cast<std::size_t>(count));
+                    for (int j = 0; j < count; ++j) {
+                        const std::uint32_t slot = slots[first + static_cast<std::size_t>(j)];
+                        const Part& part         = parts[j];
+                        graft->observe(slot,
+                                       ids.subspan(static_cast<std::size_t>(part.first),
+                                                   static_cast<std::size_t>(part.n)),
+                                       static_cast<std::uint32_t>(at[j]));
+                        segs.push_back(EngramSeg{slot, part.first, part.n, part.first,
+                                                 std::int64_t(at[j])});
+                    }
+                    graft->begin_call(ids, segs);
+                }
                 if (next) {
                     run_pipeline(Parts(parts).first(count), n, limit, n, int(row));
                 } else {
                     run(Parts(parts).first(count), n, limit, n, int(row));
                 }
+                if (graft) { graft->end_call(); }
             }
             for (int j = 0; j < count; ++j) {
                 if (!next) {
