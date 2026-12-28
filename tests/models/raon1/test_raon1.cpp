@@ -29,6 +29,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -2428,6 +2429,7 @@ void test_proposal_draw_law(cudaStream_t stream) {
         WorkspaceArena arena(
             std::max<std::size_t>(ops::candidate_selector_path_workspace_capacity_bytes(K, K, B, B), 256));
         long first_step[B][16] = {};
+        std::vector<float> first_conf(std::size_t(B), -1.0F); // step 0's confidence in round 0, per row
         constexpr int rounds   = 700;
         for (int round = 0; round < rounds; ++round) {
             for (int r = 0; r < B; ++r) {
@@ -2449,9 +2451,10 @@ void test_proposal_draw_law(cudaStream_t stream) {
                                          t_drafts, t_q, arena, stream, &t_conf, 0.0F, true);
             CUDA_OK(cudaStreamSynchronize(stream));
             std::vector<std::int32_t> drafts(std::size_t(K) * B);
-            std::vector<float> q(std::size_t(16) * K * B);
+            std::vector<float> q(std::size_t(16) * K * B), conf(std::size_t(K) * B);
             CUDA_OK(cudaMemcpy(drafts.data(), d_drafts.p, drafts.size() * 4, cudaMemcpyDeviceToHost));
             CUDA_OK(cudaMemcpy(q.data(), d_q.p, q.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(conf.data(), d_conf.p, conf.size() * 4, cudaMemcpyDeviceToHost));
             for (int r = 0; r < B; ++r) {
                 const ops::SamplingConfig& c = config[std::size_t(r)];
                 for (int s = 0; s < K; ++s) {
@@ -2470,6 +2473,26 @@ void test_proposal_draw_law(cudaStream_t stream) {
                             e -= double(c.frequency_penalty) * double(count);
                         }
                         edge[std::size_t(cnd)] = e;
+                    }
+                    {
+                        // The confidence the draft policy reads: the most likely candidate's
+                        // probability under softmax(edge) at temperature 1, whatever the draw (a
+                        // greedy row's draw is that candidate).
+                        double top = edge[0];
+                        for (const double e : edge) { top = std::max(top, e); }
+                        double total = 0.0;
+                        for (const double e : edge) { total += std::exp(e - top); }
+                        const float got = conf[std::size_t(r) * K + std::size_t(s)];
+                        if (std::fabs(double(got) - 1.0 / total) > 1e-5) {
+                            std::fprintf(stderr, "K=%d round %d row %d step %d: confidence %.7f, most likely %.7f\n",
+                                         K, round, r, s, double(got), 1.0 / total);
+                            CHECK(false);
+                        }
+                        if (s == 0) {
+                            // Step 0 has no earlier draft: the same bits in every round, whatever the seed.
+                            if (round == 0) { first_conf[std::size_t(r)] = got; }
+                            CHECK(got == first_conf[std::size_t(r)]);
+                        }
                     }
                     std::vector<double> expected(16, 0.0);
                     if (c.temperature <= 0.0F) {
@@ -2587,6 +2610,254 @@ void test_proposal_sampling_config() {
     std::printf("[PASS] test_proposal_sampling_config\n");
 }
 
+// WP11 (fix round). Rejection sampling commits exactly the target's law only if whether a draft is
+// verified never depends on the draft's own value. The window and carry choices of a row verified
+// that way (DraftPolicy::window_causal, carry_window_causal) must therefore verify draft j from the
+// confidences of drafts 0..j alone, each a function of the drafts before it (the selector's
+// confidence for a proposal row is the most likely candidate's probability, not the drawn one's).
+
+// A policy as the server has it after traffic: a measured cost table and calibrated confidence bins
+// (a draft of confidence c is kept 0.9 c of the time).
+runtime::DraftPolicy trained_causal_policy(const double* ms_by_t = nullptr) {
+    runtime::DraftPolicy pol(8, 0.03, true, 0.85, true);
+    static const double measured[9] = {0.0, 42.7, 70.0, 88.0, 108.0, 128.0, 150.0, 165.0, 179.0};
+    if (ms_by_t == nullptr) { ms_by_t = measured; }
+    for (int i = 0; i < 12; ++i) {
+        for (int t = 1; t <= 8; ++t) { pol.observe_cost(t, ms_by_t[t]); }
+    }
+    std::mt19937 rng(77);
+    for (int i = 0; i < 4000; ++i) {
+        const float c = 0.05F + 0.94F * float(rng() % 1000) / 1000.0F;
+        pol.observe_chances(&c, 2, float(rng() % 1000) / 1000.0F < 0.9F * c ? 1 : 0);
+    }
+    return pol;
+}
+
+void test_draft_policy_causal_choices() {
+    // Three policies: calibrated on the measured (convex) cost table, uncalibrated, and calibrated
+    // on a table whose wide windows are cheap (a wider window's rate can then beat a narrow one's
+    // only if later drafts are confident, which is what an unrestricted choice reads).
+    const double cheap_wide[9] = {0.0, 42.7, 100.0, 105.0, 108.0, 112.0, 115.0, 118.0, 120.0};
+    long classic_window_total = 0, classic_carry_total = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        const runtime::DraftPolicy pol =
+            kind == 0 ? trained_causal_policy() : kind == 1 ? runtime::DraftPolicy(8) : trained_causal_policy(cheap_wide);
+        std::mt19937 rng(2024U + unsigned(kind));
+        const auto uniform = [&] { return 0.04F + 0.955F * float(rng() % 10000) / 10000.0F; };
+        long classic_window = 0, classic_carry = 0, same_window = 0, arrays = 0, wide = 0, plain = 0;
+        for (int trial = 0; trial < 3000; ++trial) {
+            const int n = 1 + int(rng() % 7);
+            std::vector<float> c(static_cast<std::size_t>(n), 0.0F);
+            for (float& x : c) { x = trial % 2 == 0 ? 0.8F + 0.19F * uniform() : uniform(); }
+            const int wc = pol.window_causal(c.data(), n);
+            CHECK(wc >= 1 && wc <= n + 1);
+            const auto kc = pol.carry_window_causal(c.data(), n, 9.4);
+            CHECK(!kc.use || (kc.t >= 2 && kc.t <= n + 1));
+            const int vc = kc.use ? kc.t - 1 : 0;
+            ++arrays;
+            same_window += wc == pol.window(c.data(), n) ? 1 : 0;
+            wide += wc >= 3 ? 1 : 0;
+            plain += wc == 1 ? 1 : 0;
+            for (int j = 0; j < n; ++j) {
+                // Another block that agrees with this one on drafts 0..j and differs after them: the
+                // later confidences are functions of draft j's value.
+                std::vector<float> d = c;
+                for (int i = j + 1; i < n; ++i) { d[std::size_t(i)] = uniform(); }
+                const int wd = pol.window_causal(d.data(), n);
+                // Draft j is verified in c iff it is in d; a window that stops at or before j is the
+                // same window.
+                CHECK(wc - 1 <= j ? wd == wc : wd - 1 > j);
+                const auto kd = pol.carry_window_causal(d.data(), n, 9.4);
+                const int vd  = kd.use ? kd.t - 1 : 0;
+                CHECK(vc <= j ? vd == vc : vd > j);
+                // The unrestricted choices read the later confidences: the check can tell.
+                classic_window += ((pol.window(c.data(), n) - 1 > j) != (pol.window(d.data(), n) - 1 > j)) ? 1 : 0;
+                const auto oc = pol.carry_window(c.data(), n, 9.4), od = pol.carry_window(d.data(), n, 9.4);
+                classic_carry += ((oc.use ? oc.t - 1 : 0) > j) != ((od.use ? od.t - 1 : 0) > j) ? 1 : 0;
+            }
+        }
+        classic_window_total += classic_window;
+        classic_carry_total += classic_carry;
+        // It is a policy, not a constant: it takes wide windows on confident blocks, plain steps on
+        // doubtful ones, and mostly picks what the unrestricted choice picks.
+        CHECK(wide > 0 && plain > 0);
+        std::printf("  causal choices (%s policy): %ld arrays, same width as window() in %.0f%%, "
+                    "wide %ld, plain %ld; window() reads later drafts in %ld, carry_window() in %ld checks\n",
+                    kind == 0 ? "trained" : kind == 1 ? "fresh" : "cheap-wide", arrays, 100.0 * double(same_window) / double(arrays), wide, plain,
+                    classic_window, classic_carry);
+    }
+    CHECK(classic_window_total > 0 && classic_carry_total > 0);
+    // The easy cases a policy must get right.
+    const runtime::DraftPolicy pol = trained_causal_policy();
+    const float hi[7] = {0.97F, 0.96F, 0.95F, 0.94F, 0.93F, 0.92F, 0.91F};
+    const float lo[7] = {0.08F, 0.08F, 0.08F, 0.08F, 0.08F, 0.08F, 0.08F};
+    CHECK(pol.window_causal(hi, 7) >= 3);
+    CHECK(pol.window_causal(lo, 7) == 1);
+    CHECK(pol.window_causal(hi, 0) == 1);
+    CHECK(pol.window_causal(hi, 1) <= 2);
+    CHECK(pol.carry_window_causal(hi, 6, 9.4).use);
+    CHECK(!pol.carry_window_causal(lo, 6, 9.4).use);
+    CHECK(!pol.carry_window_causal(hi, 0, 9.4).use);
+    std::printf("[PASS] test_draft_policy_causal_choices\n");
+}
+
+// The committed law of a round over a toy Markov chain, by exact enumeration. Target P_i(x | previous
+// token), drafter Q_i(d | previous token), i = 0..n, anchor token 0. The round draws the drafts from
+// Q, takes its policy's window and verifies that many by rejection sampling (accept with probability
+// min(1, p / q), a rejection corrected from max(p - q, 0), a bonus from the target after a full
+// accept). Returns the law of the first two committed tokens (the second of a round that commits one
+// is taken from the next round, itself exact), to be compared with P_0(x0) P_1(x1 | x0).
+struct ToyChain {
+    static constexpr int V = 4, N = 4;
+    double P[N + 1][V][V];
+    double Q[N][V][V];
+};
+
+ToyChain make_toy_chain(unsigned seed, double sharp) {
+    std::mt19937 rng(seed);
+    const auto u01 = [&] { return (double(rng() % 100000) + 0.5) / 100000.0; };
+    const auto law = [&](double power) {
+        std::array<double, ToyChain::V> w{};
+        double s = 0.0;
+        for (double& x : w) { x = std::pow(u01(), power) + 0.01; s += x; }
+        for (double& x : w) { x /= s; }
+        return w;
+    };
+    ToyChain c{};
+    for (int i = 0; i <= ToyChain::N; ++i) {
+        for (int prev = 0; prev < ToyChain::V; ++prev) {
+            const auto p = law(sharp);
+            for (int x = 0; x < ToyChain::V; ++x) { c.P[i][prev][x] = p[std::size_t(x)]; }
+            if (i < ToyChain::N) {
+                // A drafter near the target and not equal to it, its confidence varying by context.
+                std::array<double, ToyChain::V> q{};
+                double s = 0.0;
+                for (int x = 0; x < ToyChain::V; ++x) {
+                    q[std::size_t(x)] = std::pow(p[std::size_t(x)], 1.6) * (0.35 + 1.3 * u01()) + 0.002;
+                    s += q[std::size_t(x)];
+                }
+                for (int x = 0; x < ToyChain::V; ++x) { c.Q[i][prev][x] = q[std::size_t(x)] / s; }
+            }
+        }
+    }
+    return c;
+}
+
+// `causal`: the confidences the policy reads are the drafter's largest probability at each step and
+// the choice is window_causal(); otherwise the drawn draft's probability and window() (the choice
+// before the fix).
+std::vector<double> toy_round_law(const ToyChain& c, const runtime::DraftPolicy& pol, bool causal) {
+    constexpr int V = ToyChain::V, N = ToyChain::N;
+    std::vector<double> law(std::size_t(V * V), 0.0);
+    int codes = 1;
+    for (int i = 0; i < N; ++i) { codes *= V; }
+    for (int code = 0; code < codes; ++code) {
+        int d[N];
+        double pd = 1.0;
+        int rest  = code, prev = 0;
+        float m[N];
+        for (int i = 0; i < N; ++i) {
+            d[i] = rest % V;
+            rest /= V;
+            pd *= c.Q[i][prev][d[i]];
+            double top = 0.0;
+            for (int x = 0; x < V; ++x) { top = std::max(top, c.Q[i][prev][x]); }
+            m[i] = float(causal ? top : c.Q[i][prev][d[i]]);
+            prev = d[i];
+        }
+        const int u = (causal ? pol.window_causal(m, N) : pol.window(m, N)) - 1;
+        std::vector<int> committed;
+        double pr = pd;
+        prev      = 0;
+        const auto emit = [&](int x, double w) {
+            if (w <= 0.0) { return; }
+            std::vector<int> tokens = committed;
+            tokens.push_back(x);
+            if (tokens.size() >= 2) {
+                law[std::size_t(tokens[0] * V + tokens[1])] += w;
+            } else {
+                for (int y = 0; y < V; ++y) { law[std::size_t(tokens[0] * V + y)] += w * c.P[1][tokens[0]][y]; }
+            }
+        };
+        for (int i = 0; i < u && pr > 0.0; ++i) {
+            const double p = c.P[i][prev][d[i]], q = c.Q[i][prev][d[i]];
+            const double a = std::min(1.0, p / q);
+            double z       = 0.0;
+            for (int x = 0; x < V; ++x) { z += std::max(c.P[i][prev][x] - c.Q[i][prev][x], 0.0); }
+            if (z > 0.0) {
+                for (int x = 0; x < V; ++x) {
+                    emit(x, pr * (1.0 - a) * std::max(c.P[i][prev][x] - c.Q[i][prev][x], 0.0) / z);
+                }
+            }
+            committed.push_back(d[i]);
+            pr *= a;
+            prev = d[i];
+        }
+        if (pr > 0.0) {
+            for (int x = 0; x < V; ++x) { emit(x, pr * c.P[u][prev][x]); }
+        }
+    }
+    return law;
+}
+
+void test_rejection_policy_exactness() {
+    constexpr int V = ToyChain::V;
+    const runtime::DraftPolicy pol = trained_causal_policy();
+    double worst_causal = 0.0, worst_classic = 0.0;
+    int biased_chains = 0;
+    for (unsigned seed = 1; seed <= 24; ++seed) {
+        const ToyChain c = make_toy_chain(seed, seed % 2 ? 2.5 : 1.2);
+        const auto causal  = toy_round_law(c, pol, true);
+        const auto classic = toy_round_law(c, pol, false);
+        double mass_causal = 0.0, error_causal = 0.0, error_classic = 0.0;
+        for (int x0 = 0; x0 < V; ++x0) {
+            for (int x1 = 0; x1 < V; ++x1) {
+                const double want = c.P[0][0][x0] * c.P[1][x0][x1];
+                const auto at     = std::size_t(x0 * V + x1);
+                mass_causal += causal[at];
+                error_causal  = std::max(error_causal, std::fabs(causal[at] - want));
+                error_classic = std::max(error_classic, std::fabs(classic[at] - want));
+            }
+        }
+        CHECK(std::fabs(mass_causal - 1.0) < 1e-12);
+        CHECK(error_causal < 1e-12); // exact: the target's law
+        worst_causal  = std::max(worst_causal, error_causal);
+        worst_classic = std::max(worst_classic, error_classic);
+        biased_chains += error_classic > 1e-3 ? 1 : 0;
+    }
+    // The choice that reads the drawn draft's own probability is not exact: the check can tell.
+    CHECK(biased_chains >= 4 && worst_classic > 5e-3);
+    std::printf("[PASS] test_rejection_policy_exactness (24 chains: window_causal max error %.1e; "
+                "drawn-confidence window() off in %d chains, max error %.3f)\n",
+                worst_causal, biased_chains, worst_classic);
+}
+
+// The proposal row's confidence the policy reads is the most likely candidate's probability at the
+// step, under the softmax of the (penalized) edges at temperature 1: the same in every draw of the
+// step given the drafts before it. A greedy row's is the same number (its draw is the largest).
+// Checked by the proposal-law test against the host oracle (test_proposal_draw_law).
+
+// The sparse acceptance's workspace is sized for the one row it runs (a lone request's block of the
+// drafter's own drafts): a wider --max-concurrency must not throw at startup.
+void test_sparse_workspace_one_row() {
+    constexpr std::int32_t V = 259840;
+    const std::size_t block = ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, 1, 15, 1, 1);
+    CHECK(block > 0);
+    for (std::int32_t k = 1; k <= 15; ++k) {
+        CHECK(ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, k, k, 1, 1) <= block);
+    }
+    // The coupled capacity the constructor already took at the same arguments covers it.
+    CHECK(block <= ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(V, 1, 15, 1, 64) ||
+          ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(V, 1, 15, 1, 1) >= block);
+    // More rows than the op serves are refused by the capacity function: the reason the constructor asks for one.
+    bool refused = false;
+    try {
+        (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(V, {false}, 1, 7, 1, 9);
+    } catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused);
+    std::printf("[PASS] test_sparse_workspace_one_row (%zu bytes for a block of 15 drafts)\n", block);
+}
+
 int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
@@ -2623,6 +2894,9 @@ int main() {
     test_rejection_first_token_law(stream);
     test_rejection_chain_law(stream);
     test_rejection_end_to_end_law(stream);
+    test_draft_policy_causal_choices();
+    test_rejection_policy_exactness();
+    test_sparse_workspace_one_row();
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");
