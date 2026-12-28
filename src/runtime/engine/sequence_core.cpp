@@ -2211,7 +2211,7 @@ struct SequenceCore<Instance>::Impl {
             const auto stop = split < r.anchor_at ? r.anchor_at : prompt_n;
             const auto next = std::upper_bound(r.shared_at.begin(), r.shared_at.end(), split);
             if (reuse_prefixes && r.reusable && plain_prompt(r) && !r.observation.prompt_progress &&
-                split == prefill_state_at(r) && split < stop &&
+                split == prefill_state_at(r, r.prefilled) && split < stop &&
                 (next == r.shared_at.end() || *next >= stop) &&
                 stop - r.prefilled <= executor.prompt_step()) {
                 const auto both = std::span<const TokenId>(r.prompt_tokens)
@@ -3763,7 +3763,7 @@ struct SequenceCore<Instance>::Impl {
             // L + i + 1 with i the depth, regardless of a node's storage column.
             // Reuse the one-row sampler and its workspace. Every visited node
             // contributes the target's own sample, including the correction.
-            const Tensor logical(spec_lengths.p, DType::I32, {1});
+            const Tensor logical(inputs + b * (k + 1), DType::I32, {1});
             for (int i = 0; i < verified_columns; ++i) {
                 Tensor sampled(static_cast<std::int32_t*>(spec_targets.p) + i, DType::I32, {1});
                 const Tensor column = logits.slice(1, i, 1);
