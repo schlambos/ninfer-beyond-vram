@@ -329,7 +329,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.dfly_model_path           = dfly_model_path;
-    executor.dfly_max_draft            = dfly_drafts;
+    executor.dfly_max_draft =
+        (dfly_chain_en && dfly_drafts > 0U && dfly_drafts <= 7U) ? 14U : dfly_drafts;
     const bool post_dfly_ext_en = [] {
         const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP");
         if (!e || !e[0]) { return true; }
@@ -337,7 +338,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                  std::strcmp(e, "off") == 0);
     }();
     const std::uint32_t max_verify_cap = [&]() -> std::uint32_t {
-        if (dfly_drafts == 0 || !post_dfly_ext_en) { return 0U; }
+        if (dfly_drafts == 0 || (!post_dfly_ext_en && !dfly_chain_en)) { return 0U; }
         if (const char* e = std::getenv("NINFER_HY4_MAX_VERIFY_DRAFTS"); e && e[0]) {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 1 && v <= 31) { return std::uint32_t(v); }
@@ -647,7 +648,10 @@ struct Hy4FlashCore::Request {
     // verified copy width (ported from upstream iamwavecut/ninfer-all ad709b199 / 9a661b228).
     models::hy4_flash::T5SourceSurvival t5_dfly, t5_lookup;
     models::hy4_flash::T5RequestCal t5_cal;
-    std::uint32_t copy_width = 0;
+    std::uint32_t copy_width           = 0;
+    std::uint32_t ngram_zero_streak    = 0;
+    std::uint32_t ngram_geom_accepts   = 0;
+    std::uint32_t ngram_geom_stops     = 0;
 };
 
 namespace {
@@ -770,8 +774,8 @@ struct Hy4FlashCore::Impl {
     bool lookup_disable            = false;
     bool post_dfly_lookup          = true;
     bool post_dfly_prompt_only     = true;
-    std::uint32_t post_dfly_init_w = 11; // Q=12 bucket, grows -> 15 (Q=16) after >=2 hits
-    std::uint32_t post_dfly_min_match = 10;
+    std::uint32_t post_dfly_init_w = 11; // Q=12 bucket, grows -> 15 (Q=16) after 1 full hit
+    std::uint32_t post_dfly_min_match = 8;
     std::uint32_t post_dfly_min_take  = 7;
     bool snap_verify_buckets       = true;
     bool dfly_chain_enabled        = false;
@@ -965,7 +969,7 @@ struct Hy4FlashCore::Impl {
           }()),
           post_dfly_min_match([] {
               const char* e = std::getenv("NINFER_HY4_POST_DFLY_LOOKUP_MIN");
-              if (!e || !e[0]) { return 10U; }
+              if (!e || !e[0]) { return 8U; }
               return std::uint32_t(std::clamp<long>(std::strtol(e, nullptr, 10), 4, 32));
           }()),
           post_dfly_min_take([] {
@@ -3283,16 +3287,18 @@ struct Hy4FlashCore::Impl {
                                     // match over committed history up to growing copy_width (K<=23)
                                     // at 0 ms GPU cost, with zero false fires on edits!
                                     // Require full DFly window (dfly_take == cap, so DFly did NOT
-                                    // stop early on a low-confidence branch/digit/JSON value) AND
-                                    // high tip confidence before extending via verbatim copy.
-                                    if (post_dfly_lookup && dfly_take == int(cap) &&
+                                    // stop early on a low-confidence branch/digit/JSON value),
+                                    // high tip confidence, and no zero-accept streak (a single 0/4
+                                    // miss immediately vetoes further lookup on non-copy requests).
+                                    if (post_dfly_lookup && request->ngram_zero_streak == 0 &&
+                                        dfly_take == int(cap) &&
                                         std::uint32_t(dfly_take) >= post_dfly_min_take &&
                                         room > std::uint32_t(dfly_take) &&
                                         conf[dfly_take - 1] >= 0.85F) {
                                         const std::uint32_t eff_ngram =
                                             lookup_ngram != 0 ? lookup_ngram : 8U;
                                         const std::uint32_t max_cw =
-                                            request->speculative.ngram_accepted_tokens >= 8
+                                            request->speculative.ngram_accepted_tokens >= 4
                                                 ? std::max(post_dfly_init_w, request->copy_width)
                                                 : post_dfly_init_w;
                                         const std::uint32_t cw_cap =
@@ -3307,18 +3313,16 @@ struct Hy4FlashCore::Impl {
                                                 proposal, eff_ngram, cw_cap, post_dfly_min_match,
                                                 &slots[request->slot].lookup_cursor, src_limit);
                                             if (proposal.size() > std::size_t(dfly_take)) {
-                                                // Fast empirical Beta posterior starting on round 1:
-                                                // starts at 0.990 (meets gamma_cold=0.95 threshold);
-                                                // one 0/4 miss drops copy_p -> 0.55 so choose_extended
-                                                // immediately vetoes non-copy requests.
-                                                const float copy_p = std::clamp(
-                                                    (4.95F +
-                                                     float(request->speculative
-                                                               .ngram_accepted_tokens)) /
-                                                        (5.0F +
-                                                         float(request->speculative
-                                                                   .ngram_drafted_tokens)),
-                                                    0.10F, 0.995F);
+                                                // Boundary-tolerant geometric continuation posterior
+                                                // (paired with ngram_zero_streak == 0 shutoff above):
+                                                // counts observed accepts vs single boundary stops
+                                                // so a 3/4 end-of-block stop stays active (~0.976)
+                                                // while non-copies shut off after 1 zero-accept round.
+                                                const float g_acc   = float(request->ngram_geom_accepts);
+                                                const float g_trial = g_acc + float(request->ngram_geom_stops);
+                                                const float copy_p  = std::clamp(
+                                                    (39.4F + g_acc) / (40.0F + g_trial), 0.10F,
+                                                    0.995F);
                                                 const int ext_take = t5_width.choose_extended(
                                                     conf, dfly_take, int(proposal.size()), copy_p,
                                                     rule.hist, sunk_ms, nullptr, greedy,
@@ -3878,6 +3882,13 @@ struct Hy4FlashCore::Impl {
                     r.speculative.ngram_accepted_tokens += ext_acc;
                     if (dfly_acc == mp) {
                         r.t5_lookup.observe(int(ext_prop), int(ext_acc));
+                        r.ngram_geom_accepts += ext_acc;
+                        if (ext_acc < ext_prop) { ++r.ngram_geom_stops; }
+                        if (ext_acc == 0) {
+                            ++r.ngram_zero_streak;
+                        } else {
+                            r.ngram_zero_streak = 0;
+                        }
                     }
                     r.copy_width = runtime::copy_width(std::max(post_dfly_init_w, r.copy_width),
                                                        draft_extents[j], std::uint32_t(drafts_n),

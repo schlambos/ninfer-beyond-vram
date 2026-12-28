@@ -12,6 +12,10 @@
 #include <array>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -68,9 +72,10 @@ struct DflyLayer {
 };
 
 struct SlotOut {
-    std::int32_t tok = 0;
-    float conf       = 1.0F;
-    float p1         = -1.0F;
+    std::int32_t tok      = 0;
+    std::int32_t top1_tok = 0;
+    float conf            = 1.0F;
+    float p1              = -1.0F;
 };
 
 // C++20 type-dependent probes so exp/v2-drafting compiles cleanly standalone AND automatically
@@ -355,9 +360,19 @@ struct Dfly21Drafter::Impl {
     DeviceBuffer d_e_prev, d_lc_gate, d_lc_up, d_lc_mid, d_lc_low;
     DeviceBuffer d_guard_bf16, d_guard_scale, d_vec_act;
     DeviceBuffer d_argmax_val, d_argmax_idx, d_argmax_dummy;
-    // Packed contiguous SlotOut[max_q] (12 bytes/slot: {tok, conf, p1}) for 1-copy D2H.
+    // Packed contiguous SlotOut[max_q] (16 bytes/slot: {tok, top1_tok, conf, p1}) + 2*max_q
+    // floats host scratch for exact Gumbel p(sampled_tok) readout when sampled != top1.
     DeviceBuffer d_slot_out;
     std::unique_ptr<PinnedHostBuffer> h_slot_out;
+    // Zero-copy read-only mmap token_embedding registration (NINFER_DFLY_MMAP_ZERO_COPY=1):
+    // maps host-mmapped embeddings to a GPU device pointer so Path A (lc_all_graphs, 1 fused
+    // CUDA graph for all 7 LC slots with 0 CPU round-trips) activates on schllm.
+    bool mmap_zc_enabled      = true;
+    bool mmap_zc_attempted    = false;
+    bool mmap_zc_ok           = false;
+    const void* mmap_reg_host = nullptr;
+    void* mmap_reg_base       = nullptr;
+    const void* mmap_dev_ptr  = nullptr;
     // Optional keyed Gumbel sampling workspace (ported from upstream ab36a6faf).
     std::unique_ptr<WorkspaceArena> sample_ws;
     // Speculative Layer-41 wait_phase next-round DFly2.1 async state.
@@ -374,6 +389,7 @@ struct Dfly21Drafter::Impl {
     bool spec_job_pending        = false;
     bool spec_inflight           = false;
     bool spec_valid              = false;
+    bool spec_used_gumbel        = false;
     std::int32_t spec_anchor_pos = -1;
     std::int32_t spec_anchor_tok = -1;
     std::int32_t spec_made       = 0;
@@ -487,6 +503,63 @@ struct Dfly21Drafter::Impl {
     }
     SlotOut* d_slot_out_ptr() const noexcept { return static_cast<SlotOut*>(d_slot_out.p); }
     SlotOut* h_slot_out_ptr() const noexcept { return static_cast<SlotOut*>(h_slot_out->data()); }
+    float* h_gumbel_z_ptr() const noexcept {
+        return reinterpret_cast<float*>(static_cast<std::uint8_t*>(h_slot_out->data()) +
+                                        std::size_t(max_q) * sizeof(SlotOut));
+    }
+
+    bool ensure_mmap_zero_copy(const Dfly21TargetMatrix& emb) noexcept {
+        if (!mmap_zc_enabled || emb.host_data == nullptr || emb.rows <= 0 || emb.row_bytes <= 0) {
+            return false;
+        }
+        if (mmap_zc_attempted) {
+            return mmap_zc_ok && (emb.host_data == mmap_reg_host) && (mmap_dev_ptr != nullptr);
+        }
+        const std::size_t table_b =
+            static_cast<std::size_t>(emb.rows) * static_cast<std::size_t>(emb.row_bytes);
+        if (table_b < (std::size_t(1) << 20)) { return false; }
+        mmap_zc_attempted = true;
+        mmap_zc_ok        = false;
+#ifdef _WIN32
+        return false;
+#else
+        const long pg_raw         = ::sysconf(_SC_PAGESIZE);
+        const std::size_t page_sz = (pg_raw > 0) ? static_cast<std::size_t>(pg_raw) : 4096U;
+        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(emb.host_data);
+        const std::uintptr_t base = addr & ~(page_sz - 1U);
+        const std::size_t delta   = static_cast<std::size_t>(addr - base);
+        const std::size_t reg_len = ((delta + table_b + page_sz - 1U) / page_sz) * page_sz;
+        void* reg_ptr             = reinterpret_cast<void*>(base);
+        const cudaError_t reg_err = cudaHostRegister(
+            reg_ptr, reg_len, cudaHostRegisterReadOnly | cudaHostRegisterMapped);
+        if (reg_err != cudaSuccess && reg_err != cudaErrorHostMemoryAlreadyRegistered) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr,
+                         "hy4_flash dfly21: mmap zero-copy unavailable (%s); using host Path B\n",
+                         cudaGetErrorString(reg_err));
+            return false;
+        }
+        void* dev_base            = nullptr;
+        const cudaError_t ptr_err = cudaHostGetDevicePointer(&dev_base, reg_ptr, 0);
+        if (ptr_err != cudaSuccess || dev_base == nullptr) {
+            if (reg_err == cudaSuccess) { (void)cudaHostUnregister(reg_ptr); }
+            (void)cudaGetLastError();
+            std::fprintf(stderr,
+                         "hy4_flash dfly21: mmap zero-copy devptr failed (%s); using host Path B\n",
+                         cudaGetErrorString(ptr_err));
+            return false;
+        }
+        mmap_reg_host = emb.host_data;
+        mmap_reg_base = (reg_err == cudaSuccess) ? reg_ptr : nullptr;
+        mmap_dev_ptr  = static_cast<const std::uint8_t*>(dev_base) + delta;
+        mmap_zc_ok    = true;
+        std::fprintf(stderr,
+                     "hy4_flash dfly21: mmap token_embedding zero-copy registered (%.1f MiB, "
+                     "lc_all_graphs unlocked)\n",
+                     double(reg_len) / 1048576.0);
+        return true;
+#endif
+    }
 
     void destroy_graph_entry(GraphEntry& e) noexcept {
         if (e.exec != nullptr) {
@@ -567,6 +640,10 @@ struct Dfly21Drafter::Impl {
     ~Impl() {
         stop_spec_worker();
         clear_graphs();
+        if (mmap_reg_base != nullptr) {
+            (void)cudaHostUnregister(mmap_reg_base);
+            mmap_reg_base = nullptr;
+        }
         if (kvb_deq_fork != nullptr) { (void)cudaEventDestroy(kvb_deq_fork); }
         for (auto& ev : kvb_deq_done) {
             if (ev != nullptr) { (void)cudaEventDestroy(ev); }
@@ -1019,7 +1096,8 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
     p.d_argmax_idx  = p.alloc(64 * 4);
     p.d_argmax_dummy = p.alloc(256);
     p.d_slot_out    = p.alloc(std::size_t(Q) * sizeof(SlotOut));
-    p.h_slot_out    = std::make_unique<PinnedHostBuffer>(std::size_t(Q) * sizeof(SlotOut));
+    p.h_slot_out    = std::make_unique<PinnedHostBuffer>(
+        std::size_t(Q) * (sizeof(SlotOut) + 2 * sizeof(float)));
     const std::size_t sws =
         std::max<std::size_t>(256, ops::sampling_workspace_capacity_bytes(
                                        static_cast<std::int32_t>(p.hp.vocab_size), 1, 1));
@@ -1075,16 +1153,22 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
         return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
                  std::strcmp(e, "off") == 0);
     }();
+    p.mmap_zc_enabled = [] {
+        const char* e = std::getenv("NINFER_DFLY_MMAP_ZERO_COPY");
+        if (!e || !e[0]) { return true; }
+        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+                 std::strcmp(e, "off") == 0);
+    }();
 
     std::fprintf(stderr,
                  "hy4_flash dfly21: loaded %s (%u layers, block=%u, max_draft=%u, lc=%d, conf=%d, "
-                 "graph=%d, lc_graph=%d, lc_fuse=%d, quant_kvb=%d, strided_hg=%d, fuse_vec=%d, "
-                 "min_free=%zu MiB, VRAM=%.1f MiB)\n",
+                 "graph=%d, lc_graph=%d, lc_fuse=%d, mmap_zc=%d, quant_kvb=%d, strided_hg=%d, "
+                 "fuse_vec=%d, min_free=%zu MiB, VRAM=%.1f MiB)\n",
                  gguf_path.c_str(), p.hp.n_layer, p.hp.block_size, p.max_draft,
                  int(p.hp.enable_logit_correction), int(p.hp.enable_confidence_head),
                  int(p.graph_enabled), int(p.lc_graph_enabled), int(p.lc_fuse_enabled),
-                 int(p.quant_kvb), int(kHasStridedHeadGemm), int(p.fuse_q8_vec),
-                 p.graph_min_free >> 20, double(p.vram_bytes) / 1048576.0);
+                 int(p.mmap_zc_enabled), int(p.quant_kvb), int(kHasStridedHeadGemm),
+                 int(p.fuse_q8_vec), p.graph_min_free >> 20, double(p.vram_bytes) / 1048576.0);
 }
 
 Dfly21Drafter::~Dfly21Drafter() = default;
@@ -1246,7 +1330,10 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
     const bool use_gumbel = req.sampler != nullptr &&
                             req.sampler->draw == ops::kSampleDrawGumbel &&
                             req.sampler->temperature > 0.0F;
-    const bool emb_from_host = (req.token_embedding.host_data != nullptr);
+    const bool raw_emb_host  = (req.token_embedding.host_data != nullptr);
+    const bool use_mmap_zc   = raw_emb_host && p.ensure_mmap_zero_copy(req.token_embedding);
+    const bool emb_from_host = raw_emb_host && !use_mmap_zc;
+    const void* gpu_emb_data = use_mmap_zc ? p.mmap_dev_ptr : req.token_embedding.data;
 
     // Resolve BF16 scratch for on-the-fly Q4_K attn_kv_b dequantization (-49.4 MiB when
     // shared_kvb_scratch >= kvb_scratch_need is supplied by Executor::d_dequant!).
@@ -1354,10 +1441,10 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                                       st);
             }
         } else if (req.token_embedding.is_bf16) {
-            kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(req.token_embedding.data),
+            kernels::gather_bf16_to_f32(static_cast<const __nv_bfloat16*>(gpu_emb_data),
                                         d_tok_ptr, Q, H, H, d_raw_emb, st);
         } else {
-            gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
+            gguf::dequantize_rows(req.token_embedding.ggml, gpu_emb_data,
                                   req.token_embedding.row_bytes, H, d_tok_ptr, Q, d_raw_emb, H, st);
         }
         check_cuda(
@@ -1568,7 +1655,7 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
             .emb_from_host = emb_from_host,
             .emb_is_bf16   = req.token_embedding.is_bf16,
             .emb_ggml      = static_cast<int>(req.token_embedding.ggml),
-            .emb_data      = emb_from_host ? nullptr : req.token_embedding.data,
+            .emb_data      = emb_from_host ? nullptr : gpu_emb_data,
             .head_bf16e4   = (req.output_head.bf16e4 != nullptr && req.output_head.bf16e4->valid())
                                  ? static_cast<const void*>(req.output_head.bf16e4)
                                  : nullptr,
@@ -1796,10 +1883,10 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                     }
                 } else if (req.token_embedding.is_bf16) {
                     kernels::gather_bf16_to_f32(
-                        static_cast<const __nv_bfloat16*>(req.token_embedding.data),
+                        static_cast<const __nv_bfloat16*>(gpu_emb_data),
                         &d_slots_out[s - 1].tok, 1, H, H, ep, st);
                 } else {
-                    gguf::dequantize_rows(req.token_embedding.ggml, req.token_embedding.data,
+                    gguf::dequantize_rows(req.token_embedding.ggml, gpu_emb_data,
                                           req.token_embedding.row_bytes, H,
                                           &d_slots_out[s - 1].tok, 1, ep, H, st);
                 }
@@ -1832,7 +1919,7 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
             if (want_conf) {
                 kernels::dfly21_argmax_f32(logits_s, vocab, static_cast<float*>(p.d_argmax_val.p),
                                            static_cast<std::int32_t*>(p.d_argmax_idx.p),
-                                           static_cast<std::int32_t*>(p.d_argmax_dummy.p), st,
+                                           &d_slots_out[s].top1_tok, st,
                                            &d_slots_out[s].p1, nullptr);
             }
             const Tensor l_view(logits_s, DType::FP32, {vocab, 1});
@@ -1882,7 +1969,7 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                 .emb_from_host  = false,
                 .emb_is_bf16    = req.token_embedding.is_bf16,
                 .emb_ggml       = static_cast<int>(req.token_embedding.ggml),
-                .emb_data       = req.token_embedding.data,
+                .emb_data       = gpu_emb_data,
                 .want_conf      = want_conf,
                 .streaming_d2h  = true,
                 .sampled_gumbel = use_gumbel,
@@ -1941,10 +2028,39 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
         }
         if (!ran_fused_graph) { run_all_slots(); }
         check_cuda(ninfer::wait_for_stream(st), "dfly fused lc wait");
+        float* const h_gz = p.h_gumbel_z_ptr();
+        if (use_gumbel && want_conf) {
+            bool need_gz_sync = false;
+            for (int s = 0; s < n_draft; ++s) {
+                const int tok  = h_slots_out[s].tok;
+                const int top1 = h_slots_out[s].top1_tok;
+                if (tok != top1 && tok >= 0 && tok < vocab && top1 >= 0 && top1 < vocab) {
+                    const float* logits_s = d_base_logits + std::int64_t(s + slot_off) * vocab;
+                    check_cuda(cudaMemcpyAsync(h_gz + 2 * s, logits_s + top1, sizeof(float),
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly gumbel z_top1 D2H");
+                    check_cuda(cudaMemcpyAsync(h_gz + 2 * s + 1, logits_s + tok, sizeof(float),
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly gumbel z_tok D2H");
+                    need_gz_sync = true;
+                }
+            }
+            if (need_gz_sync) { check_cuda(ninfer::wait_for_stream(st), "dfly gumbel z wait"); }
+        }
         int made = 0;
         for (int s = 0; s < n_draft; ++s) {
             const float c_raw = want_conf ? h_slots_out[s].conf : 1.0F;
-            const float p1_s  = want_conf ? h_slots_out[s].p1 : -1.0F;
+            float p1_s        = want_conf ? h_slots_out[s].p1 : -1.0F;
+            if (use_gumbel && want_conf && p1_s > 0.0F && std::isfinite(p1_s)) {
+                const int tok  = h_slots_out[s].tok;
+                const int top1 = h_slots_out[s].top1_tok;
+                if (tok != top1 && tok >= 0 && tok < vocab && top1 >= 0 && top1 < vocab) {
+                    const float dz = h_gz[2 * s + 1] - h_gz[2 * s];
+                    if (std::isfinite(dz)) {
+                        p1_s = std::clamp(p1_s * std::exp(std::min(0.0F, dz)), 1e-4F, p1_s);
+                    }
+                }
+            }
             const float c_cal = want_conf ? dfly21_calibrate_joint(c_raw, p1_s) : 1.0F;
             if (conf_history != nullptr && conf_base_idx + s < kDflyRuleMax) {
                 conf_history[conf_base_idx + s] = c_cal;
@@ -1983,7 +2099,7 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                 .emb_from_host  = (s > 0) && emb_from_host,
                 .emb_is_bf16    = req.token_embedding.is_bf16,
                 .emb_ggml       = static_cast<int>(req.token_embedding.ggml),
-                .emb_data       = ((s > 0) && !emb_from_host) ? req.token_embedding.data : nullptr,
+                .emb_data       = ((s > 0) && !emb_from_host) ? gpu_emb_data : nullptr,
                 .want_conf      = want_conf,
                 .streaming_d2h  = need_slot_sync,
                 .sampled_gumbel = use_gumbel,
@@ -2045,7 +2161,26 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
         if (need_slot_sync) {
             check_cuda(ninfer::wait_for_stream(st), "dfly slot wait");
             const float c_raw = want_conf ? h_slots_out[s].conf : 1.0F;
-            const float p1_s  = want_conf ? h_slots_out[s].p1 : -1.0F;
+            float p1_s        = want_conf ? h_slots_out[s].p1 : -1.0F;
+            if (use_gumbel && want_conf && p1_s > 0.0F && std::isfinite(p1_s)) {
+                const int tok  = h_slots_out[s].tok;
+                const int top1 = h_slots_out[s].top1_tok;
+                if (tok != top1 && tok >= 0 && tok < vocab && top1 >= 0 && top1 < vocab) {
+                    float* const h_gz     = p.h_gumbel_z_ptr();
+                    const float* logits_s = d_base_logits + std::int64_t(s + slot_off) * vocab;
+                    check_cuda(cudaMemcpyAsync(h_gz, logits_s + top1, sizeof(float),
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly gumbel z_top1 D2H");
+                    check_cuda(cudaMemcpyAsync(h_gz + 1, logits_s + tok, sizeof(float),
+                                               cudaMemcpyDeviceToHost, st),
+                               "dfly gumbel z_tok D2H");
+                    check_cuda(ninfer::wait_for_stream(st), "dfly gumbel z wait");
+                    const float dz = h_gz[1] - h_gz[0];
+                    if (std::isfinite(dz)) {
+                        p1_s = std::clamp(p1_s * std::exp(std::min(0.0F, dz)), 1e-4F, p1_s);
+                    }
+                }
+            }
             const float c_cal = want_conf ? dfly21_calibrate_joint(c_raw, p1_s) : 1.0F;
             if (conf_history != nullptr && conf_base_idx + s < kDflyRuleMax) {
                 conf_history[conf_base_idx + s] = c_cal;
@@ -2161,6 +2296,10 @@ void Dfly21Drafter::launch_speculative_async(const Dfly21DraftRequest& req,
     }
     const int H     = int(p.hp.n_embd);
     const int vocab = int(p.hp.vocab_size);
+    (void)p.ensure_mmap_zero_copy(req.token_embedding);
+    if (p.quant_kvb && p.d_kvb_scratch.p == nullptr) {
+        p.d_kvb_scratch = p.alloc(p.kvb_scratch_need);
+    }
     if (p.d_spec_h_bf16.p == nullptr) {
         p.d_spec_h_bf16 = p.alloc(std::size_t(H) * sizeof(__nv_bfloat16));
         p.d_spec_bhat   = p.alloc(256);
@@ -2232,10 +2371,13 @@ void Dfly21Drafter::launch_speculative_async(const Dfly21DraftRequest& req,
                         p.spec_tokens.data(), p.spec_conf.data(), conf_buf, 0,
                         /*allow_graph=*/false, /*gpu_anchor_in_bhat=*/false);
                     check_cuda(cudaEventRecord(p.spec_done, job.spec_stream), "dfly spec done");
-                    p.spec_anchor_pos = job.req.anchor_pos;
-                    p.spec_anchor_tok = anchor_tok;
-                    p.spec_made       = made;
-                    p.spec_valid      = (made > 0);
+                    p.spec_anchor_pos  = job.req.anchor_pos;
+                    p.spec_anchor_tok  = anchor_tok;
+                    p.spec_used_gumbel = job.has_sampler &&
+                                         job.sampler_copy.draw == ops::kSampleDrawGumbel &&
+                                         job.sampler_copy.temperature > 0.0F;
+                    p.spec_made        = made;
+                    p.spec_valid       = (made > 0);
                 } catch (...) {
                     if (job.spec_stream != nullptr && p.spec_done != nullptr) {
                         (void)cudaEventRecord(p.spec_done, job.spec_stream);
