@@ -66,6 +66,10 @@ struct SamplingOverrides {
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
     std::optional<std::uint64_t> seed;
+    // `seed` was drawn at random for this request by the front end (a client that sends none),
+    // not chosen by the client or the operator: the resolved request counts as unseeded
+    // (ResolvedSamplingParameters::seed_fixed).
+    bool seed_drawn = false;
 };
 
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
@@ -82,6 +86,12 @@ struct ResolvedSamplingParameters {
     // (EngineOptions::gumbel_sampling). Both draw from the same distribution; for the same seed
     // they give different tokens.
     bool gumbel = false;
+    // The client or the operator chose the seed (an explicit seed, also 0, or a server-wide one),
+    // so the reply is expected to follow from it. False for an omitted seed (0 here for a direct
+    // Engine caller) and for one the front end drew at random (SamplingOverrides::seed_drawn): a
+    // runtime may then take draws whose stream the seed need not reproduce, such as DFlash2
+    // rejection sampling.
+    bool seed_fixed = false;
 };
 
 enum class OutputChannel : std::uint8_t {

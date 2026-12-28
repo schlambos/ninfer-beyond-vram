@@ -90,6 +90,26 @@ int main() {
                           overridden.frequency_penalty == -1.0F && overridden.seed == 123,
                       "explicit zero sampling overrides were not normalized to the target cap");
 
+    // Whether the client or the operator fixed the seed: an omitted seed and one the front end drew
+    // at random are not fixed (DFlash2 rejection sampling takes those requests), an explicit one is,
+    // also 0.
+    {
+        ninfer::SamplingOverrides seed;
+        failures += check(!thinking.seed_fixed && thinking.seed == 0,
+                          "an omitted seed counted as fixed");
+        seed.seed = 0;
+        failures += check(ninfer::runtime::resolve_sampling(dense, ninfer::SamplingMode::Thinking, seed).seed_fixed,
+                          "an explicit seed 0 did not count as fixed");
+        seed.seed = 99;
+        auto resolved = ninfer::runtime::resolve_sampling(dense, ninfer::SamplingMode::Thinking, seed);
+        failures += check(resolved.seed_fixed && resolved.seed == 99, "an explicit seed did not count as fixed");
+        seed.seed_drawn = true;
+        resolved        = ninfer::runtime::resolve_sampling(dense, ninfer::SamplingMode::Thinking, seed);
+        failures += check(!resolved.seed_fixed && resolved.seed == 99,
+                          "a seed the front end drew counted as fixed");
+        failures += check(overridden.seed_fixed, "an overridden seed did not count as fixed");
+    }
+
     overrides.top_k = 65;
     failures += check(throws_invalid([&] {
                           (void)ninfer::runtime::resolve_sampling(

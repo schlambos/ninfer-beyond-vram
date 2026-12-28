@@ -55,7 +55,8 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
     } else if (server.sampling_overrides.seed) {
         sampling.seed = *server.sampling_overrides.seed;
     } else {
-        sampling.seed = random_seed();
+        sampling.seed       = random_seed();
+        sampling.seed_drawn = true; // the engine may treat the request as unseeded
     }
 
     const auto finite = [](const std::optional<float>& value) {
