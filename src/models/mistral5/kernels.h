@@ -154,6 +154,15 @@ template <class G>
 void stq_experts(const StqExperts& bank, const void* const* table, int count, const int* ids,
                  const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
                  cudaStream_t stream);
+// Fused narrow two-stage STQ decode (cached_ids -> await -> missing_ids -> single middle+down).
+template <class G>
+bool stq_experts_decode_up(const StqExperts& bank, const void* const* table, int count,
+                           const int* ids, const B* input, void* workspace, int n, int routes,
+                           bool missing, cudaStream_t stream);
+template <class G>
+void stq_experts_decode_down(const StqExperts& bank, const void* const* table, int count,
+                             const int* cached_ids, const int* missing_ids, B* products,
+                             void* workspace, int n, int routes, cudaStream_t stream);
 template <class G>
 std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.

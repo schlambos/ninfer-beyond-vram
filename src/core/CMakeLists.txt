@@ -75,6 +75,7 @@ add_library(ninfer_core STATIC
   decode_graph.cpp
   cuda_host_handshake.cu
   mapped_host_copy.cu
+  host_expert_cache.cpp
   expert_delivery.cu
   evictable_kv_pool.cu
   evictable_weight_pool.cu

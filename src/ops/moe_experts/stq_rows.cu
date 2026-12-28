@@ -9,6 +9,7 @@
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/pre_sm80.cuh"
+#include "ops/linear/stq/narrow_tiles.cuh"
 #include "ops/linear/stq/orbit_linear.h"
 
 #include <orbitquant/stq.h>
@@ -141,19 +142,19 @@ using CallOf = std::conditional_t<kBits == kAny, AnyCall, Call>;
 // the rows. A lane decodes the weights of outputs lane / 4 and lane / 4 + 8 for the inputs
 // i, i + 1, i + 8 and i + 9 of a tile, i = 2 (lane % 4).
 constexpr int kPairs = 4;
-using Partial        = int[kWarps][kPairs][kTile];
+using Partial        = int[kWarps][8][kTile];
 
-// How few_pairs decodes a tile. OrbitQuant's WarpWindow adds the halves of the hashes on tensor
-// cores, its LaneWindow lets every lane decode on its own. From sm_80 on the lanes are the faster
-// ones except at 4 bits: an RTX 4090 takes 6 to 14 % less time at 4 to 64 tokens (2 % at 2 bits).
-// Turing is faster with its tensor cores; older cards have none and decode by lane either way.
+// How few_pairs decodes a tile. On RTX 3090 (sm_86), Tensor Core WarpWindow (kTensor=true) beats
+// LaneWindow by 8-13% across 1.5/1.75/2/2.5/3/5 bits while 4-bit favors LaneWindow.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 template <int kBits>
-using FewPairsWindow = orbit::cuda::WarpWindow<kBits>;
+using FewPairsWindow = detail::NarrowWindow<kBits, true>;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+template <int kBits>
+using FewPairsWindow = detail::NarrowWindow<kBits, kBits != 4>;
 #else
 template <int kBits>
-using FewPairsWindow = std::conditional_t<kBits == 4, orbit::cuda::WarpWindow<kBits>,
-                                          orbit::cuda::LaneWindow<kBits>>;
+using FewPairsWindow = detail::NarrowWindow<kBits, kBits == 4>;
 #endif
 
 // The tiles whose words and inputs a warp of few_pairs has on their way together. More registers
@@ -172,6 +173,8 @@ struct Decoder {
     const Window window;
     const float factor;
 
+    using Cursor = detail::TileCursor<kBits, Window>;
+
     __device__ __forceinline__ Decoder(const Call& c, int, int lane)
         : window(lane), factor(c.factors[width_index(kBits)]) {}
 
@@ -187,11 +190,29 @@ struct Decoder {
     }
 };
 
+// TileCursor of a width that the kernel gets at its launch.
+struct AnyCursor {
+    const std::uint32_t* tile = nullptr;
+
+    __device__ __forceinline__ AnyCursor(const orbit::cuda::AnyWindow&, const std::uint32_t* tile)
+        : tile(tile) {}
+
+    __device__ __forceinline__ uint4 words(const orbit::cuda::AnyWindow& window, int ahead) const {
+        return window.words(tile + ahead * window.width.tile_words);
+    }
+
+    __device__ __forceinline__ void move(const orbit::cuda::AnyWindow& window, int tiles) {
+        tile += std::ptrdiff_t(tiles) * window.width.tile_words;
+    }
+};
+
 template <class Window>
 struct Decoder<kAny, Window> {
     const orbit::cuda::AnyWindow window;
     const int kWords;
     const float factor;
+
+    using Cursor = AnyCursor;
 
     __device__ __forceinline__ Decoder(const AnyCall& c, int e, int lane)
         : window(lane, c.width_of(e)), kWords(window.width.tile_words), factor(c.scale_of(e)) {}
@@ -229,32 +250,123 @@ __device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial
     const auto* tiles          = c.tiles_of(e) + std::int64_t(band) * columns * decoder.kWords;
     const auto* norms          = c.norms_of(e) + band * kTile;
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (kBits != kAny) {
+        if (end - begin >= 2) {
+            constexpr int kMmaGroup = 4;
+            const int groups        = (columns + kMmaGroup - 1) / kMmaGroup;
+            const int last          = columns - 1;
+            const int quad          = column;
+            for (int g = begin; g < end; g += 8) {
+                const int n      = min(8, end - g);
+                const int my_row = min(lane / 4, n - 1);
+                const std::uint32_t* x_row =
+                    c.codes + std::int64_t(c.pair(g + my_row) / c.x_div) * (c.k / 4);
+                using Tiles = Decoder<kBits, typename RowsWindow<kBits>::few>;
+                typename Tiles::Cursor from(decoder.window,
+                                            tiles + std::int64_t(warp) * kMmaGroup * decoder.kWords);
+                int mma_sums[4] = {0, 0, 0, 0};
+                for (int gr = warp; gr < groups; gr += kWarps) {
+                    typename Tiles::Words words[kMmaGroup];
+                    const bool whole = (gr + 1) * kMmaGroup <= columns;
+#pragma unroll
+                    for (int i = 0; i < kMmaGroup; ++i) {
+                        const int off = whole ? i : min(i, last - gr * kMmaGroup);
+                        words[i]      = from.words(decoder.window, off);
+                    }
+                    from.move(decoder.window, kWarps * kMmaGroup);
+                    const int tile = gr * kMmaGroup + quad;
+                    uint4 v        = make_uint4(0, 0, 0, 0);
+                    if (tile < columns) {
+                        const std::uint32_t* at = x_row + std::int64_t(tile) * 4;
+                        v = (reinterpret_cast<std::uintptr_t>(at) % 16 == 0)
+                                ? *reinterpret_cast<const uint4*>(at)
+                                : make_uint4(at[0], at[1], at[2], at[3]);
+                    }
+                    std::uint32_t w[4] = {
+                        __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                        __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632)};
+                    const auto sw = [&](std::uint32_t& a, std::uint32_t& b, std::uint32_t& cc,
+                                        std::uint32_t& d, int bit) {
+                        if (quad & bit) {
+                            std::uint32_t t = a; a = b; b = t;
+                            t = cc; cc = d; d = t;
+                        }
+                        b = __shfl_xor_sync(0xFFFFFFFFU, b, bit);
+                        d = __shfl_xor_sync(0xFFFFFFFFU, d, bit);
+                        if (quad & bit) {
+                            std::uint32_t t = a; a = b; b = t;
+                            t = cc; cc = d; d = t;
+                        }
+                    };
+                    sw(w[0], w[2], w[1], w[3], 2);
+                    sw(w[0], w[1], w[2], w[3], 1);
+                    uint2 codes[kMmaGroup];
+#pragma unroll
+                    for (int i = 0; i < kMmaGroup; ++i) {
+                        codes[i] = (whole || gr * kMmaGroup + i < columns)
+                                       ? decoder.codes(words[i])
+                                       : make_uint2(0, 0);
+                    }
+                    orbit::cuda::multiply_tiles(mma_sums, codes[0], codes[1], w[0], w[1]);
+                    orbit::cuda::multiply_tiles(mma_sums, codes[2], codes[3], w[2], w[3]);
+                }
+                __syncthreads();
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int p   = quad * 2 + (i & 1);
+                    const int row = (lane >> 2) + (i >> 1) * 8;
+                    partial[warp][p][row] = mma_sums[i];
+                }
+                __syncthreads();
+                for (int i = thread; i < n * kTile; i += kThreads) {
+                    const int p = i / kTile, row = i % kTile;
+                    int sum = 0;
+#pragma unroll
+                    for (int w = 0; w < kWarps; ++w) { sum += partial[w][p][row]; }
+                    c.store(c.pair(g + p), band * kTile + row, __bfloat162float(norms[row]), sum,
+                            decoder.factor);
+                }
+            }
+            return;
+        }
+    }
+#endif
     for (int g = begin; g < end; g += kPairs) {
         const int n = min(kPairs, end - g);
-        int at[kPairs]; // of a pair's input, in words
+        std::int64_t at[kPairs]; // of a pair's input, in words
         int sums[kPairs][2];
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
-            at[p]      = p < n ? c.pair(g + p) / c.x_div * (c.k / 4) + column / 2 : 0;
+            at[p]      = p < n ? std::int64_t(c.pair(g + p) / c.x_div) * (c.k / 4) + column / 2 : 0;
             sums[p][0] = sums[p][1] = 0;
         }
+        using Tiles = Decoder<kBits, typename RowsWindow<kBits>::few>;
+        // Where the warp's next tiles and their inputs are.
+        typename Tiles::Cursor from(decoder.window, tiles + warp * kAhead * decoder.kWords);
+        const std::uint32_t* inputs_at[kPairs];
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) { inputs_at[p] = c.codes + at[p] + 4 * warp * kAhead; }
         for (int first = warp * kAhead; first < columns; first += kWarps * kAhead) {
-            typename Decoder<kBits, typename RowsWindow<kBits>::few>::Words words[kAhead];
+            typename Tiles::Words words[kAhead];
             uint2 x[kPairs][kAhead];
+            const bool whole = first + kAhead <= columns; // else the last tile stands in
 #pragma unroll
             for (int i = 0; i < kAhead; ++i) {
-                words[i] = decoder.words(tiles + min(first + i, columns - 1) * decoder.kWords);
+                words[i] = from.words(decoder.window, whole ? i : 0);
             }
 #pragma unroll
             for (int p = 0; p < kPairs; ++p) {
                 if (p >= n) { break; }
-                const std::uint32_t* from = c.codes + at[p] + 4 * first;
 #pragma unroll
                 for (int i = 0; i < kAhead; ++i) {
-                    x[p][i] = first + i < columns ? make_uint2(from[4 * i], from[4 * i + 2])
-                                                  : make_uint2(0, 0);
+                    x[p][i] = i == 0 || whole
+                                  ? make_uint2(inputs_at[p][4 * i], inputs_at[p][4 * i + 2])
+                                  : make_uint2(0, 0);
                 }
+                inputs_at[p] += kWarps * kAhead * 4;
             }
+            from.move(decoder.window, kWarps * kAhead);
 #pragma unroll
             for (int i = 0; i < kAhead; ++i) {
                 const uint2 w = decoder.codes(words[i]);

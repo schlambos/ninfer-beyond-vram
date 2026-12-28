@@ -28,6 +28,7 @@
 #include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/stq/orbit_rows.h"
 #include "ops/moe_experts/dense_rows.h"
+#include "ops/moe_experts/stq_decode.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <cuda_bf16.h>
@@ -1541,6 +1542,54 @@ struct Executor::Impl {
             return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
         };
         const auto& widths = pl.stq_widths[rank];
+        // Fused 2-launch STQ decode with sm_86 INT8 Tensor Core MMA (cuts 14 launches -> 4,
+        // eliminates 2x moe_sort_routes, 2x redundant clamped_swiglu & middle RPBH, and dn_buf).
+        if (!is_wide && T > 0 && T <= ops::detail::kStqDecodeTokens &&
+            K <= ops::detail::kStqDecodeTop && widths.gate_up.own_code() &&
+            widths.down.own_code()) {
+            const std::size_t need = ops::detail::stq_decode_state_bytes(lat, width, T, K);
+            ops::StqMoeWeights stq_w;
+            stq_w.gate_up       = &widths.gate_up;
+            stq_w.down          = &widths.down;
+            stq_w.gate_up_norms = tables;
+            stq_w.down_norms    = tables + E;
+            stq_w.input         = up_basis;
+            stq_w.middle        = down_basis;
+            ops::GgufMoeWeights banks;
+            banks.gate.experts = tables + 2 * E;
+            banks.down.experts = tables + 3 * E;
+            banks.top          = K;
+            banks.stq          = &stq_w;
+            if (gu_buf.bytes >= need && ops::detail::stq_decode_supported(banks, width, T)) {
+                ops::GgufMoeDecode dec;
+                dec.tokens = T;
+                dec.hidden = lat;
+                dec.width  = width;
+                dec.top    = K;
+                dec.stq    = gu_buf.p;
+                if (split == nullptr) {
+                    ops::detail::stq_decode_up(dec, ids, banks, false, false, st, true, input.codes,
+                                               input.scales, /*norm_offsets=*/false);
+                } else {
+                    ops::detail::stq_decode_up(dec, split->cached_ids, banks, false, false, st,
+                                               true, input.codes, input.scales,
+                                               /*norm_offsets=*/false);
+                    from.delivery->await(st);
+                    ops::detail::stq_decode_up(dec, split->missing_ids, banks, false, true, st,
+                                               true, input.codes, input.scales,
+                                               /*norm_offsets=*/false);
+                }
+                ops::detail::StqDecodeSum sum;
+                sum.ids          = split ? split->cached_ids : ids;
+                sum.missing_ids  = split ? split->missing_ids : nullptr;
+                sum.weights      = weights;
+                sum.fixed        = fixed_sums;
+                sum.swiglu_limit = cfg.swiglu_limit;
+                sum.gated        = true;
+                ops::detail::stq_decode_down(dec, banks, sum, st);
+                return;
+            }
+        }
         const ops::StqExpertBank gate_up_bank{tables + 2 * E, tables, &widths.gate_up};
         const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
         const auto multiply_gate_up = [&](const gguf::MoeRouting& routing) {

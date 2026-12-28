@@ -40,10 +40,14 @@ inline constexpr std::int32_t kStqDecodeTop    = 16;
 // state.stq holds the call's memory from here on.
 void stq_decode_open(GgufMoeDecode& state, const Tensor& m, const GgufMoeWeights& banks,
                      WorkspaceArena& workspace, cudaStream_t stream);
+void stq_decode_open_bf16(const GgufMoeDecode& state, const void* x_bf16,
+                          const GgufMoeWeights& banks, cudaStream_t stream);
 // The rows of the pairs with an id, through `banks`; `shared`: and the shared expert's. `missing`:
 // a second stage, whose slots without an id keep what the first one listed.
 void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const GgufMoeWeights& banks,
-                   bool shared, bool missing, cudaStream_t stream);
+                   bool shared, bool missing, cudaStream_t stream, bool gated = true,
+                   const std::int8_t* pre_codes = nullptr, const float* pre_scales = nullptr,
+                   bool norm_offsets = true);
 
 struct StqDecodeSum {
     const std::int32_t* ids         = nullptr; // of the first stage and of a second one
@@ -54,9 +58,13 @@ struct StqDecodeSum {
     const float* products             = nullptr;
     const std::int32_t* product_pairs = nullptr;
     const std::int32_t* product_count = nullptr;
-    // One of the two: FP32 y, or the 2^-32 fixed-point sum (without the shared expert).
+    // One of the three: FP32 y, 2^-32 fixed-point sum, or BF16 per-pair rows [pairs][hidden].
     float* y                  = nullptr;
     unsigned long long* fixed = nullptr;
+    void* products_bf16       = nullptr;
+    // Optional Hy4.1 clamped SwiGLU limit (0 = unclamped) and non-gated ClampedReLU2 (Mistral 5).
+    float swiglu_limit = 0.0F;
+    bool gated         = true;
 };
 
 void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,

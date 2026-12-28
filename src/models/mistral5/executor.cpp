@@ -2118,6 +2118,19 @@ struct Core : Products {
                        B* intermediate, B* products, void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
         if (staged(n)) {
+            if (l.stq() &&
+                kernels::stq_experts_decode_up<G>(stq_banks[r][std::size_t(l.bank)], table, count,
+                                                  c.cached_ids, x, workspace, n, routes, false,
+                                                  on)) {
+                from.await(on);
+                (void)kernels::stq_experts_decode_up<G>(stq_banks[r][std::size_t(l.bank)], table,
+                                                        count, c.missing_ids, x, workspace, n,
+                                                        routes, true, on);
+                kernels::stq_experts_decode_down<G>(stq_banks[r][std::size_t(l.bank)], table, count,
+                                                    c.cached_ids, c.missing_ids, products,
+                                                    workspace, n, routes, on);
+                return;
+            }
             const auto stage = [&](const int* which) {
                 if (l.stq()) {
                     products_of(l, r, table, count, which, x, intermediate, products, workspace, n,
