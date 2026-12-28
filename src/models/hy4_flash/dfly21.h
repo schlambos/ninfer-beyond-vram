@@ -10,6 +10,7 @@
 #include "core/pinned_memory.h"
 #include "models/hy4_flash/bf16e4_head.h"
 #include "models/hy4_flash/dfly21_rule.h"
+#include "ninfer/ops/sampling.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
@@ -91,9 +92,29 @@ struct Dfly21DraftRequest {
     cudaStream_t stream        = nullptr;
     // Optional Basalt-Ada streaming callbacks (adapted from Basalt-Ada 7b1d1064f dfly.cpp):
     // need(conf_so_far, s): return false to stop drafting before keeping slot s;
-    // on_row(j, tok): fired as draft s = j - 1 lands on host so early Engram reads overlap GPU.
+    // on_row(j, tok): legacy per-slot Engram callback (deferred until GPU LC completes so it
+    // never blocks GPU slots);
+    // on_batch(drafts): preferred single batched callback fired once after all drafts land so
+    // Executor submits all Engram rows in 1 parallel io_uring batch.
     std::function<bool(const float*, int)> need;
     std::function<void(int, std::int32_t)> on_row;
+    std::function<void(std::span<const std::int32_t>)> on_batch;
+    // Optional caller-provided BF16 scratch (>= 14 MiB, e.g. Executor::d_dequant) + async dequant
+    // stream for on-the-fly Q4_K attn_kv_b dequantization (-49.4 MiB VRAM reclaim).
+    void* shared_kvb_scratch     = nullptr;
+    std::size_t shared_kvb_bytes = 0;
+    cudaStream_t deq_stream      = nullptr;
+    // Optional keyed Gumbel sampler (ported from upstream iamwavecut/ninfer-all ab36a6faf):
+    // when non-null with draw == kSampleDrawGumbel && temperature > 0, draft s is drawn with key
+    // (seed, sample_length + s + 1, kSamplePurposeDecode) matching target verification.
+    const ops::SamplingConfig* sampler = nullptr;
+    std::int32_t sample_length         = 0;
+    // Opt-in Chained 2-Block DFly2.1 (K=7 -> up to 14): when true and Block 1 fills all 7 drafts
+    // passing the confidence gates, runs Block 2 at anchor_pos + 7 with anchor = d_6, Block 1's
+    // normalized hidden state, and Block 1's saved 5-layer draft_k (40 KiB).
+    bool chain_second_block            = false;
+    float chain_min_conf               = 0.85F;
+    float chain_min_cum                = 0.60F;
 };
 
 class Dfly21Drafter {
@@ -110,6 +131,19 @@ public:
     void run_selftest(cudaStream_t stream) const;
 
     std::int32_t draft(const Dfly21DraftRequest& req);
+
+    // Speculative next-round DFly2.1 hook (for Layer-41 wait_phase overlap):
+    // Waits on `ready_event` on `spec_stream`, predicts b_hat = argmax(output_head @ bf16(d_h_prev))
+    // on GPU if req.anchor_token < 0, and runs DFly2.1 asynchronously at req.anchor_pos.
+    void launch_speculative_async(const Dfly21DraftRequest& req, cudaStream_t spec_stream,
+                                  cudaEvent_t ready_event);
+    // Synchronizes any in-flight speculative draft and consumes it if (anchor_pos, anchor_token)
+    // match the speculative anchor / predicted b_hat. Returns drafted count > 0 on hit, else 0.
+    std::int32_t try_consume_speculative(std::int32_t anchor_pos, std::int32_t anchor_token,
+                                         std::int32_t max_draft, std::int32_t* out_tokens,
+                                         float* out_conf,
+                                         const std::function<bool(const float*, int)>& need,
+                                         cudaStream_t main_stream);
 
 private:
     struct Impl;
