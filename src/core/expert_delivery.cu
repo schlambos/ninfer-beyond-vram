@@ -707,6 +707,20 @@ struct ExpertDelivery::Impl {
     DeviceBuffer d_la_seq;
     std::unique_ptr<std::atomic<std::uint8_t>[]> vram_present;
     std::atomic<std::int32_t> serve_cur_li{-1};
+    bool mirror_is_full = false;
+    std::atomic<std::uint64_t> drive_inflight_bytes[2]{{0}, {0}};
+    std::atomic<std::uint64_t> demand_inflight_bytes{0};
+    std::atomic<double> drive_bw_ewma[2]{{6.4e9}, {4.3e9}};
+    // Reusable scratch vectors for read_cold_striped (eliminates ~10 vector allocs/layer x 41K).
+    std::vector<transport::LogicalRead> rc_logical;
+    std::vector<std::size_t> rc_orig_index;
+    std::vector<QueuedFileRead> rc_sub_reads;
+    std::vector<std::size_t> rc_parent_of, rc_sub_off_of, rc_sub_len_of;
+    std::vector<std::uint8_t> rc_sub_drive;
+    std::vector<std::uint64_t> rc_sub_tokens;
+    std::vector<transport::TransportAccounting::ReadTicket> rc_sub_tickets;
+    std::vector<std::uint8_t> rc_sub_reported, rc_sub_landed_seen, rc_sub_inflight;
+    std::vector<std::uint32_t> rc_remaining;
     std::atomic<bool> demand_io_active{false};
     std::atomic<bool> pf_stop{false};
     std::vector<std::filesystem::path> pf_all_files;
@@ -1348,6 +1362,13 @@ struct ExpertDelivery::Impl {
             half_bytes = (aligned(std::max<std::uint64_t>(options.staging_bytes / 2, 4096)) + 4095ULL) & ~4095ULL;
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
+            mirror_is_full    = expert_mirror_is_full(paths, mirror);
+            if (artifact_files != 0) {
+                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s)
+",
+                             mirror_is_full ? "full-dynamic-unsplit" : "sparse-striped-62.5/37.5",
+                             options.disk.mirror.string().c_str());
+            }
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
             files = std::make_unique<FileReadPool>(all, artifact_files);
@@ -5908,8 +5929,12 @@ struct ExpertDelivery::Impl {
         const std::function<void(std::size_t)>& landed = {},
         const std::function<void(std::size_t, std::size_t, std::size_t)>& sub_landed = {},
         const std::vector<XportReadId>* ids = nullptr) {
-        std::vector<transport::LogicalRead> logical;
+        auto& logical = rc_logical;
+        auto& orig_index = rc_orig_index;
+        logical.clear();
+        orig_index.clear();
         logical.reserve(orig_reads.size());
+        orig_index.reserve(orig_reads.size());
         for (std::size_t i = 0; i < orig_reads.size(); ++i) {
             const auto& r = orig_reads[i];
             if (r.destination.empty()) {
@@ -5926,38 +5951,52 @@ struct ExpertDelivery::Impl {
             lr.order = static_cast<std::uint32_t>(i);
             lr.destination_offset = 0;
             logical.push_back(lr);
+            orig_index.push_back(i);
         }
         transport::ColdReadPlanConfig cfg;
         cfg.artifact_files = artifact_files;
-        // M4 sub-chunks every cold read at `cold_subchunk_bytes`; keeping that when the T4
-        // transport is disabled is what makes NINFER_T4_TRANSPORT=0 reproduce M4's read set.
         cfg.max_subchunk = cold_subchunk_bytes;
         cfg.direct = true;
         cfg.gate_up_first = xport_enabled && xport_gate_up_first;
         cfg.max_gate_up_lead = cfg.gate_up_first ? xport_gate_up_lead : 0;
+        cfg.full_mirror = mirror_is_full;
+        cfg.drive_bw[0] = drive_bw_ewma[0].load(std::memory_order_relaxed);
+        cfg.drive_bw[1] = drive_bw_ewma[1].load(std::memory_order_relaxed);
+        cfg.drive_inflight[0] = drive_inflight_bytes[0].load(std::memory_order_relaxed);
+        cfg.drive_inflight[1] = drive_inflight_bytes[1].load(std::memory_order_relaxed);
         const auto plan = transport::plan_cold_reads(logical, cfg);
-        // Map planner-local indices back to original read indices (empty reads were skipped).
-        std::vector<std::size_t> orig_index;
-        orig_index.reserve(orig_reads.size());
-        for (std::size_t i = 0; i < orig_reads.size(); ++i) {
-            if (!orig_reads[i].destination.empty()) { orig_index.push_back(i); }
-        }
-        std::vector<QueuedFileRead> sub_reads;
-        std::vector<std::size_t> parent_of;
-        std::vector<std::size_t> sub_off_of;
-        std::vector<std::size_t> sub_len_of;
-        std::vector<std::uint64_t> sub_tokens;
-        std::vector<transport::TransportAccounting::ReadTicket> sub_tickets;
-        std::vector<bool> sub_reported, sub_landed_seen;
-        std::vector<std::uint32_t> remaining(orig_reads.size(), 0);
+        auto& sub_reads = rc_sub_reads;
+        auto& parent_of = rc_parent_of;
+        auto& sub_off_of = rc_sub_off_of;
+        auto& sub_len_of = rc_sub_len_of;
+        auto& sub_drive = rc_sub_drive;
+        auto& sub_tokens = rc_sub_tokens;
+        auto& sub_tickets = rc_sub_tickets;
+        auto& sub_reported = rc_sub_reported;
+        auto& sub_landed_seen = rc_sub_landed_seen;
+        auto& sub_inflight = rc_sub_inflight;
+        auto& remaining = rc_remaining;
+        sub_reads.clear();
+        parent_of.clear();
+        sub_off_of.clear();
+        sub_len_of.clear();
+        sub_drive.clear();
+        sub_tokens.clear();
+        sub_tickets.clear();
+        sub_reported.clear();
+        sub_landed_seen.clear();
+        sub_inflight.clear();
+        remaining.assign(orig_reads.size(), 0);
         sub_reads.reserve(plan.size());
         parent_of.reserve(plan.size());
         sub_off_of.reserve(plan.size());
         sub_len_of.reserve(plan.size());
+        sub_drive.reserve(plan.size());
         sub_tokens.reserve(plan.size());
         sub_tickets.reserve(plan.size());
         sub_reported.reserve(plan.size());
         sub_landed_seen.reserve(plan.size());
+        sub_inflight.reserve(plan.size());
         for (const auto& p : plan) {
             if (p.source_index >= logical.size()) { continue; }
             const std::size_t parent = orig_index[p.source_index];
@@ -5992,8 +6031,10 @@ struct ExpertDelivery::Impl {
             parent_of.push_back(parent);
             sub_off_of.push_back(dest_off);
             sub_len_of.push_back(static_cast<std::size_t>(p.bytes));
-            sub_reported.push_back(false);
-            sub_landed_seen.push_back(false);
+            sub_drive.push_back(p.drive < 2U ? p.drive : std::uint8_t(0));
+            sub_reported.push_back(0);
+            sub_landed_seen.push_back(0);
+            sub_inflight.push_back(0);
             std::uint64_t token = 0;
             const bool valid_id = ids && parent < ids->size() && (*ids)[parent].valid;
             if (valid_id) {
@@ -6027,9 +6068,28 @@ struct ExpertDelivery::Impl {
             const auto now = transport::monotonic_ns();
             for (auto& ticket : sub_tickets) { xport_acct.submit_read(ticket, now); }
         }
+        std::uint64_t batch_drive_bytes[2]{0, 0};
+        std::uint64_t batch_drive_end_ns[2]{0, 0};
+        const std::uint64_t batch_start_ns = transport::monotonic_ns();
+        for (std::size_t i = 0; i < sub_reads.size(); ++i) {
+            const std::uint8_t d = sub_drive[i];
+            const std::uint64_t nb = sub_reads[i].destination.size();
+            drive_inflight_bytes[d].fetch_add(nb, std::memory_order_relaxed);
+            demand_inflight_bytes.fetch_add(nb, std::memory_order_relaxed);
+            sub_inflight[i] = 1;
+        }
+        auto release_inflight = [&](std::size_t i) {
+            if (i < sub_inflight.size() && sub_inflight[i]) {
+                sub_inflight[i] = 0;
+                const std::uint8_t d = sub_drive[i];
+                const std::uint64_t nb = sub_reads[i].destination.size();
+                drive_inflight_bytes[d].fetch_sub(nb, std::memory_order_relaxed);
+                demand_inflight_bytes.fetch_sub(nb, std::memory_order_relaxed);
+            }
+        };
         auto landed_cb = [&](std::size_t sub_idx) {
             const std::size_t p = parent_of[sub_idx];
-            sub_landed_seen[sub_idx] = true;
+            sub_landed_seen[sub_idx] = 1;
             if (sub_landed) {
                 sub_landed(p, sub_off_of[sub_idx], sub_len_of[sub_idx]);
             }
@@ -6047,7 +6107,13 @@ struct ExpertDelivery::Impl {
         };
         auto result_cb = [&](const QueuedReadResult& res) {
             if (res.index >= sub_reported.size() || sub_reported[res.index]) { return; }
-            sub_reported[res.index] = true;
+            sub_reported[res.index] = 1;
+            release_inflight(res.index);
+            if (res.error == 0) {
+                const std::uint8_t d = sub_drive[res.index];
+                batch_drive_bytes[d] += sub_reads[res.index].destination.size();
+                batch_drive_end_ns[d] = transport::monotonic_ns();
+            }
             const auto& q = sub_reads[res.index];
             std::uint64_t prefix = 0;
             if (res.direct) { prefix = q.offset & 4095ULL; }
@@ -6103,8 +6169,9 @@ struct ExpertDelivery::Impl {
         } catch (...) {
             const auto now = transport::monotonic_ns();
             for (std::size_t i = 0; i < sub_reported.size(); ++i) {
+                release_inflight(i);
                 if (sub_reported[i]) { continue; }
-                sub_reported[i] = true;
+                sub_reported[i] = 1;
                 if (xport_enabled) {
                     xport_acct.complete_read(sub_tickets[i], 0, 0, true, false,
                                              false, now);
@@ -6114,6 +6181,21 @@ struct ExpertDelivery::Impl {
                 }
             }
             throw;
+        }
+        // Update per-drive EWMA bandwidth on substantial batches (>= 2 MiB on a drive).
+        if (mirror_is_full) {
+            for (int d = 0; d < 2; ++d) {
+                if (batch_drive_bytes[d] >= (2ULL << 20) && batch_drive_end_ns[d] > batch_start_ns) {
+                    const double dt = double(batch_drive_end_ns[d] - batch_start_ns) * 1e-9;
+                    if (dt > 1e-4) {
+                        const double sample =
+                            std::clamp(double(batch_drive_bytes[d]) / dt, 1.5e9, 7.5e9);
+                        const double prev = drive_bw_ewma[d].load(std::memory_order_relaxed);
+                        drive_bw_ewma[d].store(0.85 * prev + 0.15 * sample,
+                                               std::memory_order_relaxed);
+                    }
+                }
+            }
         }
     }
 

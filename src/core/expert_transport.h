@@ -164,6 +164,12 @@ struct ColdReadPlanConfig {
     // Optional coalescing of adjacent pieces with matching drive/file/target before
     // sub-chunking. Disabled by default; kept for callers with many tiny extents.
     std::uint64_t coalesce_limit = 0;
+    // Full non-sparse mirror mode: keep blobs unsplit (avoiding 512 KiB sparse subchunking
+    // overhead on DRAM-less BG6) and dynamically assign each blob to the drive minimizing
+    // (drive_inflight + assigned + bytes) / drive_bw via LPT scheduling.
+    bool full_mirror = false;
+    double drive_bw[2] = {6.4e9, 4.3e9};
+    std::uint64_t drive_inflight[2] = {0, 0};
 };
 
 [[nodiscard]] inline std::vector<PhysicalRead> plan_cold_reads(
@@ -178,39 +184,115 @@ struct ColdReadPlanConfig {
     }
     physical.reserve(reserve);
 
-    for (std::size_t i = 0; i < reads.size(); ++i) {
-        const auto& r = reads[i];
-        if (r.bytes == 0) { continue; }
-        const std::size_t base_file = cfg.artifact_files ? (r.file % cfg.artifact_files) : r.file;
-        std::uint64_t done = 0;
-        while (done < r.bytes) {
-            const std::uint64_t cur = r.offset + done;
-            std::uint64_t max_len = r.bytes - done;
-            if (cfg.artifact_files) {
-                max_len = std::min<std::uint64_t>(max_len, expert_mirror_run_remaining(cur));
-            }
-            if (cfg.max_subchunk) { max_len = std::min(max_len, cfg.max_subchunk); }
-            const std::uint64_t len = max_len;
-            const std::uint8_t drive = cfg.artifact_files
-                ? static_cast<std::uint8_t>(expert_mirror_copy(cur))
-                : std::uint8_t(0);
-            const std::size_t actual_file =
-                cfg.artifact_files ? base_file + cfg.artifact_files * drive : base_file;
+    if (cfg.full_mirror && cfg.artifact_files > 0) {
+        std::vector<std::size_t> active;
+        active.reserve(reads.size());
+        for (std::size_t i = 0; i < reads.size(); ++i) {
+            if (reads[i].bytes > 0) { active.push_back(i); }
+        }
+        const double bw0 = std::max(5.0e8, cfg.drive_bw[0]);
+        const double bw1 = std::max(5.0e8, cfg.drive_bw[1]);
+        std::uint64_t load[2] = {cfg.drive_inflight[0], cfg.drive_inflight[1]};
+        auto emit_piece = [&](std::size_t src_idx, std::uint64_t off, std::uint64_t len,
+                              std::uint64_t dst_off, std::uint8_t drive) {
+            const auto& r = reads[src_idx];
+            const std::size_t base_file = r.file % cfg.artifact_files;
             PhysicalRead p;
-            p.source_index = i;
+            p.source_index = src_idx;
             p.base_file = base_file;
-            p.file = actual_file;
-            p.offset = cur;
+            p.file = base_file + cfg.artifact_files * drive;
+            p.offset = off;
             p.bytes = len;
-            p.prefix = cfg.direct ? static_cast<std::uint32_t>(cur % kDirectAlign) : 0;
-            p.physical_offset = cfg.direct ? align_down(cur, kDirectAlign) : cur;
-            p.cover_bytes = cfg.direct ? direct_cover(cur, len) : len;
+            p.prefix = cfg.direct ? static_cast<std::uint32_t>(off % kDirectAlign) : 0;
+            p.physical_offset = cfg.direct ? align_down(off, kDirectAlign) : off;
+            p.cover_bytes = cfg.direct ? direct_cover(off, len) : len;
             p.drive = drive;
             p.projection = r.projection;
             p.order = r.order;
-            p.destination_offset = r.destination_offset + done;
+            p.destination_offset = dst_off;
             physical.push_back(p);
-            done += len;
+        };
+        if (active.size() == 1 && reads[active[0]].bytes >= (2ULL << 20) &&
+            load[0] == 0 && load[1] == 0) {
+            // Single large blob with both drives idle: split once (4 KiB-aligned) by bw ratio
+            // instead of 512 KiB subchunks so both SN850 and BG6 run at full contiguous speed.
+            const std::size_t i = active[0];
+            const auto& r = reads[i];
+            const double frac0 = bw0 / (bw0 + bw1);
+            std::uint64_t split = align_down(static_cast<std::uint64_t>(double(r.bytes) * frac0),
+                                             kDirectAlign);
+            const std::uint64_t off_rem = r.offset % kDirectAlign;
+            if (off_rem != 0 && split > off_rem) { split -= off_rem; }
+            if (split >= (512ULL << 10) && r.bytes - split >= (512ULL << 10)) {
+                emit_piece(i, r.offset, split, r.destination_offset, 0U);
+                emit_piece(i, r.offset + split, r.bytes - split, r.destination_offset + split, 1U);
+                active.clear();
+            }
+        }
+        if (!active.empty()) {
+            // Longest Processing Time (LPT) first across unsplit blobs: balances Hy4 gate_up
+            // (2.53 MiB) and down (1.27-1.85 MiB) across SN850/BG6 at ~59/41% with zero 512 KiB
+            // subchunk penalty on DRAM-less BG6.
+            std::stable_sort(active.begin(), active.end(), [&](std::size_t a, std::size_t b) {
+                return reads[a].bytes > reads[b].bytes;
+            });
+            std::vector<std::uint8_t> assigned(reads.size(), 0U);
+            for (const std::size_t i : active) {
+                const auto bytes = reads[i].bytes;
+                const double t0 = double(load[0] + bytes) / bw0;
+                const double t1 = double(load[1] + bytes) / bw1;
+                const std::uint8_t drive = (t1 < t0) ? 1U : 0U;
+                assigned[i] = drive;
+                load[drive] += bytes;
+            }
+            for (std::size_t i = 0; i < reads.size(); ++i) {
+                const auto& r = reads[i];
+                if (r.bytes == 0) { continue; }
+                // Keep blobs unsplit up to 4 MiB (every Hy4 expert blob is 1.27-2.53 MiB).
+                constexpr std::uint64_t kFullMaxChunk = 4ULL << 20;
+                std::uint64_t done = 0;
+                while (done < r.bytes) {
+                    const std::uint64_t len = std::min<std::uint64_t>(r.bytes - done, kFullMaxChunk);
+                    emit_piece(i, r.offset + done, len, r.destination_offset + done, assigned[i]);
+                    done += len;
+                }
+            }
+        }
+    } else {
+        for (std::size_t i = 0; i < reads.size(); ++i) {
+            const auto& r = reads[i];
+            if (r.bytes == 0) { continue; }
+            const std::size_t base_file = cfg.artifact_files ? (r.file % cfg.artifact_files) : r.file;
+            std::uint64_t done = 0;
+            while (done < r.bytes) {
+                const std::uint64_t cur = r.offset + done;
+                std::uint64_t max_len = r.bytes - done;
+                if (cfg.artifact_files) {
+                    max_len = std::min<std::uint64_t>(max_len, expert_mirror_run_remaining(cur));
+                }
+                if (cfg.max_subchunk) { max_len = std::min(max_len, cfg.max_subchunk); }
+                const std::uint64_t len = max_len;
+                const std::uint8_t drive = cfg.artifact_files
+                    ? static_cast<std::uint8_t>(expert_mirror_copy(cur))
+                    : std::uint8_t(0);
+                const std::size_t actual_file =
+                    cfg.artifact_files ? base_file + cfg.artifact_files * drive : base_file;
+                PhysicalRead p;
+                p.source_index = i;
+                p.base_file = base_file;
+                p.file = actual_file;
+                p.offset = cur;
+                p.bytes = len;
+                p.prefix = cfg.direct ? static_cast<std::uint32_t>(cur % kDirectAlign) : 0;
+                p.physical_offset = cfg.direct ? align_down(cur, kDirectAlign) : cur;
+                p.cover_bytes = cfg.direct ? direct_cover(cur, len) : len;
+                p.drive = drive;
+                p.projection = r.projection;
+                p.order = r.order;
+                p.destination_offset = r.destination_offset + done;
+                physical.push_back(p);
+                done += len;
+            }
         }
     }
 
