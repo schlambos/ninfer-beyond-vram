@@ -1657,9 +1657,10 @@ struct Hy4FlashCore::Impl {
         }
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
-            slot.request = nullptr;
+            slot.request       = nullptr;
             slot.fed.clear();
             slot.anchor.clear();
+            slot.lookup_cursor = {};
         }
         complete(request, std::move(error));
     }
@@ -1864,6 +1865,7 @@ struct Hy4FlashCore::Impl {
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.anchor.clear();
+        slot.lookup_cursor = {};
         slot.disposable = false;
         return true;
     }
@@ -1877,6 +1879,7 @@ struct Hy4FlashCore::Impl {
     static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
+        slot.lookup_cursor = {};
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -3941,6 +3944,7 @@ struct Hy4FlashCore::Impl {
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
+        slots[0].lookup_cursor = {};
         // T6: score() runs on a caller thread outside loop() and calls executor.forward per
         // chunk; bracket it in its own Prefill trace step (serialized against loop steps) so
         // its delivery sequences map to an explicit step interval. Closes after stream sync.

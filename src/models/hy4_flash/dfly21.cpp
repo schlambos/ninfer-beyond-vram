@@ -85,8 +85,12 @@ constexpr bool kHasStridedHeadGemmT = requires(const __nv_bfloat16* a, const __n
 constexpr bool kHasStridedHeadGemm = kHasStridedHeadGemmT<cudaStream_t>;
 
 template <class Args>
+constexpr bool kHasDraftKOffsetT = requires(Args a) { a.draft_k_offset = 0; };
+constexpr bool kHasDraftKOffset  = kHasDraftKOffsetT<kernels::Dfly21MlaArgs>;
+
+template <class Args>
 void set_draft_k_offset(Args& a, int off) noexcept {
-    if constexpr (requires { a.draft_k_offset = off; }) {
+    if constexpr (kHasDraftKOffsetT<Args>) {
         a.draft_k_offset = off;
     } else {
         (void)a;
@@ -344,6 +348,7 @@ struct Dfly21Drafter::Impl {
     DeviceBuffer d_vb_row_idx;   // [heads * v_dim]   I32 (32 KiB, fallback without strided GEMM)
     cudaEvent_t kvb_deq_fork     = nullptr;
     cudaEvent_t kvb_deq_done[2]{};
+    cudaEvent_t kvb_use_done[2]{};
     DeviceBuffer d_attn_lat, d_attn_v, d_attn_gate, d_attn_gated, d_sub_out;
     DeviceBuffer d_ffn_gate, d_ffn_up, d_ffn_mid;
     DeviceBuffer d_out_h_f32, d_out_h_bf16, d_base_logits;
@@ -564,6 +569,9 @@ struct Dfly21Drafter::Impl {
         clear_graphs();
         if (kvb_deq_fork != nullptr) { (void)cudaEventDestroy(kvb_deq_fork); }
         for (auto& ev : kvb_deq_done) {
+            if (ev != nullptr) { (void)cudaEventDestroy(ev); }
+        }
+        for (auto& ev : kvb_use_done) {
             if (ev != nullptr) { (void)cudaEventDestroy(ev); }
         }
         if (spec_done != nullptr) { (void)cudaEventDestroy(spec_done); }
@@ -944,6 +952,9 @@ Dfly21Drafter::Dfly21Drafter(const std::filesystem::path& gguf_path, cudaStream_
         for (auto& ev : p.kvb_deq_done) {
             check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "dfly kvb_deq_done");
         }
+        for (auto& ev : p.kvb_use_done) {
+            check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "dfly kvb_use_done");
+        }
     }
 
     const int Q       = p.max_q;
@@ -1080,7 +1091,7 @@ Dfly21Drafter::~Dfly21Drafter() = default;
 
 const Dfly21Hparams& Dfly21Drafter::hparams() const noexcept { return impl_->hp; }
 std::uint32_t Dfly21Drafter::max_draft_tokens() const noexcept {
-    return impl_->chain_default ? (2U * impl_->max_draft) : impl_->max_draft;
+    return (impl_->chain_default && kHasDraftKOffset) ? (2U * impl_->max_draft) : impl_->max_draft;
 }
 std::uint64_t Dfly21Drafter::vram_bytes() const noexcept { return impl_->vram_bytes; }
 
@@ -1282,7 +1293,9 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
     auto* h_spos    = reinterpret_cast<std::int32_t*>(h_base + p.spos_off);
     h_tok[0]        = block_anchor_tok;
     for (int i = 1; i < Q; ++i) { h_tok[i] = p.hp.mask_token_id; }
-    for (int i = 0; i < Q; ++i) { h_pos[i] = block_anchor_pos + i; }
+    // Padding slots i >= req_q (when reusing captured Q=max_q causal graph on tail rounds near
+    // max_context) use block_anchor_pos so RoPE never reads past freq_sparse[max_context].
+    for (int i = 0; i < Q; ++i) { h_pos[i] = (i < req_q) ? (block_anchor_pos + i) : block_anchor_pos; }
     if (use_gumbel) {
         *h_sampler = *req.sampler;
         for (int i = 0; i < Q; ++i) { h_spos[i] = sample_len_base + i + 1; }
@@ -1425,6 +1438,11 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                                "dfly kvb wait cur");
                     if (il + 1 < p.hp.n_layer) {
                         const int nxt_s = int((il + 1) & 1U);
+                        if (il >= 1) {
+                            // Wait until main stream finishes reading nxt_s from layer il-1 v_b.
+                            check_cuda(cudaStreamWaitEvent(kvb_deq_st, p.kvb_use_done[nxt_s], 0),
+                                       "dfly kvb wait use");
+                        }
                         auto* kvb_nxt   = static_cast<__nv_bfloat16*>(kvb_scratch_ptr) +
                                           nxt_s * kvb_elems;
                         const auto& Ln  = p.layers[il + 1];
@@ -1489,6 +1507,10 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                     kv_lora, heads * kv_lora, kvb_cur + std::int64_t(qk_nope) * kv_lora,
                     static_cast<float*>(p.d_attn_v.p), v_dim, heads * v_dim, st,
                     /*b_by_input=*/false, kvb_head_stride);
+                if (kvb_double_buf) {
+                    check_cuda(cudaEventRecord(p.kvb_use_done[int(il & 1U)], st),
+                               "dfly kvb use done");
+                }
             } else {
                 auto* vb_buf = static_cast<__nv_bfloat16*>(kvb_scratch_ptr);
                 gguf::dequantize_rows(L.kv_b_raw.ggml, L.kv_b_raw.buf.p, L.kv_b_raw.row_bytes,
@@ -1630,10 +1652,16 @@ std::int32_t Dfly21Drafter::Impl::run_single_block(
                                 (void)cudaGetLastError();
                                 continue;
                             }
-                            // Relaxed gridDim.y/blockDim.x/sharedMemBytes filter so exp/v2-kernels
-                            // split-KV / MMA upgrades to dfly21_mla_attention_kernel still match!
-                            if (kp.gridDim.x != static_cast<unsigned>(Q * heads) ||
-                                kp.gridDim.z != 1U || kp.blockDim.z != 1U ||
+                            // Match BOTH scalar dfly21_mla_attention_kernel (grid=(Q*heads, 1))
+                            // and exp/v2-kernels Tensor-Core attend_dfly21_mma_kernel
+                            // (grid=(heads/16, Q), 256 threads, 61.6 KiB dynamic SMEM).
+                            const bool grid_ok =
+                                (kp.gridDim.x == static_cast<unsigned>(Q * heads) &&
+                                 kp.gridDim.y == 1U) ||
+                                (kp.gridDim.x >= 1U &&
+                                 kp.gridDim.x <= static_cast<unsigned>(heads) &&
+                                 kp.gridDim.y == static_cast<unsigned>(Q));
+                            if (!grid_ok || kp.gridDim.z != 1U || kp.blockDim.z != 1U ||
                                 kp.extra != nullptr || kp.kernelParams == nullptr ||
                                 kp.kernelParams[0] == nullptr) {
                                 continue;
@@ -2061,7 +2089,7 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
     p.spec_valid = false;
 
     const int n_draft1    = std::min<int>(req.max_draft, int(p.max_draft));
-    const bool want_chain = (req.chain_second_block || p.chain_default) &&
+    const bool want_chain = kHasDraftKOffset && (req.chain_second_block || p.chain_default) &&
                             req.max_draft > n_draft1 && p.hp.enable_confidence_head;
     const float c_min_p   = req.chain_second_block ? req.chain_min_conf : p.chain_default_min_p;
     const float c_min_cum = req.chain_second_block ? req.chain_min_cum : p.chain_default_min_cum;
@@ -2084,16 +2112,17 @@ std::int32_t Dfly21Drafter::draft(const Dfly21DraftRequest& req) {
         }
         if (min_p >= c_min_p && cum_p >= c_min_cum) {
             const int n_draft2 = std::min<int>(req.max_draft - made1, int(p.max_draft));
-            const int Q1       = p.hp.sample_from_anchor ? n_draft1 : (n_draft1 + 1);
             const int slot_off = p.hp.sample_from_anchor ? 0 : 1;
             const int H        = int(p.hp.n_embd);
             // Block 1's normalized output hidden state of its last draft token d_{made1-1}:
             const float* h_block1_last =
                 static_cast<const float*>(p.d_out_h_f32.p) +
                 std::int64_t(made1 - 1 + slot_off) * H;
+            // draft_k_offset = made1 overwrites any trailing MASK slot when !sample_from_anchor
+            // and preserves exact mla_args.anchor_pos == (req.anchor_pos + made1) - made1.
             const int made2 = p.run_single_block(
                 req, req.out_tokens[made1 - 1], req.anchor_pos + made1, h_block1_last,
-                n_draft2, req.sample_length + made1, /*draft_k_offset=*/Q1,
+                n_draft2, req.sample_length + made1, /*draft_k_offset=*/made1,
                 /*store_chain_k=*/false, req.out_tokens + made1,
                 req.out_conf != nullptr ? (req.out_conf + made1) : nullptr, conf_hist, made1,
                 /*allow_graph=*/false, /*gpu_anchor_in_bhat=*/false);
@@ -2184,14 +2213,18 @@ void Dfly21Drafter::launch_speculative_async(const Dfly21DraftRequest& req,
                         anchor_tok = *static_cast<const std::int32_t*>(p.h_spec_bhat->data());
                     }
                     const int nd = std::min<int>(job.req.max_draft, int(p.max_draft));
-                    job.req.stream      = job.spec_stream;
-                    job.req.hist_caches = job.hist_caches;
-                    job.req.vis_pos     = job.vis_pos;
-                    job.req.vis_count   = job.vis_count;
-                    job.req.sampler     = job.has_sampler ? &job.sampler_copy : nullptr;
-                    job.req.need        = {};
-                    job.req.on_row      = {};
-                    job.req.on_batch    = {};
+                    job.req.stream             = job.spec_stream;
+                    job.req.hist_caches        = job.hist_caches;
+                    job.req.vis_pos            = job.vis_pos;
+                    job.req.vis_count          = job.vis_count;
+                    job.req.sampler            = job.has_sampler ? &job.sampler_copy : nullptr;
+                    job.req.need               = {};
+                    job.req.on_row             = {};
+                    job.req.on_batch           = {};
+                    // Keep speculative side stream completely isolated from Executor::d_dequant.
+                    job.req.shared_kvb_scratch = nullptr;
+                    job.req.shared_kvb_bytes   = 0;
+                    job.req.deq_stream         = nullptr;
                     float conf_buf[kDflyRuleMax]{};
                     const int made = p.run_single_block(
                         job.req, anchor_tok, job.req.anchor_pos, job.req.d_h_prev, nd,
@@ -2204,6 +2237,9 @@ void Dfly21Drafter::launch_speculative_async(const Dfly21DraftRequest& req,
                     p.spec_made       = made;
                     p.spec_valid      = (made > 0);
                 } catch (...) {
+                    if (job.spec_stream != nullptr && p.spec_done != nullptr) {
+                        (void)cudaEventRecord(p.spec_done, job.spec_stream);
+                    }
                     p.spec_valid = false;
                 }
                 {
