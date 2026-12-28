@@ -2543,6 +2543,125 @@ int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& p
     return ok ? 0 : 1;
 }
 
+
+// Tier-round copies with pace_rounds (Raon's auto mode). A round's candidates queue at the first
+// layer of the next pass and their copies leave in post work:
+//  - without eot_only_rounds, a layer whose call copied nothing drips one candidate (the old paced
+//    behaviour, kept by default);
+//  - with it, nothing leaves before the last layer, and the end-of-token drain then issues the
+//    queue (the DRAM the CPU pool streams and the demand copies of the next layers stay clear);
+//  - round_queue_max stops a round at the bound, so its victims are not evicted ahead of copies
+//    the drain cannot make soon.
+// The cache's bytes stay exact in every case (inspect() on cached and missing experts).
+int eot_only_rounds(DeviceContext& device, const std::filesystem::path& path) {
+    bool all_ok = true;
+    const auto check = [&](bool condition, const char* sub, const std::string& what) {
+        if (!condition) {
+            std::printf("eot only rounds [%s]: %s\n", sub, what.c_str());
+            all_ok = false;
+        }
+    };
+    struct Run {
+        std::vector<std::uint64_t> issued_after_layer; // cumulative, pass 2 (rounds queue at its layer 0)
+        std::uint64_t admitted = 0, issued_total = 0, bad = 0;
+    };
+    const auto scenario = [&](bool eot_only, std::uint32_t queue_max) {
+        Fixture fixture(false, path);
+        PairEcho echo;
+        ExpertDeliveryOptions options;
+        options.copy_kernel            = copy_kernel;
+        options.pair_capacity          = kPairs;
+        options.top_k                  = 4;
+        options.cache_bytes            = 6ULL << 20;
+        options.tier.every             = 1; // a round at every pass
+        options.cpu.products           = &echo;
+        options.cpu.input_bytes        = kPairs * 4;
+        options.cpu.product_bytes      = kPairs * 4;
+        options.cpu.share              = 1.0; // every miss on the CPU: only rounds fill the cache
+        options.cpu.threads            = 2;
+        options.cpu.pace_rounds        = true;
+        options.cpu.eot_only_rounds    = eot_only;
+        options.cpu.round_queue_max    = queue_max;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+        failures.fill();
+        visited.fill();
+        cpu_pairs.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        const int set[4] = {0, 1, 2, 15};
+        for (int p = 0; p < kPairs; ++p) { routes[std::size_t(p)] = set[p % 4]; }
+        ids.copy_from_host(routes.data(), routes.size() * 4);
+        Run run;
+        const auto start = delivery.stats();
+        for (int pass = 0; pass < 4; ++pass) {
+            for (int l = 0; l < kLayers; ++l) {
+                const auto* id = static_cast<const std::int32_t*>(ids.p);
+                const ExpertDelivery::Input input{id, std::size_t(kPairs) * 4};
+                const auto call = delivery.begin(l, id, std::uint32_t(kPairs), device.stream,
+                                                 std::span<const ExpertDelivery::Input>{&input, 1});
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                partition<<<(kPairs + 255) / 256, 256, 0, device.stream>>>(
+                    id, call.cached_ids, call.missing_ids,
+                    static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(cpu_pairs.p));
+                CUDA_CHECK(cudaGetLastError());
+                delivery.drain(); // the post work of this layer has run when this returns
+                if (pass == 1) {
+                    run.issued_after_layer.push_back((delivery.stats() - start).round_issued);
+                }
+            }
+        }
+        const auto total = delivery.stats() - start;
+        run.admitted     = total.round_admissions;
+        run.issued_total = total.round_issued;
+        unsigned long long bad = 0;
+        failures.copy_to_host(&bad, 8);
+        run.bad = bad + echo.bad;
+        return run;
+    };
+    const auto describe = [](const Run& r) {
+        std::string text = "issued after layers";
+        for (const auto n : r.issued_after_layer) { text += " " + std::to_string(n); }
+        return text + ", admitted " + std::to_string(r.admitted) + ", total issued " +
+               std::to_string(r.issued_total);
+    };
+
+    const Run drip = scenario(false, 0);
+    const Run eot  = scenario(true, 0);
+    check(drip.admitted > 2 && eot.admitted == drip.admitted, "queue",
+          "both queue the same round: " + describe(drip) + " / " + describe(eot));
+    // Pass 2 queues the round at its layer 0, whose post work may drip one candidate.
+    check(drip.issued_after_layer.size() == std::size_t(kLayers) && drip.issued_after_layer[0] >= 1,
+          "drip", "a layer without demand copies drips a candidate: " + describe(drip));
+    check(eot.issued_after_layer.size() == std::size_t(kLayers), "eot", "pass 2 ran every layer");
+    for (int l = 0; l + 1 < kLayers && eot.issued_after_layer.size() == std::size_t(kLayers); ++l) {
+        check(eot.issued_after_layer[std::size_t(l)] == 0, "eot",
+              "nothing leaves before the last layer: " + describe(eot));
+    }
+    check(eot.issued_after_layer.size() == std::size_t(kLayers) &&
+              eot.issued_after_layer.back() >= 1,
+          "eot", "the end-of-token drain issues the queue: " + describe(eot));
+    check(eot.issued_total > 0, "eot", "rounds are not starved: " + describe(eot));
+    check(drip.bad == 0 && eot.bad == 0, "bytes", "exact bytes in both");
+
+    const Run bounded = scenario(true, 2);
+    check(bounded.admitted > 0 && bounded.admitted < eot.admitted, "queue_max",
+          "a bounded queue admits fewer swaps: " + describe(bounded) + " against " + describe(eot));
+    check(bounded.bad == 0, "queue_max", "exact bytes with a bounded queue");
+    std::printf("eot only rounds: drip [%s] eot [%s] bounded [%s] %s\n", describe(drip).c_str(),
+                describe(eot).c_str(), describe(bounded).c_str(), all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2585,6 +2704,14 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--admission-only") {
             return admission_boundaries(device);
         }
+        if (argc == 2 && std::string(argv[1]) == "--eot-only") {
+            const auto dir = std::filesystem::temp_directory_path() /
+                ("ninfer-expert-delivery-eot-" + std::to_string(
+                    std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(dir);
+            struct Remove { std::filesystem::path path; ~Remove() { std::filesystem::remove_all(path); } } remove{dir};
+            return eot_only_rounds(device, dir);
+        }
         const auto path = std::filesystem::temp_directory_path() /
             ("ninfer-expert-delivery-" + std::to_string(
                 std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -2623,6 +2750,7 @@ int main(int argc, char** argv) {
             failures += fxs_cpu_miss_promotion(device, path);
             failures += tier_policy(device);
             failures += cpu_miss_promotion(device, path);
+            failures += eot_only_rounds(device, path);
             failures += slot_pools(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {

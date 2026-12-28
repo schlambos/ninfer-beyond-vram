@@ -130,6 +130,22 @@ struct ExpertCpuOptions {
     // the side stream is busy, and drain ordinary tier rounds preferentially inside proven
     // end-of-token slack without suppressing required work.
     bool pace_rounds = false;
+    // With pace_rounds: ordinary tier-round copies leave only inside the proven end-of-token gap,
+    // never as an inter-layer drip. A drip's DMA reads the DRAM the CPU pool is streaming and the
+    // next layer's demand copy queues behind it; the gap has neither (Dell G7: ~0.3 ms a mid-token
+    // round copy, none at end of token). Ported pacing rule: Sluice (thehun927/cascade-sm86
+    // docs/phase3_step6c_redesign.md 2.1(4): "never launch background promotions while the CPU
+    // pool streams"), Apache-2.0.
+    bool eot_only_rounds = false;
+    // The end-of-token drain: at most this many bytes of round copies (the first expert whatever
+    // its size) and at most `eot_gap_fraction` of the proven gap by the fitted copy line. These are
+    // the former kEotRoundBytes (16 MiB) and 0.65 constants, unchanged by default.
+    std::uint64_t eot_round_bytes = 16ULL << 20;
+    double eot_gap_fraction       = 0.65;
+    // A round queues no more candidates once this many are waiting to be copied (0: no limit). A
+    // round's victims leave their slots when the swap is queued, so a queue the paced drain cannot
+    // empty only loses hits.
+    std::uint32_t round_queue_max = 0;
 };
 
 // Fixed-size per-blob pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
