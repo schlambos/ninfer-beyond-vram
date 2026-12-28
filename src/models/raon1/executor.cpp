@@ -1929,7 +1929,7 @@ struct Executor::Impl {
         //   legacy    : exactly the layout this function always used.
         //   streamed + prefetch : legacy layout plus a pool of expert slots in the idle space above the
         //               overlays, filled with the next layer's experts while Pass A computes.
-        //   resident h: the span's FP32 hidden state [S][4][H] stays in the bank (no per-layer PCIe round
+        //   resident h: (S <= 8192) the span's FP32 hidden state [S][4][H] stays in the bank (no per-layer PCIe round
         //               trip, the MLA d_mla_h slice aliases it, the two h staging buffers disappear).
         const auto& tun                = span::tuning();
         auto* bank_base                = static_cast<std::uint8_t*>(loan.data);
@@ -2123,7 +2123,7 @@ struct Executor::Impl {
         // Pick the richest layout that fits: resident h + prefetch, streamed h + prefetch, resident h
         // alone, then the legacy layout (which always fits: S_cap was chosen against it).
         const bool want_res = tun.h_resident && std::uint32_t(S) <= tun.h_resident_max;
-        const bool want_pf  = tun.prefetch;
+        const bool want_pf  = tun.prefetch && std::uint32_t(S) <= tun.pf_max_s;
         Carve cv;
         {
             struct Try { bool res; bool meta; };

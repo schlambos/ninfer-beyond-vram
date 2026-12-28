@@ -56,8 +56,9 @@ namespace ninfer::models::raon1::span {
 struct Tuning {
     bool prefetch                 = true;  // NINFER_RAON_SPAN_PREFETCH
     bool h_resident               = true;  // NINFER_RAON_SPAN_H_RESIDENT
-    std::uint32_t h_resident_max  = 5120;  // NINFER_RAON_SPAN_H_RESIDENT_MAX  (tokens)
-    int batch_resident            = 5;     // NINFER_RAON_SPAN_PF_BATCH        experts per chunk, h resident
+    std::uint32_t h_resident_max  = 8192;  // NINFER_RAON_SPAN_H_RESIDENT_MAX  (tokens)
+    std::uint32_t pf_max_s        = 16384; // NINFER_RAON_SPAN_PF_MAX_S        spans longer than this run the legacy path
+    int batch_resident            = 8;     // NINFER_RAON_SPAN_PF_BATCH        experts per chunk, h resident
     int batch_stream              = 3;     // NINFER_RAON_SPAN_PF_BATCH_STREAM experts per chunk, h streamed
     int batch_mla                 = 3;     // NINFER_RAON_SPAN_PF_BATCH_MLA    experts per MLA visit
     int max_slots                 = 0;     // NINFER_RAON_SPAN_PF_SLOTS        0 = every free slot
@@ -77,8 +78,9 @@ inline Tuning read_tuning() {
     Tuning t;
     t.prefetch       = env_long("NINFER_RAON_SPAN_PREFETCH", 1) != 0;
     t.h_resident     = env_long("NINFER_RAON_SPAN_H_RESIDENT", 1) != 0;
-    t.h_resident_max = std::uint32_t(std::max<long>(0, env_long("NINFER_RAON_SPAN_H_RESIDENT_MAX", 5120)));
-    t.batch_resident = int(std::max<long>(1, env_long("NINFER_RAON_SPAN_PF_BATCH", 5)));
+    t.h_resident_max = std::uint32_t(std::max<long>(0, env_long("NINFER_RAON_SPAN_H_RESIDENT_MAX", 8192)));
+    t.pf_max_s       = std::uint32_t(std::max<long>(0, env_long("NINFER_RAON_SPAN_PF_MAX_S", 16384)));
+    t.batch_resident = int(std::max<long>(1, env_long("NINFER_RAON_SPAN_PF_BATCH", 8)));
     t.batch_stream   = int(std::max<long>(1, env_long("NINFER_RAON_SPAN_PF_BATCH_STREAM", 3)));
     t.batch_mla      = int(std::max<long>(1, env_long("NINFER_RAON_SPAN_PF_BATCH_MLA", 3)));
     t.max_slots      = int(std::max<long>(0, env_long("NINFER_RAON_SPAN_PF_SLOTS", 0)));

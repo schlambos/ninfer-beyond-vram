@@ -44,9 +44,15 @@ std::size_t align256(std::size_t n) { return (n + 255) & ~std::size_t(255); }
 // ------------------------------------------------------------------------------------------
 // kernels
 // ------------------------------------------------------------------------------------------
-__global__ void k_spin(long long cycles) {
-    const long long t0 = clock64();
-    while (clock64() - t0 < cycles) { }
+// Busy-wait on the GPU's global (wall-clock) timer, so a "compute" duration does not depend on the SM clock.
+__device__ inline unsigned long long gtimer() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+__global__ void k_spin(long long ns) {
+    const unsigned long long t0 = gtimer();
+    while (gtimer() - t0 < (unsigned long long)ns) { }
 }
 
 __host__ __device__ inline std::uint64_t mix64(std::uint64_t x) {
@@ -183,6 +189,7 @@ struct Cfg {
     int batch_mla      = 3;
     bool verify        = false;      // unique tiny blobs + hash check (stress); else shared real-size blobs
     bool jitter        = false;
+    bool tail_pump     = false;      // one more batch released when Pass A has finished (covers the host sort window)
     bool hoist         = true;       // span metadata uploaded once + D2D per chunk (false: per-chunk H2D, as before)
     double a_us_per_token  = 13.1;   // Pass A compute per token per layer (RDA)   (from the 28.6K profile)
     double b_us_per_token  = 9.4;    // MoE compute per token per layer
@@ -325,16 +332,17 @@ struct Sim {
     }
 
     void calibrate() {
+        cyc_per_ms = 1e6; // k_spin takes nanoseconds
         cudaEvent_t a, b;
         CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
-        k_spin<<<1, 1, 0, stream>>>(1000000);   // warm
+        k_spin<<<1, 1, 0, stream>>>(1000000);
         CK(cudaStreamSynchronize(stream));
         CK(cudaEventRecord(a, stream));
         k_spin<<<1, 1, 0, stream>>>(40000000);
         CK(cudaEventRecord(b, stream));
         CK(cudaEventSynchronize(b));
         float ms; CK(cudaEventElapsedTime(&ms, a, b));
-        cyc_per_ms = 40000000.0 / ms;
+        if (ms < 39.0f || ms > 45.0f) { std::fprintf(stderr, "warning: 40 ms spin took %.2f ms\n", ms); }
     }
 
     // returns elapsed ms for the layer loop; log/out arrays are filled for verification
@@ -423,6 +431,7 @@ struct Sim {
                 CK(cudaEventRecord(ev_x, copy)); CK(cudaStreamWaitEvent(stream, ev_x, 0));
                 CK(cudaEventRecord(ev_x, d2h)); CK(cudaStreamWaitEvent(stream, ev_x, 0));
             }
+            if (c.prefetch && c.tail_pump) { pf.pump(batch); }
         };
 
         std::vector<std::vector<int>> order_per_layer(c.layers + 1), expect_per_layer(c.layers + 1);
@@ -591,7 +600,7 @@ void bench(std::vector<int> sizes, int reps) {
         struct M { const char* name; bool pf, res; };
         const M modes[] = {{"legacy (ring only)", false, false}, {"prefetch, h streamed", true, false}, {"prefetch + h resident", true, true}, {"h resident only", false, true}};
         const int mode_mask = int(sp::env_long("SIM_MODES", 15));   // 1 legacy, 2 pf streamed, 4 pf+resident, 8 resident only
-        const int bs = int(sp::env_long("SIM_BATCH_STREAM", 3)), br = int(sp::env_long("SIM_BATCH_RES", 5)), bm = int(sp::env_long("SIM_BATCH_MLA", 3));
+        const int bs = int(sp::env_long("SIM_BATCH_STREAM", 3)), br = int(sp::env_long("SIM_BATCH_RES", 8)), bm = int(sp::env_long("SIM_BATCH_MLA", 3));
         const int slots = int(sp::env_long("SIM_SLOTS", 60)), slots_res = int(sp::env_long("SIM_SLOTS_RES", slots));
         int mode_idx = -1;
         for (const auto& m : modes) {
@@ -601,7 +610,7 @@ void bench(std::vector<int> sizes, int reps) {
             for (int r = 0; r < reps; ++r) {
                 Cfg c;
                 c.S = S; c.prefetch = m.pf; c.resident = m.res; c.verify = false;
-                c.hoist = sp::env_long("SIM_HOIST", 1) != 0; c.pool_slots = m.res ? slots_res : slots; c.batch_rda = m.res ? br : bs; c.batch_mla = bm;
+                c.hoist = sp::env_long("SIM_HOIST", 1) != 0; c.tail_pump = sp::env_long("SIM_TAIL_PUMP", 0) != 0; c.pool_slots = m.res ? slots_res : slots; c.batch_rda = m.res ? br : bs; c.batch_mla = bm;
                 c.seed = 7;
                 Sim s; s.c = c; s.init(); s.alloc();
                 s.fill_blobs(nullptr, nullptr);
