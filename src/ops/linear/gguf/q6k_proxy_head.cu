@@ -58,6 +58,18 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4],
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750
+    // Turing has no m16n8k32 s8 MMA: the same product as four m8n8k16 MMAs. Rows groupID
+    // (a0: k 0-15, a2: k 16-31) accumulate into d0/d1, rows groupID + 8 (a1, a3) into d2/d3;
+    // b0 holds k 0-15 and b1 k 16-31. Integer accumulation, so the result is identical.
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[2]), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[3]), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
 #endif
@@ -1003,7 +1015,7 @@ bool Q6KProxyHead::supported(std::int32_t vocab_rows, std::int32_t k, std::int32
     if (cudaGetDevice(&dev) != cudaSuccess) { return false; }
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { return false; }
-    return (prop.major * 10 + prop.minor) >= 80;
+    return (prop.major * 10 + prop.minor) >= 75;
 }
 
 void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_t k,

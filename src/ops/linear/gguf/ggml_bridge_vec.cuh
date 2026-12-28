@@ -4588,7 +4588,7 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
     if (args.records != nullptr && args.qs != nullptr && args.y == nullptr &&
         args.slots <= kDownSlots) {
         const auto& facts = device_facts();
-        if (facts.cc == 890) {
+        if (facts.cc == 890 || facts.cc == 750) {
             const std::size_t rec_bytes =
                 ((std::size_t(args.slots) * sizeof(MoeDecodeRecord) + 15) / 16) * 16;
             const auto k = moe_decode_down_rows_sm89_kernel<type, T, W, 8, false>;
