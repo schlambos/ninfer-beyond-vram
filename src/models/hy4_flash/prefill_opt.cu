@@ -535,10 +535,10 @@ __global__ void __launch_bounds__(256)
                 const float p  = (lane < tn) ? expf(s - nm) : 0.0F;
                 ph[h * kFlashPLd + lane] = __half_as_ushort(__float2half_rn(p));
                 const float ps = pf_warp_sum(p);
+                m[hh] = nm;
                 if (lane == 0) {
                     alpha_s[h] = al;
                     l[hh]      = l[hh] * al + ps;
-                    m[hh]      = nm;
                     l_s[h]     = l[hh];
                 }
             }
