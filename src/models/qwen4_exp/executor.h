@@ -362,6 +362,7 @@ public:
     // the host experts' cache gives back in one step rather than as the prompt reaches it. No
     // effect where the context's memory does not grow (grow_expert_cache).
     void expect_context(std::uint32_t sequence, std::uint32_t tokens);
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
     // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
     // computed one way serves only prompts that run the same way: snapshots and images record it

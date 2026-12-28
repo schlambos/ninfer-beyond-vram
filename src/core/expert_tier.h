@@ -42,6 +42,10 @@ struct ExpertTierOptions {
     std::uint32_t swaps = 128; // swaps a round, at most, over every pool
     float decay         = 0.975F;
     float min_count     = 2.0F;
+    // Compatibility fields for AW2/3090 cost-aware tiering and async background fills.
+    float gain_ratio    = 1.5F;
+    float min_gain      = 2.0F;
+    bool cost_aware     = false;
 };
 
 // What a miss costs by where the expert's bytes lie, against one that a copy reads from pinned
@@ -87,16 +91,28 @@ public:
     // Sets `layer`'s counts to the shares of `counts` (a routing profile's, per expert) of
     // steady(per_pass); without a steady sum, to the counts themselves.
     void seed(std::size_t layer, std::span<const std::uint64_t> counts, float per_pass);
+    // A wide call's routes through `layer` (a prompt chunk: `counts` per expert) join its counts,
+    // which then scale down to steady(per_pass) when they exceed it (AW2/G7 Qwen4 capy-moe).
+    void prompt(std::size_t layer, std::span<const std::uint32_t> counts, float per_pass);
 
     struct Victim {
         std::uint32_t layer = 0;
         std::int32_t expert = -1; // -1: none qualifies
+        float count         = 0;
+        bool saw_busy       = false;
+        bool has_non_busy   = false;
+        float busy_count    = 0;
     };
 
     // For a miss on `expert` of `layer` that the GPU copies anyway: the coldest held expert of its
     // pool that `busy` (a flag per expert of `layer`, the call's routes) does not mark.
     [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert,
                                           std::span<const unsigned char> busy);
+    // For an asynchronous background fill candidate whose routes are already recorded in `entries_`
+    // (never double-counting pairs; AW2 be543ccd8).
+    [[nodiscard]] Victim background_victim(std::size_t layer, std::int32_t expert,
+                                           std::size_t busy_layer,
+                                           std::span<const unsigned char> busy);
 
     // `experts` misses entered the owner's slots of `pool` with their calls' copies.
     void admitted(std::uint32_t pool, std::uint32_t experts) {

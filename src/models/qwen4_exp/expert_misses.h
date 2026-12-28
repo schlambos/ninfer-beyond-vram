@@ -153,6 +153,8 @@ struct MissOptions {
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // Asynchronous CPU-miss nomination threshold (AW2 be543ccd8; 0: disabled).
+    std::uint8_t cpu_promote_misses = 0;
 };
 
 struct MissStats {
@@ -221,6 +223,8 @@ public:
     // GPU with its missing experts left out, so a pass checks this once it has completed, before
     // anything it computed is used.
     void raise_failure();
+    // Clears per-expert consecutive CPU-miss counts after a non-continuation prompt (AW2 be543ccd8).
+    void reset_cpu_miss_history();
     // Beside a disk stream: counts in the stream's shares the routes of the calls the device ran
     // since the last count. The service counts them before each request's admissions and while
     // it waits for one.
