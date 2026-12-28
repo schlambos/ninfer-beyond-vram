@@ -346,6 +346,7 @@ struct Executor::Impl {
     // staging that a block after it decodes into again. Decode rows go through the workspace.
     KvFormat kv;
     DeviceBuffer full_stage_kv;
+    bool full_stage_dirty = false;
     KvArea full_stage_k, full_stage_v;
     DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
     // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
@@ -871,6 +872,7 @@ struct Executor::Impl {
                 const std::size_t half_bytes =
                     round_up(std::size_t(kv_heads) * std::size_t(global_slots) * row_f16, kAlign);
                 full_stage_kv = DeviceBuffer(2 * half_bytes);
+                full_stage_kv.fill(0);
                 full_stage_k.p = full_stage_kv.p;
                 full_stage_k.bytes = half_bytes;
                 full_stage_v.p = static_cast<std::byte*>(full_stage_kv.p) + half_bytes;
@@ -2056,7 +2058,17 @@ struct Executor::Impl {
                                        host_rows->part_bytes(m.tag, m.part),
                                        cudaMemcpyHostToDevice, stream));
         }
+        if (full_stage_kv.p && full_stage_kv.bytes > 0) { full_stage_dirty = true; }
         idle_dirty = false;
+    }
+
+    void prepare_full_stage_kv() {
+        if (!full_stage_kv.p || full_stage_kv.bytes == 0) { return; }
+        if (full_stage_dirty) {
+            CUDA_CHECK(cudaMemsetAsync(full_stage_kv.p, 0, full_stage_kv.bytes, stream));
+            full_stage_dirty = false;
+        }
+        if (!idle_matrices.empty()) { idle_dirty = true; }
     }
 
     void clear_pool_matrices() {
@@ -3133,6 +3145,7 @@ struct Executor::Impl {
         calls.reserve(std::size_t((n + c - 1) / c) + 1);
         workspace->reset();
         piped = {};
+        if (kv.quantized()) { prepare_full_stage_kv(); }
         const StreamPass streamed(*this, c);
         for (int row = 0; row < n;) {
             auto& call = calls.emplace_back();
@@ -3924,7 +3937,7 @@ struct Executor::Impl {
             // of an all-device pass; a narrower one gives every matrix the vector kernels' bits of
             // a one-column call (GgufColumnsAlone), which the CPU's rows reproduce column for
             // column. So no pass mixes the two orders, and the placement changes no value.
-            if (kv.quantized() && !idle_matrices.empty()) { idle_dirty = true; }
+            if (kv.quantized()) { prepare_full_stage_kv(); }
             const StreamPass streamed(*this, t);
             const ops::detail::GgufColumnsAlone alone(
                 !placement_routes.empty() && !streaming && t <= gguf::kWideVectorColumns &&
