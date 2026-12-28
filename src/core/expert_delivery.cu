@@ -775,6 +775,7 @@ struct ExpertDelivery::Impl {
     bool settle_pending         = false;
     bool prompting = false;
     bool prompt_is_continuation = false;
+    bool prompt_disrupted_vram  = false;
     std::uint32_t fxs_post_prompt_boost_passes = 0;
     std::vector<std::pair<std::size_t, std::int32_t>> saved_lent_profile;
     std::vector<std::pair<std::size_t, std::int32_t>> saved_shrink_profile;
@@ -883,7 +884,7 @@ struct ExpertDelivery::Impl {
                     largest_tail[b] = std::max(largest_tail[b], blob.zero_tail);
                     layer_largest[b] = std::max(layer_largest[b], blob.bytes);
                     layer_tail[b]    = std::max(layer_tail[b], blob.zero_tail);
-                    disk |= !blob.extents.empty();
+                    disk |= !blob.extents.empty() || (options.fxs && !blob.origin.empty());
                 }
                 for (const auto& alias : layer.aliases) {
                     if (alias.blob >= expert.size() || alias.offset >= expert[alias.blob].bytes) {
@@ -3862,6 +3863,7 @@ struct ExpertDelivery::Impl {
     // A wide call takes bank k back: the experts of its slots leave (the call read their entries
     // as misses).
     void reclaim_bank(int k, ExpertDeliveryStats& delta) {
+        if (prompting) { prompt_disrupted_vram = true; }
         if (options.fxs) { fxs_release_transient(); }
         const auto lo = std::int32_t(std::size_t(k) * per_bank);
         const auto hi = std::int32_t(std::size_t(k + 1) * per_bank);
@@ -5474,7 +5476,7 @@ struct ExpertDelivery::Impl {
                     if (drop_scan(fxs_prob_tail) < 0) { (void)drop_scan(fxs_prot_tail); }
                 }
                 bool fxs_use_transient = false;
-                if (can_admit && in_host && layers.size() > 1 &&
+                if (false && can_admit && in_host && layers.size() > 1 &&
                     (request.flags & kCpuCall) &&
                     request.width <= std::max<std::uint32_t>(16u, options.top_k * 2u) &&
                     fxs_free_vram_count(layer.pool) <= fxs_reserve_target() &&
@@ -6293,7 +6295,7 @@ struct ExpertDelivery::Impl {
                         slru_push_seg(fxs_uid(true, l), prev_seg ? prev_seg : 1);
                         continue;
                     }
-                    if (prompting) { saved_shrink_profile.emplace_back(vl, ve); }
+                    if (prompting) { saved_shrink_profile.emplace_back(vl, ve); prompt_disrupted_vram = true; }
                     if (!fxs_expert_in_host(vl, ve)) {
                         const std::size_t vnb = ps.stored_bytes.size();
                         std::int32_t h_dst[2]{-1, -1};
@@ -6545,6 +6547,7 @@ void ExpertDelivery::prompt_phase(bool active, std::uint32_t reused, std::uint32
     p.prompting = active;
     if (active) {
         p.prompt_is_continuation = (total > 0U && double(reused) >= 0.5 * double(total));
+        p.prompt_disrupted_vram  = false;
         p.saved_lent_profile.clear();
         p.saved_shrink_profile.clear();
         for (std::size_t l = 0; l < p.layers.size(); ++l) {
@@ -6563,9 +6566,10 @@ void ExpertDelivery::prompt_phase(bool active, std::uint32_t reused, std::uint32
             histogram.clear();
         }
         if (p.options.fxs) {
-            p.fxs_post_prompt_boost_passes = 24;
+            if (p.prompt_disrupted_vram) { p.fxs_post_prompt_boost_passes = 24; }
             p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
         }
+        p.prompt_disrupted_vram = false;
         p.saved_lent_profile.clear();
         p.saved_shrink_profile.clear();
     }
