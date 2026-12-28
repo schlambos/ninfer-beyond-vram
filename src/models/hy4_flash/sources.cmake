@@ -1,5 +1,6 @@
 target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dense_requant.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/engram.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/model.cpp"
 )
