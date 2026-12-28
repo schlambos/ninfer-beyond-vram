@@ -19,6 +19,7 @@
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/dfly21.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/hy4_flash/prefill_opt.h"
 #include "models/hy4_flash/t6_layer_dump.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
@@ -434,6 +435,8 @@ struct Executor::Impl {
     // Double-buffered mini-bank & layer-major single-sweep prefill state
     std::uint32_t sweep_max_tokens = 0;
     std::uint32_t sweep_min_tokens = 0;
+    bool sweep_bf16_enabled        = true;
+    bool short_prompt_cpu_enabled  = false;
     // The device's physical allocation unit: every sweep buffer costs whole units (0: unknown).
     std::size_t alloc_granule = 0;
     // Whether the elastic expert cache lent memory to this prompt call (a wide scratch, logit
@@ -835,6 +838,14 @@ struct Executor::Impl {
             const char* e = std::getenv("NINFER_HY4_FUSE_ROUTER");
             return e && e[0] == '1';
         }();
+        sweep_bf16_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_SWEEP_BF16");
+            return !(e && e[0] == '0');
+        }();
+        short_prompt_cpu_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_SHORT_PROMPT_CPU");
+            return e && e[0] == '1';
+        }();
         if (overlap_dequant_enabled) {
             check_cuda(cudaStreamCreateWithFlags(&deq_stream, cudaStreamNonBlocking),
                        "create deq_stream");
@@ -1181,7 +1192,8 @@ struct Executor::Impl {
                 dopts.fxs = true;
                 dopts.fxs_host = fxs;
             }
-            if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
+            if (any_cpu && ((!options.expert_dma_share || *options.expert_dma_share < 1.0F) ||
+                            short_prompt_cpu_enabled)) {
                 cpu_experts = std::make_unique<CpuExperts>(
                     std::move(cpu_layers), int(cfg.expert_latent_size), int(cfg.moe_intermediate),
                     int(cfg.top_k_experts), cfg.swiglu_limit);
@@ -1189,7 +1201,7 @@ struct Executor::Impl {
                 dopts.cpu.input_bytes   = cpu_experts->input_bytes();
                 dopts.cpu.product_bytes = cpu_experts->product_bytes();
                 dopts.cpu.threads       = options.expert_cpu_threads;
-                if (options.expert_dma_share) {
+                if (options.expert_dma_share && *options.expert_dma_share < 1.0F) {
                     dopts.cpu.share   = 1.0 - double(*options.expert_dma_share);
                     dopts.cpu.balance = false;
                 } else {
@@ -1461,6 +1473,57 @@ struct Executor::Impl {
         }
         gguf::dequantized_product(m.ggml, m.w.qdata, m.row_bytes, m.rows, m.k, x, T, out, m.rows,
                                   d_dequant.p, d_dequant.bytes, stream);
+    }
+
+    // Prefill-only sibling matrix activation quantization cache (bit-exact with project_f32;
+    // eliminates redundant quantize_matrix_activation launches for q_a/idx_k/gate, q_b/idx_q_b,
+    // mlp_gate/mlp_up, and shared_gate/shared_up).
+    const void* prepare_mat_act(const LinearMatrix& m, const __nv_bfloat16* x, int T, void* dst) {
+        if (dst == nullptr || m.is_bf16 || T <= gguf::vector_columns(m.ggml)) { return nullptr; }
+        const int pk = gguf::matrix_padded_k(m.k);
+        if (!gguf::has_matrix_kernel(m.ggml) || m.rows % 128 != 0 || pk != m.k ||
+            pk % 512 != 0 || gguf::matrix_activation_f16_sums(m.ggml)) {
+            return nullptr;
+        }
+        gguf::quantize_matrix_activation(m.ggml, x, m.k, T, nullptr, dst, stream);
+        return dst;
+    }
+
+    void project_f32_mat_cached(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out,
+                                const void* cached_mat_act, int cached_k, gguf::GgmlType cached_ggml) {
+        if (cached_mat_act != nullptr && !m.is_bf16 && m.k == cached_k &&
+            m.ggml == cached_ggml && T > gguf::vector_columns(m.ggml) &&
+            gguf::has_matrix_kernel(m.ggml) && m.rows % 128 == 0 &&
+            gguf::matrix_padded_k(m.k) == m.k && m.k % 512 == 0 &&
+            !gguf::matrix_activation_f16_sums(m.ggml)) {
+            gguf::matrix_product(m.ggml, m.w.qdata, m.row_bytes, m.rows, m.k, cached_mat_act, T,
+                                 out, m.rows, d_mat_fixup.p, stream, false);
+            return;
+        }
+        project_f32(m, x, T, out);
+    }
+
+    // Ported/adapted from iamwavecut/ninfer-all 71ba39884 (src/models/hy4_flash/executor.cpp):
+    // decides whether a call of T tokens runs block `pl`'s routed experts on the vector kernels
+    // with a CPU share of cache misses (9..64 tok short prompts & wide decode/verify).
+    [[nodiscard]] bool vector_call(const PreparedLayer& pl, int T, bool prompt) const {
+        if (T <= gguf::kMaxVectorColumns) { return true; }
+        if (T > CpuExperts::kMaxTokens || !delivery || !cpu_experts) { return false; }
+        if (!cpu_experts->supports(std::size_t(pl.moe_idx))) { return false; }
+        const auto memory = delivery->memory();
+        std::size_t total_experts = 0;
+        for (const auto& lyr : layers) {
+            if (!lyr.is_dense) { total_experts += cfg.num_experts; }
+        }
+        if (std::size_t(memory.cache_slots) >= total_experts) { return false; }
+        if (model.expert_residency() == ExpertResidency::Host) { return true; }
+        // On Disk residency with HostTier RAM cache, opt-in NINFER_HY4_SHORT_PROMPT_CPU=1
+        // lets Ryzen CPU compute RAM-hit misses on short prompts (9..64) & wide verify.
+        if (short_prompt_cpu_enabled && (prompt || T > kMaxDecodeGraphT)) { return true; }
+        if (!prompt && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
+            return true;
+        }
+        return false;
     }
 
     std::size_t layout_phase_scratch(int lt, std::byte* base) {
@@ -2132,7 +2195,14 @@ struct Executor::Impl {
                                DeviceBuffer& d_comp_ids, DeviceBuffer& d_comp_wt,
                                DeviceBuffer& d_comp_x, DeviceBuffer& d_comp_guard,
                                DeviceBuffer& d_comp_tok, double* out_io_s = nullptr,
-                               double* out_gpu_s = nullptr) {
+                               double* out_gpu_s = nullptr,
+                               PinnedHostBuffer* h_ids_pin = nullptr,
+                               bool h_ids_already_copied = false,
+                               cudaEvent_t h_ids_ready_ev = nullptr,
+                               std::vector<int>* exp_bucket_buf = nullptr,
+                               std::vector<std::size_t>* bcount_buf = nullptr,
+                               std::vector<std::size_t>* boff_buf = nullptr,
+                               std::vector<std::size_t>* bcur_buf = nullptr) {
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -2140,16 +2210,34 @@ struct Executor::Impl {
         const int batch_cap = max_t * K;
         const std::size_t total_pairs = std::size_t(N_tok) * std::size_t(K);
 
-        std::vector<std::int32_t> h_ids(total_pairs);
-        check_cuda(cudaMemcpyAsync(h_ids.data(), ids_dev + std::size_t(tok_offset) * K,
-                                   total_pairs * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                                   stream),
-                   "comp ids D2H");
-        check_cuda(ninfer::wait_for_stream(stream), "comp ids sync");
+        std::vector<std::int32_t> h_ids_fallback;
+        const std::int32_t* h_ids_ptr = nullptr;
+        if (h_ids_pin != nullptr && h_ids_already_copied && h_ids_ready_ev != nullptr) {
+            check_cuda(ninfer::wait_for_event(h_ids_ready_ev), "comp ids event sync");
+            h_ids_ptr = static_cast<const std::int32_t*>(h_ids_pin->data()) +
+                        std::size_t(tok_offset) * std::size_t(K);
+        } else if (h_ids_pin != nullptr) {
+            auto* dst = static_cast<std::int32_t*>(h_ids_pin->data()) +
+                        std::size_t(tok_offset) * std::size_t(K);
+            check_cuda(cudaMemcpyAsync(dst, ids_dev + std::size_t(tok_offset) * K,
+                                       total_pairs * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                       stream),
+                       "comp ids pin D2H");
+            check_cuda(ninfer::wait_for_stream(stream), "comp ids pin sync");
+            h_ids_ptr = dst;
+        } else {
+            h_ids_fallback.resize(total_pairs);
+            check_cuda(cudaMemcpyAsync(h_ids_fallback.data(), ids_dev + std::size_t(tok_offset) * K,
+                                       total_pairs * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                       stream),
+                       "comp ids D2H");
+            check_cuda(ninfer::wait_for_stream(stream), "comp ids sync");
+            h_ids_ptr = h_ids_fallback.data();
+        }
 
         std::vector<std::int32_t> resident_mask;
         std::vector<std::vector<std::int32_t>> chunks;
-        delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids.data(), total_pairs,
+        delivery->sweep_plan_layer(std::size_t(pl.moe_idx), h_ids_ptr, total_pairs,
                                    resident_mask, chunks,
                                    phase == Phase::Speculative
                                        ? ExpertDelivery::Phase::Speculative
@@ -2159,28 +2247,34 @@ struct Executor::Impl {
 
         // Map each expert e -> bucket (0 = resident, 1..chunks.size() = chunk c, -1 = unused).
         const std::size_t n_buckets = 1 + chunks.size();
-        std::vector<int> exp_bucket(static_cast<std::size_t>(E), -1);
+        std::vector<int> exp_bucket_local;
+        auto& exp_bucket = exp_bucket_buf ? *exp_bucket_buf : exp_bucket_local;
+        exp_bucket.assign(static_cast<std::size_t>(E), -1);
         for (int e = 0; e < E; ++e) {
             if (resident_mask[std::size_t(e)]) { exp_bucket[std::size_t(e)] = 0; }
         }
         for (std::size_t c = 0; c < chunks.size(); ++c) {
             for (const auto e : chunks[c]) { exp_bucket[std::size_t(e)] = int(c + 1); }
         }
-        std::vector<std::size_t> bcount(n_buckets, 0);
+        std::vector<std::size_t> bcount_local, boff_local, bcur_local;
+        auto& bcount = bcount_buf ? *bcount_buf : bcount_local;
+        auto& boff   = boff_buf ? *boff_buf : boff_local;
+        auto& bcur   = bcur_buf ? *bcur_buf : bcur_local;
+        bcount.assign(n_buckets, 0);
         for (std::size_t i = 0; i < total_pairs; ++i) {
-            const int e = h_ids[i];
+            const int e = h_ids_ptr[i];
             if (e >= 0 && e < E) {
                 const int b = exp_bucket[std::size_t(e)];
                 if (b >= 0) { ++bcount[std::size_t(b)]; }
             }
         }
-        std::vector<std::size_t> boff(n_buckets + 1, 0);
+        boff.assign(n_buckets + 1, 0);
         for (std::size_t b = 0; b < n_buckets; ++b) { boff[b + 1] = boff[b] + bcount[b]; }
-        std::vector<std::size_t> bcur = boff;
+        bcur = boff;
         auto* hpairs = static_cast<std::int32_t*>(h_layer_pairs.data());
         const std::int32_t pair_base = std::int32_t(tok_offset * K);
         for (std::size_t i = 0; i < total_pairs; ++i) {
-            const int e = h_ids[i];
+            const int e = h_ids_ptr[i];
             if (e >= 0 && e < E) {
                 const int b = exp_bucket[std::size_t(e)];
                 if (b >= 0) { hpairs[bcur[std::size_t(b)]++] = pair_base + std::int32_t(i); }
@@ -2307,7 +2401,11 @@ struct Executor::Impl {
     void run_layer_attention(const PreparedLayer& pl, float* h_ptr, const std::int32_t* d_pos,
                              const std::int32_t* d_seq, int T, int single_seq,
                              const std::int32_t* slots_override, bool is_prefill,
-                             bool capture_dfly_prefill_vis, int prefill_pos0 = -1) {
+                             bool capture_dfly_prefill_vis, int prefill_pos0 = -1,
+                             const __nv_bfloat16* kb_pre = nullptr,
+                             const __nv_bfloat16* vb_pre = nullptr,
+                             const __nv_bfloat16* kva_pre = nullptr,
+                             void* cur_mat_act_buf = nullptr) {
         const int H     = int(cfg.hidden_size);
         const int S     = int(cfg.hc_mult);
         const int kv_l  = int(cfg.kv_lora_rank);
@@ -2331,17 +2429,26 @@ struct Executor::Impl {
         const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
         const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
 
-        project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
+        const void* cur_mat_act = prepare_mat_act(pl.q_a, cur_bf16, T, cur_mat_act_buf);
+        project_f32_mat_cached(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p), cur_mat_act,
+                               pl.q_a.k, pl.q_a.ggml);
         kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
                           int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
                           static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
-        project_f32(pl.q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                    static_cast<float*>(d_q_b.p));
+        const auto* qa_bf16    = static_cast<const __nv_bfloat16*>(d_q_a_bf16.p);
+        const void* qa_mat_act = !pl.is_swa ? prepare_mat_act(pl.q_b, qa_bf16, T, d_mat_act.p)
+                                            : nullptr;
+        project_f32_mat_cached(pl.q_b, qa_bf16, T, static_cast<float*>(d_q_b.p), qa_mat_act,
+                               pl.q_b.k, pl.q_b.ggml);
+        if (!pl.is_swa) {
+            project_f32_mat_cached(pl.idx_q_b, qa_bf16, T, static_cast<float*>(d_idx_q.p),
+                                   qa_mat_act, pl.q_b.k, pl.q_b.ggml);
+        }
         kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r,
                                 d_pos, freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
                                 static_cast<float*>(d_q_pe.p), stream);
 
-        const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
+        const __nv_bfloat16* kb_bf16 = kb_pre ? kb_pre : head_weights_bf16(pl.k_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
             pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
@@ -2350,7 +2457,12 @@ struct Executor::Impl {
                                  static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
                                  static_cast<__half*>(d_q_packed.p), stream);
 
-        project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
+        if (kva_pre != nullptr) {
+            kernels::gemm_bf16_f32(pl.kv_a_mqa.rows, T, pl.kv_a_mqa.k, kva_pre, cur_bf16,
+                                   static_cast<float*>(d_kv_pe.p), stream);
+        } else {
+            project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
+        }
         __half* kv_cache = static_cast<__half*>(
             pl.is_swa ? swa_caches[pl.swa_idx].p : sparse_caches[pl.sparse_idx].p);
         const std::int64_t kv_seq_stride =
@@ -2363,11 +2475,10 @@ struct Executor::Impl {
 
         if (!pl.is_swa) {
             const int si = pl.sparse_idx;
-            project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                        static_cast<float*>(d_idx_q.p));
             kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r,
                                       d_pos, freq, stream);
-            project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
+            project_f32_mat_cached(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p),
+                                   cur_mat_act, pl.q_a.k, pl.q_a.ggml);
             kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T,
                               pl.idx_k_norm, cfg.rms_norm_eps, nullptr,
                               static_cast<float*>(d_idx_k.p), stream);
@@ -2388,12 +2499,16 @@ struct Executor::Impl {
             kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
                               stream);
             const float w_scale = 1.0F / std::sqrt(float(idx_d * idx_h));
-            kernels::indexer_scores(
-                {static_cast<const float*>(d_idx_q.p), static_cast<const float*>(d_idx_w.p),
-                 w_scale, T, idx_h, idx_d, kpool, max_pools, d_pos, d_seq, single_seq,
-                 static_cast<const __half*>(pool_caches[si].p),
-                 std::int64_t(max_pools) * idx_d, static_cast<float*>(d_idx_scores.p)},
-                stream);
+            const kernels::IndexerScoreArgs idx_args{
+                static_cast<const float*>(d_idx_q.p), static_cast<const float*>(d_idx_w.p),
+                w_scale, T, idx_h, idx_d, kpool, max_pools, d_pos, d_seq, single_seq,
+                static_cast<const __half*>(pool_caches[si].p),
+                std::int64_t(max_pools) * idx_d, static_cast<float*>(d_idx_scores.p)};
+            const int max_pos_hint =
+                (prefill_pos0 >= 0) ? (prefill_pos0 + T - 1) : int(options.max_context);
+            if (!prefill_opt::indexer_scores_prefill_tc(idx_args, max_pos_hint, stream)) {
+                kernels::indexer_scores(idx_args, stream);
+            }
             kernels::indexer_select_pools(
                 static_cast<const float*>(d_idx_scores.p), max_pools, T, d_pos, kpool,
                 int(cfg.index_topk), cfg.index_select_tail,
@@ -2452,13 +2567,14 @@ struct Executor::Impl {
              tc_pos0, tc_pos0 >= 0 ? d_q_a.p : nullptr, tc_scratch_bytes},
             stream);
 
-        const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
+        const __nv_bfloat16* vb_bf16 = vb_pre ? vb_pre : head_weights_bf16(pl.v_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
             pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
             stream);
 
-        project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
+        project_f32_mat_cached(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p),
+                               cur_mat_act, pl.q_a.k, pl.q_a.ggml);
         kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
                               static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
                               static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
@@ -2975,12 +3091,16 @@ struct Executor::Impl {
                 t6::dump("exp_wt", std::uint32_t(pl.moe_idx), d_exp_wt.p, std::uint32_t(T),
                          std::uint32_t(top_k), 0, stream);
 
-                const bool wide  = T > 8;
+                const bool wide  = !vector_call(pl, T, is_prefill);
+                const bool layer_mini_bank_wide = mini_bank_wide && wide;
+                const bool decode_cpu_on =
+                    !options.expert_dma_share || *options.expert_dma_share < 1.0F;
+                const bool cpu_for_call =
+                    cpu_experts != nullptr && cpu_experts->supports(std::size_t(pl.moe_idx)) &&
+                    T <= CpuExperts::kMaxTokens && !wide &&
+                    (T <= gguf::kMaxVectorColumns ? decode_cpu_on : true);
                 const int pairs  = T * top_k;
-                const bool early_delivery = offload && !mini_bank_wide &&
-                                            (cpu_experts == nullptr || wide ||
-                                             T > CpuExperts::kMaxTokens ||
-                                             !cpu_experts->supports(std::size_t(pl.moe_idx)));
+                const bool early_delivery = offload && !layer_mini_bank_wide && !cpu_for_call;
                 std::optional<ExpertDelivery::Call> early_call;
                 if (early_delivery) {
                     // Kick off split_routes + CPU NVMe/HostTier delivery immediately after router,
@@ -3017,7 +3137,7 @@ struct Executor::Impl {
                            "zero moe_fixed");
                 auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
 
-                if (mini_bank_wide) {
+                if (layer_mini_bank_wide) {
                     run_experts_mini_bank(pl, static_cast<const std::int32_t*>(d_exp_ids.p),
                                           static_cast<const float*>(d_exp_wt.p),
                                           static_cast<const __nv_bfloat16*>(d_routed_bf16.p),
@@ -3419,10 +3539,10 @@ struct Executor::Impl {
         }
 
         // Temporary sweep buffers (freed on return -> 0 permanent VRAM/pinned cost during decode!).
-        std::vector<float> h_H_all(static_cast<std::size_t>(N) * S * H);
-        const std::size_t tile_h_bytes = std::size_t(tile) * std::size_t(S) * std::size_t(H) * sizeof(float);
-        PinnedHostBuffer h_tile_pinned(tile_h_bytes);
         PinnedHostBuffer h_layer_pairs(std::size_t(N) * std::size_t(top_k) * sizeof(std::int32_t));
+        PinnedHostBuffer h_sweep_ids_pin(std::size_t(N) * std::size_t(top_k) * sizeof(std::int32_t));
+        std::vector<int> sweep_exp_bucket;
+        std::vector<std::size_t> sweep_bcount, sweep_boff, sweep_bcur;
         DeviceBuffer d_sweep_pos(round_up(std::size_t(N) * 4, kAlign));
         {
             std::vector<std::int32_t> h_pos(static_cast<std::size_t>(N));
@@ -3444,29 +3564,163 @@ struct Executor::Impl {
         DeviceBuffer d_comp_guard(round_up(std::size_t(batch_cap) * 4, kAlign));
         DeviceBuffer d_comp_tok(round_up(std::size_t(batch_cap) * 4, kAlign));
 
+        // Double-buffered async BF16/FP32 hidden tile pipe (eliminates 1,512 GPU drains + saves
+        // 240 MiB host RAM at N=10K in BF16 mode; falls back to sync if VRAM is tight).
+        prefill_opt::SweepTilePipe tile_pipe(N, tile, S * H, sweep_bf16_enabled,
+                                             /*allow_async_gpu_stage=*/N > tile);
+
+        struct SweepIdsEventsGuard {
+            cudaStream_t xfer_st   = nullptr;
+            cudaEvent_t tile_ready = nullptr;
+            cudaEvent_t d2h_done   = nullptr;
+            ~SweepIdsEventsGuard() {
+                if (xfer_st != nullptr) { (void)cudaStreamSynchronize(xfer_st); }
+                if (tile_ready != nullptr) { (void)cudaEventDestroy(tile_ready); }
+                if (d2h_done != nullptr) { (void)cudaEventDestroy(d2h_done); }
+            }
+        } ids_ev_guard{tile_pipe.xfer_stream(), nullptr, nullptr};
+        if (tile_pipe.is_async()) {
+            check_cuda(cudaEventCreateWithFlags(&ids_ev_guard.tile_ready, cudaEventDisableTiming),
+                       "ids_tile_ready");
+            check_cuda(cudaEventCreateWithFlags(&ids_ev_guard.d2h_done, cudaEventDisableTiming),
+                       "ids_d2h_done");
+        }
+
+        // Sweep-scoped hoisted layer weight buffers (k_b, v_b, kv_a_mqa dequantized ONCE per layer
+        // instead of 36x per layer -> 42x total vs 1,512x, plus sibling cur_bf16 mat_act cache).
+        // Guarded by free VRAM check -> 0 permanent VRAM, OOM-safe at 128K context!
+        DeviceBuffer d_sweep_kb, d_sweep_vb, d_sweep_kva, d_sweep_cur_q8_mat;
+        if (N > tile) {
+            std::size_t max_kb_b = 0, max_vb_b = 0, max_kva_b = 0;
+            for (const auto& lyr : layers) {
+                if (!lyr.k_b.is_bf16) {
+                    max_kb_b = std::max(max_kb_b, std::size_t(lyr.k_b.rows) * lyr.k_b.k * 2);
+                }
+                if (!lyr.v_b.is_bf16) {
+                    max_vb_b = std::max(max_vb_b, std::size_t(lyr.v_b.rows) * lyr.v_b.k * 2);
+                }
+                if (!lyr.kv_a_mqa.is_bf16) {
+                    max_kva_b = std::max(max_kva_b,
+                                         std::size_t(lyr.kv_a_mqa.rows) * lyr.kv_a_mqa.k * 2);
+                }
+            }
+            const std::size_t cur_mat_b =
+                gguf::matrix_activation_bytes(gguf::matrix_padded_k(H), tile);
+            const std::size_t hoist_need = round_up(max_kb_b, kAlign) + round_up(max_vb_b, kAlign) +
+                                           round_up(max_kva_b, kAlign) +
+                                           round_up(cur_mat_b, kAlign);
+            if (hoist_need > 0 &&
+                free_device_bytes("sweep hoist meminfo") >= hoist_need + (48ULL << 20)) {
+                try {
+                    if (max_kb_b > 0) { d_sweep_kb = DeviceBuffer(round_up(max_kb_b, kAlign)); }
+                    if (max_vb_b > 0) { d_sweep_vb = DeviceBuffer(round_up(max_vb_b, kAlign)); }
+                    if (max_kva_b > 0) { d_sweep_kva = DeviceBuffer(round_up(max_kva_b, kAlign)); }
+                    if (cur_mat_b > 0) {
+                        d_sweep_cur_q8_mat = DeviceBuffer(round_up(cur_mat_b, kAlign));
+                    }
+                } catch (...) {
+                    d_sweep_kb         = {};
+                    d_sweep_vb         = {};
+                    d_sweep_kva        = {};
+                    d_sweep_cur_q8_mat = {};
+                }
+            }
+        }
+        const auto hoist_layer_weights = [&](const PreparedLayer& pl,
+                                             const __nv_bfloat16*& kb_pre,
+                                             const __nv_bfloat16*& vb_pre,
+                                             const __nv_bfloat16*& kva_pre) {
+            kb_pre  = nullptr;
+            vb_pre  = nullptr;
+            kva_pre = nullptr;
+            if (!pl.k_b.is_bf16 && d_sweep_kb.p != nullptr) {
+                gguf::dequantize_rows(pl.k_b.ggml, pl.k_b.w.qdata, pl.k_b.row_bytes, pl.k_b.k,
+                                      nullptr, pl.k_b.rows,
+                                      static_cast<__nv_bfloat16*>(d_sweep_kb.p), pl.k_b.k, stream);
+                kb_pre = static_cast<const __nv_bfloat16*>(d_sweep_kb.p);
+            }
+            if (!pl.v_b.is_bf16 && d_sweep_vb.p != nullptr) {
+                gguf::dequantize_rows(pl.v_b.ggml, pl.v_b.w.qdata, pl.v_b.row_bytes, pl.v_b.k,
+                                      nullptr, pl.v_b.rows,
+                                      static_cast<__nv_bfloat16*>(d_sweep_vb.p), pl.v_b.k, stream);
+                vb_pre = static_cast<const __nv_bfloat16*>(d_sweep_vb.p);
+            }
+            if (!pl.kv_a_mqa.is_bf16 && d_sweep_kva.p != nullptr) {
+                const int pk = gguf::matrix_padded_k(pl.kv_a_mqa.k);
+                const bool has_mat =
+                    gguf::has_matrix_kernel(pl.kv_a_mqa.ggml) && pl.kv_a_mqa.rows % 128 == 0 &&
+                    pk % 512 == 0 && (pk == pl.kv_a_mqa.k || pl.kv_a_mqa.k % 32 == 0);
+                if (!has_mat) {
+                    gguf::dequantize_rows(pl.kv_a_mqa.ggml, pl.kv_a_mqa.w.qdata,
+                                          pl.kv_a_mqa.row_bytes, pl.kv_a_mqa.k, nullptr,
+                                          pl.kv_a_mqa.rows,
+                                          static_cast<__nv_bfloat16*>(d_sweep_kva.p), pl.kv_a_mqa.k,
+                                          stream);
+                    kva_pre = static_cast<const __nv_bfloat16*>(d_sweep_kva.p);
+                }
+            }
+        };
+
+        // Whole-layer early-kick pinned Engram staging (ported/adapted from KurrynDev13/Basalt-Ada
+        // 5f7d23665 + 61aacb282, MIT): submits ALL N * n_cols rows for the upcoming Engram layer
+        // into one pinned buffer during the preceding zero-NVMe compute pass (Dense L0 before L1,
+        // and fused_AC of L10/L20/L30 before L11/L21/L31), enabling cross-tile deduplication and
+        // 4-lane parallel io_uring with zero per-tile wait/memcpy/staged->synchronize().
+        std::unique_ptr<PinnedHostBuffer> h_sweep_eng_raw;
+        std::unique_ptr<PinnedHostBuffer> h_sweep_eng_valid;
+        const bool sweep_has_engram =
+            engram_reader != nullptr && !sweep_eng_ids.empty() && n_cols > 0 && N > 0;
+        if (sweep_has_engram) {
+            h_sweep_eng_raw = std::make_unique<PinnedHostBuffer>(
+                std::size_t(N) * n_cols * engram_row_bytes);
+            h_sweep_eng_valid = std::make_unique<PinnedHostBuffer>(std::size_t(N));
+            std::memcpy(h_sweep_eng_valid->data(), sweep_eng_valid.data(), std::size_t(N));
+        }
+        struct SweepEngramGuard {
+            qwen4_exp::NgramTableReader* reader = nullptr;
+            bool inflight                       = false;
+            int inflight_idx                    = -1;
+            bool h2d_pending                    = false;
+            cudaEvent_t h2d_done                = nullptr;
+            ~SweepEngramGuard() {
+                if (inflight && reader != nullptr) {
+                    try { reader->wait(); } catch (...) {}
+                    inflight = false;
+                }
+                if (h2d_pending && h2d_done != nullptr) {
+                    (void)ninfer::wait_for_event(h2d_done);
+                    h2d_pending = false;
+                }
+                if (h2d_done != nullptr) { (void)cudaEventDestroy(h2d_done); }
+            }
+        } eng_guard{engram_reader.get(), false, -1, false, nullptr};
+        if (sweep_has_engram) {
+            check_cuda(cudaEventCreateWithFlags(&eng_guard.h2d_done, cudaEventDisableTiming),
+                       "sweep eng_h2d_done");
+        }
+        const auto kick_engram_layer = [&](int eidx) {
+            if (!sweep_has_engram || eidx < 0) { return; }
+            if (eng_guard.inflight) {
+                engram_reader->wait();
+                eng_guard.inflight = false;
+            }
+            if (eng_guard.h2d_pending) {
+                check_cuda(ninfer::wait_for_event(eng_guard.h2d_done), "sweep eng h2d wait");
+                eng_guard.h2d_pending = false;
+            }
+            clear_early_engram();
+            const std::size_t rcnt = std::size_t(N) * n_cols;
+            engram_reader->submit(
+                std::span<const std::uint64_t>(sweep_eng_ids[std::size_t(eidx)].data(), rcnt),
+                std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_sweep_eng_raw->data()),
+                                        rcnt * engram_row_bytes));
+            eng_guard.inflight     = true;
+            eng_guard.inflight_idx = eidx;
+        };
+
         auto* h_ptr = static_cast<float*>(d_h.p);
         const auto* d_pos_all = static_cast<const std::int32_t*>(d_sweep_pos.p);
         const bool admit_host = (N <= 256);
-
-        const auto load_h_tile = [&](int t0, int tn) {
-            const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
-            // KV-only tiles on the last layer skip store_h_tile's D2H barrier. Never
-            // overwrite their pinned source while its H2D is still in flight.
-            staged->synchronize();
-            std::memcpy(h_tile_pinned.data(), h_H_all.data() + std::size_t(t0) * S * H, bytes);
-            check_cuda(cudaMemcpyAsync(h_ptr, h_tile_pinned.data(), bytes,
-                                       cudaMemcpyHostToDevice, stream),
-                       "sweep tile H2D");
-            staged->record(stream);
-        };
-        const auto store_h_tile = [&](int t0, int tn) {
-            const std::size_t bytes = std::size_t(tn) * std::size_t(S) * std::size_t(H) * sizeof(float);
-            check_cuda(cudaMemcpyAsync(h_tile_pinned.data(), h_ptr, bytes,
-                                       cudaMemcpyDeviceToHost, stream),
-                       "sweep tile D2H");
-            check_cuda(ninfer::wait_for_stream(stream), "sweep tile D2H sync");
-            std::memcpy(h_H_all.data() + std::size_t(t0) * S * H, h_tile_pinned.data(), bytes);
-        };
 
         // From here a failure must still unmap the second bank and regrow the cache: sweep_finish
         // is safe after a sweep_prepare that failed part way, and with nothing mapped.
@@ -3474,9 +3728,15 @@ struct Executor::Impl {
         delivery->sweep_prepare(stream, /*need_full_banks=*/N > 256);
 
         // Step 1: Fused Embeddings + Dense Layer 0 in ONE tile pass (zero extra h_H_all roundtrip!).
+        // Overlap Layer 1's whole-layer Engram NVMe lookup with Dense L0's zero-NVMe compute!
         {
             const auto t0_clk = std::chrono::steady_clock::now();
             const bool has_dense0 = (cfg.num_hidden_layers > 0 && layers[0].is_dense);
+            if (has_dense0 && cfg.num_hidden_layers > 1 && layers[1].engram_idx >= 0) {
+                kick_engram_layer(layers[1].engram_idx);
+            }
+            const __nv_bfloat16 *kb_pre = nullptr, *vb_pre = nullptr, *kva_pre = nullptr;
+            if (has_dense0) { hoist_layer_weights(layers[0], kb_pre, vb_pre, kva_pre); }
             for (int t0 = 0; t0 < N; t0 += tile) {
                 const int tn = std::min(tile, N - t0);
                 const auto tspan = tokens.subspan(std::size_t(t0), std::size_t(tn));
@@ -3508,7 +3768,8 @@ struct Executor::Impl {
                 if (has_dense0) {
                     const auto& pl = layers[0];
                     run_layer_attention(pl, h_ptr, d_pos_all + t0, nullptr, tn, int(sequence),
-                                        nullptr, true, t0 + tn == N, int(pos0) + t0);
+                                        nullptr, true, t0 + tn == N, int(pos0) + t0, kb_pre,
+                                        vb_pre, kva_pre, d_sweep_cur_q8_mat.p);
                     kernels::ihc_mix_split(
                         {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
                          pl.hc_ffn.scale, pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
@@ -3520,8 +3781,13 @@ struct Executor::Impl {
                                           static_cast<__nv_bfloat16*>(d_norm_bf16.p),
                                           static_cast<float*>(d_norm_f32.p), stream);
                     const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
-                    project_f32(pl.mlp_gate, cur_bf16, tn, static_cast<float*>(d_mlp_gate.p));
-                    project_f32(pl.mlp_up, cur_bf16, tn, static_cast<float*>(d_mlp_up.p));
+                    const void* mlp_act =
+                        prepare_mat_act(pl.mlp_gate, cur_bf16, tn, d_mat_act.p);
+                    project_f32_mat_cached(pl.mlp_gate, cur_bf16, tn,
+                                           static_cast<float*>(d_mlp_gate.p), mlp_act,
+                                           pl.mlp_gate.k, pl.mlp_gate.ggml);
+                    project_f32_mat_cached(pl.mlp_up, cur_bf16, tn, static_cast<float*>(d_mlp_up.p),
+                                           mlp_act, pl.mlp_gate.k, pl.mlp_gate.ggml);
                     kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
                                     static_cast<const float*>(d_mlp_up.p), tn,
                                     int(cfg.intermediate_size),
@@ -3533,8 +3799,9 @@ struct Executor::Impl {
                                                 static_cast<const float*>(d_post.p), tn, S, H,
                                                 cfg.rms_norm_eps, stream);
                 }
-                store_h_tile(t0, tn);
+                tile_pipe.launch_store(t0, tn, h_ptr, stream);
             }
+            tile_pipe.flush_stores();
             t_dense = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_clk).count();
         }
 
@@ -3553,14 +3820,16 @@ struct Executor::Impl {
             kernels::moe_combine_replace(
                 static_cast<float*>(d_moe_lat_f32.p), tn, lat, nullptr, nullptr, top_k,
                 static_cast<const unsigned long long*>(d_sweep_fixed.p) + std::size_t(t0) * lat,
-                stream);
-            kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
-                                 static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
-                                 std::int64_t(tn) * lat, stream);
+                stream, static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p));
             project_f32(prev_pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), tn,
                         static_cast<float*>(d_moe_up_f32.p));
-            project_f32(prev_pl.shared_gate, cur_bf16, tn, static_cast<float*>(d_sh_wide_gate.p));
-            project_f32(prev_pl.shared_up, cur_bf16, tn, static_cast<float*>(d_sh_wide_up.p));
+            const void* sh_act = prepare_mat_act(prev_pl.shared_gate, cur_bf16, tn, d_mat_act.p);
+            project_f32_mat_cached(prev_pl.shared_gate, cur_bf16, tn,
+                                   static_cast<float*>(d_sh_wide_gate.p), sh_act,
+                                   prev_pl.shared_gate.k, prev_pl.shared_gate.ggml);
+            project_f32_mat_cached(prev_pl.shared_up, cur_bf16, tn,
+                                   static_cast<float*>(d_sh_wide_up.p), sh_act,
+                                   prev_pl.shared_gate.k, prev_pl.shared_gate.ggml);
             kernels::swiglu(static_cast<const float*>(d_sh_wide_gate.p),
                             static_cast<const float*>(d_sh_wide_up.p), tn,
                             int(cfg.shared_intermediate()),
@@ -3586,63 +3855,51 @@ struct Executor::Impl {
             const bool need_guard = !pl.is_dense &&
                                     (gguf::vector_activation_f16_sums(pl.exp_gu_ggml) ||
                                      gguf::matrix_activation_f16_sums(pl.exp_gu_ggml));
+            const int b_tok_off = is_last_layer ? (N - int(logit_rows)) / tile * tile : 0;
+            bool ids_async_copied = false;
 
             // Fused Phase C(prev_moe_il) + Phase A(il) over tiles
             {
                 const auto tac0 = std::chrono::steady_clock::now();
-                const bool has_eng =
-                    pl.engram_idx >= 0 && engram_reader != nullptr && !sweep_eng_ids.empty();
-                std::vector<std::uint8_t> eng_prefetch_buf;
-                bool eng_prefetched = false;
-                if (has_eng && N > 0) {
-                    clear_early_engram();
-                    eng_prefetch_buf.resize(std::size_t(tile) * n_cols * engram_row_bytes);
-                    const int tn0 = std::min(tile, N);
-                    const std::size_t rcnt0 = std::size_t(tn0) * n_cols;
-                    engram_reader->submit(
-                        std::span<const std::uint64_t>(
-                            sweep_eng_ids[std::size_t(pl.engram_idx)].data(), rcnt0),
-                        std::span<std::uint8_t>(eng_prefetch_buf.data(), rcnt0 * engram_row_bytes));
-                    eng_prefetched = true;
+                const bool has_eng = pl.engram_idx >= 0 && sweep_has_engram;
+                if (has_eng) {
+                    if (!eng_guard.inflight || eng_guard.inflight_idx != pl.engram_idx) {
+                        kick_engram_layer(pl.engram_idx);
+                    }
+                    engram_reader->wait();
+                    eng_guard.inflight = false;
+                } else if (sweep_has_engram && (il + 1 < cfg.num_hidden_layers) &&
+                           layers[il + 1].engram_idx >= 0) {
+                    // Kick next layer's whole-layer Engram lookup right before this layer's
+                    // zero-NVMe fused_AC pass (overlaps 100% with GPU compute, zero contention
+                    // with Phase B NVMe expert reads!).
+                    kick_engram_layer(layers[il + 1].engram_idx);
                 }
+
+                const __nv_bfloat16 *kb_pre = nullptr, *vb_pre = nullptr, *kva_pre = nullptr;
+                hoist_layer_weights(pl, kb_pre, vb_pre, kva_pre);
+                tile_pipe.begin_read_pass(0, N);
+
                 for (int t0 = 0; t0 < N; t0 += tile) {
                     const int tn = std::min(tile, N - t0);
-                    load_h_tile(t0, tn);
+                    tile_pipe.acquire_load(t0, tn, N, h_ptr, stream);
                     if (prev_was_moe) {
                         run_phase_c_tile(layers[prev_moe_il], t0, tn);
                     }
                     if (has_eng) {
-                        if (eng_prefetched) {
-                            engram_reader->wait();
-                            eng_prefetched = false;
-                        }
-                        staged->synchronize();
-                        const std::size_t rcnt = std::size_t(tn) * n_cols;
+                        const std::size_t rcnt   = std::size_t(tn) * n_cols;
                         const std::size_t rbytes = rcnt * engram_row_bytes;
-                        std::memcpy(h_engram_raw->data(), eng_prefetch_buf.data(), rbytes);
-                        std::memcpy(h_engram_valid->data(), sweep_eng_valid.data() + t0,
-                                    std::size_t(tn));
-                        check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(), rbytes,
+                        const auto* raw_src =
+                            static_cast<const std::uint8_t*>(h_sweep_eng_raw->data()) +
+                            std::size_t(t0) * n_cols * engram_row_bytes;
+                        const auto* val_src =
+                            static_cast<const std::uint8_t*>(h_sweep_eng_valid->data()) + t0;
+                        check_cuda(cudaMemcpyAsync(d_engram_raw.p, raw_src, rbytes,
                                                    cudaMemcpyHostToDevice, stream),
                                    "sweep engram raw H2D");
-                        check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(),
-                                                   std::size_t(tn), cudaMemcpyHostToDevice, stream),
+                        check_cuda(cudaMemcpyAsync(d_engram_valid.p, val_src, std::size_t(tn),
+                                                   cudaMemcpyHostToDevice, stream),
                                    "sweep engram valid H2D");
-                        staged->record(stream);
-                        // Overlap next tile's Engram io_uring reads with this tile's GPU attention!
-                        if (t0 + tile < N) {
-                            const int tnext = t0 + tile;
-                            const int tnn = std::min(tile, N - tnext);
-                            const std::size_t rcnt_n = std::size_t(tnn) * n_cols;
-                            engram_reader->submit(
-                                std::span<const std::uint64_t>(
-                                    sweep_eng_ids[std::size_t(pl.engram_idx)].data() +
-                                        std::size_t(tnext) * n_cols,
-                                    rcnt_n),
-                                std::span<std::uint8_t>(eng_prefetch_buf.data(),
-                                                        rcnt_n * engram_row_bytes));
-                            eng_prefetched = true;
-                        }
                         kernels::engram_decode_norm(
                             options.engram_format, static_cast<const std::uint8_t*>(d_engram_raw.p),
                             int(engram_row_bytes), tn, int(n_cols), int(cfg.engram.head_dim),
@@ -3657,13 +3914,14 @@ struct Executor::Impl {
                             stream);
                     }
                     run_layer_attention(pl, h_ptr, d_pos_all + t0, nullptr, tn, int(sequence),
-                                        nullptr, true, t0 + tn == N, int(pos0) + t0);
+                                        nullptr, true, t0 + tn == N, int(pos0) + t0, kb_pre,
+                                        vb_pre, kva_pre, d_sweep_cur_q8_mat.p);
                     if (is_last_layer && logit_rows == 0) {
                         // KV-only final layer: no FFN or logits needed.
                         continue;
                     }
-                    if (!is_last_layer || (t0 + tn > N - int(logit_rows))) {
-                        store_h_tile(t0, tn);
+                    if (!pl.is_dense && (!is_last_layer || (t0 + tn > N - int(logit_rows)))) {
+                        tile_pipe.launch_store(t0, tn, h_ptr, stream);
                     }
                     if (pl.is_dense) {
                         kernels::ihc_mix_split(
@@ -3677,8 +3935,14 @@ struct Executor::Impl {
                                               static_cast<__nv_bfloat16*>(d_norm_bf16.p),
                                               static_cast<float*>(d_norm_f32.p), stream);
                         const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
-                        project_f32(pl.mlp_gate, cur_bf16, tn, static_cast<float*>(d_mlp_gate.p));
-                        project_f32(pl.mlp_up, cur_bf16, tn, static_cast<float*>(d_mlp_up.p));
+                        const void* mlp_act =
+                            prepare_mat_act(pl.mlp_gate, cur_bf16, tn, d_mat_act.p);
+                        project_f32_mat_cached(pl.mlp_gate, cur_bf16, tn,
+                                               static_cast<float*>(d_mlp_gate.p), mlp_act,
+                                               pl.mlp_gate.k, pl.mlp_gate.ggml);
+                        project_f32_mat_cached(pl.mlp_up, cur_bf16, tn,
+                                               static_cast<float*>(d_mlp_up.p), mlp_act,
+                                               pl.mlp_gate.k, pl.mlp_gate.ggml);
                         kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
                                         static_cast<const float*>(d_mlp_up.p), tn,
                                         int(cfg.intermediate_size),
@@ -3689,7 +3953,9 @@ struct Executor::Impl {
                                                     nullptr, pl.post_ffw_norm,
                                                     static_cast<const float*>(d_post.p), tn, S, H,
                                                     cfg.rms_norm_eps, stream);
-                        store_h_tile(t0, tn);
+                        if (!is_last_layer || (t0 + tn > N - int(logit_rows))) {
+                            tile_pipe.launch_store(t0, tn, h_ptr, stream);
+                        }
                     } else if (!is_last_layer || (t0 + tn > N - int(logit_rows))) {
                         kernels::ihc_mix_split(
                             {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), tn, S, H,
@@ -3716,33 +3982,62 @@ struct Executor::Impl {
                             static_cast<std::int32_t*>(d_sweep_ids.p) + std::size_t(t0) * top_k,
                             static_cast<float*>(d_sweep_wt.p) + std::size_t(t0) * top_k, stream,
                             held_bias);
+                        if (tile_pipe.is_async() && (t0 + tn > b_tok_off)) {
+                            check_cuda(cudaEventRecord(ids_ev_guard.tile_ready, stream),
+                                       "ids tile ready");
+                            check_cuda(cudaStreamWaitEvent(tile_pipe.xfer_stream(),
+                                                           ids_ev_guard.tile_ready, 0),
+                                       "xfer wait ids");
+                            check_cuda(
+                                cudaMemcpyAsync(
+                                    static_cast<std::int32_t*>(h_sweep_ids_pin.data()) +
+                                        std::size_t(t0) * top_k,
+                                    static_cast<const std::int32_t*>(d_sweep_ids.p) +
+                                        std::size_t(t0) * top_k,
+                                    std::size_t(tn) * std::size_t(top_k) * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost, tile_pipe.xfer_stream()),
+                                "sweep ids async D2H");
+                            ids_async_copied = true;
+                        }
                         project_f32(pl.routed_down, cur_bf16, tn,
                                     static_cast<float*>(d_routed_in.p));
                         auto* dst_x = static_cast<__nv_bfloat16*>(d_sweep_x.p) + std::size_t(t0) * lat;
-                        kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p), dst_x,
-                                             std::int64_t(tn) * lat, stream);
                         if (need_guard) {
-                            kernels::guard_columns(dst_x, lat, tn,
-                                                   static_cast<float*>(d_sweep_guard.p) + t0,
-                                                   stream);
+                            kernels::f32_to_bf16_guard(static_cast<const float*>(d_routed_in.p),
+                                                       dst_x, lat, tn,
+                                                       static_cast<float*>(d_sweep_guard.p) + t0,
+                                                       stream);
+                        } else {
+                            kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p), dst_x,
+                                                 std::int64_t(tn) * lat, stream);
                         }
                     }
                 }
+                if (has_eng) {
+                    check_cuda(cudaEventRecord(eng_guard.h2d_done, stream), "record eng_h2d_done");
+                    eng_guard.h2d_pending = true;
+                }
+                if (ids_async_copied) {
+                    check_cuda(cudaEventRecord(ids_ev_guard.d2h_done, tile_pipe.xfer_stream()),
+                               "record ids_d2h_done");
+                }
+                tile_pipe.flush_loads();
                 t_fused_ac += std::chrono::duration<double>(std::chrono::steady_clock::now() - tac0).count();
             }
 
             if (pl.is_dense) {
+                tile_pipe.flush_stores();
                 prev_was_moe = false;
                 continue;
             }
             if (is_last_layer && logit_rows == 0) {
+                tile_pipe.flush_stores();
                 prev_was_moe = false;
                 break;
             }
 
             // Keep full output tiles. Phase C must project at the same width as forward_chunk
             // even if only one row of the tile will be consumed by the head.
-            const int b_tok_off = is_last_layer ? (N - int(logit_rows)) / tile * tile : 0;
             const int b_tok_cnt = N - b_tok_off;
             check_cuda(cudaMemsetAsync(
                            static_cast<unsigned long long*>(d_sweep_fixed.p) +
@@ -3756,7 +4051,11 @@ struct Executor::Impl {
                 need_guard ? static_cast<const float*>(d_sweep_guard.p) : nullptr,
                 static_cast<unsigned long long*>(d_sweep_fixed.p), b_tok_cnt, b_tok_off, admit_host,
                 phase, d_layer_pairs, h_layer_pairs, d_comp_ids, d_comp_wt, d_comp_x, d_comp_guard,
-                d_comp_tok, prof ? &t_b_io : nullptr, prof ? &t_b_gpu : nullptr);
+                d_comp_tok, prof ? &t_b_io : nullptr, prof ? &t_b_gpu : nullptr, &h_sweep_ids_pin,
+                ids_async_copied, ids_ev_guard.d2h_done, &sweep_exp_bucket, &sweep_bcount,
+                &sweep_boff, &sweep_bcur);
+            // Final 2 tiles' D2H overlapped with Phase B; complete host memcpy before next layer.
+            tile_pipe.flush_stores();
             prev_was_moe = true;
             prev_moe_il  = il;
         }
@@ -3764,11 +4063,13 @@ struct Executor::Impl {
         // Step 3: Final layer Phase C (ONLY the last `logit_rows` tokens!) + output head!
         {
             const auto th0 = std::chrono::steady_clock::now();
-            for (int t0 = (N - int(logit_rows)) / tile * tile; logit_rows && t0 < N; t0 += tile) {
+            const int head_t0 = (N - int(logit_rows)) / tile * tile;
+            if (logit_rows > 0) { tile_pipe.begin_read_pass(head_t0, N); }
+            for (int t0 = head_t0; logit_rows && t0 < N; t0 += tile) {
                 const int tn = std::min(tile, N - t0);
                 const auto piece = hy4_span::piece_of(t0, tn, N, {logit_rows, logit_dst_row});
                 const int lr = int(piece.rows);
-                load_h_tile(t0, tn);
+                tile_pipe.acquire_load(t0, tn, N, h_ptr, stream);
                 if (prev_was_moe) { run_phase_c_tile(layers[prev_moe_il], t0, tn); }
                 const float* h_tail = h_ptr + std::int64_t(tn - lr) * S * H;
                 float* head_f32 = (dfly21 && lr <= kMaxDecodeGraphT)
@@ -3782,6 +4083,7 @@ struct Executor::Impl {
                              static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
                                  std::int64_t(piece.dst) * cfg.vocab_size);
             }
+            tile_pipe.flush_loads();
             sweep_scope.finish();
             check_cuda(ninfer::wait_for_stream(stream), "sweep end sync");
             t_head = std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
