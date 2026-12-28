@@ -138,6 +138,21 @@ void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_
                                   float limit, bool bf16_inputs, std::uint16_t* out,
                                   GgufCpuBackend backend);
 
+// Inkling 2's and Raon's SiTU middle: out[i] = BF16(situ(gate[i] * scale, up[i] * scale, gate_cap,
+// up_cap)) as models/inkling2/situ.h forms it (a tanh(g / a) sigmoid(g) times b tanh(u / b)), the
+// same bits, eight values at a time. False, and nothing written, where `backend` has no vector
+// form (only AVX2's, with its VNNI variants): the caller runs situ.h.
+[[nodiscard]] bool gguf_cpu_situ_bf16(const float* gate, const float* up, std::size_t count, float scale,
+                                      float gate_cap, float up_cap, std::uint16_t* out,
+                                      GgufCpuBackend backend);
+
+// The MoE experts' 2^-32 fixed-point sums (fixed_point.cuh): sum[i] += fixed_product(row[i], weight)
+// modulo 2^64 for the leading run of `count` values that `backend`'s vector form takes (blocks of
+// four whose scaled product is below 2^50 in magnitude), and how many that was: 0 where the backend
+// has none or at once for a value outside the range; the caller adds the rest with fixed_product.
+[[nodiscard]] std::size_t gguf_cpu_fixed_accumulate(std::uint64_t* sum, const float* row, std::size_t count,
+                                                    float weight, GgufCpuBackend backend);
+
 namespace gguf_cpu_detail {
 using Rows = void (*)(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*,
                       std::size_t);
@@ -155,6 +170,8 @@ void rows_avx512_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, 
 void swiglu_avx2(const float*, const float*, std::size_t, std::uint16_t*);
 void geglu_avx2(const float*, const float*, std::size_t, std::uint16_t*);
 void clamped_swiglu_avx2(const float*, const float*, std::size_t, float, float, bool, std::uint16_t*);
+void situ_bf16_avx2(const float*, const float*, std::size_t, float, float, float, std::uint16_t*);
+std::size_t fixed_accumulate_avx2(std::uint64_t*, const float*, std::size_t, float);
 #endif
 // Q2_0 activations are stored in the lane order of the vector decoders: within each 64-value
 // block, position L * 16 + i holds value 4 * i + L, so a lane's first 8 positions belong to the

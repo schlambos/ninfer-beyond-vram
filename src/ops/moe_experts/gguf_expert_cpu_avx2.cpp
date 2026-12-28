@@ -35,6 +35,40 @@ inline __m256 exp_ps(__m256 v) {
 
 inline __m256 negated(__m256 x) { return _mm256_xor_ps(x, _mm256_set1_ps(-0.0F)); }
 
+// models/inkling2/situ.h's portable_tanh eight values at a time, the same operations in the same
+// order: Cephes' odd polynomial for |x| < 0.625, else 1 - 2 / (e^(2|x|) + 1) with the sign of x
+// restored, and a NaN comes back as it came. Both forms are computed and the lanes pick one, so no
+// lane's value depends on another's; each step is a correctly rounded multiply, add, divide or
+// fused multiply-add, which std::fma, the scalar's, is as well.
+inline __m256 tanh_ps(__m256 x) {
+    const __m256 one      = _mm256_set1_ps(1.0F);
+    const __m256 negative = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
+    const __m256 a        = _mm256_blendv_ps(x, negated(x), negative);
+    const __m256 z        = _mm256_mul_ps(x, x);
+    __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(-5.70498872745e-3F), z, _mm256_set1_ps(2.06390887954e-2F));
+    p        = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-5.37397155531e-2F));
+    p        = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.33314422036e-1F));
+    p        = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-3.33332819422e-1F));
+    const __m256 small = _mm256_fmadd_ps(_mm256_mul_ps(p, z), x, x);
+    const __m256 e     = exp_ps(_mm256_mul_ps(_mm256_set1_ps(2.0F), a));
+    const __m256 y     = _mm256_add_ps(
+        one, negated(_mm256_div_ps(_mm256_set1_ps(2.0F), _mm256_add_ps(e, one))));
+    const __m256 large = _mm256_blendv_ps(y, negated(y), negative);
+    const __m256 value = _mm256_blendv_ps(large, small, _mm256_cmp_ps(a, _mm256_set1_ps(0.625F), _CMP_LT_OQ));
+    return _mm256_blendv_ps(value, x, _mm256_cmp_ps(a, a, _CMP_UNORD_Q));
+}
+
+// float_to_bf16 of eight values: the nearest even word of the upper half (a NaN keeps its payload's
+// upper half with the quiet bit set), as 32-bit lanes.
+inline __m256i bf16_words(__m256 v) {
+    const __m256i bits = _mm256_castps_si256(v);
+    const __m256i odd  = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+    const __m256i near = _mm256_srli_epi32(
+        _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7FFF)), odd), 16);
+    const __m256i nan  = _mm256_or_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(0x40));
+    return _mm256_blendv_epi8(near, nan, _mm256_castps_si256(_mm256_cmp_ps(v, v, _CMP_UNORD_Q)));
+}
+
 } // namespace
 
 void rows_avx2(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
@@ -95,6 +129,69 @@ void clamped_swiglu_avx2(const float* gate, const float* up, std::size_t count, 
         for (int j = 0; j < 8; ++j) { out[i + j] = float_to_bf16(products[j]); }
     }
     clamped_swiglu_scalar(gate + i, up + i, count - i, scale, limit, bf16_inputs, out + i);
+}
+
+// fixed_point.cuh's fixed_product(row[i], weight), the 2^-32 fixed-point value round(row[i] weight
+// 2^32) to the nearest int64 (ties to even), added to sum[i] modulo 2^64, for the leading blocks of
+// four values whose scaled products stay below 2^50 in magnitude (so they are finite and far from
+// the clamp), and the count done. The FP64 product of two FP32 values is exact, so is its scaling
+// by 2^32, and round-to-nearest-even of it is the integer form's rounding; adding 1.5 * 2^52 then
+// takes a rounded value of at most 2^50 to its int64 exactly. The first block with a larger or
+// non-finite product ends the run: the caller adds that block with fixed_product itself.
+std::size_t fixed_accumulate_avx2(std::uint64_t* sum, const float* row, std::size_t count, float weight) {
+    const __m256d scaled  = _mm256_set1_pd(double(weight) * 4294967296.0);
+    const __m256d limit   = _mm256_set1_pd(0x1p50);
+    const __m256d magic   = _mm256_set1_pd(0x1.8p52);
+    const __m256d no_sign = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
+    const __m256i magic_bits = _mm256_castpd_si256(magic);
+    std::size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const __m256d product = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(row + i)), scaled);
+        // A NaN product compares false, so it ends the run too.
+        if (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_and_pd(product, no_sign), limit, _CMP_LT_OQ)) != 15) {
+            break;
+        }
+        const __m256d rounded = _mm256_round_pd(product, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i value   = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(rounded, magic)), magic_bits);
+        __m256i* at = reinterpret_cast<__m256i*>(sum + i);
+        _mm256_storeu_si256(at, _mm256_add_epi64(_mm256_loadu_si256(at), value));
+    }
+    return i;
+}
+
+// out[i] = BF16(situ(gate[i] * scale, up[i] * scale, gate_cap, up_cap)) of models/inkling2/situ.h,
+// eight values at a time: a tanh(g / a) sigmoid(g) times b tanh(u / b), every operation situ.h's
+// and in its order (tanh_ps, exp_ps), so the same bits as the scalar form.
+void situ_bf16_avx2(const float* gate, const float* up, std::size_t count, float scale,
+                    float gate_cap, float up_cap, std::uint16_t* out) {
+    const __m256 one = _mm256_set1_ps(1.0F), s = _mm256_set1_ps(scale);
+    const __m256 ga = _mm256_set1_ps(gate_cap), ua = _mm256_set1_ps(up_cap);
+    const auto eight = [&](__m256 gv, __m256 uv) {
+        const __m256 g       = _mm256_mul_ps(gv, s);
+        const __m256 u       = _mm256_mul_ps(uv, s);
+        const __m256 sigmoid = _mm256_div_ps(one, _mm256_add_ps(one, exp_ps(negated(g))));
+        const __m256 left    = _mm256_mul_ps(_mm256_mul_ps(ga, tanh_ps(_mm256_div_ps(g, ga))), sigmoid);
+        const __m256 right   = _mm256_mul_ps(ua, tanh_ps(_mm256_div_ps(u, ua)));
+        return bf16_words(_mm256_mul_ps(left, right));
+    };
+    // The 32-bit words (below 65536) packed to eight 16-bit ones, in order.
+    const auto packed = [](__m256i words) {
+        return _mm256_castsi256_si128(
+            _mm256_permute4x64_epi64(_mm256_packus_epi32(words, words), _MM_SHUFFLE(3, 3, 2, 0)));
+    };
+    std::size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m256i words = eight(_mm256_loadu_ps(gate + i), _mm256_loadu_ps(up + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), packed(words));
+    }
+    if (i < count) {
+        // The last values: lanes are independent, so zeros stand in for those past the end.
+        alignas(16) std::uint16_t tail[8];
+        const __m256i live = live_mask(int(count - i));
+        const __m256i words = eight(_mm256_maskload_ps(gate + i, live), _mm256_maskload_ps(up + i, live));
+        _mm_store_si128(reinterpret_cast<__m128i*>(tail), packed(words));
+        for (std::size_t j = 0; i + j < count; ++j) { out[i + j] = tail[j]; }
+    }
 }
 
 } // namespace ninfer::ops::gguf_cpu_detail
