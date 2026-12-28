@@ -223,13 +223,18 @@ struct ColdReadPlanConfig {
             // into 2 contiguous 4 KiB-aligned pieces (~60% drive 0 + ~40% drive 1) so both
             // SN850 and BG6 run in parallel at 1 SQE/drive/blob with zero 512 KiB subchunking
             // and zero tail-imbalance across small N.
-            const double frac0 = bw0 / (bw0 + bw1);
             for (const std::size_t i : active) {
                 const auto& r = reads[i];
                 if (r.bytes >= (1ULL << 20)) {
+                    // Live load-aware makespan-optimal split: equalizes (load[0]+x)/bw0 ==
+                    // (load[1]+(B-x))/bw1 across SN850 and BG6 even when async prefetch backlog
+                    // is live on either drive (#83.1 balance polish).
+                    const double numer =
+                        bw0 * (double(r.bytes) + double(load[1])) - bw1 * double(load[0]);
+                    const double ideal =
+                        std::clamp(numer / (bw0 + bw1), 0.0, double(r.bytes));
                     const std::uint64_t target_end = align_down(
-                        r.offset + static_cast<std::uint64_t>(double(r.bytes) * frac0),
-                        kDirectAlign);
+                        r.offset + static_cast<std::uint64_t>(ideal), kDirectAlign);
                     const std::uint64_t split =
                         (target_end > r.offset) ? (target_end - r.offset) : 0ULL;
                     if (split >= (384ULL << 10) && r.bytes - split >= (384ULL << 10)) {
