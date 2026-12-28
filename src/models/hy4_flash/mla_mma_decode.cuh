@@ -457,7 +457,6 @@ constexpr std::size_t dfly21_mma_smem() { return mma_decode_smem<1>() + 32; }
 
 __global__ void __launch_bounds__(256) attend_dfly21_mma_kernel(Dfly21MlaArgs a) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    constexpr int G    = 1;
     constexpr int W    = kRowWidth;              // 576
     constexpr int W8   = W / 8;                  // 72
     constexpr int M    = 16;                     // 16 heads per CTA

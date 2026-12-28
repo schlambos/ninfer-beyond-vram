@@ -1,5 +1,6 @@
 #include "models/hy4_flash/kernels.h"
 #include "models/hy4_flash/mla_mma_decode.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/cublas_call.h"
@@ -72,7 +73,7 @@ __device__ __forceinline__ float exp2_approx_ftz(float x) {
     return y;
 }
 
-__device__ __forceinline__ float exp_approx_ftz(float x) {
+[[maybe_unused]] __device__ __forceinline__ float exp_approx_ftz(float x) {
     return exp2_approx_ftz(x * kLog2eApprox);
 }
 
@@ -1160,6 +1161,18 @@ __global__ void mla_gate_mul_kernel(const float* __restrict__ attn, const float*
     if (i < total) { out[i] = __float2bfloat16(attn[i] * sigmoid_f(gate[i])); }
 }
 
+__global__ void mla_gate_mul_q8_1_kernel(const float* __restrict__ attn,
+                                         const float* __restrict__ gate, int tokens, int width,
+                                         std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                         bool transposed) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= tokens || i >= width) { return; }
+    const std::int64_t idx = std::int64_t(t) * width + i;
+    const float v = __bfloat162float(__float2bfloat16(attn[idx] * sigmoid_f(gate[idx])));
+    ops::gguf::quantize_q8_1_value<true>(v, i, t, qs, ds, width, transposed);
+}
+
 __device__ __constant__ std::int8_t kIq4NlTable[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
@@ -1435,6 +1448,17 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
     if (i < total) { out[i] = __float2bfloat16(silu_f(gate[i]) * up[i]); }
 }
 
+__global__ void swiglu_q8_1_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                   int rows, int width, std::int8_t* __restrict__ qs,
+                                   half2* __restrict__ ds, bool transposed) {
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || i >= width) { return; }
+    const std::int64_t idx = std::int64_t(r) * width + i;
+    const float v = __bfloat162float(__float2bfloat16(silu_f(gate[idx]) * up[idx]));
+    ops::gguf::quantize_q8_1_value<true>(v, i, r, qs, ds, width, transposed);
+}
+
 __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int rows,
                                       int width, float limit, const float* __restrict__ scale,
                                       int per_token, __nv_bfloat16* __restrict__ out,
@@ -1449,6 +1473,36 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
     // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
     out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
+}
+
+__global__ void clamped_swiglu_q8_1_kernel(const float* __restrict__ x, std::int64_t x_stride,
+                                           int rows, int width, float limit,
+                                           const float* __restrict__ scale, int per_token,
+                                           std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                           bool transposed) {
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || i >= width) { return; }
+    const float sc = scale != nullptr ? scale[r / per_token] : 1.0F;
+    const float* p = x + std::int64_t(r) * x_stride;
+    const float g  = fminf(p[i] * sc, limit);
+    const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
+    const float v  = __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
+    ops::gguf::quantize_q8_1_value<true>(v, i, r, qs, ds, width, transposed);
+}
+
+__global__ void prefetch_l2_ranges_kernel(L2PrefetchArgs args) {
+    const std::size_t tid    = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x * 128ULL;
+    for (int r = 0; r < args.count; ++r) {
+        const auto* base    = static_cast<const std::uint8_t*>(args.ptr[r]);
+        const std::size_t n = args.bytes[r];
+        if (base == nullptr || n == 0) { continue; }
+        for (std::size_t off = tid * 128ULL; off < n; off += stride) {
+            const std::uint8_t* addr = base + off;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
+        }
+    }
 }
 
 __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, int width,
@@ -1909,7 +1963,10 @@ void ihc_head_norm(const float* h, const float* fn, const float* scale, const fl
     ihc_head_pre_kernel<<<tokens, 256, 0, stream>>>(h, mixes, tokens, streams, hidden, scale, base,
                                                     rms_eps, hc_eps, pre);
     NINFER_CUDA_CHECK(cudaGetLastError());
-    ihc_pre_norm(h, pre, output_norm, tokens, streams, hidden, rms_eps, out, out_f32, stream);
+    float* norm_scr =
+        (scratch != nullptr) ? (scratch + std::size_t(tokens) * 2 * streams) : nullptr;
+    ihc_pre_norm(h, pre, output_norm, tokens, streams, hidden, rms_eps, out, out_f32, stream,
+                 nullptr, norm_scr);
 }
 
 template <bool Guard>
@@ -2671,6 +2728,16 @@ void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, _
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+void mla_gate_mul_q8_1(const float* attn, const float* gate, int tokens, int width, void* q8_out,
+                       bool transposed, cudaStream_t stream) {
+    if (tokens <= 0 || width <= 0) { return; }
+    const auto sink = ops::gguf::make_q8_sink(q8_out, width, tokens, transposed);
+    dim3 grid((width + 255) / 256, tokens);
+    mla_gate_mul_q8_1_kernel<<<grid, 256, 0, stream>>>(attn, gate, tokens, width, sink.qs, sink.ds,
+                                                       transposed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 void engram_decode_norm(QType format, const std::uint8_t* raw_rows, int row_bytes, int tokens,
                         int n_cols, int head_dim, const float* lookup_norm,
                         const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream) {
@@ -2851,6 +2918,16 @@ void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+void swiglu_q8_1(const float* gate, const float* up, int rows, int width, void* q8_out,
+                 bool transposed, cudaStream_t stream) {
+    if (rows <= 0 || width <= 0) { return; }
+    const auto sink = ops::gguf::make_q8_sink(q8_out, width, rows, transposed);
+    dim3 grid((width + 255) / 256, rows);
+    swiglu_q8_1_kernel<<<grid, 256, 0, stream>>>(gate, up, rows, width, sink.qs, sink.ds,
+                                                 transposed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream) {
@@ -2858,6 +2935,23 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
         x, x_stride, rows, width, limit, scale, per_token, out, out_stride);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                         const float* scale, int per_token, void* q8_out, bool transposed,
+                         cudaStream_t stream) {
+    if (rows <= 0 || width <= 0) { return; }
+    const auto sink = ops::gguf::make_q8_sink(q8_out, width, rows, transposed);
+    dim3 grid((width + 255) / 256, rows);
+    clamped_swiglu_q8_1_kernel<<<grid, 256, 0, stream>>>(
+        x, x_stride, rows, width, limit, scale, per_token, sink.qs, sink.ds, transposed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void prefetch_l2_ranges(const L2PrefetchArgs& args, cudaStream_t stream) {
+    if (args.count <= 0) { return; }
+    prefetch_l2_ranges_kernel<<<8, 256, 0, stream>>>(args);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

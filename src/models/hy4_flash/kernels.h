@@ -230,6 +230,9 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 // out[t][i] = bf16(attn[t][i] * sigmoid(gate[t][i])).
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
+// Fused mla_gate_mul + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>).
+void mla_gate_mul_q8_1(const float* attn, const float* gate, int tokens, int width, void* q8_out,
+                       bool transposed, cudaStream_t stream);
 
 // Decode Engram table rows (`Q4_0`, `IQ4_NL`, or `Q8_0`), RMS-norm each row (eps = kEngramEps),
 // multiply by lookup_norm[col][d] and valid[t], store BF16 [T][n_cols * head_dim].
@@ -279,11 +282,27 @@ void route_sigmoid_bias_serial(const float* logits, const float* bias, int token
 // Unclamped SwiGLU (dense layer 0 & shared expert): out = bf16(silu(gate) * up).
 void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat16* out,
             cudaStream_t stream);
+// Fused SwiGLU + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>).
+void swiglu_q8_1(const float* gate, const float* up, int rows, int width, void* q8_out,
+                 bool transposed, cudaStream_t stream);
 
 // Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream);
+// Fused clamped SwiGLU + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>;
+// eliminates d_moe_mid_bf16 write/read and quantize_vector_kernel launch).
+void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                         const float* scale, int per_token, void* q8_out, bool transposed,
+                         cudaStream_t stream);
+// CUDA-graph-safe Ampere L2 weight prefetcher (ported/adapted from Basalt-Ada @ 0d7ee9770).
+struct L2PrefetchArgs {
+    static constexpr int kMaxRanges = 4;
+    const void* ptr[kMaxRanges]     = {};
+    std::size_t bytes[kMaxRanges]   = {};
+    int count                       = 0;
+};
+void prefetch_l2_ranges(const L2PrefetchArgs& args, cudaStream_t stream);
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,

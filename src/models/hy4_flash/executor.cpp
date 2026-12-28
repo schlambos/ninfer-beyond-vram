@@ -49,7 +49,7 @@ namespace {
 namespace gguf = ops::gguf;
 
 constexpr std::size_t kAlign = 256;
-constexpr int kMaxDecodeGraphT = 8;
+constexpr int kMaxDecodeGraphT = 24;
 
 // Elastic context-sized KV plane: fixed virtual address via CUDA VMM (GrowableRegion) so
 // captured CUDA graphs and DFly2.1 KV taps stay valid across on-demand grow/trim, while
@@ -282,6 +282,9 @@ struct Executor::Impl {
     std::vector<EarlyEngramRow> early_engram;
     bool early_engram_inflight = false;
     std::size_t early_engram_inflight_idx = 0;
+    std::size_t early_engram_inflight_count = 0;
+    std::vector<std::uint64_t> early_engram_batch_ids;
+    std::vector<std::uint8_t> early_engram_batch_raw;
     std::uint64_t early_engram_hits = 0;
     std::uint64_t early_engram_submits = 0;
 
@@ -327,10 +330,20 @@ struct Executor::Impl {
     // q_a_bf16 -> q_b/idx_q_b). < 0.05 MiB total; 100% bit-exact.
     DeviceBuffer d_act_cur_q8, d_act_qa_q8;
     bool cache_q8_act_enabled    = true;
-    bool direct_head_q8_enabled  = false;
+    bool direct_head_q8_enabled  = true;
     bool fuse_q8_vec_enabled     = true;
     bool overlap_dequant_enabled = true;
     bool fuse_router_enabled     = false;
+    bool la_shared_res_enabled   = true;
+    bool l2_prefetch_enabled     = true;
+    bool split_moe_enabled       = true;
+    bool spec_dfly_l41_enabled   = false;
+    bool pre_verify_la_pending   = false;
+    std::size_t l2_prefetch_budget = 0;
+    cudaStream_t spec_dfly_stream  = nullptr;
+    cudaEvent_t spec_dfly_fork     = nullptr;
+    cudaEvent_t spec_dfly_ready    = nullptr;
+    DeviceBuffer d_l41_h_hat;
     // Dedicated stream overlapping slice_dequantize_kernel<Q8_0, bf16> for k_b / v_b with main-
     // stream Q/attention work using the existing d_dequant buffer (0 extra VRAM, bit-exact).
     cudaStream_t deq_stream = nullptr;
@@ -454,7 +467,6 @@ struct Executor::Impl {
     // CUDA graphs for single-GPU device-resident decode. The phase is part of the key because
     // capture bakes the delivery flags and mapped-ID copy behavior into the graph.
     struct GraphEntry {
-        DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
     };
     std::map<ExecutorGraphKey, GraphEntry> decode_graphs;
@@ -484,7 +496,9 @@ struct Executor::Impl {
         swa_ring  = static_cast<int>(cfg.sliding_window +
                                      std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.draft_tokens + 16));
-        tail_ring = static_cast<int>(std::max<std::uint32_t>(32, cfg.index_kpool * 4));
+        tail_ring = static_cast<int>(
+            std::max<std::uint32_t>({32U, cfg.index_kpool * 4,
+                                     cfg.index_kpool + options.draft_tokens + 16U}));
         max_pools = static_cast<int>((options.max_context + cfg.index_kpool - 1) / cfg.index_kpool);
 
         // Bind global weights
@@ -825,8 +839,32 @@ struct Executor::Impl {
         }();
         direct_head_q8_enabled = []() {
             const char* e = std::getenv("NINFER_HY4_DIRECT_HEAD_Q8");
+            return !(e && e[0] == '0');
+        }();
+        la_shared_res_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_LA_SHARED_RES");
+            return !(e && e[0] == '0');
+        }();
+        l2_prefetch_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_L2_PREFETCH");
+            return !(e && e[0] == '0');
+        }();
+        split_moe_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_SPLIT_MOE");
+            return !(e && e[0] == '0');
+        }();
+        spec_dfly_l41_enabled = []() {
+            const char* e = std::getenv("NINFER_HY4_SPEC_DFLY_L41");
             return e && e[0] == '1';
         }();
+        {
+            int l2_sz = 0;
+            if (cudaDeviceGetAttribute(&l2_sz, cudaDevAttrL2CacheSize, device.rank(0).device) ==
+                    cudaSuccess &&
+                l2_sz > 0) {
+                l2_prefetch_budget = std::size_t(l2_sz) * 7ULL / 8ULL;
+            }
+        }
         fuse_q8_vec_enabled = []() {
             const char* e = std::getenv("NINFER_HY4_FUSE_Q8_VEC");
             return !(e && e[0] == '0');
@@ -861,6 +899,8 @@ struct Executor::Impl {
         d_dec_sh_gate = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
         d_dec_sh_up   = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
         d_dec_sh_mid  = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 2);
+        d_moe_x_q8    = alloc(gguf::vector_activation_bytes(int(cfg.expert_latent_size),
+                                                            kMaxDecodeGraphT));
         if (offload) {
             d_la_h    = alloc(std::size_t(kMaxDecodeGraphT) * cfg.hc_mult * H * 4);
             d_la_scr  = alloc(kernels::ihc_mix_scratch_floats(kMaxDecodeGraphT, int(cfg.hc_mult)) * 4);
@@ -870,8 +910,7 @@ struct Executor::Impl {
             d_la_nb   = alloc(std::size_t(kMaxDecodeGraphT) * H * 2);
             d_la_rlg  = alloc(std::size_t(kMaxDecodeGraphT) * cfg.num_experts * 4);
             d_la_ids  = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
-            d_la_wt    = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
-            d_moe_x_q8 = alloc(std::size_t(kMaxDecodeGraphT) * std::size_t(cfg.expert_latent_size) * 2);
+            d_la_wt   = alloc(std::size_t(kMaxDecodeGraphT) * 24 * 4);
             la_stream_enabled = []() {
                 const char* e = std::getenv("NINFER_HY4_LA_STREAM");
                 return !(e && e[0] == '0');
@@ -950,16 +989,17 @@ struct Executor::Impl {
         staged = std::make_unique<CudaCompletionEvent>(device);
         if (offload && pre_dfly_la_en) {
             if (use_mmap_embed) {
-                const std::size_t rb = std::size_t(token_embedding.row_bytes);
+                const std::size_t rb = std::size_t(token_embedding.row_bytes) * kMaxDecodeGraphT;
                 for (int s = 0; s < 2; ++s) {
                     h_la_emb_raw[s] = std::make_unique<PinnedHostBuffer>(rb);
                 }
                 d_la_emb_raw = alloc(rb);
             } else {
+                const std::size_t tb = sizeof(std::int32_t) * kMaxDecodeGraphT;
                 for (int s = 0; s < 2; ++s) {
-                    h_la_tok[s] = std::make_unique<PinnedHostBuffer>(sizeof(std::int32_t));
+                    h_la_tok[s] = std::make_unique<PinnedHostBuffer>(tb);
                 }
-                d_la_emb_raw = alloc(sizeof(std::int32_t));
+                d_la_emb_raw = alloc(tb);
             }
             for (int s = 0; s < 2; ++s) {
                 check_cuda(cudaEventCreateWithFlags(&la_h2d_done[s], cudaEventDisableTiming),
@@ -992,7 +1032,7 @@ struct Executor::Impl {
                 rank_x[r]     = DeviceBuffer(std::size_t(max_t) * cfg.expert_latent_size * 2);
                 rank_guard[r] = DeviceBuffer(std::size_t(max_t) * 4);
                 rank_act[r]   = DeviceBuffer(act_b);
-                rank_route[r] = DeviceBuffer(gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
+                rank_route[r] = DeviceBuffer(gguf::moe_split_routing_bytes(int(cfg.num_experts), max_pairs));
                 rank_gu[r]    = DeviceBuffer(std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
                 rank_mid[r]   = DeviceBuffer(std::size_t(max_pairs) * cfg.moe_intermediate * 2);
                 rank_dn[r]    = DeviceBuffer(std::size_t(max_pairs) * cfg.expert_latent_size * 4);
@@ -1036,6 +1076,15 @@ struct Executor::Impl {
                 d_dfly_seq_vis_count[dl] = alloc(S * 4);
             }
             dfly_state_pos.assign(S, UINT32_MAX);
+            if (spec_dfly_l41_enabled) {
+                check_cuda(cudaStreamCreateWithFlags(&spec_dfly_stream, cudaStreamNonBlocking),
+                           "spec_dfly_stream");
+                check_cuda(cudaEventCreateWithFlags(&spec_dfly_fork, cudaEventDisableTiming),
+                           "spec_dfly_fork");
+                check_cuda(cudaEventCreateWithFlags(&spec_dfly_ready, cudaEventDisableTiming),
+                           "spec_dfly_ready");
+                d_l41_h_hat = alloc(std::size_t(H) * 4);
+            }
         }
 
         // Host / Disk ExpertDelivery + CPU experts
@@ -1137,10 +1186,11 @@ struct Executor::Impl {
             }
             if (const char* env = std::getenv("NINFER_HY4_KEEP_FREE_MIB"); env && env[0]) {
                 const unsigned long long mib = std::strtoull(env, nullptr, 10);
-                if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
+                if (mib >= 32 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
             } else {
-                dopts.keep_free_bytes = (mini_bank > 0) ? (dfly21 ? (160ULL << 20) : (160ULL << 20))
-                                                        : (dfly21 ? (160ULL << 20) : (160ULL << 20));
+                // Pre-capture shrinks/grows cache around instantiation and destroys GraphDef
+                // immediately, so 80 MiB reserve suffices while reclaiming +20 GPU expert slots.
+                dopts.keep_free_bytes = 80ULL << 20;
             }
             delivery_keep_free = dopts.keep_free_bytes;
             if (options.expert_fxs) {
@@ -1257,6 +1307,10 @@ struct Executor::Impl {
         if (la_done) { (void)cudaEventDestroy(la_done); }
         if (la_fork) { (void)cudaEventDestroy(la_fork); }
         if (la_stream) { (void)cudaStreamDestroy(la_stream); }
+        if (spec_dfly_stream) { (void)cudaStreamSynchronize(spec_dfly_stream); }
+        if (spec_dfly_ready) { (void)cudaEventDestroy(spec_dfly_ready); }
+        if (spec_dfly_fork) { (void)cudaEventDestroy(spec_dfly_fork); }
+        if (spec_dfly_stream) { (void)cudaStreamDestroy(spec_dfly_stream); }
     }
 
     void recount_kv_bytes() noexcept {
@@ -1360,8 +1414,23 @@ struct Executor::Impl {
         if (!early_engram_inflight) { return; }
         early_engram_inflight = false;
         if (engram_reader) { engram_reader->wait(); }
-        if (early_engram_inflight_idx < early_engram.size()) {
-            early_engram[early_engram_inflight_idx].ready = true;
+        const std::size_t cnt = early_engram_inflight_count;
+        early_engram_inflight_count = 0;
+        if (cnt <= 1) {
+            if (early_engram_inflight_idx < early_engram.size()) {
+                early_engram[early_engram_inflight_idx].ready = true;
+            }
+            return;
+        }
+        const std::size_t row_bytes_per_tok =
+            cfg.engram.layers.size() * cfg.engram.columns() * engram_row_bytes;
+        for (std::size_t k = 0; k < cnt; ++k) {
+            const std::size_t idx = early_engram_inflight_idx + k;
+            if (idx >= early_engram.size()) { break; }
+            std::memcpy(early_engram[idx].raw.data(),
+                        early_engram_batch_raw.data() + k * row_bytes_per_tok,
+                        row_bytes_per_tok);
+            early_engram[idx].ready = true;
         }
     }
 
@@ -1388,13 +1457,67 @@ struct Executor::Impl {
         EngramHasher::History hcopy = hist_before;
         std::int32_t t1[1] = {tok};
         hasher->rows(hcopy, t1, er.ids.data(), &er.valid, /*advance=*/false);
-        if (early_engram.capacity() < 16) { early_engram.reserve(16); }
+        if (early_engram.capacity() < 32) { early_engram.reserve(32); }
         early_engram.push_back(std::move(er));
-        early_engram_inflight_idx = early_engram.size() - 1;
+        early_engram_inflight_idx   = early_engram.size() - 1;
+        early_engram_inflight_count = 1;
         auto& slot = early_engram[early_engram_inflight_idx];
         engram_reader->submit(slot.ids, slot.raw);
         early_engram_inflight = true;
         ++early_engram_submits;
+    }
+
+    void submit_early_engram_batch(std::uint32_t seq, std::uint32_t pos0,
+                                   std::span<const std::int32_t> toks,
+                                   EngramHasher::History hist_before) {
+        if (engram_reader == nullptr || hasher == nullptr || engram_async_pending || toks.empty()) {
+            return;
+        }
+        if (toks.size() == 1) {
+            submit_early_engram_row(seq, pos0, toks[0], hist_before);
+            return;
+        }
+        settle_early_engram();
+        const std::size_t n_e    = cfg.engram.layers.size();
+        const std::size_t n_cols = cfg.engram.columns();
+        const std::size_t rows_n = n_e * n_cols;
+        if (rows_n == 0) { return; }
+        const std::size_t cnt       = toks.size();
+        const std::size_t first_idx = early_engram.size();
+        if (early_engram.capacity() < first_idx + cnt) { early_engram.reserve(first_idx + cnt); }
+        early_engram_batch_ids.resize(cnt * rows_n);
+        early_engram_batch_raw.resize(cnt * rows_n * engram_row_bytes);
+        const std::uint32_t keep = cfg.engram.ngram_size - 1;
+        for (std::size_t k = 0; k < cnt; ++k) {
+            EarlyEngramRow er;
+            er.seq         = seq;
+            er.pos         = pos0 + std::uint32_t(k);
+            er.token       = toks[k];
+            er.hist_before = hist_before;
+            er.ids.resize(rows_n);
+            er.raw.resize(rows_n * engram_row_bytes);
+            EngramHasher::History hcopy = hist_before;
+            std::int32_t t1[1]          = {toks[k]};
+            hasher->rows(hcopy, t1, er.ids.data(), &er.valid, /*advance=*/false);
+            std::memcpy(early_engram_batch_ids.data() + k * rows_n, er.ids.data(),
+                        rows_n * sizeof(std::uint64_t));
+            early_engram.push_back(std::move(er));
+            hist_before.push(hasher->compressed(toks[k]), keep);
+        }
+        early_engram_inflight_idx   = first_idx;
+        early_engram_inflight_count = cnt;
+        engram_reader->submit(early_engram_batch_ids, early_engram_batch_raw);
+        early_engram_inflight = true;
+        early_engram_submits += cnt;
+    }
+
+    void join_pre_verify_la() {
+        if (pre_verify_la_pending) {
+            if (la_done != nullptr) {
+                check_cuda(cudaStreamWaitEvent(stream, la_done, 0), "pre-verify la join");
+            }
+            pre_verify_la_pending = false;
+        }
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
@@ -1539,7 +1662,7 @@ struct Executor::Impl {
             bump(c, d_exp_wt, std::size_t(mpairs) * 4);
             bump(c, d_routed_in, std::size_t(lt) * cfg.expert_latent_size * 4);
             bump(c, d_routed_bf16, std::size_t(lt) * cfg.expert_latent_size * 2);
-            bump(c, d_moe_route, gguf::moe_routing_bytes(int(cfg.num_experts), mpairs));
+            bump(c, d_moe_route, gguf::moe_split_routing_bytes(int(cfg.num_experts), mpairs));
             bump(c, d_moe_gu_out, std::size_t(mpairs) * 2 * cfg.moe_intermediate * 4);
             bump(c, d_moe_mid_bf16, std::size_t(mpairs) * cfg.moe_intermediate * 2);
             bump(c, d_moe_dn_out, std::size_t(mpairs) * cfg.expert_latent_size * 4);
@@ -1750,7 +1873,7 @@ struct Executor::Impl {
                           float* out, int out_head_stride, int out_token_stride,
                           bool pre_dequantized = false) {
         if (direct_head_q8_enabled && !m.is_bf16 && m.w.qtype == QType::GGUF_Q8_0 && T >= 1 &&
-            T <= kMaxDecodeGraphT && (k & 31) == 0) {
+            T <= kMaxDecodeGraphT && (k & 31) == 0 && k <= 1024) {
             kernels::batched_head_gemv_q8_0_bf16(T, heads, n, k, a, a_head_stride, a_token_stride,
                                                  static_cast<const std::uint8_t*>(m.w.qdata),
                                                  m.row_bytes, out, out_head_stride,
@@ -1850,24 +1973,40 @@ struct Executor::Impl {
             is_wide &&
             gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
 
+        // Hybrid split vector/matrix MoE for T=9..24 (reuses in-tree gguf::moe_sort_routes_split,
+        // adapted from src/ops/moe_experts/moe_latent_gguf.cu): 1..3-pair experts stay on
+        // moe_vector_product while >=4-pair experts run INT8 TC moe_matrix_product.
+        const bool divided = split_moe_enabled && (use_mat_gu || use_mat_dn) && T > 8 &&
+                             T <= kMaxDecodeGraphT && (split == nullptr || split->products == nullptr);
         const bool cache_x_q8 =
-            split != nullptr && !use_mat_gu && d_moe_x_q8.p != nullptr && T <= kMaxDecodeGraphT;
+            d_moe_x_q8.p != nullptr && T <= kMaxDecodeGraphT &&
+            ((split != nullptr && !use_mat_gu) || divided);
         if (cache_x_q8) {
             gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
                                              gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
         }
         const auto project = [&](const std::int32_t* active_ids,
                                  ExpertSubsetStage stage = ExpertSubsetStage::Full) {
-            const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
+            gguf::MoeSplitRouting sr{};
+            if (divided) {
+                sr = gguf::moe_sort_routes_split(active_ids, pairs, E, /*vector_pairs=*/3,
+                                                 route_buf_p, st);
+            } else {
+                sr.all    = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
+                sr.vector = sr.all;
+                sr.matrix = sr.all;
+            }
+            const int vec_chunk = divided ? 4 : (T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8)));
             if (stage != ExpertSubsetStage::Down) {
                 if (use_mat_gu) {
                     const auto plan =
                         gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-                    gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p,
+                    gguf::quantize_moe_matrix_activation(plan, x_bf16, sr.all, pairs, K, act_buf_p,
                                                          st);
-                    gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true,
+                    gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, sr.matrix, max_a, pairs, true,
                                              act_buf_p, static_cast<float*>(gu_buf_p), st);
-                } else {
+                }
+                if (!use_mat_gu || divided) {
                     void* gu_act = cache_x_q8 ? d_moe_x_q8.p : act_buf_p;
                     if (!cache_x_q8) {
                         gguf::quantize_vector_activation(
@@ -1876,34 +2015,63 @@ struct Executor::Impl {
                     }
                     gguf::MoeOutput mo;
                     mo.f32 = static_cast<float*>(gu_buf_p);
-                    const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                    gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, gu_act, T,
-                                             mo, chunk, st);
+                    gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, sr.vector, max_a, K, K, gu_act, T,
+                                             mo, vec_chunk, st);
                 }
             }
             // GateUp-only leaves its complete product in gu_buf (d_moe_gu_out). T2's
             // one-expert/one-outstanding scratch guard prevents overwrite before Down.
             if (stage == ExpertSubsetStage::GateUp) { return; }
 
+            const bool trans_dn = gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs);
+            const bool can_fuse_q8_dn = (width & 31) == 0 && (!trans_dn || (width & 127) == 0);
             if (use_mat_dn) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
                 kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf_p), pairs, width,
-                                               cfg.swiglu_limit, x_guard, K, plan, routing, act_buf_p, st);
-                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf_p,
-                                         static_cast<float*>(dn_buf_p), st);
+                                               cfg.swiglu_limit, x_guard, K, plan, sr.all, act_buf_p,
+                                               st);
+                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, sr.matrix, max_a, pairs, true,
+                                         act_buf_p, static_cast<float*>(dn_buf_p), st);
+                if (divided) {
+                    if (can_fuse_q8_dn) {
+                        kernels::clamped_swiglu_q8_1(static_cast<const float*>(gu_buf_p),
+                                                     std::int64_t(2) * width, pairs, width,
+                                                     cfg.swiglu_limit, x_guard, K, act_buf_p,
+                                                     trans_dn, st);
+                    } else {
+                        kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p),
+                                                std::int64_t(2) * width, pairs, width,
+                                                cfg.swiglu_limit, x_guard, K,
+                                                static_cast<__nv_bfloat16*>(mid_buf_p), width, st);
+                        gguf::quantize_vector_activation(
+                            static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr,
+                            act_buf_p, st, trans_dn);
+                    }
+                    gguf::MoeOutput mo;
+                    mo.f32 = static_cast<float*>(dn_buf_p);
+                    gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, sr.vector, max_a, 1, K, act_buf_p,
+                                             pairs, mo, vec_chunk, st);
+                }
             } else {
-                kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p), std::int64_t(2) * width,
-                                        pairs, width, cfg.swiglu_limit, x_guard, K,
-                                        static_cast<__nv_bfloat16*>(mid_buf_p), width, st);
-                gguf::quantize_vector_activation(
-                    static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr, act_buf_p, st,
-                    gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
+                if (can_fuse_q8_dn) {
+                    kernels::clamped_swiglu_q8_1(static_cast<const float*>(gu_buf_p),
+                                                 std::int64_t(2) * width, pairs, width,
+                                                 cfg.swiglu_limit, x_guard, K, act_buf_p, trans_dn,
+                                                 st);
+                } else {
+                    kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p),
+                                            std::int64_t(2) * width, pairs, width, cfg.swiglu_limit,
+                                            x_guard, K, static_cast<__nv_bfloat16*>(mid_buf_p),
+                                            width, st);
+                    gguf::quantize_vector_activation(
+                        static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr,
+                        act_buf_p, st, trans_dn);
+                }
                 gguf::MoeOutput mo;
                 mo.weighted = fixed_sums;
                 mo.weights  = weights;
-                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf_p, pairs,
-                                         mo, chunk, st);
+                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, sr.vector, max_a, 1, K, act_buf_p,
+                                         pairs, mo, vec_chunk, st);
             }
         };
 #ifdef NINFER_HY41_T2_READY_FIRST
@@ -2584,7 +2752,8 @@ struct Executor::Impl {
 
         // 2. Layers
         const bool offload = delivery != nullptr;
-        const bool mini_bank_wide = offload && (T > 8) && (delivery->mini_bank_slots() > 0);
+        const bool mini_bank_wide =
+            offload && (T > (is_prefill ? 8 : kMaxDecodeGraphT)) && (delivery->mini_bank_slots() > 0);
         const bool la_active = offload && !is_prefill && T <= kMaxDecodeGraphT &&
                                delivery->lookahead_enabled();
         const bool use_la_stream = la_active && la_stream != nullptr;
@@ -2642,7 +2811,8 @@ struct Executor::Impl {
             kernels::ihc_pre_norm(static_cast<const float*>(d_la_h.p),
                                   static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
                                   cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
-                                  static_cast<float*>(d_la_nf.p), ls);
+                                  static_cast<float*>(d_la_nf.p), ls, nullptr,
+                                  static_cast<float*>(d_la_scr.p));
             if (fuse_router_enabled && tgt.router != nullptr && T <= 8 &&
                 d_la_router_counter.p != nullptr && d_router_counter.p != nullptr) {
                 auto* r_cnt = static_cast<unsigned int*>(
@@ -2672,23 +2842,56 @@ struct Executor::Impl {
         // aliases h_ptr (safe across Engram/post-iHC in-place writes on `stream`) and joins
         // cleanly before the next emit or end of execute_body (100% CUDA Graph capture safe).
         auto emit_lookahead_pair = [&](const PreparedLayer* tgt1, std::uint32_t kind1,
-                                       const PreparedLayer* tgt2 = nullptr,
-                                       std::uint32_t kind2       = 0) {
-            if (!tgt1 && !tgt2) { return; }
+                                       const PreparedLayer* tgt2           = nullptr,
+                                       std::uint32_t kind2                 = 0,
+                                       const PreparedLayer* res_layer      = nullptr,
+                                       const kernels::L2PrefetchArgs* l2_pf = nullptr) {
+            const bool want_pf = (l2_pf != nullptr && l2_pf->count > 0);
+            if (!tgt1 && !tgt2 && !want_pf) { return; }
+            const bool add_shared_res =
+                (res_layer != nullptr && la_shared_res_enabled && (tgt1 != nullptr || tgt2 != nullptr));
             if (use_la_stream) {
                 join_la();
-                check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
-                                           cudaMemcpyDeviceToDevice, stream),
-                           "la h copy");
+                if (tgt1 || tgt2) {
+                    check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "la h copy");
+                }
                 check_cuda(cudaEventRecord(la_fork, stream), "la fork");
                 check_cuda(cudaStreamWaitEvent(la_stream, la_fork, 0), "la wait fork");
+                if (add_shared_res) {
+                    // Shared-expert residual lookahead (ported from basalt @ 1c08137f5):
+                    // apply current layer's shared expert delta into d_la_h before routing L+1/L+2.
+                    kernels::moe_post_ihc_fused(static_cast<float*>(d_la_h.p),
+                                                static_cast<const float*>(d_shared_f32.p), nullptr,
+                                                res_layer->post_ffw_norm,
+                                                static_cast<const float*>(d_post.p), T, S, H,
+                                                cfg.rms_norm_eps, la_stream,
+                                                static_cast<float*>(d_la_scr.p));
+                }
                 if (tgt1) { run_lookahead_on(*tgt1, kind1, la_stream, false); }
                 if (tgt2) { run_lookahead_on(*tgt2, kind2, la_stream, false); }
+                if (want_pf) { kernels::prefetch_l2_ranges(*l2_pf, la_stream); }
                 check_cuda(cudaEventRecord(la_done, la_stream), "la done");
                 la_pending = true;
             } else {
-                if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, true); }
-                if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, true); }
+                if (add_shared_res) {
+                    check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "la h copy");
+                    kernels::moe_post_ihc_fused(static_cast<float*>(d_la_h.p),
+                                                static_cast<const float*>(d_shared_f32.p), nullptr,
+                                                res_layer->post_ffw_norm,
+                                                static_cast<const float*>(d_post.p), T, S, H,
+                                                cfg.rms_norm_eps, stream,
+                                                static_cast<float*>(d_la_scr.p));
+                    if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, false); }
+                    if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, false); }
+                } else {
+                    if (tgt1) { run_lookahead_on(*tgt1, kind1, stream, true); }
+                    if (tgt2) { run_lookahead_on(*tgt2, kind2, stream, true); }
+                }
+                if (want_pf) { kernels::prefetch_l2_ranges(*l2_pf, stream); }
             }
         };
         if (mini_bank_wide) { delivery->sweep_prepare(stream, /*need_full_banks=*/T > 256); }
@@ -2742,16 +2945,17 @@ struct Executor::Impl {
             const auto safe_no_deq = [&](const LinearMatrix& m) {
                 return m.is_bf16 || T <= gguf::vector_columns(m.ggml);
             };
+            const bool direct_kb =
+                direct_head_q8_enabled && !pl.k_b.is_bf16 && pl.k_b.w.qtype == QType::GGUF_Q8_0 &&
+                T >= 1 && T <= kMaxDecodeGraphT && (qk_n & 31) == 0 && qk_n <= 1024;
+            const bool direct_vb =
+                direct_head_q8_enabled && !pl.v_b.is_bf16 && pl.v_b.w.qtype == QType::GGUF_Q8_0 &&
+                T >= 1 && T <= kMaxDecodeGraphT && (kv_l & 31) == 0 && kv_l <= 1024;
             const bool want_deq_kb =
-                overlap_deq_active && !pl.k_b.is_bf16 &&
-                (!direct_head_q8_enabled || pl.k_b.w.qtype != QType::GGUF_Q8_0 ||
-                 (qk_n & 31) != 0) &&
+                overlap_deq_active && !pl.k_b.is_bf16 && !direct_kb &&
                 safe_no_deq(pl.q_a) && safe_no_deq(pl.kv_a_mqa) && safe_no_deq(pl.q_b) &&
                 (pl.is_swa || (safe_no_deq(pl.idx_k) && safe_no_deq(pl.idx_q_b)));
-            const bool want_deq_vb =
-                overlap_deq_active && !pl.v_b.is_bf16 &&
-                (!direct_head_q8_enabled || pl.v_b.w.qtype != QType::GGUF_Q8_0 ||
-                 (kv_l & 31) != 0);
+            const bool want_deq_vb = overlap_deq_active && !pl.v_b.is_bf16 && !direct_vb;
             if (want_deq_kb) {
                 check_cuda(cudaEventRecord(deq_fork, stream), "deq kb fork");
                 check_cuda(cudaStreamWaitEvent(deq_stream, deq_fork, 0), "deq kb wait fork");
@@ -2798,12 +3002,22 @@ struct Executor::Impl {
                                     static_cast<float*>(d_q_pe.p), stream);
 
             // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
+            // When direct Q8_0 dp4a is active, fuse pack_absorbed_q directly into d_q_packed.
             const bool kb_pre = deq_pending;
             join_deq();
-            project_head_f32(pl.k_b, T, pl.heads, kv_l, qk_n,
-                             static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
-                             pl.heads * qk_n, static_cast<float*>(d_q_abs.p), kv_l,
-                             pl.heads * kv_l, kb_pre);
+            if (direct_kb) {
+                kernels::batched_head_gemv_q8_0_bf16(
+                    T, pl.heads, kv_l, qk_n,
+                    static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n, pl.heads * qk_n,
+                    static_cast<const std::uint8_t*>(pl.k_b.w.qdata), pl.k_b.row_bytes, nullptr,
+                    kv_l, pl.heads * kv_l, stream, static_cast<__half*>(d_q_packed.p),
+                    static_cast<const float*>(d_q_pe.p), qk_r);
+            } else {
+                project_head_f32(pl.k_b, T, pl.heads, kv_l, qk_n,
+                                 static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
+                                 pl.heads * qk_n, static_cast<float*>(d_q_abs.p), kv_l,
+                                 pl.heads * kv_l, kb_pre);
+            }
             if (want_deq_vb) {
                 check_cuda(cudaEventRecord(deq_fork, stream), "deq vb fork");
                 check_cuda(cudaStreamWaitEvent(deq_stream, deq_fork, 0), "deq vb wait fork");
@@ -2814,9 +3028,11 @@ struct Executor::Impl {
                 check_cuda(cudaEventRecord(deq_done, deq_stream), "deq vb done");
                 deq_pending = true;
             }
-            kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
-                                     static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
-                                     static_cast<__half*>(d_q_packed.p), stream);
+            if (!direct_kb) {
+                kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
+                                         static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
+                                         static_cast<__half*>(d_q_packed.p), stream);
+            }
 
             // KV latent -> cache (pl.kv_a_mqa already written above by project_f32_batch)
             __half* kv_cache = static_cast<__half*>(
@@ -2929,14 +3145,32 @@ struct Executor::Impl {
 
             // Output gate + projection + sandwich post_attention_norm + iHC post
             project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p), cur_q8);
-            kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
-                                  static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
-                                  static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
-            project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
-                        static_cast<float*>(d_sub_out.p));
+            {
+                const int o_w = pl.heads * v_dim;
+                const bool fuse_out_q8 =
+                    !pl.output.is_bf16 && pl.output.w.qtype == QType::GGUF_Q8_0 &&
+                    T <= gguf::vector_columns(pl.output.ggml) &&
+                    !gguf::vector_activation_f16_sums(pl.output.ggml) && (o_w & 31) == 0;
+                const bool out_trans =
+                    fuse_out_q8 ? gguf::vector_activation_transposed(pl.output.ggml, T) : false;
+                if (fuse_out_q8 && (!out_trans || (o_w & 127) == 0)) {
+                    kernels::mla_gate_mul_q8_1(static_cast<const float*>(d_attn_v.p),
+                                               static_cast<const float*>(d_attn_gate.p), T, o_w,
+                                               d_mat_act.p, out_trans, stream);
+                    project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
+                                static_cast<float*>(d_sub_out.p), d_mat_act.p);
+                } else {
+                    kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
+                                          static_cast<const float*>(d_attn_gate.p), T, o_w,
+                                          static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
+                    project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
+                                static_cast<float*>(d_sub_out.p));
+                }
+            }
             kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
                                         pl.post_attention_norm, static_cast<const float*>(d_post.p),
-                                        T, S, H, cfg.rms_norm_eps, stream);
+                                        T, S, H, cfg.rms_norm_eps, stream,
+                                        static_cast<float*>(d_hc_scratch.p));
 
             // 2d. FFN iHC pre + ffn_norm (fused split-k reduce + pre-norm for T<=8)
             kernels::ihc_mix_pre_norm(
@@ -2954,12 +3188,26 @@ struct Executor::Impl {
                     {&pl.mlp_up, static_cast<float*>(d_mlp_up.p)},
                 };
                 project_f32_batch(dense_gu, cur_bf16, T, ffn_q8);
-                kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
-                                static_cast<const float*>(d_mlp_up.p), T,
-                                int(cfg.intermediate_size),
-                                static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-                project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
-                            static_cast<float*>(d_sub_out.p));
+                const int mlp_w = int(cfg.intermediate_size);
+                const bool fuse_mlp_q8 =
+                    !pl.mlp_down.is_bf16 && pl.mlp_down.w.qtype == QType::GGUF_Q8_0 &&
+                    T <= gguf::vector_columns(pl.mlp_down.ggml) &&
+                    !gguf::vector_activation_f16_sums(pl.mlp_down.ggml) && (mlp_w & 31) == 0;
+                const bool mlp_trans =
+                    fuse_mlp_q8 ? gguf::vector_activation_transposed(pl.mlp_down.ggml, T) : false;
+                if (fuse_mlp_q8 && (!mlp_trans || (mlp_w & 127) == 0)) {
+                    kernels::swiglu_q8_1(static_cast<const float*>(d_mlp_gate.p),
+                                         static_cast<const float*>(d_mlp_up.p), T, mlp_w,
+                                         d_mat_act.p, mlp_trans, stream);
+                    project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
+                                static_cast<float*>(d_sub_out.p), d_mat_act.p);
+                } else {
+                    kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
+                                    static_cast<const float*>(d_mlp_up.p), T, mlp_w,
+                                    static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
+                    project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
+                                static_cast<float*>(d_sub_out.p));
+                }
             } else {
                 // Router (FP32) + sigmoid + bias + top-16
                 ExpertRouteBias held_bias{};
@@ -3062,7 +3310,7 @@ struct Executor::Impl {
                                                                 ? ExpertDelivery::Phase::Decode
                                                                 : ExpertDelivery::Phase::Prefill);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
-                    const bool overlap_shared = (!wide && T <= kMaxDecodeGraphT);
+                    const bool overlap_shared = (!mini_bank_wide && T <= kMaxDecodeGraphT);
                     std::function<void()> run_shared_overlapped;
                     if (overlap_shared) {
                         run_shared_overlapped = [&]() {
@@ -3071,12 +3319,44 @@ struct Executor::Impl {
                                 {&pl.shared_up, static_cast<float*>(d_dec_sh_up.p)},
                             };
                             project_f32_batch(sh_gu, cur_bf16, T, ffn_q8);
-                            kernels::swiglu(static_cast<const float*>(d_dec_sh_gate.p),
-                                            static_cast<const float*>(d_dec_sh_up.p), T,
-                                            int(cfg.shared_intermediate()),
-                                            static_cast<__nv_bfloat16*>(d_dec_sh_mid.p), stream);
-                            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
-                                        static_cast<float*>(d_shared_f32.p));
+                            const int sh_w = int(cfg.shared_intermediate());
+                            const bool fuse_sh_q8 =
+                                !pl.shared_down.is_bf16 && pl.shared_down.w.qtype == QType::GGUF_Q8_0 &&
+                                T <= gguf::vector_columns(pl.shared_down.ggml) &&
+                                !gguf::vector_activation_f16_sums(pl.shared_down.ggml) && (sh_w & 31) == 0;
+                            const bool sh_trans =
+                                fuse_sh_q8 ? gguf::vector_activation_transposed(pl.shared_down.ggml, T)
+                                           : false;
+                            if (fuse_sh_q8 && (!sh_trans || (sh_w & 127) == 0)) {
+                                kernels::swiglu_q8_1(static_cast<const float*>(d_dec_sh_gate.p),
+                                                     static_cast<const float*>(d_dec_sh_up.p), T,
+                                                     sh_w, d_mat_act.p, sh_trans, stream);
+                                project_f32(pl.shared_down,
+                                            static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
+                                            static_cast<float*>(d_shared_f32.p), d_mat_act.p);
+                            } else {
+                                kernels::swiglu(static_cast<const float*>(d_dec_sh_gate.p),
+                                                static_cast<const float*>(d_dec_sh_up.p), T, sh_w,
+                                                static_cast<__nv_bfloat16*>(d_dec_sh_mid.p), stream);
+                                project_f32(pl.shared_down,
+                                            static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
+                                            static_cast<float*>(d_shared_f32.p));
+                            }
+                            kernels::L2PrefetchArgs l2_pf{};
+                            if (l2_prefetch_enabled && l2_prefetch_budget > 0) {
+                                const void* ru_ptr = pl.routed_up.is_bf16
+                                                         ? static_cast<const void*>(pl.routed_up.bf16)
+                                                         : pl.routed_up.w.qdata;
+                                const std::size_t ru_bytes =
+                                    std::min(l2_prefetch_budget,
+                                             std::size_t(pl.routed_up.rows) *
+                                                 std::size_t(pl.routed_up.row_bytes));
+                                if (ru_ptr != nullptr && ru_bytes > 0) {
+                                    l2_pf.ptr[0]   = ru_ptr;
+                                    l2_pf.bytes[0] = ru_bytes;
+                                    l2_pf.count    = 1;
+                                }
+                            }
                             if (la_active) {
                                 const PreparedLayer* t1 =
                                     (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense)
@@ -3087,7 +3367,10 @@ struct Executor::Impl {
                                      il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense)
                                         ? &layers[il + 2]
                                         : nullptr;
-                                emit_lookahead_pair(t1, kLookaheadPreL1, t2, kLookaheadPreL2);
+                                emit_lookahead_pair(t1, kLookaheadPreL1, t2, kLookaheadPreL2, &pl,
+                                                    &l2_pf);
+                            } else if (l2_pf.count > 0) {
+                                kernels::prefetch_l2_ranges(l2_pf, stream);
                             }
                         };
                     }
@@ -3183,7 +3466,7 @@ struct Executor::Impl {
                 project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
                             static_cast<float*>(d_moe_up_f32.p));
 
-                if (!(offload && !wide && T <= kMaxDecodeGraphT)) {
+                if (!(offload && !mini_bank_wide && T <= kMaxDecodeGraphT)) {
                     project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_sh_wide_gate.p));
                     project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_sh_wide_up.p));
                     kernels::swiglu(static_cast<const float*>(d_sh_wide_gate.p),
@@ -3197,7 +3480,8 @@ struct Executor::Impl {
                 kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_moe_up_f32.p),
                                             static_cast<const float*>(d_shared_f32.p),
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
-                                            T, S, H, cfg.rms_norm_eps, stream);
+                                            T, S, H, cfg.rms_norm_eps, stream,
+                                            static_cast<float*>(d_hc_scratch.p));
                 // T6: the layer's hidden state after its MoE block.
                 t6::dump("hidden", std::uint32_t(il), h_ptr, std::uint32_t(T),
                          std::uint32_t(S * H), 0, stream);
@@ -3208,7 +3492,8 @@ struct Executor::Impl {
             if (pl.is_dense) {
                 kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
                                             pl.post_ffw_norm, static_cast<const float*>(d_post.p),
-                                            T, S, H, cfg.rms_norm_eps, stream);
+                                            T, S, H, cfg.rms_norm_eps, stream,
+                                            static_cast<float*>(d_hc_scratch.p));
                 if (la_active) {
                     const PreparedLayer* t1 =
                         (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense)
@@ -4093,6 +4378,66 @@ struct Executor::Impl {
             }
         }
     }
+
+    // Pre-capture decode T=1 and bucketed verify graphs in warm_up() while temporarily
+    // shrinking the elastic cache, destroying GraphDef immediately after instantiation,
+    // then growing the cache back into all remaining VRAM before prime().
+    void precapture_graphs() {
+        const char* no_pre = std::getenv("NINFER_NO_PRECAPTURE");
+        const char* pre_ev = std::getenv("NINFER_HY4_PRECAPTURE");
+        if (!options.cuda_graphs || std::getenv("NINFER_NO_GRAPH") || model.expert_parallel() ||
+            (no_pre && no_pre[0] && no_pre[0] != '0') || (pre_ev && pre_ev[0] == '0')) {
+            return;
+        }
+        device.activate_rank(0);
+        const int max_w = std::min(max_t, kMaxDecodeGraphT);
+        if (max_w < 1) { return; }
+        std::vector<std::pair<int, Executor::Phase>> targets;
+        targets.emplace_back(1, Executor::Phase::Decode);
+        if (!std::getenv("NINFER_NO_VERIFY_GRAPH")) {
+            if (dfly21 != nullptr || options.draft_tokens >= 2) {
+                const int vmax = (dfly21 != nullptr || options.draft_tokens >= 8)
+                                     ? max_w
+                                     : std::min(max_w, int(options.draft_tokens) + 1);
+                constexpr int kBuckets[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24};
+                for (int w : kBuckets) {
+                    if (w <= vmax) { targets.emplace_back(w, Executor::Phase::Speculative); }
+                }
+            } else if (options.draft_tokens == 1) {
+                targets.emplace_back(1, Executor::Phase::Speculative);
+            }
+        }
+        if (targets.empty()) { return; }
+        ensure_logits_cap(max_w);
+        if (delivery && !options.lock_primed) {
+            (void)delivery->shrink_cache(192ULL << 20);
+        }
+        std::size_t captured = 0;
+        for (const auto& [w, ph] : targets) {
+            const auto key = make_executor_graph_key(w, ph);
+            if (decode_graphs.find(key) != decode_graphs.end() || graph_oom_t[key]) { continue; }
+            try {
+                DecodeGraphDefinition def;
+                def.capture(stream, [&]() {
+                    execute_body(w, 0, true, w, nullptr, false, 0, -1, ph);
+                });
+                auto& entry = decode_graphs[key];
+                entry.exec.instantiate(def);
+                ++captured;
+            } catch (const std::exception& e) {
+                decode_graphs.erase(key);
+                graph_oom_t[key] = true;
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "Hy4 precapture T=%d phase=%d skipped (%s)\n", w, int(ph),
+                             e.what());
+            }
+        }
+        if (delivery) { (void)delivery->grow_cache(); }
+        if (captured > 0) {
+            std::fprintf(stderr, "Hy4 precaptured %zu graphs (kMaxDecodeGraphT=%d)\n", captured,
+                         kMaxDecodeGraphT);
+        }
+    }
 };
 
 Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
@@ -4117,6 +4462,7 @@ ExecutorMemory Executor::memory() const noexcept {
 }
 
 void Executor::reset(std::uint32_t sequence) {
+    impl_->join_pre_verify_la();
     impl_->clear_early_engram();
     impl_->positions.at(sequence)     = 0;
     impl_->rewind_floors.at(sequence) = 0;
@@ -4140,6 +4486,7 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 }
 
 void Executor::warm_up() {
+    impl_->precapture_graphs();
     if (impl_->delivery) {
         impl_->delivery->prime(impl_->options.expert_profile ? &(*impl_->options.expert_profile)
                                                              : nullptr);
@@ -4147,6 +4494,10 @@ void Executor::warm_up() {
 }
 
 void Executor::drain_decode_graphs() noexcept {
+    if (impl_->pre_verify_la_pending && impl_->la_stream != nullptr) {
+        (void)cudaStreamSynchronize(impl_->la_stream);
+        impl_->pre_verify_la_pending = false;
+    }
     const auto status = cudaStreamSynchronize(impl_->stream);
     if (status != cudaSuccess) {
         std::fprintf(stderr, "Hy4 graph drain: %s\n", cudaGetErrorString(status));
@@ -4301,6 +4652,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     impl_->stage_embed_rows(tokens);
     impl_->prepare_engram(sequences, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
+    impl_->join_pre_verify_la();
 
     const auto graph_key = make_executor_graph_key(T, Phase::Decode);
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
@@ -4309,13 +4661,33 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     if (can_graph) {
         auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
-            auto& entry = impl_->decode_graphs[graph_key];
-            entry.def.capture(impl_->stream, [&]() {
-                impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Decode);
-            });
-            entry.exec.instantiate(entry.def);
-            std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d\n", T, int(bool(impl_->delivery)));
-            entry.exec.launch(impl_->stream);
+            std::size_t free_b = 0, total_b = 0;
+            const bool room = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+                              free_b >= (48ULL << 20);
+            bool ok = false;
+            if (room) {
+                try {
+                    DecodeGraphDefinition def;
+                    def.capture(impl_->stream, [&]() {
+                        impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Decode);
+                    });
+                    auto& entry = impl_->decode_graphs[graph_key];
+                    entry.exec.instantiate(def);
+                    std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d\n", T,
+                                 int(bool(impl_->delivery)));
+                    entry.exec.launch(impl_->stream);
+                    ok = true;
+                } catch (const std::exception& e) {
+                    impl_->decode_graphs.erase(graph_key);
+                    impl_->graph_oom_t[graph_key] = true;
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "Hy4 graph capture T=%d skipped (%s); eager fallback\n",
+                                 T, e.what());
+                }
+            } else {
+                impl_->graph_oom_t[graph_key] = true;
+            }
+            if (!ok) { impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Decode); }
         } else {
             it->second.exec.launch(impl_->stream);
             ++impl_->graph_replays;
@@ -4354,11 +4726,14 @@ std::uint32_t Executor::dfly21_max_draft() const noexcept {
 std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
                                     std::uint32_t max_draft, std::int32_t* out_tokens,
                                     float* out_conf,
-                                    std::function<bool(const float*, int)> need) {
+                                    std::function<bool(const float*, int)> need,
+                                    const ops::SamplingConfig* sampler,
+                                    std::int32_t sample_length) {
     if (!impl_->dfly21 || max_draft == 0 || !out_tokens) { return 0; }
     const std::uint32_t pos = impl_->positions.at(sequence);
     if (pos < 1 || impl_->dfly_state_pos.at(sequence) != pos) { return 0; }
     impl_->device.activate_rank(0);
+    impl_->join_pre_verify_la();
     const std::size_t nl = impl_->dfly_sparse_idx.size();
     std::vector<const __half*> hist(nl);
     std::vector<const std::int32_t*> vpos(nl);
@@ -4406,6 +4781,19 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         .stream          = impl_->stream,
         .need            = std::move(need),
     };
+    [&](auto& r) {
+        if constexpr (requires { r.shared_kvb_scratch; }) {
+            r.shared_kvb_scratch = impl_->d_dequant.p;
+        }
+        if constexpr (requires { r.shared_kvb_bytes; }) {
+            r.shared_kvb_bytes = impl_->d_dequant.bytes;
+        }
+        if constexpr (requires { r.deq_stream; }) { r.deq_stream = impl_->deq_stream; }
+        if constexpr (requires { r.sampler; }) { r.sampler = sampler; }
+        if constexpr (requires { r.sample_length; }) { r.sample_length = sample_length; }
+    }(req);
+    (void)sampler;
+    (void)sample_length;
     const bool enable_early_eng =
         impl_->engram_reader != nullptr && impl_->hasher != nullptr &&
         !(std::getenv("NINFER_NO_EARLY_ENGRAM") && std::getenv("NINFER_NO_EARLY_ENGRAM")[0] == '1');
@@ -4417,10 +4805,23 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         early_keep = impl_->cfg.engram.ngram_size - 1;
         impl_->submit_early_engram_row(sequence, pos, anchor_token, early_hist);
         early_hist.push(impl_->hasher->compressed(anchor_token), early_keep);
-        req.on_row = [&](int j, std::int32_t draft_tok) {
-            impl_->submit_early_engram_row(sequence, pos + std::uint32_t(j), draft_tok, early_hist);
-            early_hist.push(impl_->hasher->compressed(draft_tok), early_keep);
-        };
+        [&](auto& r) {
+            if constexpr (requires { r.on_batch; }) {
+                r.on_batch = [&](int start_j, std::span<const std::int32_t> batch_toks) {
+                    impl_->submit_early_engram_batch(sequence, pos + std::uint32_t(start_j),
+                                                     batch_toks, early_hist);
+                    for (std::int32_t dt : batch_toks) {
+                        early_hist.push(impl_->hasher->compressed(dt), early_keep);
+                    }
+                };
+            } else {
+                r.on_row = [&](int j, std::int32_t draft_tok) {
+                    impl_->submit_early_engram_row(sequence, pos + std::uint32_t(j), draft_tok,
+                                                   early_hist);
+                    early_hist.push(impl_->hasher->compressed(draft_tok), early_keep);
+                };
+            }
+        }(req);
     }
     // Emit Pre-DFly Layer-0 MoE (layers[1], moe_idx=0) lookahead right before DFly2.1 drafting
     // so cold NVMe reads start ~2.5-3.5 ms earlier (while NVMe is otherwise completely idle).
@@ -4502,7 +4903,8 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
         kernels::ihc_pre_norm(static_cast<const float*>(impl_->d_la_h.p),
                               static_cast<const float*>(impl_->d_la_pre.p), tgt.ffn_norm, 1, S, H,
                               impl_->cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
-                              static_cast<float*>(impl_->d_la_nf.p), ls);
+                              static_cast<float*>(impl_->d_la_nf.p), ls, nullptr,
+                              static_cast<float*>(impl_->d_la_scr.p));
         if (impl_->fuse_router_enabled && tgt.router != nullptr &&
             impl_->d_la_router_counter.p != nullptr && impl_->d_router_counter.p != nullptr) {
             auto* r_cnt = static_cast<unsigned int*>(
@@ -4534,12 +4936,120 @@ std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_
             pre_dfly_la_pending = true;
         }
     }
-    const std::int32_t drafted = impl_->dfly21->draft(req);
+    std::int32_t drafted = -1;
+    [&](auto& drafter, auto& r) {
+        if constexpr (requires { drafter.try_consume_speculative(r, impl_->spec_dfly_ready); }) {
+            if (impl_->spec_dfly_l41_enabled && impl_->spec_dfly_ready != nullptr) {
+                drafted = drafter.try_consume_speculative(r, impl_->spec_dfly_ready);
+            }
+        }
+    }(*impl_->dfly21, req);
+    if (drafted < 0) { drafted = impl_->dfly21->draft(req); }
     if (pre_dfly_la_pending) {
         check_cuda(cudaStreamWaitEvent(impl_->stream, impl_->la_done, 0), "pre-dfly la join");
         pre_dfly_la_pending = false;
     }
     return drafted;
+}
+
+void Executor::pre_verify_lookahead(std::span<const std::int32_t> tokens) {
+    if (tokens.empty() || !impl_->pre_dfly_la_en || !impl_->delivery ||
+        !impl_->delivery->lookahead_enabled() || impl_->cfg.num_hidden_layers <= 1 ||
+        impl_->layers[1].is_dense || impl_->d_la_h.p == nullptr ||
+        impl_->d_la_emb_raw.p == nullptr) {
+        return;
+    }
+    impl_->device.activate_rank(0);
+    impl_->join_pre_verify_la();
+    const int nt          = std::min<int>(int(tokens.size()), kMaxDecodeGraphT);
+    const int H           = int(impl_->cfg.hidden_size);
+    const int S           = int(impl_->cfg.hc_mult);
+    const bool use_ls     = impl_->la_stream != nullptr;
+    const cudaStream_t ls = use_ls ? impl_->la_stream : impl_->stream;
+    const int hslot       = impl_->la_h2d_slot;
+    if (impl_->la_h2d_used[hslot] && impl_->la_h2d_done[hslot] != nullptr) {
+        check_cuda(cudaEventSynchronize(impl_->la_h2d_done[hslot]), "pre-verify la h2d sync");
+    }
+    if (use_ls) {
+        check_cuda(cudaEventRecord(impl_->la_fork, impl_->stream), "pre-verify la fork");
+        check_cuda(cudaStreamWaitEvent(ls, impl_->la_fork, 0), "pre-verify la wait fork");
+    }
+    if (impl_->use_mmap_embed) {
+        const auto& me       = impl_->model.mmap_embedding();
+        const std::size_t rb = static_cast<std::size_t>(me.row_bytes);
+        auto* dst            = static_cast<std::uint8_t*>(impl_->h_la_emb_raw[hslot]->data());
+        for (int i = 0; i < nt; ++i) {
+            const int tid = std::max(0, std::min(me.rows - 1, tokens[std::size_t(i)]));
+            std::memcpy(dst + std::size_t(i) * rb, me.data + std::size_t(tid) * rb, rb);
+        }
+        check_cuda(cudaMemcpyAsync(impl_->d_la_emb_raw.p, dst, std::size_t(nt) * rb,
+                                   cudaMemcpyHostToDevice, ls),
+                   "pre-verify la embed H2D");
+    } else {
+        auto* h_tok = static_cast<std::int32_t*>(impl_->h_la_tok[hslot]->data());
+        std::memcpy(h_tok, tokens.data(), std::size_t(nt) * sizeof(std::int32_t));
+        check_cuda(cudaMemcpyAsync(impl_->d_la_emb_raw.p, h_tok,
+                                   std::size_t(nt) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, ls),
+                   "pre-verify la tok H2D");
+    }
+    if (impl_->la_h2d_done[hslot] != nullptr) {
+        check_cuda(cudaEventRecord(impl_->la_h2d_done[hslot], ls), "pre-verify la h2d done");
+        impl_->la_h2d_used[hslot] = true;
+        impl_->la_h2d_slot        = hslot ^ 1;
+    }
+    if (impl_->use_mmap_embed) {
+        gguf::dequantize_rows(impl_->token_embedding.ggml, impl_->d_la_emb_raw.p,
+                              impl_->token_embedding.row_bytes, H, nullptr, nt,
+                              static_cast<float*>(impl_->d_la_h.p), std::int64_t(S) * H, ls);
+    } else if (impl_->token_embedding.is_bf16) {
+        kernels::gather_bf16_to_f32(impl_->token_embedding.bf16,
+                                    static_cast<const std::int32_t*>(impl_->d_la_emb_raw.p), nt,
+                                    H, std::int64_t(S) * H,
+                                    static_cast<float*>(impl_->d_la_h.p), ls);
+    } else {
+        gguf::dequantize_rows(impl_->token_embedding.ggml, impl_->token_embedding.w.qdata,
+                              impl_->token_embedding.row_bytes, H,
+                              static_cast<const std::int32_t*>(impl_->d_la_emb_raw.p), nt,
+                              static_cast<float*>(impl_->d_la_h.p), std::int64_t(S) * H, ls);
+    }
+    kernels::expand_streams(static_cast<float*>(impl_->d_la_h.p), nt, S, H, ls);
+    auto emit_layer = [&](const auto& tgt, std::uint32_t kind) {
+        kernels::ihc_mix_split({static_cast<float*>(impl_->d_la_h.p), tgt.hc_ffn.fn,
+                                static_cast<float*>(impl_->d_la_scr.p), nt, S, H,
+                                tgt.hc_ffn.scale, tgt.hc_ffn.base, impl_->cfg.rms_norm_eps,
+                                impl_->cfg.hc_eps, impl_->cfg.hc_magnitude,
+                                static_cast<float*>(impl_->d_la_pre.p),
+                                static_cast<float*>(impl_->d_la_post.p)},
+                               ls);
+        kernels::ihc_pre_norm(static_cast<const float*>(impl_->d_la_h.p),
+                              static_cast<const float*>(impl_->d_la_pre.p), tgt.ffn_norm, nt, S, H,
+                              impl_->cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(impl_->d_la_nb.p),
+                              static_cast<float*>(impl_->d_la_nf.p), ls, nullptr,
+                              static_cast<float*>(impl_->d_la_scr.p));
+        impl_->project_router(tgt, static_cast<const __nv_bfloat16*>(impl_->d_la_nb.p),
+                              static_cast<const float*>(impl_->d_la_nf.p), nt,
+                              static_cast<float*>(impl_->d_la_rlg.p), ls);
+        kernels::route_sigmoid_bias(static_cast<const float*>(impl_->d_la_rlg.p), tgt.router_bias,
+                                    nt, int(impl_->cfg.num_experts), 24,
+                                    impl_->cfg.routed_scaling_factor,
+                                    static_cast<std::int32_t*>(impl_->d_la_ids.p),
+                                    static_cast<float*>(impl_->d_la_wt.p), ls, {});
+        kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(impl_->d_la_ids.p),
+                                          nt, 24, std::uint32_t(tgt.moe_idx), kind,
+                                          impl_->delivery->lookahead_seq_device(),
+                                          impl_->delivery->lookahead_ring_device(), ls,
+                                          static_cast<const float*>(impl_->d_la_wt.p));
+    };
+    emit_layer(impl_->layers[1], kLookaheadPreL1);
+    if (impl_->delivery->lookahead_wants_pre2() && impl_->cfg.num_hidden_layers > 2 &&
+        !impl_->layers[2].is_dense) {
+        emit_layer(impl_->layers[2], kLookaheadPreL2);
+    }
+    if (use_ls) {
+        check_cuda(cudaEventRecord(impl_->la_done, ls), "pre-verify la done");
+        impl_->pre_verify_la_pending = true;
+    }
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
@@ -4627,6 +5137,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     }
     impl_->prepare_engram(seqs_u32, tokens, true, false, h_pos);
     impl_->staged->record(impl_->stream);
+    impl_->join_pre_verify_la();
     const auto graph_key = make_executor_graph_key(T, Phase::Speculative);
     const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
                            !std::getenv("NINFER_NO_VERIFY_GRAPH") &&
@@ -4635,25 +5146,37 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     if (can_graph) {
         auto it = impl_->decode_graphs.find(graph_key);
         if (it == impl_->decode_graphs.end()) {
+            std::size_t free_b = 0, total_b = 0;
+            const bool room = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+                              free_b >= (48ULL << 20);
             bool ok = false;
-            try {
-                auto& entry = impl_->decode_graphs[graph_key];
-                entry.def.capture(impl_->stream, [&]() {
-                    impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative);
-                });
-                entry.exec.instantiate(entry.def);
-                std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d (verify)\n", T,
-                             int(bool(impl_->delivery)));
-                entry.exec.launch(impl_->stream);
-                ok = true;
-            } catch (const std::exception& e) {
-                impl_->decode_graphs.erase(graph_key);
+            if (room) {
+                try {
+                    DecodeGraphDefinition def;
+                    def.capture(impl_->stream, [&]() {
+                        impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1,
+                                            Phase::Speculative);
+                    });
+                    auto& entry = impl_->decode_graphs[graph_key];
+                    entry.exec.instantiate(def);
+                    std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d (verify)\n", T,
+                                 int(bool(impl_->delivery)));
+                    entry.exec.launch(impl_->stream);
+                    ok = true;
+                } catch (const std::exception& e) {
+                    impl_->decode_graphs.erase(graph_key);
+                    impl_->graph_oom_t[graph_key] = true;
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                                 "Hy4 graph capture T=%d skipped (%s); falling back to eager\n",
+                                 T, e.what());
+                }
+            } else {
                 impl_->graph_oom_t[graph_key] = true;
-                (void)cudaGetLastError();
-                std::fprintf(stderr, "Hy4 graph capture T=%d skipped (%s); falling back to eager\n",
-                             T, e.what());
             }
-            if (!ok) { impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative); }
+            if (!ok) {
+                impl_->execute_body(T, 0, true, T, nullptr, false, 0, -1, Phase::Speculative);
+            }
         } else {
             it->second.exec.launch(impl_->stream);
             ++impl_->graph_replays;

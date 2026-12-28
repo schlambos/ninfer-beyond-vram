@@ -32,6 +32,10 @@
 #include <string>
 #include <vector>
 
+namespace ninfer::ops {
+struct SamplingConfig;
+}
+
 namespace ninfer::models::hy4_flash {
 
 struct InsufficientMemory : DeviceMemoryExhausted {
@@ -148,7 +152,11 @@ public:
     std::int32_t dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
                               std::uint32_t max_draft, std::int32_t* out_tokens,
                               float* out_conf,
-                              std::function<bool(const float*, int)> need = {});
+                              std::function<bool(const float*, int)> need = {},
+                              const ops::SamplingConfig* sampler = nullptr,
+                              std::int32_t sample_length = 0);
+    // Emit multi-token Layer-1 (+ optional Layer-2) lookahead on la_stream before verify().
+    void pre_verify_lookahead(std::span<const std::int32_t> tokens);
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     // The columns each verification row committed. Until this is called the round's routes are
