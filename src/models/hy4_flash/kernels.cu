@@ -2617,7 +2617,7 @@ bool mla_attention_tensorcore_prefill(const MlaAttentionArgs& a, cudaStream_t st
 void prepare_decode_mla_mma() noexcept {
     static const bool enabled = []() {
         const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
     if (!enabled) { return; }
     (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_g1(),
@@ -2626,6 +2626,9 @@ void prepare_decode_mla_mma() noexcept {
     (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_g2(),
                                      mma_decode::attend_mma_split_kernel<2>,
                                      mma_decode::mma_decode_smem<2>());
+    (void)mma_decode::mma_smem_ready(mma_decode::smem_cache_dfly(),
+                                     mma_decode::attend_dfly21_mma_kernel,
+                                     mma_decode::dfly21_mma_smem());
 }
 
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
@@ -3407,6 +3410,10 @@ void dfly21_mtp_add_gates(float* h, const float* fused, const float* gate0, cons
 
 void dfly21_mla_attention(const Dfly21MlaArgs& args, cudaStream_t stream) {
     if (args.K <= 0 || args.heads <= 0) { return; }
+    if (mma_decode::dfly21_mla_attention_mma(args, stream)) {
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     dfly21_mla_attention_kernel<<<args.K * args.heads, 128, 0, stream>>>(args);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }

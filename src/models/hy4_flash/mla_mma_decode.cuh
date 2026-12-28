@@ -87,13 +87,12 @@ __device__ __forceinline__ void mma16816h(float (&c)[4], const std::uint32_t (&a
 
 #endif // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
-// Dynamic shared memory bytes for G groups of 16 heads (G=1: 62,912 B; G=2: 88,448 B).
-// Includes ph_lo for 2-FP16 (Ozaki-style ~22-bit mantissa) P@V accumulation.
-// Both fit inside sm_86's 100 KiB (102,400 B) max dynamic shared memory per block.
+// Dynamic shared memory bytes for G groups of 16 heads (G=1: 61,632 B; G=2: 85,888 B).
+// Single-FP16 P@V MMA (Ozaki ph_lo stripped: 2x fewer P@V Tensor Core MMAs, lower SMEM/regs).
 template <int G>
 constexpr std::size_t mma_decode_smem() {
     constexpr int M = 16 * G;
-    return (std::size_t(M) * kLd + std::size_t(kMmaCells) * kLd + std::size_t(2 * M) * kPLd) *
+    return (std::size_t(M) * kLd + std::size_t(kMmaCells) * kLd + std::size_t(M) * kPLd) *
                sizeof(std::uint16_t) +
            (std::size_t(2) * M * 32 + std::size_t(3) * M) * sizeof(float);
 }
@@ -188,11 +187,10 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
     }
 
     extern __shared__ __align__(16) unsigned char smraw[];
-    std::uint16_t* qh    = reinterpret_cast<std::uint16_t*>(smraw);
-    std::uint16_t* ks    = qh + M * kLd;
-    std::uint16_t* ph    = ks + kMmaCells * kLd;
-    std::uint16_t* ph_lo = ph + M * kPLd;
-    float* sp            = reinterpret_cast<float*>(ph_lo + M * kPLd); // [2][M][32]
+    std::uint16_t* qh = reinterpret_cast<std::uint16_t*>(smraw);
+    std::uint16_t* ks = qh + M * kLd;
+    std::uint16_t* ph = ks + kMmaCells * kLd;
+    float* sp         = reinterpret_cast<float*>(ph + M * kPLd); // [2][M][32]
     float* alpha_s       = sp + 2 * M * 32;
     float* l_s           = alpha_s + M;
     float* m_s           = l_s + M;
@@ -334,10 +332,7 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
             }
             l[hh]                  = l[hh] * alpha + sum;
             m[hh]                  = nm;
-            const __half p_hi_h    = __float2half_rn(p);
-            const __half p_lo_h    = __float2half_rn((p - __half2float(p_hi_h)) * 2048.0F);
-            ph[h * kPLd + lane]    = __half_as_ushort(p_hi_h);
-            ph_lo[h * kPLd + lane] = __half_as_ushort(p_lo_h);
+            ph[h * kPLd + lane]    = __half_as_ushort(__float2half_rn(p));
             if (lane == 0) {
                 alpha_s[h] = alpha;
                 l_s[h]     = l[hh];
@@ -346,10 +341,8 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
         }
         __syncthreads();
 
-        // O = O * alpha + (P_hi + P_lo * 2^-11) @ V (FP16 Tensor Core, FP32 accumulate;
-        // dual-FP16 probability split eliminates FP16 P rounding error across long contexts).
+        // O = O * alpha + P @ V (single-FP16 Tensor Core MMA, FP32 accumulate).
         {
-            constexpr float kInvLoScale = 1.0F / 2048.0F;
             const float a0 = alpha_s[rg * 16 + (lane >> 2)];
             const float a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
 #pragma unroll
@@ -361,10 +354,8 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
             }
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
-                std::uint32_t ah[4], ah_lo[4];
+                std::uint32_t ah[4];
                 ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
-                ldsm4(ah_lo,
-                      ph_lo + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
 #pragma unroll
                 for (int jj = 0; jj < 4 * G; ++jj) {
                     std::uint32_t b[4];
@@ -372,15 +363,6 @@ __global__ void __launch_bounds__(256) attend_mma_split_kernel(MlaAttentionArgs 
                                   (id >> 1) * 8);
                     mma16816h(acc[2 * jj], ah, b[0], b[1]);
                     mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
-                    float lo0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-                    float lo1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-                    mma16816h(lo0, ah_lo, b[0], b[1]);
-                    mma16816h(lo1, ah_lo, b[2], b[3]);
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        acc[2 * jj][e]     = fmaf(lo0[e], kInvLoScale, acc[2 * jj][e]);
-                        acc[2 * jj + 1][e] = fmaf(lo1[e], kInvLoScale, acc[2 * jj + 1][e]);
-                    }
                 }
             }
         }
@@ -468,6 +450,240 @@ __global__ void mla_attention_reduce_mma_kernel(MlaAttentionArgs a) {
 // Returns chosen split count (<= 32) satisfying tokens * splits <= 64, fitting existing
 // d_attn_partial allocated as mla_attention_workspace_floats(8, max_nh, 512, 8).
 // Override with NINFER_HY4_DECODE_MLA_MMA_SPLITS (1..32, capped so tokens * splits <= 64).
+// Single-pass FP16 Tensor-Core MLA attention for DFly2.1 drafter (16 heads/CTA, grid=(heads/16, K)).
+// Handles target sparse/dense history + draft_k[0..draft_k_offset+q] + optional sinks with zero
+// extra workspace buffer (61,664 B dynamic SMEM).
+constexpr std::size_t dfly21_mma_smem() { return mma_decode_smem<1>() + 32; }
+
+__global__ void __launch_bounds__(256) attend_dfly21_mma_kernel(Dfly21MlaArgs a) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    constexpr int G    = 1;
+    constexpr int W    = kRowWidth;              // 576
+    constexpr int W8   = W / 8;                  // 72
+    constexpr int M    = 16;                     // 16 heads per CTA
+    constexpr int kPer = (kMmaCells * W8) / 256; // 9
+
+    const int tid  = threadIdx.x;
+    const int w    = tid >> 5;
+    const int lane = tid & 31;
+    const int h0   = blockIdx.x * M;
+    const int q    = blockIdx.y;
+    if (q >= a.K || h0 >= a.heads) { return; }
+
+    const int vc       = a.vis_count ? a.vis_count[0] : 0;
+    const bool indexed = (vc > 0 && a.vis_pos != nullptr);
+    const int n_hist   = (a.hist_cache != nullptr) ? (indexed ? vc : a.anchor_pos) : 0;
+    const int n_self   = a.causal ? (a.draft_k_offset + q + 1) : (a.draft_k_offset + a.K);
+    const int total_n  = n_hist + n_self;
+
+    extern __shared__ __align__(16) unsigned char smraw[];
+    std::uint16_t* qh     = reinterpret_cast<std::uint16_t*>(smraw);
+    std::uint16_t* ks     = qh + M * kLd;
+    std::uint16_t* ph     = ks + kMmaCells * kLd;
+    float* sp             = reinterpret_cast<float*>(ph + M * kPLd); // [2][M][32]
+    float* alpha_s        = sp + 2 * M * 32;
+    float* l_s            = alpha_s + M;
+    float* m_s            = l_s + M;
+    std::uint8_t* s_valid = reinterpret_cast<std::uint8_t*>(m_s + M);
+
+    const std::uint16_t* q_src =
+        reinterpret_cast<const std::uint16_t*>(a.q + (std::int64_t(q) * a.heads + h0) * W);
+    const std::uint16_t* hc = reinterpret_cast<const std::uint16_t*>(a.hist_cache);
+    const std::uint16_t* dk = reinterpret_cast<const std::uint16_t*>(a.draft_k);
+
+#pragma unroll
+    for (int i = tid; i < M * W8; i += 256) {
+        const int h = i / W8;
+        const int e = i - h * W8;
+        *reinterpret_cast<uint4*>(qh + h * kLd + e * 8) =
+            reinterpret_cast<const uint4*>(q_src)[i];
+    }
+
+    float m[2] = {-1e30F, -1e30F};
+    float l[2] = {0.0F, 0.0F};
+    if (tid < M) {
+        m_s[tid] = -1e30F;
+        l_s[tid] = 0.0F;
+    }
+
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0F;
+    }
+
+    const int id = lane >> 3;
+    const int r8 = lane & 7;
+    const int dq = w;
+    const int kh = w & 1;
+    const int cp = w >> 1;
+
+    uint4 pre[kPer];
+    auto fetch = [&](int j0) {
+        const int tn = min(kMmaCells, total_n - j0);
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i  = tid + k * 256;
+            const int c  = i / W8;
+            const int ch = i - c * W8;
+            pre[k]       = make_uint4(0, 0, 0, 0);
+            if (c < tn) {
+                const int j = j0 + c;
+                if (j < n_hist) {
+                    const int kp = indexed ? a.vis_pos[j] : j;
+                    if (kp >= 0 && kp < a.anchor_pos) {
+                        pre[k] = *reinterpret_cast<const uint4*>(hc + std::size_t(kp) * W + ch * 8);
+                    }
+                } else {
+                    const int ci = j - n_hist;
+                    pre[k] = *reinterpret_cast<const uint4*>(dk + std::size_t(ci) * W + ch * 8);
+                }
+            }
+        }
+    };
+
+    const float scale = a.scale;
+    if (total_n > 0) { fetch(0); }
+    for (int j0 = 0; j0 < total_n; j0 += kMmaCells) {
+        const int tn = min(kMmaCells, total_n - j0);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i  = tid + k * 256;
+            const int c  = i / W8;
+            const int ch = i - c * W8;
+            *reinterpret_cast<uint4*>(ks + c * kLd + ch * 8) = pre[k];
+        }
+        if (tid < kMmaCells) {
+            std::uint8_t ok = 0;
+            if (tid < tn) {
+                const int j = j0 + tid;
+                if (j < n_hist) {
+                    const int kp = indexed ? a.vis_pos[j] : j;
+                    ok           = (kp >= 0 && kp < a.anchor_pos) ? std::uint8_t{1} : std::uint8_t{0};
+                } else {
+                    ok = 1;
+                }
+            }
+            s_valid[tid] = ok;
+        }
+        __syncthreads();
+        if (j0 + kMmaCells < total_n) { fetch(j0 + kMmaCells); }
+
+        // S = Q @ K^T
+        {
+            float cf[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+            for (int kk = 0; kk < 9; ++kk) {
+                const int kb = (kh * 18 + kk * 2) * 16;
+                std::uint32_t b[4];
+                ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
+#pragma unroll
+                for (int s2 = 0; s2 < 2; ++s2) {
+                    const int kd = kb + s2 * 16;
+                    std::uint32_t ah[4];
+                    ldsm4(ah, qh + ((id & 1) * 8 + r8) * kLd + kd + (id >> 1) * 8);
+                    mma16816h(cf, ah, b[2 * s2], b[2 * s2 + 1]);
+                }
+            }
+            const int row                 = lane >> 2;
+            const int col                 = cp * 8 + (lane & 3) * 2;
+            sp[(kh * M + row) * 32 + col]         = cf[0];
+            sp[(kh * M + row) * 32 + col + 1]     = cf[1];
+            sp[(kh * M + row + 8) * 32 + col]     = cf[2];
+            sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
+        }
+        __syncthreads();
+
+        // Online softmax
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h      = w * 2 + hh;
+            const bool valid = (lane < tn) && (s_valid[lane] != 0);
+            const float sc   = valid ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) * scale : -1e30F;
+            float mx         = sc;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, o));
+            }
+            const float nm    = fmaxf(m[hh], mx);
+            const float alpha = (m[hh] <= -1e29F || nm <= -1e29F) ? 0.0F : expf(m[hh] - nm);
+            const float p     = (valid && nm > -1e29F) ? expf(sc - nm) : 0.0F;
+            float sum         = p;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffU, sum, o);
+            }
+            l[hh]               = l[hh] * alpha + sum;
+            m[hh]               = nm;
+            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
+            if (lane == 0) {
+                alpha_s[h] = alpha;
+                l_s[h]     = l[hh];
+                m_s[h]     = nm;
+            }
+        }
+        __syncthreads();
+
+        // O = O * alpha + P @ V
+        {
+            const float a0 = alpha_s[lane >> 2];
+            const float a1 = alpha_s[(lane >> 2) + 8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j][0] *= a0;
+                acc[j][1] *= a0;
+                acc[j][2] *= a1;
+                acc[j][3] *= a1;
+            }
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                std::uint32_t ah[4];
+                ldsm4(ah, ph + ((id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    std::uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 +
+                                  (id >> 1) * 8);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Finalize directly into BF16 output (fold optional sinks).
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    auto calc_inv = [&](int row) -> float {
+        const float mv = m_s[row], lv = l_s[row];
+        if (a.sinks != nullptr) {
+            const float sink  = a.sinks[h0 + row];
+            const float m_fin = fmaxf(mv, sink);
+            const float s_old = (mv <= -1e29F) ? 0.0F : expf(mv - m_fin);
+            const float denom = lv * s_old + expf(sink - m_fin);
+            return (denom > 0.0F) ? (s_old / denom) : 0.0F;
+        }
+        return (lv > 0.0F) ? (1.0F / lv) : 0.0F;
+    };
+    const float inv0 = calc_inv(row0);
+    const float inv1 = calc_inv(row1);
+    __nv_bfloat16* o0 = a.out + (std::int64_t(q) * a.heads + h0 + row0) * kKvLora;
+    __nv_bfloat16* o1 = a.out + (std::int64_t(q) * a.heads + h0 + row1) * kKvLora;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = dq * 64 + j * 8 + (lane & 3) * 2;
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[j][0] * inv0, acc[j][1] * inv0);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[j][2] * inv1, acc[j][3] * inv1);
+        *reinterpret_cast<__nv_bfloat162*>(o0 + d) = b0;
+        *reinterpret_cast<__nv_bfloat162*>(o1 + d) = b1;
+    }
+#else
+    (void)a;
+#endif
+}
+
 inline int decode_mma_splits(int tokens) noexcept {
     static const int override_splits = []() {
         const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA_SPLITS");
@@ -475,13 +691,15 @@ inline int decode_mma_splits(int tokens) noexcept {
         const long v = std::strtol(e, nullptr, 10);
         return (v >= 1 && v <= 32) ? int(v) : 0;
     }();
-    const int max_safe = (tokens > 0) ? (64 / tokens) : 8;
+    const int max_safe = (tokens > 0) ? (64 / tokens > 1 ? 64 / tokens : 1) : 8;
     if (override_splits > 0) {
         return override_splits < max_safe ? override_splits : max_safe;
     }
     if (tokens <= 2) { return 32; }
     if (tokens <= 4) { return 16; }
-    return 8;
+    if (tokens <= 8) { return 8; }
+    if (tokens <= 16) { return 4; }
+    return max_safe < 2 ? max_safe : 2;
 }
 
 inline MmaSmemCache& smem_cache_g1() noexcept {
@@ -492,14 +710,18 @@ inline MmaSmemCache& smem_cache_g2() noexcept {
     static MmaSmemCache cache;
     return cache;
 }
+inline MmaSmemCache& smem_cache_dfly() noexcept {
+    static MmaSmemCache cache;
+    return cache;
+}
 
 inline bool mla_attention_decode_mma(const MlaAttentionArgs& args, int* out_splits,
                                      cudaStream_t stream) {
     static const bool enabled = []() {
         const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
-    if (!enabled || args.prefill_pos0 >= 0 || args.tokens < 1 || args.tokens > 8 ||
+    if (!enabled || args.prefill_pos0 >= 0 || args.tokens < 1 || args.tokens > 32 ||
         args.kv_lora != kKvLora || args.qk_rope != kQkRope || (args.heads % 16) != 0 ||
         args.partial == nullptr || args.q == nullptr || args.cache == nullptr) {
         return false;
@@ -528,6 +750,28 @@ inline bool mla_attention_decode_mma(const MlaAttentionArgs& args, int* out_spli
                                      stream>>>(ma);
     }
     if (out_splits != nullptr) { *out_splits = mma_splits; }
+    return true;
+}
+
+inline bool dfly21_mla_attention_mma(const Dfly21MlaArgs& args, cudaStream_t stream) {
+    static const bool enabled = []() {
+        const char* e = std::getenv("NINFER_HY4_DECODE_MLA_MMA");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled || args.K < 1 || args.kv_lora != kKvLora || args.qk_rope != kQkRope ||
+        (args.heads % 16) != 0 || args.q == nullptr || args.draft_k == nullptr ||
+        args.out == nullptr) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(args.q) |
+          reinterpret_cast<std::uintptr_t>(args.draft_k) |
+          reinterpret_cast<std::uintptr_t>(args.hist_cache)) &
+         15ULL) != 0) {
+        return false;
+    }
+    constexpr std::size_t smem = dfly21_mma_smem();
+    if (!mma_smem_ready(smem_cache_dfly(), attend_dfly21_mma_kernel, smem)) { return false; }
+    attend_dfly21_mma_kernel<<<dim3(args.heads / 16, args.K), 256, smem, stream>>>(args);
     return true;
 }
 
