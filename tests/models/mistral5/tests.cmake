@@ -71,3 +71,18 @@ set_tests_properties(ninfer_mistral5_pp2_concurrency_real_test PROPERTIES
 add_test(NAME ninfer_mistral5_pp2_concurrency_host_test
   COMMAND ninfer_mistral5_pp2_concurrency_real_test --self-test)
 set_tests_properties(ninfer_mistral5_pp2_concurrency_host_test PROPERTIES TIMEOUT 30)
+
+ninfer_add_test(ninfer_mistral5_engram_graft_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_graft.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core ninfer_text ninfer::json)
+set_tests_properties(ninfer_mistral5_engram_graft_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_engram_graft_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_graft_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)
+set_tests_properties(ninfer_mistral5_engram_graft_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_engram_graft_cuda_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_graft_cuda.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core ninfer_text ninfer::json)
+set_tests_properties(ninfer_mistral5_engram_graft_cuda_test PROPERTIES SKIP_RETURN_CODE 77)

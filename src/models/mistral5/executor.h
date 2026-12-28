@@ -82,6 +82,8 @@ struct Options {
     // attention rows (0: none; --kv-page-budget), a pool of this size on each pipeline stage. It
     // takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
+    // --engram-graft PATH: the cross-tokenizer Engram graft sidecar. Empty: off.
+    std::string engram_graft;
 };
 
 struct Memory {
