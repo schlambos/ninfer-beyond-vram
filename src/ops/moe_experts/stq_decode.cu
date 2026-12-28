@@ -78,6 +78,9 @@ __host__ __device__ constexpr int width_index(int bits) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 template <int kBits>
 using Window = NarrowWindow<kBits, true>;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+template <int kBits>
+using Window = NarrowWindow<kBits, kBits != 4>;
 #else
 template <int kBits>
 using Window = NarrowWindow<kBits, kBits == 4>;
@@ -99,12 +102,16 @@ struct Bank {
     const std::uint8_t* widths = nullptr; // of each expert, where they differ
     float factors[kWidths]     = {};
     int width                  = 0;
+    bool norm_offsets          = true;
 
     __device__ __forceinline__ Matrix of(int e) const {
         Matrix m;
         m.tiles = static_cast<const std::uint32_t*>(tiles[e]);
-        m.norms = reinterpret_cast<const __nv_bfloat16*>(
-            reinterpret_cast<const char*>(m.tiles) + reinterpret_cast<std::uintptr_t>(norms[e]));
+        m.norms = norm_offsets
+                      ? reinterpret_cast<const __nv_bfloat16*>(
+                            reinterpret_cast<const char*>(m.tiles) +
+                            reinterpret_cast<std::uintptr_t>(norms[e]))
+                      : static_cast<const __nv_bfloat16*>(norms[e]);
         m.bits   = widths != nullptr ? widths[e] : width;
         m.factor = factors[width_index(m.bits)];
         return m;
@@ -135,19 +142,21 @@ struct UpCall {
     Input input, shared_input;
     float* out      = nullptr; // [pairs + tokens][2 * rows]
     Record* records = nullptr;
-    int rows = 0, k = 0, top = 0, pairs = 0;
+    int rows = 0, out_rows = 0, k = 0, top = 0, pairs = 0;
     bool missing = false;
 };
 
-constexpr int kUpWarps = 8;
+constexpr int kUpWarps = 4; // tuned for sm_86 RTX 3090 (19.7 us T=1, 22.3 us T=8 MMA)
 constexpr int kColumns = 4; // that share a decoded tile
 
-// The tiles of a group of up_rows, and whether the next group is on its way while one is
-// multiplied. Pascal takes 211 us instead of 254 for a call of one token with fewer registers
-// (Tesla P40).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 template <int kC>
 inline constexpr int kUpGroup = kC == 1 ? 2 : kGroup;
+template <int kC>
+inline constexpr bool kUpAhead = false;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+template <int kC>
+inline constexpr int kUpGroup = kGroup;
 template <int kC>
 inline constexpr bool kUpAhead = false;
 #else
@@ -156,6 +165,89 @@ inline constexpr int kUpGroup = kGroup;
 template <int kC>
 inline constexpr bool kUpAhead = kC == 1;
 #endif
+
+// INT8 Tensor Core mma.sync.m16n8k32 up-projection for 2..8 pairs sharing one expert (bit-exact
+// with up_rows, 1.5x-2.9x faster on sm_86).
+template <int kBits>
+__device__ __forceinline__ void
+up_rows_mma(const Matrix& m, int band, int k, const Input& input, const int* inputs,
+            const int* pairs, int n, float* out, int out_rows, int first_row,
+            int (&partial)[kUpWarps][8][kTile]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kWords = orbit::format(kBits).tile_words(), kEach = 4;
+    const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, quad = lane % 4;
+    const int tiles = k / kTile, last = tiles - 1, groups = (tiles + kEach - 1) / kEach;
+    const int whole = tiles / kEach;
+    const Window<kBits> window(lane);
+    const auto* own = m.tiles + std::int64_t(band) * tiles * kWords;
+    TileCursor<kBits, Window<kBits>> from(window, own + std::int64_t(warp) * kEach * kWords);
+    const int my_col = min(lane / 4, n - 1);
+    const std::uint32_t* x_row = input.codes + std::int64_t(inputs[my_col]) * (k / 4);
+    int mma_sums[4]            = {0, 0, 0, 0};
+    for (int g = warp; g < groups; g += kUpWarps) {
+        uint2 words[kEach];
+        if (g < whole) {
+#pragma unroll
+            for (int i = 0; i < kEach; ++i) { words[i] = from.words(window, i); }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kEach; ++i) {
+                words[i] = from.words_at(window, min(i, last - g * kEach) * kWords);
+            }
+        }
+        from.move(kUpWarps * kEach);
+        const int tile = g * kEach + quad;
+        uint4 v        = make_uint4(0, 0, 0, 0);
+        if (tile < tiles) {
+            const std::uint32_t* at = x_row + std::int64_t(tile) * 4;
+            v = (reinterpret_cast<std::uintptr_t>(at) % 16 == 0)
+                    ? *reinterpret_cast<const uint4*>(at)
+                    : make_uint4(at[0], at[1], at[2], at[3]);
+        }
+        std::uint32_t w[4] = {__byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                              __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632)};
+        const auto sw = [&](std::uint32_t& a, std::uint32_t& b, std::uint32_t& cc,
+                            std::uint32_t& d, int bit) {
+            if (quad & bit) {
+                std::uint32_t t = a; a = b; b = t;
+                t = cc; cc = d; d = t;
+            }
+            b = __shfl_xor_sync(0xFFFFFFFFU, b, bit);
+            d = __shfl_xor_sync(0xFFFFFFFFU, d, bit);
+            if (quad & bit) {
+                std::uint32_t t = a; a = b; b = t;
+                t = cc; cc = d; d = t;
+            }
+        };
+        sw(w[0], w[2], w[1], w[3], 2);
+        sw(w[0], w[1], w[2], w[3], 1);
+        uint2 codes[kEach];
+#pragma unroll
+        for (int i = 0; i < kEach; ++i) {
+            codes[i] = (g < whole || g * kEach + i < tiles) ? window.codes(words[i])
+                                                            : make_uint2(0, 0);
+        }
+        orbit::cuda::multiply_tiles(mma_sums, codes[0], codes[1], w[0], w[1]);
+        orbit::cuda::multiply_tiles(mma_sums, codes[2], codes[3], w[2], w[3]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int j   = quad * 2 + (i & 1);
+        const int row = (lane >> 2) + (i >> 1) * 8;
+        partial[warp][j][row] = mma_sums[i];
+    }
+    __syncthreads();
+    for (int i = thread; i < n * kTile; i += kUpWarps * 32) {
+        const int j = i / kTile, row = i % kTile;
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < kUpWarps; ++w) { sum += partial[w][j][row]; }
+        const float norm   = __bfloat162float(m.norms[band * kTile + row]);
+        const float scaled = __fmul_rn(__fmul_rn(float(sum), input.scales[inputs[j]]), norm);
+        out[std::int64_t(pairs[j]) * out_rows + first_row + row] = __fmul_rn(scaled, m.factor);
+    }
+#endif
+}
 
 // The words of a group of tiles in kB bands and a lane's halves of their inputs for kC columns.
 template <int kC, int kB>
@@ -169,7 +261,7 @@ struct Group {
 template <int kBits, int kC, int kB>
 __device__ __forceinline__ void
 up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs, const int* pairs,
-        int n, float* out, int out_rows, int first_row, int (&partial)[kUpWarps][kColumns][kTile]) {
+        int n, float* out, int out_rows, int first_row, int (&partial)[kUpWarps][8][kTile]) {
     constexpr int kWords = orbit::format(kBits).tile_words(), kEach = kUpGroup<kC>;
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
     const int tiles = k / kTile, last = tiles - 1, groups = (tiles + kEach - 1) / kEach;
@@ -284,12 +376,12 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
 // the pairs are the shared expert's, whose gate and up are matrices of their own. kC: 1 in a call
 // of one token, whose blocks take kOneBands bands, three of them on a multiprocessor (RTX
 // 4090: 14.6 us where one band and four blocks took 16.0).
-constexpr int kOneBands = 2;
+constexpr int kOneBands = 1; // tuned for sm_86 RTX 3090
 
 template <int kC>
 __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_kernel(UpCall c) {
     ninfer::pdl::arch_enter();
-    __shared__ int partial[kUpWarps][kColumns][kTile];
+    __shared__ int partial[kUpWarps][8][kTile];
     __shared__ int pairs[kStqDecodeTokens], inputs[kStqDecodeTokens], count;
     const int slot = int(blockIdx.y), lane = int(threadIdx.x) % 32;
     const bool shared = slot >= c.pairs;
@@ -345,14 +437,25 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
     const int own       = shared ? band % half : band;
     const Input& input  = shared ? c.shared_input : c.input;
     const int first_row = band * kTile;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define NINFER_STQ_UP(kBits)                                                                       \
     if (kC == 1 || n == 1) {                                                                       \
-        up_rows<kBits, 1, kB>(m, own, c.k, input, inputs, pairs, 1, c.out, 2 * c.rows, first_row,  \
+        up_rows<kBits, 1, kB>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows, first_row,  \
                               partial);                                                            \
     } else if constexpr (kC != 1) {                                                                \
-        up_rows<kBits, kC, 1>(m, own, c.k, input, inputs, pairs, n, c.out, 2 * c.rows, first_row,  \
+        up_rows_mma<kBits>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows, first_row,     \
+                           partial);                                                               \
+    }
+#else
+#define NINFER_STQ_UP(kBits)                                                                       \
+    if (kC == 1 || n == 1) {                                                                       \
+        up_rows<kBits, 1, kB>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows, first_row,  \
+                              partial);                                                            \
+    } else if constexpr (kC != 1) {                                                                \
+        up_rows<kBits, kC, 1>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows, first_row,  \
                               partial);                                                            \
     }
+#endif
     NINFER_STQ_SWITCH(m.bits, NINFER_STQ_UP)
 #undef NINFER_STQ_UP
 }
@@ -367,6 +470,7 @@ struct DownCall {
     const std::int32_t* product_count = nullptr;
     float* y                          = nullptr;
     unsigned long long* fixed         = nullptr;
+    __nv_bfloat16* products_bf16      = nullptr;
     int rows = 0, k = 0, top = 0, pairs = 0, tokens = 0;
 };
 
@@ -465,22 +569,66 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
     }
         NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_CODES)
 #undef NINFER_STQ_CODES
-        for (int j = 0; j < r.n; ++j) {
-            if (j > 0) { inputs_of(r.pairs[j], item % groups, x); }
-            int low = 0, high = 0;
-#pragma unroll
-            for (int i = 0; i < kGroup; ++i) {
-                const int four = int(__byte_perm(x[i].x, x[i].y, halves));
-                low            = orbit::cuda::dot4(four, int(codes[i].x), low);
-                high           = orbit::cuda::dot4(four, int(codes[i].y), high);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (r.n >= 2) {
+            const int group   = item % groups;
+            const int pair_in = r.pairs[min(lane / 4, r.n - 1)];
+            const int tile    = group * kGroup + column;
+            uint4 v           = make_uint4(0, 0, 0, 0);
+            if (tile <= last) {
+                const std::uint32_t* at =
+                    c.input.codes + std::int64_t(pair_in) * (c.k / 4) + std::int64_t(tile) * 4;
+                v = (reinterpret_cast<std::uintptr_t>(at) % 16 == 0)
+                        ? *reinterpret_cast<const uint4*>(at)
+                        : make_uint4(at[0], at[1], at[2], at[3]);
             }
-            low += __shfl_xor_sync(0xFFFFFFFFU, low, 1);
-            low += __shfl_xor_sync(0xFFFFFFFFU, low, 2);
-            high += __shfl_xor_sync(0xFFFFFFFFU, high, 1);
-            high += __shfl_xor_sync(0xFFFFFFFFU, high, 2);
-            if (column == 0) {
-                atomicAdd(&total[r.pairs[j]][lane / 4], low);
-                atomicAdd(&total[r.pairs[j]][lane / 4 + 8], high);
+            std::uint32_t w[4] = {__byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                                  __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632)};
+            const auto sw = [&](std::uint32_t& a, std::uint32_t& b, std::uint32_t& cc,
+                                std::uint32_t& d, int bit) {
+                if (column & bit) {
+                    std::uint32_t t = a; a = b; b = t;
+                    t = cc; cc = d; d = t;
+                }
+                b = __shfl_xor_sync(0xFFFFFFFFU, b, bit);
+                d = __shfl_xor_sync(0xFFFFFFFFU, d, bit);
+                if (column & bit) {
+                    std::uint32_t t = a; a = b; b = t;
+                    t = cc; cc = d; d = t;
+                }
+            };
+            sw(w[0], w[2], w[1], w[3], 2);
+            sw(w[0], w[1], w[2], w[3], 1);
+            int mma_sums[4] = {0, 0, 0, 0};
+            orbit::cuda::multiply_tiles(mma_sums, codes[0], codes[1], w[0], w[1]);
+            orbit::cuda::multiply_tiles(mma_sums, codes[2], codes[3], w[2], w[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j = column * 2 + (i & 1);
+                if (j < r.n) {
+                    atomicAdd(&total[r.pairs[j]][lane / 4 + (i >> 1) * 8], mma_sums[i]);
+                }
+            }
+        } else
+#endif
+        {
+            for (int j = 0; j < r.n; ++j) {
+                if (j > 0) { inputs_of(r.pairs[j], item % groups, x); }
+                int low = 0, high = 0;
+#pragma unroll
+                for (int i = 0; i < kGroup; ++i) {
+                    const int four = int(__byte_perm(x[i].x, x[i].y, halves));
+                    low            = orbit::cuda::dot4(four, int(codes[i].x), low);
+                    high           = orbit::cuda::dot4(four, int(codes[i].y), high);
+                }
+                low += __shfl_xor_sync(0xFFFFFFFFU, low, 1);
+                low += __shfl_xor_sync(0xFFFFFFFFU, low, 2);
+                high += __shfl_xor_sync(0xFFFFFFFFU, high, 1);
+                high += __shfl_xor_sync(0xFFFFFFFFU, high, 2);
+                if (column == 0) {
+                    atomicAdd(&total[r.pairs[j]][lane / 4], low);
+                    atomicAdd(&total[r.pairs[j]][lane / 4 + 8], high);
+                }
             }
         }
     }
@@ -493,13 +641,19 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
         const float scaled =
             __fmul_rn(__fmul_rn(float(total[pair][row]), c.input.scales[pair]), norm);
         const float value = __fmul_rn(scaled, m.factor);
-        if (pair < c.pairs) {
+        if (c.products_bf16 != nullptr) {
+            if (pair < c.pairs) {
+                c.products_bf16[std::int64_t(pair) * c.rows + band * kTile + row] =
+                    __float2bfloat16_rn(value);
+            }
+        } else if (pair < c.pairs) {
             atomicAdd(&sums[pair / c.top][row],
                       static_cast<unsigned long long>(fixed_product(value, c.weights[pair])));
         } else {
             shared_rows[pair - c.pairs][row] = value;
         }
     }
+    if (c.products_bf16 != nullptr) { return; }
     if (c.products != nullptr && thread < c.tokens * kTile) {
         const int token = thread / kTile, row = thread % kTile, n = *c.product_count;
         unsigned long long sum = 0;
@@ -549,12 +703,13 @@ Matrix matrix_of(const Weight& w) {
 }
 
 Bank bank_of(const GgufExpertTable& table, const void* const* norms, const StqExpertWidths& widths,
-             std::int32_t k, const RpbhInput& basis) {
+             std::int32_t k, const RpbhInput& basis, bool norm_offsets) {
     Bank out;
-    out.tiles  = table.experts;
-    out.norms  = norms;
-    out.widths = widths.table();
-    out.width  = widths.width();
+    out.tiles        = table.experts;
+    out.norms        = norms;
+    out.widths       = widths.table();
+    out.width        = widths.width();
+    out.norm_offsets = norm_offsets;
     for (int i = 0; i < kWidths; ++i) { out.factors[i] = stq_expert_factor(kFormat[i], k, basis); }
     return out;
 }
@@ -637,6 +792,14 @@ std::size_t stq_decode_state_bytes(std::int32_t hidden, std::int32_t width, std:
     return used;
 }
 
+void stq_decode_open_bf16(const GgufMoeDecode& state, const void* x_bf16,
+                          const GgufMoeWeights& banks, cudaStream_t stream) {
+    const StqMoeWeights& stq = *banks.stq;
+    const State s            = state_of(state);
+    orbit_quantize(x_bf16, stq.input, state.hidden, state.tokens, s.rotated, s.codes, s.scales,
+                   stream);
+}
+
 void stq_decode_open(GgufMoeDecode& state, const Tensor& m, const GgufMoeWeights& banks,
                      WorkspaceArena& workspace, cudaStream_t stream) {
     const StqMoeWeights& stq = *banks.stq;
@@ -654,14 +817,18 @@ void stq_decode_open(GgufMoeDecode& state, const Tensor& m, const GgufMoeWeights
 }
 
 void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const GgufMoeWeights& banks,
-                   bool shared, bool missing, cudaStream_t stream) {
+                   bool shared, bool missing, cudaStream_t stream, bool gated,
+                   const std::int8_t* pre_codes, const float* pre_scales, bool norm_offsets) {
     const StqMoeWeights& stq = *banks.stq;
     const State s            = state_of(state);
     UpCall c;
-    c.gate_up = bank_of(banks.gate, stq.gate_up_norms, *stq.gate_up, state.hidden, stq.input);
-    c.down    = bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle);
-    c.ids     = ids;
-    c.input   = {reinterpret_cast<const std::uint32_t*>(s.codes), s.scales};
+    c.gate_up =
+        bank_of(banks.gate, stq.gate_up_norms, *stq.gate_up, state.hidden, stq.input, norm_offsets);
+    c.down =
+        bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle, norm_offsets);
+    c.ids      = ids;
+    c.input    = {reinterpret_cast<const std::uint32_t*>(pre_codes ? pre_codes : s.codes),
+                  pre_scales ? pre_scales : s.scales};
     if (shared) {
         c.shared[0] = matrix_of(*stq.shared_gate);
         c.shared[1] = matrix_of(*stq.shared_up);
@@ -671,14 +838,15 @@ void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const Gg
                 ? c.input
                 : Input{reinterpret_cast<const std::uint32_t*>(s.shared_codes), s.shared_scales};
     }
-    c.out     = s.plane;
-    c.records = s.records;
-    c.rows    = state.width;
-    c.k       = state.hidden;
-    c.top     = state.top;
-    c.pairs   = state.tokens * state.top;
-    c.missing = missing;
-    const dim3 blocks(unsigned(2 * state.width / kTile / (state.tokens == 1 ? kOneBands : 1)),
+    c.out      = s.plane;
+    c.records  = s.records;
+    c.rows     = state.width;
+    c.out_rows = (gated ? 2 : 1) * state.width;
+    c.k        = state.hidden;
+    c.top      = state.top;
+    c.pairs    = state.tokens * state.top;
+    c.missing  = missing;
+    const dim3 blocks(unsigned(c.out_rows / kTile / (state.tokens == 1 ? kOneBands : 1)),
                       unsigned(c.pairs + (shared ? 1 : 0)));
     pdl::launch_arch(blocks, kUpWarps * 32, 0, stream,
                      state.tokens == 1 ? stq_decode_up_kernel<1> : stq_decode_up_kernel<kColumns>,
@@ -690,9 +858,9 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
                      const StqDecodeSum& sum, cudaStream_t stream) {
     const StqMoeWeights& stq = *banks.stq;
     const State s            = state_of(state);
-    require((sum.y == nullptr) != (sum.fixed == nullptr) &&
-                (sum.shared == nullptr || sum.y != nullptr) && sum.weights != nullptr &&
-                sum.ids != nullptr,
+    const int outs = int(sum.y != nullptr) + int(sum.fixed != nullptr) + int(sum.products_bf16 != nullptr);
+    require(outs == 1 && (sum.shared == nullptr || sum.y != nullptr) &&
+                (sum.products_bf16 != nullptr || sum.weights != nullptr) && sum.ids != nullptr,
             "invalid sum");
     const std::int32_t pairs = state.tokens * state.top;
     MiddleCall middle;
@@ -717,6 +885,7 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
     down.product_count = sum.product_count;
     down.y             = sum.y;
     down.fixed         = sum.fixed;
+    down.products_bf16 = static_cast<__nv_bfloat16*>(sum.products_bf16);
     down.rows          = state.hidden;
     down.k             = state.width;
     down.top           = state.top;
