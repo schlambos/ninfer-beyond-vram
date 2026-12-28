@@ -33,8 +33,15 @@ struct Raon1Instance {
     // SequenceImage::lora) so states computed under different effort alphas never collide.
     using ImageHeader = LoraImageHeader<Image>;
 
+    // Part of the context image profile (context_image_profile): a prefix cache file or session slot
+    // written under another layout of the same size must not load. "-raon-kvblocks-v1": with
+    // --host-cache-sharing an image starts with the MLA rows of its whole 1,024-position blocks,
+    // block after block (models/raon1/image_layout.h); earlier builds advertised the shared-page
+    // profile but wrote the layer-major planes after the RDA state.
     std::string draft_identity() const {
-        return executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
+        std::string identity = executor && executor->draft_tokens() > 0 ? "-dflash2" : "";
+        if (executor && executor->options().image_blocks) { identity += "-raon-kvblocks-v1"; }
+        return identity;
     }
 
     // DFlash2 loads through the model binder; its device bytes are already in device_bytes(0).

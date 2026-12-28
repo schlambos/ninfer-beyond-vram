@@ -10,3 +10,6 @@ ninfer_add_test(ninfer_raon1_span_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_span_prefetch.cu"
   TEST_ARGS stress 12)
 set_tests_properties(ninfer_raon1_span_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_raon1_image_layout_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_raon1_image_layout.cpp")

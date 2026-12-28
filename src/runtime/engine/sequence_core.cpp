@@ -60,6 +60,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -392,6 +393,46 @@ struct SequenceCore<Instance>::Impl {
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
+    // NINFER_PREFIX_DEBUG=1: a line through the diagnostic observer for every prefix-cache decision
+    // (what a prompt resumes from, each image save and why one is refused, restores, the store's
+    // images before and after), to find why a prompt reused nothing. Off by default.
+    const bool prefix_debug = std::getenv("NINFER_PREFIX_DEBUG") != nullptr;
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    void prefix_trace(const char* format, ...) const noexcept {
+        if (!prefix_debug) { return; }
+        char line[640];
+        std::va_list args;
+        va_start(args, format);
+        std::vsnprintf(line, sizeof(line), format, args);
+        va_end(args);
+        publish_diagnostic(diagnostics, DiagnosticLevel::Info, "prefix-cache: %s", line);
+    }
+    [[nodiscard]] static const char* path_text(PrefixReusePath path) noexcept {
+        switch (path) {
+        case PrefixReusePath::Root: return "root";
+        case PrefixReusePath::PrivateEndpoint: return "endpoint";
+        case PrefixReusePath::PrivateTurnClosure: return "turn-closure";
+        case PrefixReusePath::PrivateResponseReplay: return "response-replay";
+        case PrefixReusePath::PrivateLongAnchor: return "long-anchor";
+        case PrefixReusePath::SharedStablePrefix: return "shared-prefix";
+        }
+        return "?";
+    }
+    void prefix_trace_store(const char* when) const {
+        if (!prefix_debug) { return; }
+        constexpr double kMiB = 1048576.0;
+        prefix_trace("%s: store %.0f of %.0f MiB used by %zu image(s)", when,
+                     double(store.host_used()) / kMiB, double(store.host_budget()) / kMiB,
+                     store.images().size());
+        std::size_t index = 0;
+        for (const auto& image : store.images()) {
+            prefix_trace("  image %zu: %zu tokens, %.0f MiB in %zu page(s), %u hit(s), %s", index++,
+                         image.tokens.size(), double(image.bytes) / kMiB, image.pages.size(),
+                         unsigned(image.hits), path_text(image.path));
+        }
+    }
     RouteTrace* trace = nullptr;
     bool trace_prompt = false;
     std::uint32_t decode_run                = 0;
@@ -1149,19 +1190,36 @@ struct SequenceCore<Instance>::Impl {
                               path == PrefixReusePath::PrivateLongAnchor;
         if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
                      : tokens.size() < kMinStoredTokens) {
+            prefix_trace("save %zu tokens (%s) skipped: %s", tokens.size(), path_text(path),
+                         frontier ? "an image would not pay for itself" : "below the minimum");
             return;
         }
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
-        if (position != tokens.size()) { return; } // the state holds other tokens
+        if (position != tokens.size()) { // the state holds other tokens
+            prefix_trace("save %zu tokens (%s) skipped: the state holds %u tokens", tokens.size(),
+                         path_text(path), unsigned(position));
+            return;
+        }
         store.trim(lineages[s], executor.take_image_floor(s));
+        const bool held = prefix_debug && store.index(tokens, media, state_identity(s, at));
         const auto bytes = store.put(
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
             ImageAdmission::BestEffort, state_identity(s, at));
-        if (!bytes) { return; }
+        if (!bytes) {
+            prefix_trace("save %zu tokens (%s) not stored: %s", tokens.size(), path_text(path),
+                         held ? "the store holds that prefix already"
+                              : "no room without evicting images that were hit, forked or are being "
+                                "restored, or the image exceeds the budget");
+            return;
+        }
+        prefix_trace("save %zu tokens (%s) stored: copied %.0f MiB, %zu lineage page(s) shared",
+                     tokens.size(), path_text(path), double(*bytes) / 1048576.0,
+                     lineages[s].pages.size());
+        prefix_trace_store("after save");
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
@@ -1207,7 +1265,13 @@ struct SequenceCore<Instance>::Impl {
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
             identity);
-        if (!bytes) { return false; }
+        if (!bytes) {
+            prefix_trace("restore %zu tokens failed: the store no longer holds that image",
+                         tokens.size());
+            return false;
+        }
+        prefix_trace("restore %zu tokens: copied %.0f MiB", tokens.size(),
+                     double(*bytes) / 1048576.0);
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += *bytes;
@@ -1406,6 +1470,14 @@ struct SequenceCore<Instance>::Impl {
             // again, and the reply's tokens the prompt keeps.
             const std::uint32_t departs =
                 live == 0 && same ? departure(slot.fed, slot.media, r) : 0;
+            if (prefix_debug) {
+                prefix_trace("req#%llu on slot %u: prompt %u tokens; the slot's live state serves "
+                             "%u, its anchor %u, the best stored image %u (#%zu); departs %u",
+                             static_cast<unsigned long long>(r.id), unsigned(s), unsigned(prompt_n),
+                             unsigned(live), unsigned(anchored), unsigned(from_store), image,
+                             unsigned(r.departs));
+                prefix_trace_store("at admission");
+            }
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
                 shorten(slot, departs);
@@ -1415,6 +1487,14 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // retire() saves what the sequence holds as best-effort images, each as large as
+                // the prefix the prompt resumes from: without this guard they evict that very
+                // image (the oldest, never hit), and the prompt, which chose it, computes all its
+                // tokens again. With 1 GiB of host KV and ~400 MiB images (a 30K-43K context) the
+                // checkpoint of a document was always gone before its second question could use it.
+                // Ported from iamwavecut/ninfer-all@4fb7b77ed src/runtime/engine/qwen4_exp_core.cpp
+                // begin() (Apache-2.0), which holds the same guard across the same retire().
+                const auto guard = store.protect(image);
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens, media, r.lora_key)) {
@@ -1461,6 +1541,19 @@ struct SequenceCore<Instance>::Impl {
         r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
+        if (prefix_debug) {
+            std::string frontiers;
+            for (const std::uint32_t frontier : r.shared_at) {
+                frontiers += (frontiers.empty() ? "" : ",") + std::to_string(frontier);
+            }
+            prefix_trace("req#%llu admitted: resumes from %u of %u tokens (%s%s); anchor_at %u, "
+                         "message checkpoint %u -> checkpoint_at %u, departure_at %u; image "
+                         "frontiers [%s]",
+                         static_cast<unsigned long long>(r.id), unsigned(reused), unsigned(prompt_n),
+                         reused != 0 ? path_text(r.reuse_path) : "cold", r.reusable ? "" : ", not reusable",
+                         unsigned(r.anchor_at), unsigned(r.message_checkpoint),
+                         unsigned(r.checkpoint_at), unsigned(r.departure_at), frontiers.c_str());
+        }
         if (drafts > 0) {
             r.speculative.enabled      = true;
             r.speculative.backend      = backend;
@@ -2127,7 +2220,20 @@ struct SequenceCore<Instance>::Impl {
         r.progress = Clock::now();
         count_prefill(r, r.prefilled - r.reused, r.progress);
         if constexpr (requires { executor.take_mid_span_checkpoint(0U); }) {
-            if (const auto mid = executor.take_mid_span_checkpoint(r.slot);
+            const auto taken = executor.take_mid_span_checkpoint(r.slot);
+            if (prefix_debug && !taken) {
+                // A frontier that lay strictly inside this step should have been captured inline.
+                for (const std::uint32_t frontier : r.shared_at) {
+                    if (frontier > r.prefilled - n && frontier < r.prefilled) {
+                        prefix_trace("req#%llu: the step %u..%u crossed frontier %u but the executor "
+                                     "captured no mid-span checkpoint",
+                                     static_cast<unsigned long long>(r.id),
+                                     unsigned(r.prefilled - n), unsigned(r.prefilled),
+                                     unsigned(frontier));
+                    }
+                }
+            }
+            if (const auto& mid = taken;
                 mid && reuse_prefixes && r.reusable && mid->position <= slot.fed.size() &&
                 std::binary_search(r.shared_at.begin(), r.shared_at.end(), mid->position)) {
                 std::vector<TokenId> mid_tokens(slot.fed.begin(),
