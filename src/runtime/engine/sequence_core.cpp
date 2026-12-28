@@ -63,6 +63,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -303,6 +304,8 @@ struct SequenceCore<Instance>::Request {
     // the round under way.
     runtime::DraftYield draft_yield, lookup_yield;
     float predicted_drafts = 0.0F;
+    // Only greedy tree decisions taken by this request earn room for a near miss.
+    std::uint64_t tree_taken = 0, tree_changed = 0;
     // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
     std::uint32_t copy_width = 0;
 };
@@ -3776,6 +3779,8 @@ struct SequenceCore<Instance>::Impl {
         }
         auto* host = staged + b * (k + 3);
         std::array<std::int32_t, 16> path{};
+        std::array<bool, 16> changed{};
+        bool track_greedy = false;
         if (tree) {
             CUDA_CHECK(cudaMemcpyAsync(host, targets.data, tokens.size() * sizeof(TokenId),
                                        cudaMemcpyDeviceToHost, stream));
@@ -3791,7 +3796,13 @@ struct SequenceCore<Instance>::Impl {
             int count = 0;
             if (lenient_delta > 0.0F && configs[0].temperature == 0.0F &&
                 logits.dtype == DType::BF16) {
-                static std::atomic<std::uint64_t> total_steps{0}, lenient_steps{0};
+                static const unsigned min_top1 = [] {
+                    const char* v = std::getenv("NINFER_SPEC_MIN_TOP1_PCT");
+                    return v ? unsigned(std::clamp(std::atoi(v), 0, 100)) : 0U;
+                }();
+                track_greedy = true;
+                const auto& request = *batch.front();
+                auto changes = request.tree_changed;
                 const auto bf16_val = [&](int col, std::int32_t tok) -> float {
                     if (tok < 0 || std::uint32_t(tok) >= domain) { return -1e30F; }
                     std::uint16_t raw = 0;
@@ -3814,7 +3825,9 @@ struct SequenceCore<Instance>::Impl {
                            (tree->parent[next] != node || tree->token[next] != chosen)) {
                         ++next;
                     }
-                    if (next == n_nodes) {
+                    // Check every prefix: the output policy can stop inside this run.
+                    const auto steps = request.tree_taken + count + 1;
+                    if (next == n_nodes && (changes + 1) * 100 <= steps * (100 - min_top1)) {
                         // Exact top-1 missed; check if any drafted child is within lenient_delta
                         // of target top-1 logit (i.e. p(child)/p(top1) >= exp(-lenient_delta)).
                         const float l_top = bf16_val(node, chosen);
@@ -3832,24 +3845,14 @@ struct SequenceCore<Instance>::Impl {
                             if (best_child >= 0) {
                                 chosen = tree->token[best_child];
                                 next = best_child;
-                                lenient_steps.fetch_add(1, std::memory_order_relaxed);
+                                changed[count] = true;
+                                ++changes;
                             }
                         }
                     }
-                    total_steps.fetch_add(1, std::memory_order_relaxed);
                     host[count++] = chosen;
                     if (next == n_nodes) { break; }
                     node = next;
-                }
-                if (std::getenv("NINFER_SPEC_LENIENT_LOG") != nullptr) {
-                    const auto tot = total_steps.load(std::memory_order_relaxed);
-                    if (tot % 64 < std::uint64_t(count)) {
-                        const auto len = lenient_steps.load(std::memory_order_relaxed);
-                        std::fprintf(stderr, "lenient_spec: delta=%.2f exact_top1=%.2f%% (%llu/%llu)\n",
-                                     lenient_delta,
-                                     tot ? 100.0 * double(tot - len) / double(tot) : 100.0,
-                                     (unsigned long long)(tot - len), (unsigned long long)tot);
-                    }
                 }
             } else {
                 count = tree->follow({choices.data(), tokens.size()}, host, path.data());
@@ -3964,6 +3967,17 @@ struct SequenceCore<Instance>::Impl {
                 } catch (...) {
                     fail(request, std::current_exception(), true);
                     failed[j] = 1;
+                }
+            }
+            if (track_greedy) {
+                r.tree_taken += taken;
+                r.tree_changed += std::count(changed.begin(), changed.begin() + taken, true);
+                if (std::getenv("NINFER_SPEC_LENIENT_LOG")) {
+                    std::fprintf(stderr, "lenient_spec: request=%llu exact_top1=%.2f%% (%llu/%llu)\n",
+                                 (unsigned long long)r.id,
+                                 r.tree_taken ? 100.0 * (r.tree_taken - r.tree_changed) / r.tree_taken : 100.0,
+                                 (unsigned long long)(r.tree_taken - r.tree_changed),
+                                 (unsigned long long)r.tree_taken);
                 }
             }
             // The tokens counted as sampled: those taken, or the first when none was. A rewind to
