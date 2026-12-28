@@ -253,6 +253,59 @@ private:
     return 0;
 }
 
+// Post-drafter verified context-copy extension.
+// Ported and adapted from upstream iamwavecut/ninfer-all commit 1868d5516
+// (perf(muse): extend DFlash2 with verified context copies up to 127 tokens, Apache-2.0).
+// A model proposal may already end in a verbatim copy from committed history. Matching the end of
+// [history, anchor, proposal] against committed tokens (requiring at least max(min_match, ngram)
+// tokens, so the drafter's own predicted tokens must agree verbatim) extends the proposal up to
+// `limit` without adding speculative tokens to LookupIndex. Optional `cursor` checks the active
+// copy source first in O(1) so multi-version files stay locked to the right source.
+inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
+                        std::vector<TokenId>& proposal, std::uint32_t ngram, std::uint32_t limit,
+                        std::size_t min_match = 12, LookupCursor* cursor = nullptr) {
+    const auto model    = static_cast<std::uint32_t>(proposal.size());
+    const std::size_t n = std::max<std::size_t>(std::max<std::size_t>(1, min_match), ngram);
+    if (model == 0 || model >= limit || history.size() <= n) { return; }
+    // Match the end of [history, anchor, proposal]. At most n tokens are needed.
+    const std::size_t prefix = n > model ? n - model - 1 : 0;
+    const auto tail          = history.last(prefix);
+    const auto suffix = std::span<const TokenId>(proposal).last(std::min<std::size_t>(n, model));
+    const auto matches_end = [&](std::size_t end) {
+        if (end < n || end >= history.size()) { return false; }
+        if (history[end - 1] != proposal.back()) { return false; }
+        const auto candidate = history.subspan(end - n, n);
+        if (n > model && (candidate[prefix] != anchor ||
+                          !std::equal(tail.begin(), tail.end(), candidate.begin()))) {
+            return false;
+        }
+        return std::equal(suffix.begin(), suffix.end(), candidate.last(suffix.size()).begin());
+    };
+    const std::size_t vlen = history.size() + 1 + std::size_t(model);
+    const auto append_from = [&](std::size_t end) {
+        const auto copy = history.subspan(
+            end, std::min<std::size_t>(history.size() - end, limit - model));
+        proposal.insert(proposal.end(), copy.begin(), copy.end());
+        if (cursor != nullptr) {
+            cursor->lag     = vlen - end;
+            cursor->matched = vlen;
+        }
+    };
+    if (cursor != nullptr && cursor->lag > 0 && cursor->lag < vlen) {
+        const std::size_t end = vlen - cursor->lag;
+        if (matches_end(end)) {
+            append_from(end);
+            return;
+        }
+    }
+    for (std::size_t end = history.size(); end-- > n;) {
+        if (matches_end(end)) {
+            append_from(end);
+            break;
+        }
+    }
+}
+
 // Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
 // matched N of them, whether the sequence has followed the source for that long.
 [[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,
@@ -260,6 +313,17 @@ private:
     if (cursor.lag == 0 || ledger.size() < tokens + cursor.lag) { return false; }
     const TokenId* const end = ledger.data() + ledger.size();
     return std::equal(end - tokens, end, end - tokens - cursor.lag);
+}
+
+// The most drafts of a copy's next round after one of at most `width` that verified `proposed` and
+// kept `accepted`: about twice as many while whole rounds of that width are accepted, up to `most`,
+// and `least` again once a draft failed.
+// Ported from upstream iamwavecut/ninfer-all commits 9a661b228 / ad709b199 (Apache-2.0).
+[[nodiscard]] constexpr std::uint32_t copy_width(std::uint32_t width, std::uint32_t proposed,
+                                                 std::uint32_t accepted, std::uint32_t least,
+                                                 std::uint32_t most) noexcept {
+    if (accepted < proposed) { return least; }
+    return proposed < width ? width : std::min(most, 2 * width + 1);
 }
 
 // The most drafts a context lookup proposes a round: 0 without --lookup-ngram, else
