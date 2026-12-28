@@ -189,6 +189,7 @@ template <class Decoder>
 void run(const Decoder& decoder, const std::uint8_t* tiles, const StqCpuActivation& x,
          std::int32_t* out) {
     int t = 0;
+    for (; t + 8 <= x.tokens(); t += 8) { sums<8>(decoder, tiles, x, t, out); }
     for (; t + kColumns <= x.tokens(); t += kColumns) { sums<kColumns>(decoder, tiles, x, t, out); }
     for (; t + 2 <= x.tokens(); t += 2) { sums<2>(decoder, tiles, x, t, out); }
     if (t < x.tokens()) { sums<1>(decoder, tiles, x, t, out); }

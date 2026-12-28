@@ -944,7 +944,8 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         plan_routes();
-        gguf_text_blocks = !layers.empty() && is_gguf(layers.front().down.weight.qtype);
+        gguf_text_blocks = !layers.empty() && (is_gguf(layers.front().down.weight.qtype) ||
+                                               is_stq(layers.front().down.weight.qtype));
         plan_streaming();
         log_placement();
         if (drafter() != nullptr) { make_spine(); }
@@ -1814,7 +1815,7 @@ struct Executor::Impl {
         // Only auto-claim free VRAM when KV memory is already statically allocated (pages == nullptr),
         // unless the user explicitly provides NINFER_VRAM_FILL_MIB.
         if (pages != nullptr && env_mib == nullptr) { return; }
-        std::size_t reserve_mib = 220;
+        std::size_t reserve_mib = 140;
         if (const char* v = std::getenv("NINFER_VRAM_FILL_RESERVE_MIB")) {
             reserve_mib = std::size_t(std::max(64, std::atoi(v)));
         }
@@ -1859,7 +1860,7 @@ struct Executor::Impl {
         }
         if (cands.empty() || total_host_bytes == 0) { return; }
 
-        std::string mode = "balanced";
+        std::string mode = "whole";
         if (const char* v = std::getenv("NINFER_VRAM_FILL_MODE")) { mode = v; }
         double frac_cap = 1.0;
         bool has_frac_cap = false;
@@ -1880,16 +1881,21 @@ struct Executor::Impl {
         std::size_t used = 0;
 
         if (mode == "whole") {
-            std::vector<std::size_t> order;
-            for (std::size_t i = 0; i < cands.size(); ++i) {
-                if (cands[i].is_gate_up && cands[i].num_parts >= 2 && cands[i].part == 0) order.push_back(i);
-            }
-            for (std::size_t i = 0; i < cands.size(); ++i) {
-                if (!cands[i].is_gate_up) order.push_back(i);
-            }
-            for (std::size_t i = 0; i < cands.size(); ++i) {
-                if (cands[i].is_gate_up && !(cands[i].num_parts >= 2 && cands[i].part == 0)) order.push_back(i);
-            }
+            // Prioritize non-Q4_K matrices (slow on CPU: IQ*, Q5_K, Q6_K, Q3_K, STQ) over
+            // 64 GB/s tiled Q4_K, and within each tier prefer gate (part 0 of 2-part gate_up)
+            // for GPU/CPU overlap, then down, then up.
+            std::vector<std::size_t> order(cands.size());
+            std::iota(order.begin(), order.end(), std::size_t(0));
+            const auto rank_of = [&](std::size_t idx) {
+                const auto& c = cands[idx];
+                const QType qt = host_rows->part_qtype(c.tag, c.part);
+                const int cpu_fast = (qt == QType::GGUF_Q4_K) ? 1 : 0;
+                const int role = (c.is_gate_up && c.num_parts >= 2 && c.part == 0) ? 0
+                                 : (!c.is_gate_up ? 1 : 2);
+                return std::make_tuple(cpu_fast, role, idx);
+            };
+            std::stable_sort(order.begin(), order.end(),
+                             [&](std::size_t a, std::size_t b) { return rank_of(a) < rank_of(b); });
             for (std::size_t idx : order) {
                 const auto& c = cands[idx];
                 const std::size_t aligned = round_up(c.bytes, kAlign);
@@ -4112,7 +4118,7 @@ struct Executor::Impl {
             kernels::qkv_post(qa, stream);
             if (quantized) {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
-                           static_cast<const std::int32_t*>(d_positions.p),
+                           static_cast<const std::int32_t*>(tree ? d_slots.p : d_positions.p),
                            static_cast<const std::int32_t*>(d_sequences.p));
                 if (p.k_plane.rotated) {
                     ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
@@ -5159,11 +5165,21 @@ void Executor::compact_tree(std::span<const std::int32_t> path) {
     a.count = int(path.size());
     a.heads = impl_->kv_heads;
     std::copy(path.begin(), path.end(), a.path);
+    kernels::QuantTreeCommit qa{};
+    qa.base = a.base;
+    qa.count = a.count;
+    qa.heads = a.heads;
+    std::copy(path.begin(), path.end(), qa.path);
     for (const auto& layer : impl_->layers) {
-        a.layers[a.blocks++] = {static_cast<__half*>(layer.k.p), static_cast<__half*>(layer.v.p),
-                                layer.head_stride, layer.ring};
+        if (layer.full && impl_->kv.quantized()) {
+            qa.layers[qa.blocks++] = {layer.k_plane, layer.v_plane};
+        } else {
+            a.layers[a.blocks++] = {static_cast<__half*>(layer.k.p), static_cast<__half*>(layer.v.p),
+                                    layer.head_stride, layer.ring};
+        }
     }
     kernels::compact_tree(a, impl_->stream);
+    kernels::compact_tree_quantized(qa, impl_->stream);
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,

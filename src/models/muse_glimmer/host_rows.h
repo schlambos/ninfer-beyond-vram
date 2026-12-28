@@ -26,6 +26,7 @@
 #include "core/weight.h"
 #include "ops/moe_experts/gguf_cpu_q4k_tiled.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -107,6 +108,9 @@ public:
     [[nodiscard]] const std::uint8_t* part_host(int tag, std::size_t part) const {
         return jobs_.at(std::size_t(tag)).parts.at(part).data;
     }
+    [[nodiscard]] QType part_qtype(int tag, std::size_t part) const {
+        return jobs_.at(std::size_t(tag)).parts.at(part).format;
+    }
     // A device copy of the first `rows` rows of `part` of `tag` at `device_qdata` (`rows` *
     // row_bytes bytes, already there). Those rows leave the CPU's share.
     void set_resident(int tag, std::size_t part, int rows, const void* device_qdata);
@@ -155,6 +159,10 @@ private:
         int rows = 0, k = 0;
         QType format = QType::GGUF_Q4_K;
         std::vector<QType> unique_formats;
+        bool is_stq_job = false;
+        std::vector<ops::StqCpuMatrix> stq_parts;
+        std::vector<std::shared_ptr<const ops::StqCpuBasis>> stq_part_bases;
+        std::vector<std::shared_ptr<const ops::StqCpuBasis>> stq_unique_bases;
         std::uint64_t bytes = 0;
     };
 
@@ -178,6 +186,9 @@ private:
     ops::GgufCpuBackend backend_ = ops::GgufCpuBackend::Automatic;
     std::vector<Job> jobs_;
     std::map<std::pair<int, QType>, ops::GgufCpuActivation> activations_; // by (k, QType)
+    std::vector<std::pair<std::pair<int, RpbhInput>, std::shared_ptr<const ops::StqCpuBasis>>> stq_bases_;
+    std::map<const ops::StqCpuBasis*, ops::StqCpuActivation> stq_activations_;
+    std::vector<std::vector<std::uint16_t>> stq_host_norms_;
     // Tiled Q4_K rows: whether they run, the repacked weights, the interleaved codes (by k).
     bool tiled_ = false;
     ops::Q4KTiledLayout layout_ = ops::Q4KTiledLayout::Split134;

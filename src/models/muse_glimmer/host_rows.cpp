@@ -7,6 +7,7 @@
 #include "core/tensor.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/stq/orbit_linear.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +25,7 @@ namespace {
 constexpr int kHeader = 16;
 
 std::int64_t row_bytes(const Weight& w) {
+    if (is_stq(w.qtype)) { return stq_row_bytes(w.qtype, w.k); }
     const auto block = gguf_block_shape(w.qtype);
     return std::int64_t(w.k / block.elements) * block.bytes;
 }
@@ -31,6 +33,11 @@ std::int64_t row_bytes(const Weight& w) {
 } // namespace
 
 bool HostRows::takes(const Weight& w) noexcept {
+    if (is_stq(w.qtype)) {
+        return w.qdata != nullptr && w.scales != nullptr && w.input_columns == nullptr &&
+               w.output_rows == nullptr && w.multiplier == 1.0F &&
+               ops::stq_cpu_supported(w.qtype, w.k, w.rpbh);
+    }
     return is_gguf(w.qtype) && w.layout == QuantLayout::GgufBlocks && w.qdata != nullptr &&
            w.input_columns == nullptr && w.output_rows == nullptr && w.multiplier == 1.0F &&
            ops::gguf_cpu_supported(w.qtype) && w.k % 256 == 0;
@@ -44,7 +51,8 @@ HostRows::HostRows(const RankContext& rank, HostRowsOptions options, int max_k, 
     backend_     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
     sequence_    = DeviceBuffer(sizeof(std::uint32_t));
     sequence_.fill(0);
-    input_bytes_ = ops::gguf::vector_activation_bytes(max_k, options_.max_tokens);
+    input_bytes_ = std::max(ops::gguf::vector_activation_bytes(max_k, options_.max_tokens),
+                            std::size_t(max_k) * std::size_t(options_.max_tokens) * 2);
     activation_  = DeviceBuffer(input_bytes_);
     input_       = std::make_unique<PinnedHostBuffer>(input_bytes_);
     output_      = std::make_unique<PinnedHostBuffer>(std::size_t(max_rows) *
@@ -265,13 +273,14 @@ void HostRows::set_share(int tag, std::size_t part, int rows) {
 int HostRows::add(std::span<const Weight* const> parts) {
     if (parts.empty()) { throw std::invalid_argument("host rows: a projection needs a matrix"); }
     Job job;
-    job.k      = parts.front()->k;
-    job.format = parts.front()->qtype;
-    bool all_q4k = true;
+    job.k          = parts.front()->k;
+    job.format     = parts.front()->qtype;
+    job.is_stq_job = is_stq(job.format);
+    bool all_q4k   = !job.is_stq_job;
     int total_rows = 0;
     for (const Weight* w : parts) {
-        if (!takes(*w) || w->k != job.k) {
-            throw std::invalid_argument("host rows: the parts are not GGUF matrices of one input "
+        if (!takes(*w) || w->k != job.k || is_stq(w->qtype) != job.is_stq_job) {
+            throw std::invalid_argument("host rows: the parts are not GGUF/STQ matrices of one input "
                                         "with CPU rows");
         }
         if (w->qtype != QType::GGUF_Q4_K) { all_q4k = false; }
@@ -282,12 +291,46 @@ int HostRows::add(std::span<const Weight* const> parts) {
         const std::int64_t rb = row_bytes(*w);
         job.parts.push_back({w->qtype, static_cast<const std::uint8_t*>(w->qdata), rb, w->n, w->k});
         job.mapped.push_back(*w);
-        const int g = gpu_share_ > 0 ? int(double(w->n) * gpu_share_) / 32 * 32 : 0;
+        // STQ parts default to 0 mapped PCIe share (GPU takes resident copies only).
+        const int g = (!job.is_stq_job && gpu_share_ > 0) ? int(double(w->n) * gpu_share_) / 32 * 32 : 0;
         job.gpu_rows.push_back(std::min(g, w->n));
         job.default_gpu_rows.push_back(job.gpu_rows.back());
         job.resident.push_back(nullptr);
         job.resident_rows.push_back(0);
         job.cpu_row_bytes.push_back(rb);
+        if (job.is_stq_job) {
+            // Ensure BF16 row norms are host-readable by CPU threads.
+            const std::uint16_t* host_norms = static_cast<const std::uint16_t*>(w->scales);
+            cudaPointerAttributes attr{};
+            if (cudaPointerGetAttributes(&attr, w->scales) == cudaSuccess &&
+                attr.type == cudaMemoryTypeDevice) {
+                stq_host_norms_.emplace_back(std::size_t(w->n));
+                CUDA_CHECK(cudaMemcpy(stq_host_norms_.back().data(), w->scales,
+                                      std::size_t(w->n) * sizeof(std::uint16_t),
+                                      cudaMemcpyDeviceToHost));
+                host_norms = stq_host_norms_.back().data();
+            }
+            const float factor = ops::detail::orbit_factor(w->qtype, w->k, w->rpbh.code_scale);
+            job.stq_parts.push_back({w->qtype, static_cast<const std::uint8_t*>(w->qdata),
+                                     host_norms, w->k, factor});
+            std::shared_ptr<const ops::StqCpuBasis> basis;
+            for (const auto& entry : stq_bases_) {
+                if (entry.first.first == w->k && entry.first.second == w->rpbh) {
+                    basis = entry.second;
+                    break;
+                }
+            }
+            if (!basis) {
+                basis = std::make_shared<ops::StqCpuBasis>(w->rpbh, w->k);
+                stq_bases_.emplace_back(std::make_pair(w->k, w->rpbh), basis);
+                stq_activations_[basis.get()].fit(options_.max_tokens, w->k);
+            }
+            job.stq_part_bases.push_back(basis);
+            if (std::find(job.stq_unique_bases.begin(), job.stq_unique_bases.end(), basis) ==
+                job.stq_unique_bases.end()) {
+                job.stq_unique_bases.push_back(basis);
+            }
+        }
         total_rows += w->n;
     }
     if (job.k > max_k_ || total_rows > max_rows_) {
@@ -304,10 +347,12 @@ int HostRows::add(std::span<const Weight* const> parts) {
         rebuild_tasks(job);
         interleaved_[job.k].resize(std::size_t(job.k) * std::size_t(options_.max_tokens));
     }
-    for (QType fmt : job.unique_formats) {
-        const auto key = std::make_pair(job.k, fmt);
-        if (!activations_.contains(key)) {
-            activations_.emplace(key, ops::GgufCpuActivation(options_.max_tokens, job.k));
+    if (!job.is_stq_job) {
+        for (QType fmt : job.unique_formats) {
+            const auto key = std::make_pair(job.k, fmt);
+            if (!activations_.contains(key)) {
+                activations_.emplace(key, ops::GgufCpuActivation(options_.max_tokens, job.k));
+            }
         }
     }
     jobs_.push_back(std::move(job));
@@ -351,11 +396,16 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
         account_width(t, 0, 0, job.bytes, job.bytes, 0);
         return;
     }
-    ops::gguf::quantize_vector_activation(x, job.k, t, nullptr, activation_.p, stream);
-    // The worker reads the activation once this copy has landed: the publish follows it.
-    CUDA_CHECK(cudaMemcpyAsync(input_->data(), activation_.p,
-                               ops::gguf::vector_activation_bytes(job.k, t), cudaMemcpyDeviceToHost,
-                               stream));
+    if (job.is_stq_job) {
+        CUDA_CHECK(cudaMemcpyAsync(input_->data(), x, std::size_t(t) * std::size_t(job.k) * 2,
+                                   cudaMemcpyDeviceToHost, stream));
+    } else {
+        ops::gguf::quantize_vector_activation(x, job.k, t, nullptr, activation_.p, stream);
+        // The worker reads the activation once this copy has landed: the publish follows it.
+        CUDA_CHECK(cudaMemcpyAsync(input_->data(), activation_.p,
+                                   ops::gguf::vector_activation_bytes(job.k, t),
+                                   cudaMemcpyDeviceToHost, stream));
+    }
     const bool share = job.split && workspace != nullptr &&
                        t <= ops::gguf::kWideVectorColumns;
     handshake_->publish(std::uint32_t(tag), std::uint32_t(t), share ? 1U : 0U, stream);
@@ -408,12 +458,13 @@ void HostRows::project(int tag, const __nv_bfloat16* x, int t, float* out, cudaS
                 copies.fork(stream, from, stage);
             }
         }
+        const void* qact = job.is_stq_job ? nullptr : activation_.p;
         if (!resident.empty()) {
-            ops::detail::gguf_project(in, resident, *workspace, stream, activation_.p);
+            ops::detail::gguf_project(in, resident, *workspace, stream, qact);
         }
         copies.join(stream);
         if (!products.empty()) {
-            ops::detail::gguf_project(in, products, *workspace, stream, activation_.p);
+            ops::detail::gguf_project(in, products, *workspace, stream, qact);
         }
         if (beside != nullptr) { (*beside)(); }
         account_device(tag, t, job.share_bytes - device_resident, device_resident, job.bytes,
@@ -450,7 +501,36 @@ void HostRows::serve(const CudaHostHandshake::Request& request) {
     const bool shared = job.split && request.flags != 0;
     const std::vector<RowTask>& tasks = shared ? job.tasks : job.whole_tasks;
     const bool tiled_path = !job.tiled.empty();
-    if (tiled_path) {
+    if (job.is_stq_job) {
+        const auto* bf16 = static_cast<const std::uint16_t*>(input_->data());
+        for (const auto& basis : job.stq_unique_bases) {
+            ops::StqCpuActivation& act = stq_activations_.at(basis.get());
+            act.fit(t, job.k);
+            if (t >= 2) {
+                pool_->run(std::size_t(t), [&](std::size_t tok) {
+                    thread_local std::vector<std::int8_t> codes;
+                    thread_local std::vector<float> space;
+                    codes.resize(std::size_t(job.k));
+                    const float scale =
+                        basis->quantize(bf16 + tok * std::size_t(job.k), codes.data(), space);
+                    act.set(int(tok), codes.data(), scale);
+                });
+            } else {
+                thread_local std::vector<std::int8_t> codes;
+                thread_local std::vector<float> space;
+                codes.resize(std::size_t(job.k));
+                const float scale = basis->quantize(bf16, codes.data(), space);
+                act.set(0, codes.data(), scale);
+            }
+        }
+        pool_->run(tasks.size(), [&](std::size_t i) {
+            const RowTask& task = tasks[i];
+            const ops::StqCpuActivation& act =
+                stq_activations_.at(job.stq_part_bases[task.part].get());
+            ops::stq_cpu_rows(job.stq_parts[task.part], act, task.begin, task.end,
+                              y + job.offsets[task.part], std::size_t(job.rows), backend_);
+        });
+    } else if (tiled_path) {
         ops::GgufCpuActivation& x = activations_.at({job.k, QType::GGUF_Q4_K});
         std::int8_t* codes = interleaved_.at(job.k).data();
         x.load_q4k_tiles(base, ds, t, codes);

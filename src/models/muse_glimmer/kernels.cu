@@ -877,10 +877,41 @@ __global__ void compact_tree_kernel(TreeCommit a) {
     }
 }
 
+__global__ void compact_tree_quantized_kernel(QuantTreeCommit a) {
+    ninfer::pdl::arch_enter();
+    const auto& layer = a.layers[blockIdx.x];
+    const int h = blockIdx.y / 2;
+    const KvPlaneView& p = (blockIdx.y & 1) ? layer.values : layer.keys;
+    std::uint8_t* codes  = p.codes + std::int64_t(h) * p.code_head;
+    std::uint8_t* scales = p.scales ? p.scales + std::int64_t(h) * p.scale_head : nullptr;
+    for (int i = 1; i < a.count; ++i) {
+        if (a.path[i] == i) { continue; }
+        const std::int64_t dst = a.base + i;
+        const std::int64_t src = a.base + a.path[i];
+        for (std::int64_t b = threadIdx.x; b < p.code_row; b += blockDim.x) {
+            codes[dst * p.code_row + b] = codes[src * p.code_row + b];
+        }
+        if (scales != nullptr && p.scale_row > 0) {
+            for (std::int64_t b = threadIdx.x; b < p.scale_row; b += blockDim.x) {
+                scales[dst * p.scale_row + b] = scales[src * p.scale_row + b];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 void compact_tree(const TreeCommit& args, cudaStream_t stream) {
+    if (args.blocks <= 0) { return; }
     ninfer::pdl::launch_arch(dim3(args.blocks, 2 * args.heads), kD / 8, 0, stream,
                              compact_tree_kernel, args);
     check_launch("compact_tree");
+}
+
+void compact_tree_quantized(const QuantTreeCommit& args, cudaStream_t stream) {
+    if (args.blocks <= 0) { return; }
+    ninfer::pdl::launch_arch(dim3(args.blocks, 2 * args.heads), 64, 0, stream,
+                             compact_tree_quantized_kernel, args);
+    check_launch("compact_tree_quantized");
 }
 
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
@@ -893,11 +924,27 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
     if (args.paths) {
-        if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.batch > 32) {
-            throw std::invalid_argument("tree attention needs F16 and at most 32 rows");
+        if (args.batch > 32) {
+            throw std::invalid_argument("tree attention needs at most 32 rows");
         }
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-            decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);
+        if (kc == KvCoding::F16 && vc == KvCoding::F16) {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);
+        } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32, SplitRows::Single, true>, args);
+        } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32, SplitRows::Single, true>, args);
+        } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64, SplitRows::Single, true>, args);
+        } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Fp8Row, SplitRows::Single, true>, args);
+        } else {
+            throw std::invalid_argument("tree attention: unsupported KV coding");
+        }
     } else if (kc == KvCoding::F16 && vc == KvCoding::F16) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);

@@ -117,7 +117,16 @@ struct TreeCommit {
     int base, count, heads, blocks;
 };
 
+struct QuantTreeCommit {
+    struct Layer {
+        KvPlaneView keys, values;
+    } layers[16];
+    int path[16];
+    int base, count, heads, blocks;
+};
+
 void compact_tree(const TreeCommit& args, cudaStream_t stream);
+void compact_tree_quantized(const QuantTreeCommit& args, cudaStream_t stream);
 
 struct DecodeAttentionArgs {
     // For one verification tree, the ancestor rows (including self) at each depth.
