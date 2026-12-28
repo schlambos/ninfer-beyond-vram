@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iterator>
@@ -55,6 +56,8 @@ constexpr std::uint64_t kThreadBounce = 64 * 1024;
 constexpr std::size_t kInlineRows = 1024;
 // Dedupe orders a batch of at least this many rows with radix_sort, a smaller one with std::sort.
 constexpr std::size_t kRadixRows = 2048;
+// Minimum queued reads to fan out across parallel FileReadQueue lanes (Basalt-Ada 61aacb282).
+constexpr std::size_t kWideReadsThreshold = 1024;
 
 std::string mib(std::uint64_t bytes) {
     return std::to_string((bytes + (1ULL << 19)) >> 20) + " MiB";
@@ -835,6 +838,10 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
             // Startup's parallel bulk loads are finished. One worker now drives the OS queue;
             // its depth bounds native reads instead of allocating a thread for every read.
             pool_ = std::make_unique<ReadPool>(1, "n-gram rows");
+            if (const char* env = std::getenv("NINFER_NGRAM_LANES"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= 1 && v <= 8) { wide_lanes_ = static_cast<std::size_t>(v); }
+            }
         }
     }
     const bool staged_hints = options_.io == NgramIo::Direct
@@ -1194,8 +1201,42 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         }
         misses_.resize(kept);
     }
+    used_wide_pool_ = false;
     if (misses_.empty()) { return; }
     if (queue_) {
+        if (wide_lanes_ > 1 && reads_.size() >= kWideReadsThreshold) {
+            if (!wide_init_tried_) {
+                wide_init_tried_ = true;
+                std::vector<std::filesystem::path> paths;
+                paths.reserve(layout_.segments.size());
+                for (const auto& segment : layout_.segments) { paths.push_back(segment.path); }
+                for (std::size_t l = 1; l < wide_lanes_; ++l) {
+                    try {
+                        auto q = FileReadQueue::open(paths, options_.io == NgramIo::Direct,
+                                                     options_.depth);
+                        if (!q) { break; }
+                        wide_queues_.push_back(std::move(q));
+                    } catch (...) { break; }
+                }
+                if (!wide_queues_.empty()) {
+                    wide_pool_ = std::make_unique<ReadPool>(1 + wide_queues_.size(), "n-gram wide");
+                }
+            }
+            if (wide_pool_ && !wide_queues_.empty()) {
+                const std::size_t n_lanes = 1 + wide_queues_.size();
+                const std::size_t total   = reads_.size();
+                const std::size_t per     = (total + n_lanes - 1) / n_lanes;
+                used_wide_pool_           = true;
+                wide_pool_->start(n_lanes, [this, total, per](std::size_t lane) {
+                    const std::size_t begin = lane * per;
+                    if (begin >= total) { return; }
+                    const std::size_t count = std::min(per, total - begin);
+                    FileReadQueue* q = (lane == 0) ? queue_.get() : wide_queues_[lane - 1].get();
+                    q->read(std::span<const QueuedFileRead>(reads_.data() + begin, count));
+                });
+                return;
+            }
+        }
         pool_->start(1, [this](std::size_t) { queue_->read(reads_); });
         return;
     }
@@ -1241,7 +1282,12 @@ void NgramTableReader::wait() {
     pending_ = false;
     std::exception_ptr failure;
     try {
-        pool_->finish();
+        if (used_wide_pool_) {
+            used_wide_pool_ = false;
+            wide_pool_->finish();
+        } else {
+            pool_->finish();
+        }
     } catch (...) { failure = std::current_exception(); }
     if (!failure) {
         const std::size_t rb = layout_.row_bytes;
