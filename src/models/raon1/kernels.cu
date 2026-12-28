@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -2326,8 +2328,10 @@ __device__ __noinline__ void mla_decode_exact_fp32_fallback(
     }
 }
 
-template <int MTiles, int Bc>
-__global__ void __launch_bounds__(MTiles * 128, 1)
+// MTiles: 16-row MMA tiles per CTA (4 warps each). MinBlocks: CTAs per SM the register budget is
+// capped for. The row-to-CTA tiling is free as long as 64 % (16 * MTiles) == 0 (see kGroupRows below).
+template <int MTiles, int Bc, int MinBlocks = 1>
+__global__ void __launch_bounds__(MTiles * 128, MinBlocks)
 mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int kHeads   = 40;
@@ -2364,8 +2368,15 @@ mla_decode_tc_safe_sm75_kernel(MlaAttentionArgs a) {
     const int qabs0 = (r0 < total_rows) ? a.positions[t0] : -1;
     const int qabs1 = (r1 < total_rows) ? a.positions[t1] : -1;
 
-    const int t_first = row_base / kHeads;
-    const int t_last  = min(a.tokens - 1, (min(row_base + Br, total_rows) - 1) / kHeads);
+    // A split's key range depends on the largest position among the rows it is shared with. The
+    // original CTA covered 64 rows (MTiles = 4), so that range is taken over the 64-row group the
+    // CTA's rows lie in, whatever MTiles is: tile boundaries, and with them the online-softmax and
+    // split-merge order of every row, are then identical at MTiles 4, 2 and 1 (bit-exact wave
+    // filling). Other MTiles (the T = 1 launch, 3) keep one CTA's own rows as the group.
+    constexpr int kGroupRows = (64 % Br == 0) ? 64 : Br;
+    const int group_base     = (row_base / kGroupRows) * kGroupRows;
+    const int t_first        = group_base / kHeads;
+    const int t_last = min(a.tokens - 1, (min(group_base + kGroupRows, total_rows) - 1) / kHeads);
     int min_qabs      = 0x7fffffff;
     int max_qabs      = -1;
     for (int t = t_first; t <= t_last; ++t) {
@@ -3105,11 +3116,99 @@ __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in, float* 
     if (i < n) { out[i] = __bfloat162float(in[i]); }
 }
 
+// --- Decode/verify MLA CTA schedule (T = 2..8, 12 splits) ---
+// Wave filling: the rows (40 heads x T tokens) of a verify call are cut into CTAs of MTiles 16-row
+// tiles. The original 4-tile CTA leaves 24..60 CTAs on 30 SMs (a 6-CTA second wave at T = 4, 80%
+// fill at T = 2/3/5/6, three of four tiles of the last CTA padding at T = 2); smaller CTAs fill the
+// waves, optionally two per SM. Per-row arithmetic is independent of MTiles: Bc = 16, the 4-way
+// K split, 12 splits and the split key ranges (kGroupRows in the kernel) are all unchanged.
+// Wave-fill policy after ninfer-all@e630ec624 small_t.cpp float_partial_ctas_per_sm (Apache-2.0).
+MlaVerifySchedule parse_mla_verify_schedule() {
+    MlaVerifySchedule sch{};
+    for (int t = 0; t < 9; ++t) {
+        sch.mtiles[t]     = 4;
+        sch.min_blocks[t] = 1;
+    }
+    // Default ("auto"), from the standalone sweep on the RTX 2060 (32K and 129K context, T = 2..8, all
+    // schedules bit-identical): two 2-tile CTAs per SM at every width but T = 3, where the original
+    // 4-tile CTA is 0.6% (32K) to 3% (129K) faster (24 CTAs already fit one wave and 4 tiles share
+    // one KV staging).
+    for (int t = 2; t <= 8; ++t) {
+        if (t != 3) {
+            sch.mtiles[t]     = 2;
+            sch.min_blocks[t] = 2;
+        }
+    }
+    const char* env = std::getenv("NINFER_RAON_MLA_WAVE");
+    if (env == nullptr || std::string(env) == "auto") { return sch; }
+    if (std::string(env) == "legacy") {
+        for (int t = 2; t <= 8; ++t) {
+            sch.mtiles[t]     = 4;
+            sch.min_blocks[t] = 1;
+        }
+        return sch;
+    }
+    // "T=MxB[,T=MxB...]" on top of "auto", e.g. "4=2x2,5=4x1"
+    const char* p = env;
+    while (*p != '\0') {
+        int t = 0, m = 0, b = 0, used = 0;
+        if (std::sscanf(p, "%d=%dx%d%n", &t, &m, &b, &used) == 3 && t >= 2 && t <= 8) {
+            const bool known = (m == 4 && b == 1) || (m == 2 && (b == 1 || b == 2)) ||
+                               (m == 1 && b >= 1 && b <= 3);
+            if (!known) {
+                throw std::runtime_error(std::string("raon1: NINFER_RAON_MLA_WAVE: unsupported ") +
+                                         std::to_string(m) + "x" + std::to_string(b));
+            }
+            sch.mtiles[t]     = std::int8_t(m);
+            sch.min_blocks[t] = std::int8_t(b);
+            p += used;
+            if (*p == ',') { ++p; }
+        } else {
+            throw std::runtime_error(std::string("raon1: bad NINFER_RAON_MLA_WAVE: ") + env);
+        }
+    }
+    return sch;
+}
+
+MlaVerifySchedule& mla_verify_schedule_storage() {
+    static MlaVerifySchedule sch = parse_mla_verify_schedule();
+    return sch;
+}
+
+template <int M, int B>
+void launch_mla_verify_tiles(const MlaAttentionArgs& args, int th_total, cudaStream_t stream) {
+    constexpr int kSmem = 16 * 576 * int(sizeof(__half)) + M * 4 * 16 * 16 * int(sizeof(float));
+    static_assert(kSmem <= 48 * 1024, "needs no dynamic-smem opt-in");
+    const dim3 grid((th_total + 16 * M - 1) / (16 * M), args.splits);
+    mla_decode_tc_safe_sm75_kernel<M, 16, B><<<grid, M * 128, kSmem, stream>>>(args);
+}
+
+void launch_mla_verify(const MlaAttentionArgs& args, int th_total, cudaStream_t stream) {
+    const auto& sch = mla_verify_schedule_storage();
+    const int t     = args.tokens;
+    const int m     = (t >= 2 && t <= 8) ? sch.mtiles[t] : 4;
+    const int b     = (t >= 2 && t <= 8) ? sch.min_blocks[t] : 1;
+    if (m == 2 && b == 1) {
+        launch_mla_verify_tiles<2, 1>(args, th_total, stream);
+    } else if (m == 2 && b == 2) {
+        launch_mla_verify_tiles<2, 2>(args, th_total, stream);
+    } else if (m == 1 && b == 1) {
+        launch_mla_verify_tiles<1, 1>(args, th_total, stream);
+    } else if (m == 1 && b == 2) {
+        launch_mla_verify_tiles<1, 2>(args, th_total, stream);
+    } else if (m == 1 && b == 3) {
+        launch_mla_verify_tiles<1, 3>(args, th_total, stream);
+    } else {
+        launch_mla_verify_tiles<4, 1>(args, th_total, stream);
+    }
+}
+
 } // namespace
 
 void init_sm75_kernels() {
     static std::once_flag once;
     std::call_once(once, [] {
+        (void)mla_verify_schedule_storage(); // parse NINFER_RAON_MLA_WAVE here, not inside a graph capture
         if (current_cc() >= 750) {
             constexpr int kSm3_32 = 32 * 576 * int(sizeof(__half)) + 3 * 4 * 16 * 32 * int(sizeof(float));
             RAON_CUDA_CHECK(cudaFuncSetAttribute(mla_decode_tc_safe_sm75_kernel<3, 32>,
@@ -3118,6 +3217,10 @@ void init_sm75_kernels() {
         }
     });
 }
+
+MlaVerifySchedule mla_verify_schedule() { return mla_verify_schedule_storage(); }
+
+void set_mla_verify_schedule(const MlaVerifySchedule& sch) { mla_verify_schedule_storage() = sch; }
 
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
               cudaStream_t stream) {
@@ -3518,10 +3621,7 @@ void mla_attention_bf16(const MlaAttentionArgs& args, cudaStream_t stream) {
                 const dim3 grid(1, args.splits);
                 mla_decode_tc_safe_sm75_kernel<3, 32><<<grid, 384, kSm3_32, stream>>>(args);
             } else {
-                constexpr int kSm4_16 =
-                    16 * 576 * int(sizeof(__half)) + 4 * 4 * 16 * 16 * int(sizeof(float));
-                const dim3 grid((th_total + 63) / 64, args.splits);
-                mla_decode_tc_safe_sm75_kernel<4, 16><<<grid, 512, kSm4_16, stream>>>(args);
+                launch_mla_verify(args, th_total, stream);
             }
             RAON_CUDA_CHECK(cudaGetLastError());
         } else {

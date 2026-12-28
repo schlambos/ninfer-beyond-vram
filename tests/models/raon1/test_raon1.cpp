@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -488,6 +489,105 @@ void test_mla_unabs_sm75_vs_absorbed_fp64(cudaStream_t stream) {
     }
 }
 
+// The wave-filling CTA schedules of the decode/verify MLA kernel (MTiles 2 and 1, one to three CTAs
+// per SM) against the original 64-row CTA (MTiles 4): the FP32 split partials and the BF16 output
+// must be bit-identical for every verify width, on real-size KV caches, because the key partition
+// of a split depends on the 64-row row group and not on the CTA (kGroupRows in kernels.cu) and the
+// per-row arithmetic does not depend on MTiles. Includes a KV value outside FP16 range, which sends
+// every CTA of the split through the exact FP32 fallback.
+void test_mla_verify_schedule_bit_exact(cudaStream_t stream) {
+    const int Heads = 40, Kv = 512, Extra = 64, Lat = 576, splits = 12;
+    const float scale = 1.0F / std::sqrt(192.0F);
+    struct Variant {
+        int mtiles, blocks;
+    };
+    const Variant variants[] = {{2, 1}, {2, 2}, {1, 1}, {1, 2}, {1, 3}};
+    const auto saved = rn::kernels::mla_verify_schedule();
+    auto make_schedule = [&](int m, int b) {
+        rn::kernels::MlaVerifySchedule sch = saved;
+        for (int t = 2; t <= 8; ++t) {
+            sch.mtiles[t]     = std::int8_t(m);
+            sch.min_blocks[t] = std::int8_t(b);
+        }
+        return sch;
+    };
+    auto fill = [](std::vector<__nv_bfloat16>& v, float amp, std::uint32_t seed) {
+        std::uint32_t s = seed;
+        for (auto& x : v) {
+            float acc = 0.0F;
+            for (int k = 0; k < 4; ++k) {
+                s = s * 1664525U + 1013904223U;
+                acc += float(s >> 8) * (1.0F / 16777216.0F);
+            }
+            x = __float2bfloat16((acc - 2.0F) * 1.7320508F * amp);
+        }
+    };
+    struct Case {
+        int ctx;
+        bool inject_kv_overflow;
+    };
+    const Case cases[] = {{9, false},     {317, false},    {317, true},
+                          {4099, false},  {32771, false},  {129001, false}};
+    long compared = 0;
+    for (const auto& c : cases) {
+        const int ctx = c.ctx;
+        std::vector<__nv_bfloat16> h_kv(std::size_t(ctx) * Lat), h_q(std::size_t(8) * Heads * Lat);
+        fill(h_kv, 1.0F, 11U + std::uint32_t(ctx));
+        fill(h_q, 1.5F, 77U + std::uint32_t(ctx));
+        if (c.inject_kv_overflow) {
+            h_kv[std::size_t(std::min(17, ctx - 1)) * Lat + 3] = __float2bfloat16(80000.0F);
+            h_kv[std::size_t(std::min(17, ctx - 1)) * Lat + 9] = __float2bfloat16(-90000.0F);
+        }
+        DeviceBuffer d_kv(h_kv.size() * 2), d_q(h_q.size() * 2), d_pos(8 * 4),
+            d_out(std::size_t(8) * Heads * Kv * 2),
+            d_part(rn::kernels::mla_attention_workspace_floats(8, Heads, Kv, splits) * 4);
+        CUDA_OK(cudaMemcpy(d_kv.p, h_kv.data(), h_kv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_q.p, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+        for (int T = 2; T <= 8; ++T) {
+            // A verify window at the end of the cache; the 9-token cache gives positions 1..8.
+            std::vector<std::int32_t> pos(static_cast<std::size_t>(T));
+            for (int t = 0; t < T; ++t) { pos[std::size_t(t)] = ctx - T + t; }
+            CUDA_OK(cudaMemcpy(d_pos.p, pos.data(), std::size_t(T) * 4, cudaMemcpyHostToDevice));
+            const std::size_t pf = rn::kernels::mla_attention_workspace_floats(T, Heads, Kv, splits);
+            std::vector<float> ref_part(pf), part(pf);
+            std::vector<__nv_bfloat16> ref_out(std::size_t(T) * Heads * Kv), out(ref_out.size());
+            auto run = [&](const rn::kernels::MlaVerifySchedule& sch, std::vector<float>& p,
+                           std::vector<__nv_bfloat16>& o) {
+                rn::kernels::set_mla_verify_schedule(sch);
+                CUDA_OK(cudaMemsetAsync(d_part.p, 0xFF, pf * 4, stream));
+                CUDA_OK(cudaMemsetAsync(d_out.p, 0xFF, o.size() * 2, stream));
+                rn::kernels::mla_attention_bf16({
+                    static_cast<const __nv_bfloat16*>(d_q.p), T, Heads, Kv, Extra,
+                    static_cast<const std::int32_t*>(d_pos.p), nullptr, 0,
+                    static_cast<const __nv_bfloat16*>(d_kv.p), std::int64_t(ctx) * Lat, scale,
+                    splits, static_cast<float*>(d_part.p), static_cast<__nv_bfloat16*>(d_out.p)},
+                    stream);
+                CUDA_OK(cudaMemcpyAsync(p.data(), d_part.p, pf * 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_OK(cudaMemcpyAsync(o.data(), d_out.p, o.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_OK(cudaStreamSynchronize(stream));
+            };
+            run(make_schedule(4, 1), ref_part, ref_out);
+            for (const auto& v : variants) {
+                run(make_schedule(v.mtiles, v.blocks), part, out);
+                const bool same_partial = std::memcmp(ref_part.data(), part.data(), pf * 4) == 0;
+                const bool same_out =
+                    std::memcmp(ref_out.data(), out.data(), out.size() * 2) == 0;
+                if (!same_partial || !same_out) {
+                    std::fprintf(stderr,
+                                 "MLA verify schedule %dx%d differs from 4x1: ctx=%d T=%d "
+                                 "partial_equal=%d out_equal=%d\n",
+                                 v.mtiles, v.blocks, ctx, T, int(same_partial), int(same_out));
+                }
+                CHECK(same_partial && same_out);
+                ++compared;
+            }
+        }
+    }
+    rn::kernels::set_mla_verify_schedule(saved);
+    std::printf("[PASS] test_mla_verify_schedule_bit_exact (%ld schedule/T/context comparisons)\n",
+                compared);
+}
+
 void test_mla_decode_tc_safe_and_overflow(cudaStream_t stream) {
     const int Heads = 40, Kv = 512, Extra = 64, Lat = 576;
     const int KV_LEN = 317;
@@ -918,6 +1018,7 @@ int main() {
     test_kv_append_5_heads(stream);
     test_mla_unabs_sm75_vs_absorbed_fp64(stream);
     test_mla_decode_tc_safe_and_overflow(stream);
+    test_mla_verify_schedule_bit_exact(stream);
     test_rda_recurrence_prefill_bt16_exact(stream);
     test_stream_moe_helpers(stream);
     test_hc_pre_norm_wide_and_rda_conv_2d(stream);
