@@ -3330,10 +3330,10 @@ struct Executor::Impl {
         const auto bytes = span_bytes(tokens.size(), taps);
         if (bytes > span_capacity()) { return false; }
         back(sequence, end);
-        if (bytes <= loan_bytes) {
-            borrowed_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
-        } else if (bytes <= head_alias_bytes) {
+        if (bytes <= head_alias_bytes) {
             head_aliased_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
+        } else if (bytes <= loan_bytes) {
+            borrowed_span(sequence, tokens, logits ? 1 : 0, end, bytes, split);
         } else {
             return false;
         }
@@ -3363,10 +3363,10 @@ struct Executor::Impl {
                 const auto tapped = std::clamp<std::int64_t>(
                     std::int64_t(start + at + n) + tap_window - state_at, 0, std::int64_t(n));
                 const auto bytes = span_bytes(n, std::size_t(tapped));
-                if (bytes <= loan_bytes) {
-                    borrowed_span(sequence, part, leave, state_at, bytes);
-                } else if (bytes <= head_alias_bytes) {
+                if (bytes <= head_alias_bytes) {
                     head_aliased_span(sequence, part, leave, state_at, bytes);
+                } else if (bytes <= loan_bytes) {
+                    borrowed_span(sequence, part, leave, state_at, bytes);
                 } else {
                     for (std::size_t j = 0; j < part.size(); j += c) {
                         const auto sub = part.subspan(j, std::min<std::size_t>(c, part.size() - j));
