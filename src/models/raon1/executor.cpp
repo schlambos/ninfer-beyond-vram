@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +55,15 @@ bool env_switch(const char* name, bool fallback) {
     if (v == nullptr || *v == '\0') { return fallback; }
     const std::string s(v);
     return !(s == "0" || s == "off" || s == "false" || s == "no");
+}
+
+// An integer switch read once from the environment; unset or unparsable keeps `fallback`.
+long env_long(const char* name, long fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') { return fallback; }
+    char* end    = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    return end != v ? n : fallback;
 }
 
 gguf::GgmlType to_ggml(QType q) {
@@ -252,6 +263,11 @@ struct SeqState {
     std::array<std::uint64_t, 2> ckpt_lora{};
     std::uint32_t pending_mid_ckpt   = 0;
     bool mid_ckpt_ready              = false;
+    // Drafter commits left for later (Executor::defer_drafter_commits): the positions
+    // [spine_pending_pos, spine_pending_pos + spine_pending) have their taps parked in the
+    // runtime's feature columns from Impl::pending_base on.
+    std::uint32_t spine_pending      = 0;
+    std::uint32_t spine_pending_pos  = 0;
 };
 
 struct GraphEntry {
@@ -289,6 +305,47 @@ struct Executor::Impl {
     const bool rda_branch = env_switch("NINFER_RAON_RDA_BRANCH", true);
     const bool mla_branch = env_switch("NINFER_RAON_MLA_BRANCH", true);
     const bool head_bf16  = env_switch("NINFER_RAON_HEAD_BF16", true);
+    // Round-economics switches (WP6; all bit-exact on the target: the same kernels on the same
+    // values, launched fewer times or later). Env, read once; default on.
+    //   NINFER_RAON_COMMIT_GRAPH  the accept's RDA state commit (the partial-accept recurrence
+    //                             replay and the three convolution commits of each of 18 layers)
+    //                             replayed from a graph captured per (width kept, slot) instead of
+    //                             54-72 launches
+    //   NINFER_RAON_DEFER_COMMIT  a plain step the policy takes leaves the drafter's commit of its
+    //                             position for batched commits before the next draft
+    //   NINFER_RAON_DEFER_CHUNK   columns a flush commits at once, 1..64 (default 8). Up to eight the
+    //                             drafter's context projections run the vector kernel, which gives
+    //                             every column the bits of a commit of it alone (the ring is what
+    //                             one commit per step wrote). Wider takes the matrix kernel the
+    //                             prompt's own commits take: cheaper per position (test_raon1's
+    //                             timings), other low bits in the drafter's context, and so in
+    //                             its drafts; never in the target's tokens.
+    const bool commit_graph = env_switch("NINFER_RAON_COMMIT_GRAPH", true);
+    const bool defer_commit = env_switch("NINFER_RAON_DEFER_COMMIT", true);
+    const std::uint32_t flush_chunk =
+        std::uint32_t(std::clamp<long>(env_long("NINFER_RAON_DEFER_CHUNK", 8), 1, 64));
+    bool deferring = false; // set by Executor::defer_drafter_commits
+    // Parked taps live past the columns a pass stores into ([0, max_verify_w)) and the staging
+    // columns a flush commits from ([0, flush_chunk)): from column kMaxFlushColumns on.
+    static constexpr std::uint32_t kMaxFlushColumns = 64;
+    static constexpr std::uint32_t kMaxPending      = 256;
+    std::uint32_t pending_base                      = 0;
+    std::uint32_t pending_cap                       = 0;
+
+    // Host step timers and round counters (relaxed atomics: /stats reads them off the worker).
+    std::atomic<std::uint64_t> stat_graph_launch_ns{0}, stat_graph_launch_calls{0};
+    std::atomic<std::uint64_t> stat_eager_launch_ns{0}, stat_eager_launch_calls{0};
+    std::atomic<std::uint64_t> stat_embed_gather_ns{0};
+    std::atomic<std::uint64_t> stat_graph_captures{0}, stat_graph_capture_ns{0};
+    std::atomic<std::uint64_t> stat_graphs_failed{0};
+    std::atomic<std::uint64_t> stat_commit_replays{0}, stat_commit_eager{0};
+    std::atomic<std::uint64_t> stat_drafter_deferred{0}, stat_drafter_flushes{0};
+    std::atomic<std::uint64_t> stat_drafter_flush_columns{0};
+    using SteadyClock = std::chrono::steady_clock;
+    static std::uint64_t ns_between(SteadyClock::time_point a, SteadyClock::time_point b) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    }
 
     std::vector<PreparedLayer> layers;
     std::vector<int> rda_layers;
@@ -810,6 +867,11 @@ struct Executor::Impl {
                 spine_tap_after[il] = spine->tap_of(il);
             }
             d_spine_tap_bf16 = alloc_ws(std::size_t(max_T) * 4 * H * 2);
+            pending_base = std::max<std::uint32_t>(max_verify_w, kMaxFlushColumns);
+            pending_cap  = pending_base < ropts.feature_columns
+                               ? std::min<std::uint32_t>(kMaxPending,
+                                                         ropts.feature_columns - pending_base)
+                               : 0;
         }
 
         // ExpertDelivery + inkling2::CpuExperts (exact SiTU 4/25 CPU/GPU hybrid + AW1 tier/bg-fills)
@@ -1419,24 +1481,39 @@ struct Executor::Impl {
         }
     }
 
+    // Replays the graph of `key`, capturing it on its second use (the first runs `body` eagerly to
+    // warm the kernels and the expert cache); a key whose capture fails steps eagerly for good, and
+    // says so once. The host timers split the launches (StepHostTimings).
     template <typename Body>
-    void run_graph(std::uint32_t key, Body&& body) {
-        if (!options.cuda_graphs) {
+    void run_graph(std::uint32_t key, Body&& body, bool step = true) {
+        const auto eager = [&] {
+            const auto t0 = SteadyClock::now();
             body();
+            if (step) {
+                stat_eager_launch_ns.fetch_add(ns_between(t0, SteadyClock::now()),
+                                               std::memory_order_relaxed);
+                stat_eager_launch_calls.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                stat_commit_eager.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        if (!options.cuda_graphs) {
+            eager();
             return;
         }
         GraphEntry& entry = graphs[key];
         if (entry.failed) {
-            body();
+            eager();
             return;
         }
         if (!entry.warmed) {
             check_cuda(ninfer::wait_for_stream(stream), "graph warm sync");
-            body();
+            eager();
             entry.warmed = true;
             return;
         }
         if (!entry.executable.ready()) {
+            const auto t0   = SteadyClock::now();
             auto try_build = [&]() {
                 entry.definition.capture(stream, [&] { body(); });
                 entry.executable.instantiate(entry.definition);
@@ -1460,12 +1537,28 @@ struct Executor::Impl {
                 }
                 if (!ok) {
                     entry.failed = true;
-                    body();
+                    stat_graphs_failed.fetch_add(1, std::memory_order_relaxed);
+                    std::fprintf(stderr,
+                                 "raon1: CUDA graph key %#x could not be captured; its step "
+                                 "launches kernel by kernel from now on\n",
+                                 key);
+                    eager();
                     return;
                 }
             }
+            stat_graph_captures.fetch_add(1, std::memory_order_relaxed);
+            stat_graph_capture_ns.fetch_add(ns_between(t0, SteadyClock::now()),
+                                            std::memory_order_relaxed);
         }
+        const auto t0 = SteadyClock::now();
         entry.executable.launch(stream);
+        if (step) {
+            stat_graph_launch_ns.fetch_add(ns_between(t0, SteadyClock::now()),
+                                           std::memory_order_relaxed);
+            stat_graph_launch_calls.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stat_commit_replays.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     bool run_layer_step(std::uint32_t seq, std::uint32_t il, int T, int logit_rows,
@@ -3313,6 +3406,43 @@ struct Executor::Impl {
         for (auto& kv : mla_kv) { kv.ensure(seq, positions, delivery.get(), stream); }
     }
 
+    // The drafter commits a plain step left for later (Executor::defer_drafter_commits), made now:
+    // the parked taps come back flush_chunk columns at a time to the columns a commit graph reads
+    // and go in as commit(.., flush_chunk). A commit of up to eight columns takes the vector
+    // kernels, which give every column the bits of a commit of that column alone (the verify
+    // path's own premise; test_q8_0_vector_columns_alone), so at the default the ring holds what
+    // one commit per step would have written. Call before the pass whose taps sit in columns
+    // [0, max_verify_w): the staging columns are those.
+    void flush_drafter_commits(std::uint32_t seq) {
+        SeqState& st = seqs[seq];
+        if (st.spine_pending == 0 || !spine) { return; }
+        const std::uint32_t lane = spine->lane(seq, 0);
+        for (std::uint32_t off = 0; off < st.spine_pending; off += flush_chunk) {
+            const std::uint32_t n = std::min(flush_chunk, st.spine_pending - off);
+            spine->move_features(pending_base + off, 0, n, stream);
+            spine->commit(lane, st.spine_pending_pos + off, 0, n, stream);
+        }
+        stat_drafter_flushes.fetch_add(1, std::memory_order_relaxed);
+        stat_drafter_flush_columns.fetch_add(st.spine_pending, std::memory_order_relaxed);
+        st.spine_pending = 0;
+    }
+
+    // The tap column a decode pass left in column 0 kept for a later commit of `position`.
+    void park_drafter_commit(SeqState& st) {
+        if (st.spine_pending != 0 && st.spine_pending_pos + st.spine_pending != st.position) {
+            // Parked positions are always the run just before this one (any other call that moves
+            // a sequence commits them first); a break would leave a hole in the drafter's context,
+            // which costs drafts their quality and no output its exactness. Start the run again.
+            std::fprintf(stderr, "raon1: parked drafter commits %u+%u do not meet position %u; dropped\n",
+                         st.spine_pending_pos, st.spine_pending, st.position);
+            st.spine_pending = 0;
+        }
+        spine->move_features(0, pending_base + st.spine_pending, 1, stream);
+        if (st.spine_pending == 0) { st.spine_pending_pos = st.position; }
+        ++st.spine_pending;
+        stat_drafter_deferred.fetch_add(1, std::memory_order_relaxed);
+    }
+
     static std::pair<int, std::uint32_t> mla_splits_for(std::uint32_t, int T) noexcept {
         // 1 CTA = (token-tile, split) across all 40 heads: on Turing sm_75 (30 SMs),
         // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses Bc=16 with 12 splits; the rows
@@ -3373,6 +3503,7 @@ void Executor::reset(std::uint32_t sequence, bool) {
     st.pending_mid_ckpt   = 0;
     st.mid_ckpt_ready     = false;
     st.rda_live_slot      = 0;
+    st.spine_pending      = 0;
     const std::size_t s_bytes = impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float);
     check_cuda(cudaMemsetAsync(impl_->rda_s_slots[sequence].p, 0, s_bytes, impl_->stream),
                "reset rda state");
@@ -3469,6 +3600,7 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
     if (st.position + std::uint32_t(T) > impl_->options.max_context) {
         throw std::invalid_argument("raon1 forward: context overflow");
     }
+    impl_->flush_drafter_commits(sequence);
     impl_->ensure_logits_cap(int(logit_rows));
     impl_->ensure_mla_kv(sequence, st.position + std::uint32_t(T));
     if (T > int(impl_->options.prefill_chunk)) {
@@ -3543,6 +3675,7 @@ void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
         if (!first_pc) { check_cuda(ninfer::wait_for_stream(impl_->stream), "forward_pieces sync"); }
         first_pc = false;
         auto& st = impl_->seqs.at(pc.sequence);
+        impl_->flush_drafter_commits(pc.sequence);
         impl_->ensure_mla_kv(pc.sequence, st.position + std::uint32_t(T));
         std::vector<std::int32_t> pos(T);
         std::vector<float> alphas(T, st.effort_alpha);
@@ -3564,6 +3697,10 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     if (sequences.size() != tokens.size()) {
         throw std::invalid_argument("raon1 decode: sequences/tokens size mismatch");
     }
+    // One sequence, plain-regime step: the drafter's commit of this position waits (see
+    // defer_drafter_commits). Anything else commits as the step ends, after the commits left.
+    const bool defer = impl_->spine && impl_->deferring && impl_->defer_commit &&
+                       sequences.size() == 1 && impl_->pending_cap > 0;
     for (std::size_t i = 0; i < sequences.size(); ++i) {
         if (i > 0) { check_cuda(ninfer::wait_for_stream(impl_->stream), "decode multi-seq sync"); }
         const std::uint32_t seq = sequences[i];
@@ -3571,9 +3708,15 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
         if (st.position + 1 > impl_->options.max_context) {
             throw std::invalid_argument("raon1 decode: context overflow");
         }
+        if (impl_->spine && (!defer || st.spine_pending >= impl_->pending_cap)) {
+            impl_->flush_drafter_commits(seq);
+        }
         impl_->ensure_mla_kv(seq, st.position + 1);
         const std::int32_t pos = int(st.position);
+        const auto t_meta      = Impl::SteadyClock::now();
         impl_->upload_step_meta(&tokens[i], &pos, &st.effort_alpha, 1);
+        impl_->stat_embed_gather_ns.fetch_add(
+            Impl::ns_between(t_meta, Impl::SteadyClock::now()), std::memory_order_relaxed);
         const auto [splits, sb] = Impl::mla_splits_for(st.position, 1);
         if (i == 0 && sequences.size() == 1 && impl_->options.cuda_graphs) {
             const std::uint32_t key =
@@ -3585,11 +3728,40 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
             impl_->run_single_seq(seq, 1, 1, false, false, splits, int(i));
         }
         if (impl_->spine) {
-            impl_->spine->commit(impl_->spine->lane(seq, 0), st.position, 0, 1, impl_->stream);
+            if (defer) {
+                impl_->park_drafter_commit(st);
+            } else {
+                impl_->spine->commit(impl_->spine->lane(seq, 0), st.position, 0, 1, impl_->stream);
+            }
         }
         st.position += 1;
     }
 }
+
+StepHostTimings Executor::step_host_timings() const noexcept {
+    return StepHostTimings{
+        .graph_launch_ns    = impl_->stat_graph_launch_ns.load(std::memory_order_relaxed),
+        .graph_launch_calls = impl_->stat_graph_launch_calls.load(std::memory_order_relaxed),
+        .eager_launch_ns    = impl_->stat_eager_launch_ns.load(std::memory_order_relaxed),
+        .eager_launch_calls = impl_->stat_eager_launch_calls.load(std::memory_order_relaxed),
+        .embed_gather_ns    = impl_->stat_embed_gather_ns.load(std::memory_order_relaxed),
+    };
+}
+
+RoundCounters Executor::round_counters() const noexcept {
+    return RoundCounters{
+        .graph_captures         = impl_->stat_graph_captures.load(std::memory_order_relaxed),
+        .graph_capture_ns       = impl_->stat_graph_capture_ns.load(std::memory_order_relaxed),
+        .graphs_failed          = impl_->stat_graphs_failed.load(std::memory_order_relaxed),
+        .commit_replays         = impl_->stat_commit_replays.load(std::memory_order_relaxed),
+        .commit_eager           = impl_->stat_commit_eager.load(std::memory_order_relaxed),
+        .drafter_deferred       = impl_->stat_drafter_deferred.load(std::memory_order_relaxed),
+        .drafter_flushes        = impl_->stat_drafter_flushes.load(std::memory_order_relaxed),
+        .drafter_flush_columns  = impl_->stat_drafter_flush_columns.load(std::memory_order_relaxed),
+    };
+}
+
+void Executor::defer_drafter_commits(bool on) noexcept { impl_->deferring = on; }
 
 Tensor Executor::logits(std::uint32_t rows) const {
     return Tensor(impl_->d_logits_bf16.p, DType::BF16,
@@ -3617,6 +3789,8 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     if (w == 0 || w > impl_->max_verify_w || st.position + w > impl_->options.max_context) {
         throw std::invalid_argument("raon1 verify: invalid verify width or context overflow");
     }
+    // The commits a plain step left for later come before this pass's taps take their columns.
+    impl_->flush_drafter_commits(seq);
     impl_->ensure_mla_kv(seq, st.position + w);
     std::array<std::int32_t, 16> pos{};
     std::array<float, 16> alphas{};
@@ -3624,7 +3798,10 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
         pos[i]    = int(st.position + i);
         alphas[i] = st.effort_alpha;
     }
+    const auto t_meta = Impl::SteadyClock::now();
     impl_->upload_step_meta(tokens.data(), pos.data(), alphas.data(), int(w));
+    impl_->stat_embed_gather_ns.fetch_add(Impl::ns_between(t_meta, Impl::SteadyClock::now()),
+                                          std::memory_order_relaxed);
     const auto [splits, sb] = Impl::mla_splits_for(st.position, int(w));
     if (impl_->options.cuda_graphs) {
         const std::uint32_t key =
@@ -3654,32 +3831,57 @@ void Executor::commit(std::span<const std::uint32_t> sequences,
     const int rda_h   = int(impl_->cfg.rda_num_heads);
     const int n_rda   = int(impl_->rda_layers.size());
     const int live_sl = st.rda_live_slot;
+    const bool full   = k == st.verify_w;
 
-    if (k == st.verify_w) {
-        st.rda_live_slot = 1 - live_sl;
-    } else if (k > 0) {
-        for (int r = 0; r < n_rda; ++r) {
-            const auto* qkvg = static_cast<const float*>(impl_->d_verify_qkvg.p) +
-                               std::size_t(r) * impl_->max_verify_w * 4 * rda_d;
-            const auto* bsrc = static_cast<const float*>(impl_->d_verify_beta.p) +
-                               std::size_t(r) * impl_->max_verify_w * rda_h;
-            float* s_ptr = impl_->rda_state_ptr(seq, live_sl, r);
-            kernels::rda_recurrence(qkvg + 0 * std::size_t(impl_->max_verify_w) * rda_d,
-                                    qkvg + 1 * std::size_t(impl_->max_verify_w) * rda_d,
-                                    qkvg + 2 * std::size_t(impl_->max_verify_w) * rda_d,
-                                    qkvg + 3 * std::size_t(impl_->max_verify_w) * rda_d,
-                                    bsrc, s_ptr, nullptr, s_ptr, int(k), rda_h, impl_->stream);
-        }
-    }
+    if (full) { st.rda_live_slot = 1 - live_sl; }
     if (k > 0) {
-        for (int r = 0; r < n_rda; ++r) {
-            const auto* raw = static_cast<const float*>(impl_->d_verify_raw_qkv.p) +
-                              std::size_t(r) * impl_->max_verify_w * 3 * rda_d;
-            for (int qkv = 0; qkv < 3; ++qkv) {
-                kernels::rda_conv_commit(impl_->rda_conv_ptr(seq, r, qkv),
-                                         raw + std::size_t(qkv) * impl_->max_verify_w * rda_d,
-                                         int(k), rda_d, impl_->stream);
+        // The RDA state's part of the commit: on a partial accept the recurrence replays the k
+        // kept tokens from the state the verification left untouched (slot live_sl, updated in
+        // place), and every accept advances the three convolution states by the kept inputs.
+        const auto rda_commit = [&] {
+            if (!full) {
+                for (int r = 0; r < n_rda; ++r) {
+                    const auto* qkvg = static_cast<const float*>(impl_->d_verify_qkvg.p) +
+                                       std::size_t(r) * impl_->max_verify_w * 4 * rda_d;
+                    const auto* bsrc = static_cast<const float*>(impl_->d_verify_beta.p) +
+                                       std::size_t(r) * impl_->max_verify_w * rda_h;
+                    float* s_ptr = impl_->rda_state_ptr(seq, live_sl, r);
+                    kernels::rda_recurrence(qkvg + 0 * std::size_t(impl_->max_verify_w) * rda_d,
+                                            qkvg + 1 * std::size_t(impl_->max_verify_w) * rda_d,
+                                            qkvg + 2 * std::size_t(impl_->max_verify_w) * rda_d,
+                                            qkvg + 3 * std::size_t(impl_->max_verify_w) * rda_d,
+                                            bsrc, s_ptr, nullptr, s_ptr, int(k), rda_h,
+                                            impl_->stream);
+                }
             }
+            if (impl_->commit_graph) {
+                // One launch for the 3 x n_rda states: set (layer * 3 + qkv) is the conv state
+                // rda_conv_ptr(seq, layer, qkv) with its raw inputs `max_verify_w * rda_d` apart.
+                kernels::rda_conv_commit_sets(
+                    impl_->rda_conv_ptr(seq, 0, 0),
+                    static_cast<const float*>(impl_->d_verify_raw_qkv.p), int(k), rda_d,
+                    std::int64_t(impl_->max_verify_w) * rda_d, 3 * n_rda, impl_->stream);
+            } else {
+                for (int r = 0; r < n_rda; ++r) {
+                    const auto* raw = static_cast<const float*>(impl_->d_verify_raw_qkv.p) +
+                                      std::size_t(r) * impl_->max_verify_w * 3 * rda_d;
+                    for (int qkv = 0; qkv < 3; ++qkv) {
+                        kernels::rda_conv_commit(
+                            impl_->rda_conv_ptr(seq, r, qkv),
+                            raw + std::size_t(qkv) * impl_->max_verify_w * rda_d, int(k), rda_d,
+                            impl_->stream);
+                    }
+                }
+            }
+        };
+        if (impl_->commit_graph && impl_->options.cuda_graphs) {
+            // One graph per (partial, slot, k, sequence): the pointers and k are baked in.
+            const std::uint32_t key = (1U << 30) | (full ? 0U : (1U << 29) | (std::uint32_t(live_sl) << 5)) |
+                                      (k << 1) | (seq << 8);
+            impl_->run_graph(key, rda_commit, /*step=*/false);
+        } else {
+            rda_commit();
+            impl_->stat_commit_eager.fetch_add(1, std::memory_order_relaxed);
         }
         if (impl_->spine) {
             impl_->spine->commit(impl_->spine->lane(seq, 0), st.position, 0, k, impl_->stream);
@@ -3699,6 +3901,8 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
     std::vector<std::uint32_t> lanes(sequences.size());
     std::vector<std::uint32_t> positions(sequences.size());
     for (std::size_t i = 0; i < sequences.size(); ++i) {
+        // The proposal reads the context the plain steps since the last one left uncommitted.
+        impl_->flush_drafter_commits(sequences[i]);
         lanes[i]     = impl_->spine->lane(sequences[i], 0);
         positions[i] = impl_->seqs.at(sequences[i]).position;
     }
@@ -3712,6 +3916,7 @@ void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
     if (!impl_->options.checkpoints) {
         throw std::logic_error("raon1 snapshot: checkpoints disabled");
     }
+    impl_->flush_drafter_commits(sequence);
     const std::size_t s_bytes = impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float);
     check_cuda(cudaMemcpyAsync(impl_->rda_s_ckpt[sequence].p,
                                impl_->rda_s_slots[std::size_t(st.rda_live_slot) *
@@ -3762,6 +3967,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
     st.has_pending_verify = false;
     st.pending_mid_ckpt   = 0;
     st.mid_ckpt_ready     = false;
+    st.spine_pending      = 0; // the lane just came back from the checkpoint's
 }
 
 void Executor::set_mid_span_checkpoint(std::uint32_t sequence, std::uint32_t position) {
@@ -3798,6 +4004,7 @@ std::uint32_t Executor::take_image_floor(std::uint32_t) { return 0; }
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
                                    std::span<std::byte* const> pages, std::size_t page_bytes,
                                    std::size_t first_page) {
+    impl_->flush_drafter_commits(sequence);
     const auto& st          = impl_->seqs.at(sequence);
     const bool use_ckpt     = at != nullptr;
     const std::uint32_t pos = use_ckpt ? at->position : st.position;
@@ -3894,6 +4101,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     st.lora_key           = image.lora;
     st.effort_alpha       = decode_effort_alpha(image.lora);
     st.has_pending_verify = false;
+    st.spine_pending      = 0; // the image replaced the ring
     st.has_ckpt           = false;
     st.pending_mid_ckpt   = 0;
     st.mid_ckpt_ready     = false;

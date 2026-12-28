@@ -25,11 +25,6 @@ constexpr double kChanceDecay               = 0.98;
 constexpr double kChancePriorN              = 10.0;
 constexpr double kProbeChance               = 0.85;
 constexpr double kRoundAlpha                = 0.2;
-constexpr int kProbeRounds                  = 8;
-constexpr int kDraftStretch                 = 64;
-constexpr int kPauseFirst = 16, kPauseMost = 256;
-constexpr long kPlainStale = 512;
-constexpr double kPlainSure = 1.5;
 
 } // namespace
 
@@ -199,6 +194,65 @@ int DraftPolicy::window(const float* chance, int n) const {
     return best_t;
 }
 
+double DraftPolicy::expected_tokens(const float* chance, int t) const {
+    t = std::clamp(t, 1, max_t_);
+    double e = 1.0, all = 1.0;
+    for (int i = 0; i + 1 < t; ++i) {
+        all *= chance_rate(chance[i]);
+        e += all;
+    }
+    return e;
+}
+
+DraftPolicy::Carry DraftPolicy::carry_window(const float* chance, int n,
+                                             double drafter_ms) const {
+    Carry out;
+    const int most = std::clamp(n + 1, 1, max_t_);
+    if (most < 2) { return out; }
+    // Plain stepping prices itself: the plain regime's own rounds when it has run, else width 1.
+    const double plain_ms = p_n_ > 0 && p_ms_ > 0.0 ? p_ms_ : cost_ms(1);
+    out.against = std::max(plain_ms > 0.0 ? 1.0 / plain_ms : 0.0, drafting_rate());
+    double e = 1.0, all = 1.0;
+    for (int t = 2; t <= most; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+        const double full = cost_ms(t);
+        // Every measured width includes the drafter's run; this round has none.
+        const double c = std::max(full - std::max(drafter_ms, 0.0), 0.5 * full);
+        const double r = c > 0.0 ? e / c : 0.0;
+        if (r > out.rate) {
+            out.rate = r;
+            out.t    = t;
+        }
+    }
+    out.use = out.t >= 2 && out.rate >= out.against * (1.0 + regime_.carry_margin);
+    return out;
+}
+
+DraftPolicy::Telemetry DraftPolicy::telemetry() const {
+    Telemetry t;
+    t.max_t = max_t_;
+    t.scale = scale_;
+    for (int u = 1; u <= max_t_; ++u) {
+        t.cost[u]     = cost_ms(u);
+        t.measured[u] = recent(u);
+    }
+    t.chance_ok       = c_ok_;
+    t.chance_n        = c_n_;
+    t.draft_tokens    = d_tok_;
+    t.draft_ms        = d_ms_;
+    t.plain_ms        = p_ms_;
+    t.draft_rounds    = d_n_;
+    t.plain_rounds    = p_n_;
+    t.drafting        = drafting_;
+    t.probing_plain   = probing_plain_;
+    t.left            = left_;
+    t.pause           = pause_;
+    t.rounds          = round_;
+    t.regime_rounds   = regime_round_;
+    return t;
+}
+
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     if (j < 0 || j + 2 > most) { return false; }
@@ -278,29 +332,30 @@ bool DraftPolicy::draft_next() {
         --left_;
         return drafting_;
     }
-    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kProbeRounds / 2;
+    const Regime& g    = regime_;
+    const bool d_known = d_n_ >= g.probe_rounds / 2, p_known = p_n_ >= g.probe_rounds / 2;
     const double d = drafting_rate(), pl = plain_rate();
     if (!drafting_ && !probing_plain_) {
         drafting_ = true;
         d_n_      = 0;
-        left_     = kProbeRounds;
+        left_     = g.probe_rounds;
     } else if (!d_known) {
         drafting_ = true;
-        left_     = kProbeRounds;
-    } else if (!p_known || (regime_round_ - p_at_ > kPlainStale && d < kPlainSure * pl)) {
+        left_     = g.probe_rounds;
+    } else if (!p_known || (regime_round_ - p_at_ > g.plain_stale && d < g.plain_sure * pl)) {
         drafting_      = false;
         probing_plain_ = true;
         p_n_           = 0;
-        left_          = kProbeRounds;
+        left_          = g.probe_rounds;
     } else if (d >= pl) {
         drafting_      = true;
         probing_plain_ = false;
         pause_         = 0;
-        left_          = kDraftStretch;
+        left_          = g.draft_stretch;
     } else {
         drafting_      = false;
         probing_plain_ = false;
-        pause_         = pause_ == 0 ? kPauseFirst : std::min(2 * pause_, kPauseMost);
+        pause_         = pause_ == 0 ? g.pause_first : std::min(2 * pause_, g.pause_most);
         left_          = pause_;
     }
     if (left_ > 0) { --left_; }

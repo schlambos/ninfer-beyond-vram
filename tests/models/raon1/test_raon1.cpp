@@ -1,3 +1,4 @@
+#include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/graph_branch.h"
 #include "core/qtype.h"
@@ -6,6 +7,7 @@
 #include "models/raon1/kernels.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "runtime/contract/draft_carry.h"
 #include "runtime/contract/draft_policy.h"
 
 #include <cuda_bf16.h>
@@ -13,12 +15,14 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -1391,6 +1395,423 @@ void test_rda_chain_grouped_branch_vs_serial(cudaStream_t stream) {
 }
 void run_raon1_wp4_tests(cudaStream_t stream); // test_raon1_wp4.cpp
 
+
+// WP6: the regime gate's constants as a runtime struct. The defaults are the constants the policy had
+// (a long plain stretch reaches 256 rounds), and a tuned regime bounds the stretch; telemetry reads
+// what the policy prices without changing it; expected_tokens is the policy's own E(t).
+void test_draft_policy_regime_and_telemetry() {
+    // A plain step costs 40 ms for a token, a drafted round 100 ms for one: drafting never pays, so
+    // the gate probes it and pauses, with longer pauses each time.
+    const auto run = [](const runtime::DraftPolicy::Regime* regime, int rounds) {
+        runtime::DraftPolicy pol(8, 0.03, /*timed=*/true, 0.85, true);
+        if (regime != nullptr) { pol.set_regime(*regime); }
+        int run_len = 0, longest = 0, drafted = 0;
+        for (int i = 0; i < rounds; ++i) {
+            if (pol.draft_next()) {
+                run_len = 0;
+                ++drafted;
+                pol.observe_round(true, true, 2, 1, 100.0);
+            } else {
+                ++run_len;
+                longest = std::max(longest, run_len);
+                pol.observe_round(false, false, 1, 1, 40.0);
+            }
+        }
+        return std::pair{longest, drafted};
+    };
+    const auto base = run(nullptr, 3000);
+    runtime::DraftPolicy::Regime same{};
+    CHECK(same.probe_rounds == 8 && same.draft_stretch == 64 && same.pause_first == 16 &&
+          same.pause_most == 256 && same.plain_stale == 512 && same.plain_sure == 1.5 &&
+          same.carry_margin == 0.03);
+    const auto explicit_default = run(&same, 3000);
+    CHECK(base == explicit_default);   // the defaults are the old constants
+    CHECK(base.first >= 200 && base.first <= 256 + 8); // pauses double up to 256
+    runtime::DraftPolicy::Regime tight{};
+    tight.pause_first = 4;
+    tight.pause_most  = 8;
+    const auto tuned = run(&tight, 3000);
+    CHECK(tuned.first <= 8 + tight.probe_rounds);
+    CHECK(tuned.second > base.second); // it probes more often
+
+    runtime::DraftPolicy pol(8);
+    const double ms_by_t[9] = {0.0, 28.0, 38.0, 46.0, 54.0, 66.0, 82.0, 100.0, 120.0};
+    const float conf[7] = {0.95F, 0.93F, 0.90F, 0.88F, 0.85F, 0.80F, 0.75F};
+    for (int i = 0; i < 6; ++i) {
+        for (int t = 1; t <= 8; ++t) { pol.observe_cost(t, ms_by_t[t]); }
+        pol.observe_window(conf, 5, 4, ms_by_t[5]);
+    }
+    const runtime::DraftPolicy::Telemetry tel = pol.telemetry();
+    CHECK(tel.max_t == 8 && tel.scale > 0.0);
+    for (int t = 1; t <= 8; ++t) {
+        CHECK(tel.cost[t] == pol.cost_ms(t));
+        CHECK(tel.measured[t]);
+    }
+    CHECK(tel.rounds == pol.telemetry().rounds && tel.rounds >= 48);
+    CHECK(pol.expected_tokens(conf, 1) == 1.0);
+    double e = 1.0, all = 1.0;
+    for (int t = 2; t <= 6; ++t) {
+        all *= pol.chance_rate(conf[t - 2]);
+        e += all;
+        CHECK(pol.expected_tokens(conf, t) == e);
+    }
+    std::printf("[PASS] test_draft_policy_regime_and_telemetry (longest plain stretch %d default, %d tuned)\n",
+                base.first, tuned.first);
+}
+
+// WP6: a round that verifies the leftover of a block runs no drafter, so it must beat plain stepping
+// and drafted rounds without the drafter's share of the cost; confident leftovers do, doubtful ones
+// do not, and a dearer drafter makes the carried round the better of the two.
+void test_draft_policy_carry_window() {
+    runtime::DraftPolicy pol(8, 0.03, true, 0.85, true);
+    // Rounds as measured on this box at T=0 (ms incl. the drafter): plain 42.7, then 70, 88, 108...
+    const double ms_by_t[9] = {0.0, 42.7, 70.0, 88.0, 108.0, 128.0, 150.0, 165.0, 179.0};
+    const float hi[7] = {0.92F, 0.90F, 0.88F, 0.85F, 0.82F, 0.80F, 0.75F};
+    const float lo[7] = {0.10F, 0.10F, 0.10F, 0.10F, 0.10F, 0.10F, 0.10F};
+    // The drafted rounds calibrate the confidence bins (the high ones are right 8 times in 10).
+    for (int i = 0; i < 40; ++i) {
+        for (int t = 1; t <= 8; ++t) { pol.observe_cost(t, ms_by_t[t]); }
+        pol.observe_window(hi, 4, 2 + (i % 5 < 4 ? 1 : 0), ms_by_t[4]);
+        pol.observe_window(lo, 2, 0, ms_by_t[2]);
+        pol.observe_round(true, true, 3, 2, 80.0);
+        pol.observe_round(false, false, 1, 1, 42.7);
+    }
+    const double drafter_ms = 9.4;
+    const auto good = pol.carry_window(hi, 6, drafter_ms);
+    CHECK(good.use && good.t >= 2 && good.t <= 7 && good.rate > good.against);
+    const auto bad = pol.carry_window(lo, 6, drafter_ms);
+    CHECK(!bad.use);
+    CHECK(!pol.carry_window(hi, 0, drafter_ms).use);          // nothing left
+    CHECK(pol.carry_window(hi, 1, drafter_ms).t <= 2);          // one draft: width 2 at most
+    // Without a drafter share to take off a round costs what it cost and is worth less.
+    const auto none = pol.carry_window(hi, 6, 0.0);
+    CHECK(good.rate > none.rate);
+    // The width it picks is the one E/(cost - drafter) is best at.
+    double best = 0.0;
+    int best_t  = 0;
+    for (int t = 2; t <= 7; ++t) {
+        const double r = pol.expected_tokens(hi, t) / (pol.cost_ms(t) - drafter_ms);
+        if (r > best) { best = r; best_t = t; }
+    }
+    CHECK(good.t == best_t && std::fabs(good.rate - best) < 1e-12);
+    // The margin a carried round must clear is the regime's.
+    runtime::DraftPolicy::Regime strict = pol.regime();
+    strict.carry_margin = 5.0;
+    pol.set_regime(strict);
+    CHECK(!pol.carry_window(hi, 6, drafter_ms).use);
+    strict.carry_margin = 0.03;
+    pol.set_regime(strict);
+    CHECK(pol.carry_window(hi, 6, drafter_ms).use);
+    std::printf("[PASS] test_draft_policy_carry_window (hi: use t=%d %.4f vs %.4f tok/ms; lo: no)\n", good.t,
+                good.rate, good.against);
+}
+
+// WP6: which drafts of a block the committed tokens have confirmed (runtime/contract/draft_carry.h).
+void test_confirmed_drafts() {
+    runtime::DraftBlock b;
+    b.request         = 7;
+    b.anchor_position = 100;
+    b.anchor_token    = 9;
+    b.drafts          = {10, 11, 12, 13, 14, 15, 16};
+    b.confidence      = {0.9F, 0.8F, 0.7F, 0.6F, 0.5F, 0.4F, 0.3F};
+    using runtime::confirmed_drafts;
+    // The anchor 9 fed at 100; the round committed 10 (newest, at 101): one draft confirmed.
+    std::vector<std::int32_t> fed = {1, 2, 3, 9};
+    CHECK(confirmed_drafts(b, 7, 101, fed, 10) == 1);
+    // Committed 10, 11, 12 (fed 9, 10, 11 and the newest 12 at 103): three confirmed.
+    fed = {1, 2, 3, 9, 10, 11};
+    CHECK(confirmed_drafts(b, 7, 103, fed, 12) == 3);
+    // A committed token that is not the draft of its position misses the block.
+    CHECK(confirmed_drafts(b, 7, 103, fed, 99) == 0);
+    fed = {1, 2, 3, 9, 98, 11};
+    CHECK(confirmed_drafts(b, 7, 103, fed, 12) == 0);
+    // Another request, a request that has not moved on, one that moved before the anchor.
+    fed = {1, 2, 3, 9};
+    CHECK(confirmed_drafts(b, 8, 101, fed, 10) == 0);
+    CHECK(confirmed_drafts(b, 7, 100, fed, 9) == 0);
+    CHECK(confirmed_drafts(b, 7, 99, fed, 9) == 0);
+    // The ledger's tail must be the anchor: a restored or rewound request finds nothing.
+    fed = {1, 2, 3, 8};
+    CHECK(confirmed_drafts(b, 7, 101, fed, 10) == 0);
+    fed = {9};
+    CHECK(confirmed_drafts(b, 7, 103, fed, 12) == 0); // shorter than the committed run
+    // Every draft confirmed (7 of 7): nothing left to verify.
+    fed = {9, 10, 11, 12, 13, 14, 15};
+    CHECK(confirmed_drafts(b, 7, 107, fed, 16) == 0);
+    fed = {9, 10, 11, 12, 13, 14};
+    CHECK(confirmed_drafts(b, 7, 106, fed, 15) == 6); // one left
+    // A malformed block (confidences missing) is no block.
+    b.confidence.pop_back();
+    CHECK(confirmed_drafts(b, 7, 106, fed, 15) == 0);
+    std::printf("[PASS] test_confirmed_drafts (confirmed prefix, misses, spent and stale blocks)\n");
+}
+
+// WP6: the commit of an accepted run's RDA state. rda_conv_commit_sets does the 54 conv commits in
+// one launch, and the whole commit (the partial-accept recurrence replay of 18 layers and the conv
+// sets) captured into a graph and replayed is what the old launches did, byte for byte, for every
+// kept count and for full and partial accepts, at the shapes the engine runs.
+void test_rda_commit_sets_and_graph_bit_exact(cudaStream_t stream) {
+    const int L = 18, H = 40, D = 128, Dim = H * D, MW = 8;
+    std::mt19937 rng(6006);
+    std::uniform_real_distribution<float> dist(-0.25F, 0.25F);
+    std::uniform_real_distribution<float> gdist(-1.5F, -0.05F);
+    std::uniform_real_distribution<float> bdist(0.05F, 0.5F);
+    const std::size_t s_elems = std::size_t(H) * D * D;
+    std::vector<float> h_qkvg(std::size_t(L) * MW * 4 * Dim), h_beta(std::size_t(L) * MW * H),
+        h_raw(std::size_t(L) * 3 * MW * Dim), h_s(std::size_t(L) * s_elems),
+        h_conv(std::size_t(L) * 3 * 3 * Dim);
+    // [r][4][MW][Dim] as Executor::commit indexes it: q, k, v, g planes each MW * Dim apart.
+    for (float& x : h_qkvg) x = dist(rng);
+    for (int r = 0; r < L; ++r) {
+        float* g = h_qkvg.data() + (std::size_t(r) * 4 + 3) * MW * Dim;
+        for (int i = 0; i < MW * Dim; ++i) { g[i] = gdist(rng); }
+    }
+    for (float& x : h_beta) x = bdist(rng);
+    for (float& x : h_raw) x = dist(rng) * 8.0F;
+    for (float& x : h_s) x = dist(rng);
+    for (float& x : h_conv) x = dist(rng) * 8.0F;
+    DeviceBuffer d_qkvg(h_qkvg.size() * 4), d_beta(h_beta.size() * 4), d_raw(h_raw.size() * 4),
+        d_s0(h_s.size() * 4), d_conv0(h_conv.size() * 4);
+    CUDA_OK(cudaMemcpy(d_qkvg.p, h_qkvg.data(), h_qkvg.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_beta.p, h_beta.data(), h_beta.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_raw.p, h_raw.data(), h_raw.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_s0.p, h_s.data(), h_s.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_conv0.p, h_conv.data(), h_conv.size() * 4, cudaMemcpyHostToDevice));
+    DeviceBuffer d_s_old(h_s.size() * 4), d_c_old(h_conv.size() * 4), d_s_sets(h_s.size() * 4),
+        d_c_sets(h_conv.size() * 4), d_s_graph(h_s.size() * 4), d_c_graph(h_conv.size() * 4);
+
+    const auto recurrence = [&](float* state, int k) {
+        for (int r = 0; r < L; ++r) {
+            const auto* qkvg = static_cast<const float*>(d_qkvg.p) + std::size_t(r) * MW * 4 * Dim;
+            const auto* bsrc = static_cast<const float*>(d_beta.p) + std::size_t(r) * MW * H;
+            float* s         = state + std::size_t(r) * s_elems;
+            rn::kernels::rda_recurrence(qkvg + 0 * std::size_t(MW) * Dim, qkvg + 1 * std::size_t(MW) * Dim,
+                                        qkvg + 2 * std::size_t(MW) * Dim, qkvg + 3 * std::size_t(MW) * Dim,
+                                        bsrc, s, nullptr, s, k, H, stream);
+        }
+    };
+    const auto conv_old = [&](float* conv, int k) {
+        for (int r = 0; r < L; ++r) {
+            const auto* raw = static_cast<const float*>(d_raw.p) + std::size_t(r) * MW * 3 * Dim;
+            for (int qkv = 0; qkv < 3; ++qkv) {
+                rn::kernels::rda_conv_commit(conv + (std::size_t(r) * 3 + qkv) * 3 * Dim,
+                                             raw + std::size_t(qkv) * MW * Dim, k, Dim, stream);
+            }
+        }
+    };
+    const auto conv_sets = [&](float* conv, int k) {
+        rn::kernels::rda_conv_commit_sets(conv, static_cast<const float*>(d_raw.p), k, Dim,
+                                          std::int64_t(MW) * Dim, 3 * L, stream);
+    };
+    const auto fetch = [&](DeviceBuffer& s, DeviceBuffer& cv, std::vector<float>& hs, std::vector<float>& hc) {
+        hs.resize(h_s.size());
+        hc.resize(h_conv.size());
+        CUDA_OK(cudaStreamSynchronize(stream));
+        CUDA_OK(cudaMemcpy(hs.data(), s.p, hs.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(hc.data(), cv.p, hc.size() * 4, cudaMemcpyDeviceToHost));
+    };
+    int cases = 0;
+    for (const bool full : {true, false}) {
+        for (int k : {1, 2, 3, 5, 7, 8}) {
+            if (!full && k == MW) { continue; } // a partial accept keeps fewer than the verified width
+            const auto reset = [&](DeviceBuffer& s, DeviceBuffer& cv) {
+                CUDA_OK(cudaMemcpyAsync(s.p, d_s0.p, h_s.size() * 4, cudaMemcpyDeviceToDevice, stream));
+                CUDA_OK(cudaMemcpyAsync(cv.p, d_conv0.p, h_conv.size() * 4, cudaMemcpyDeviceToDevice, stream));
+            };
+            // As the executor launched it before: 18 replays on a partial accept, then 54 commits.
+            reset(d_s_old, d_c_old);
+            if (!full) { recurrence(static_cast<float*>(d_s_old.p), k); }
+            conv_old(static_cast<float*>(d_c_old.p), k);
+            // One launch for the conv states.
+            reset(d_s_sets, d_c_sets);
+            if (!full) { recurrence(static_cast<float*>(d_s_sets.p), k); }
+            conv_sets(static_cast<float*>(d_c_sets.p), k);
+            // The whole commit from a captured graph, replayed twice (the second from a fresh state).
+            DecodeGraphDefinition def;
+            DecodeGraphExecutable exec;
+            def.capture(stream, [&] {
+                if (!full) { recurrence(static_cast<float*>(d_s_graph.p), k); }
+                conv_sets(static_cast<float*>(d_c_graph.p), k);
+            });
+            exec.instantiate(def);
+            for (int replay = 0; replay < 2; ++replay) {
+                reset(d_s_graph, d_c_graph);
+                exec.launch(stream);
+                std::vector<float> so, co, ss, cs, sg, cg;
+                fetch(d_s_old, d_c_old, so, co);
+                fetch(d_s_sets, d_c_sets, ss, cs);
+                fetch(d_s_graph, d_c_graph, sg, cg);
+                CHECK(std::memcmp(so.data(), ss.data(), so.size() * 4) == 0);
+                CHECK(std::memcmp(co.data(), cs.data(), co.size() * 4) == 0);
+                CHECK(std::memcmp(so.data(), sg.data(), so.size() * 4) == 0);
+                CHECK(std::memcmp(co.data(), cg.data(), co.size() * 4) == 0);
+                // The commit moved the state: a test that compared untouched states proves nothing.
+                CHECK(std::memcmp(co.data(), h_conv.data(), co.size() * 4) != 0);
+            }
+            ++cases;
+        }
+    }
+    // What the replacement saves, as the accept's commit runs it: launch the commit and wait for it
+    // (the next kernel is the host's after an accept). Mean of 200 rounds, microseconds.
+    for (const bool full : {true, false}) {
+        const int k = 3;
+        DecodeGraphDefinition def;
+        DecodeGraphExecutable exec;
+        def.capture(stream, [&] {
+            if (!full) { recurrence(static_cast<float*>(d_s_graph.p), k); }
+            conv_sets(static_cast<float*>(d_c_graph.p), k);
+        });
+        exec.instantiate(def);
+        const auto measure = [&](const std::function<void()>& launch, double& host_us, double& total_us) {
+            for (int i = 0; i < 20; ++i) { launch(); }
+            CUDA_OK(cudaStreamSynchronize(stream));
+            double host = 0.0, total = 0.0;
+            for (int i = 0; i < 200; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                launch();
+                const auto t1 = std::chrono::steady_clock::now();
+                CUDA_OK(cudaStreamSynchronize(stream));
+                const auto t2 = std::chrono::steady_clock::now();
+                host += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                total += std::chrono::duration<double, std::micro>(t2 - t0).count();
+            }
+            host_us = host / 200.0;
+            total_us = total / 200.0;
+        };
+        double h_old, t_old, h_sets, t_sets, h_graph, t_graph;
+        measure([&] {
+            if (!full) { recurrence(static_cast<float*>(d_s_old.p), k); }
+            conv_old(static_cast<float*>(d_c_old.p), k);
+        }, h_old, t_old);
+        measure([&] {
+            if (!full) { recurrence(static_cast<float*>(d_s_sets.p), k); }
+            conv_sets(static_cast<float*>(d_c_sets.p), k);
+        }, h_sets, t_sets);
+        measure([&] { exec.launch(stream); }, h_graph, t_graph);
+        std::printf("      %s accept, k=%d: eager 54%s launches host %.0f us / done %.0f us; one conv launch%s host %.0f / done %.0f; graph replay host %.0f / done %.0f\n",
+                    full ? "full" : "partial", k, full ? "" : "+18", h_old, t_old, full ? "" : " + 18 replays", h_sets, t_sets,
+                    h_graph, t_graph);
+    }
+    std::printf("[PASS] test_rda_commit_sets_and_graph_bit_exact (%d (kept, full/partial) cases: 54 commits vs one launch vs graph replay memcmp-identical)\n",
+                cases);
+}
+
+
+// WP6: the premise of a batched drafter commit (parked taps committed eight columns at a time). The
+// drafter's context projections are Q8_0 products; up to eight columns they run on the vector kernel,
+// which must give every column the bits of a product of that column alone, so that the ring a batched
+// commit writes is the ring one commit per position wrote. Checked at the drafter's shapes (the 51200 -> 2560
+// feature projection, a K/V projection, a square one), with the cost of one column and of eight on the
+// big one (the flush's reason: a commit of eight positions costs about what one position does).
+void test_q8_0_vector_columns_alone(cudaStream_t stream) {
+    struct Shape { int rows, k; };
+    const Shape shapes[] = {{51200, 2560}, {640, 2560}, {2560, 2560}, {8192, 2560}};
+    std::mt19937 rng(8080);
+    std::uniform_real_distribution<float> dist(-3.0F, 3.0F);
+    for (const Shape& s : shapes) {
+        const std::int64_t row_bytes = std::int64_t(s.k / 32) * 34;
+        std::vector<std::uint8_t> hw(std::size_t(row_bytes) * s.rows);
+        for (auto& b : hw) { b = std::uint8_t(rng()); }
+        for (int r = 0; r < s.rows; ++r) {
+            for (int j = 0; j < s.k / 32; ++j) {
+                const __half d = __float2half(0.001F + 0.0001F * float(rng() % 16));
+                std::memcpy(hw.data() + std::size_t(r) * row_bytes + std::size_t(j) * 34, &d, 2);
+            }
+        }
+        DeviceBuffer d_w(hw.size());
+        CUDA_OK(cudaMemcpy(d_w.p, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+        std::vector<__nv_bfloat16> hx(std::size_t(s.k) * 8);
+        for (auto& v : hx) { v = __float2bfloat16(dist(rng)); }
+        DeviceBuffer d_x(hx.size() * 2);
+        CUDA_OK(cudaMemcpy(d_x.p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        for (int T : {2, 5, 8}) {
+            DeviceBuffer d_act(gguf::vector_activation_bytes(s.k, T)), d_out(std::size_t(T) * s.rows * 4);
+            gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), s.k, T, nullptr,
+                                             d_act.p, stream, false);
+            gguf::VectorOutput out{};
+            out.f32           = static_cast<float*>(d_out.p);
+            out.column_stride = s.rows;
+            gguf::vector_product(gguf::GgmlType::Q8_0, d_w.p, row_bytes, s.rows, s.k, d_act.p, T, out, stream);
+            std::vector<float> many(std::size_t(T) * s.rows);
+            CUDA_OK(cudaStreamSynchronize(stream));
+            CUDA_OK(cudaMemcpy(many.data(), d_out.p, many.size() * 4, cudaMemcpyDeviceToHost));
+            for (int col = 0; col < T; ++col) {
+                DeviceBuffer a1(gguf::vector_activation_bytes(s.k, 1)), o1(std::size_t(s.rows) * 4);
+                gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p) + std::size_t(col) * s.k,
+                                                 s.k, 1, nullptr, a1.p, stream, false);
+                gguf::VectorOutput one{};
+                one.f32           = static_cast<float*>(o1.p);
+                one.column_stride = s.rows;
+                gguf::vector_product(gguf::GgmlType::Q8_0, d_w.p, row_bytes, s.rows, s.k, a1.p, 1, one, stream);
+                std::vector<float> alone(s.rows);
+                CUDA_OK(cudaStreamSynchronize(stream));
+                CUDA_OK(cudaMemcpy(alone.data(), o1.p, alone.size() * 4, cudaMemcpyDeviceToHost));
+                CHECK(std::memcmp(alone.data(), many.data() + std::size_t(col) * s.rows, alone.size() * 4) == 0);
+            }
+        }
+        if (s.rows == 51200) {
+            // The product's cost at one and at eight columns (cold weights: the matrix is 139 MB,
+            // far past the L2), the mean of 30 launches in a captured graph.
+            for (int T : {1, 8}) {
+                DeviceBuffer a(gguf::vector_activation_bytes(s.k, T)), o(std::size_t(T) * s.rows * 4);
+                gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), s.k, T, nullptr, a.p,
+                                                 stream, false);
+                gguf::VectorOutput out{};
+                out.f32           = static_cast<float*>(o.p);
+                out.column_stride = s.rows;
+                gguf::vector_product(gguf::GgmlType::Q8_0, d_w.p, row_bytes, s.rows, s.k, a.p, T, out, stream);
+                CUDA_OK(cudaStreamSynchronize(stream));
+                cudaEvent_t e0, e1;
+                CUDA_OK(cudaEventCreate(&e0));
+                CUDA_OK(cudaEventCreate(&e1));
+                CUDA_OK(cudaEventRecord(e0, stream));
+                for (int rep = 0; rep < 30; ++rep) {
+                    gguf::vector_product(gguf::GgmlType::Q8_0, d_w.p, row_bytes, s.rows, s.k, a.p, T, out, stream);
+                }
+                CUDA_OK(cudaEventRecord(e1, stream));
+                CUDA_OK(cudaEventSynchronize(e1));
+                float ms = 0.0F;
+                CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+                std::printf("      feature projection 51200x2560 Q8_0 at %d column(s): %.1f us a product (back to back, warm L2 not possible: 139 MB)\n",
+                            T, double(ms) * 1000.0 / 30.0);
+                CUDA_OK(cudaEventDestroy(e0));
+                CUDA_OK(cudaEventDestroy(e1));
+            }
+            // The matrix kernel a wider commit would take (other bits than the vector kernel's:
+            // the prompt's own commits run it), for the cost of a flush wider than eight.
+            for (int T : {16, 32, 64}) {
+                std::vector<__nv_bfloat16> hxw(std::size_t(s.k) * T);
+                for (auto& v : hxw) { v = __float2bfloat16(dist(rng)); }
+                DeviceBuffer xw(hxw.size() * 2), act(gguf::matrix_activation_bytes(gguf::matrix_padded_k(s.k), T)),
+                    outw(std::size_t(T) * s.rows * 4), fix(gguf::matrix_fixup_capacity_bytes());
+                CUDA_OK(cudaMemcpy(xw.p, hxw.data(), hxw.size() * 2, cudaMemcpyHostToDevice));
+                gguf::quantize_matrix_activation(gguf::GgmlType::Q8_0, static_cast<const __nv_bfloat16*>(xw.p), s.k,
+                                                 T, nullptr, act.p, stream);
+                const auto run = [&] {
+                    gguf::matrix_product(gguf::GgmlType::Q8_0, d_w.p, row_bytes, s.rows, s.k, act.p, T,
+                                         static_cast<float*>(outw.p), s.rows, fix.p, stream);
+                };
+                run();
+                CUDA_OK(cudaStreamSynchronize(stream));
+                cudaEvent_t e0, e1;
+                CUDA_OK(cudaEventCreate(&e0));
+                CUDA_OK(cudaEventCreate(&e1));
+                CUDA_OK(cudaEventRecord(e0, stream));
+                for (int rep = 0; rep < 30; ++rep) { run(); }
+                CUDA_OK(cudaEventRecord(e1, stream));
+                CUDA_OK(cudaEventSynchronize(e1));
+                float ms = 0.0F;
+                CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+                std::printf("      feature projection 51200x2560 Q8_0 matrix kernel at %d columns: %.1f us a product\n", T,
+                            double(ms) * 1000.0 / 30.0);
+                CUDA_OK(cudaEventDestroy(e0));
+                CUDA_OK(cudaEventDestroy(e1));
+            }
+        }
+    }
+    std::printf("[PASS] test_q8_0_vector_columns_alone (2, 5, 8 columns of four drafter shapes: every column memcmp-identical to its product alone)\n");
+}
+
 int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
@@ -1419,6 +1840,11 @@ int main() {
     test_rda_recurrence_smem_small_bit_exact(stream);
     test_rda_chain_grouped_branch_vs_serial(stream);
     run_raon1_wp4_tests(stream);
+    test_draft_policy_regime_and_telemetry();
+    test_draft_policy_carry_window();
+    test_confirmed_drafts();
+    test_rda_commit_sets_and_graph_bit_exact(stream);
+    test_q8_0_vector_columns_alone(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");

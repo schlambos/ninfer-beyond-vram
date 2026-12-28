@@ -485,6 +485,21 @@ void Runtime::commit_rows(const Tensor& lanes, const Tensor& positions, std::uin
     work_->reset();
 }
 
+void Runtime::move_features(std::uint32_t from, std::uint32_t to, std::uint32_t count,
+                            cudaStream_t stream) {
+    if (count == 0 || from == to) { return; }
+    require(std::uint64_t(from) + count <= options_.feature_columns &&
+                std::uint64_t(to) + count <= options_.feature_columns &&
+                (from + count <= to || to + count <= from),
+            "a feature move names disjoint columns within the features");
+    const std::size_t column_bytes = std::size_t(taps()) * geometry_.tap_stride() * 2;
+    auto* base                     = static_cast<std::uint8_t*>(features_.p);
+    CUDA_CHECK(cudaMemcpyAsync(base + std::size_t(to) * column_bytes,
+                               base + std::size_t(from) * column_bytes,
+                               std::size_t(count) * column_bytes, cudaMemcpyDeviceToDevice,
+                               stream));
+}
+
 void Runtime::materialize(const ContextCall& call, cudaStream_t stream) {
     if (dflash2_) {
         dflash2_->materialize(call, views_, *work_, stream);
