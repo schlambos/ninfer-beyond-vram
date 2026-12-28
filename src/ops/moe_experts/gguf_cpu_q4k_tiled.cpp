@@ -173,11 +173,6 @@ void verify_rows(const Q4KTiledMatrix& w, const std::int8_t* __restrict__ codes,
             for (int r = 0; r < rows; ++r) {
                 const std::size_t at = begin + r * row_step + g * block_step;
                 const auto* b = w.codes + at * kCodes;
-                if (g + 1 < blocks) {
-                    const auto* next_b = w.codes + (at + block_step) * kCodes;
-                    _mm_prefetch(reinterpret_cast<const char*>(next_b), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(next_b + 64), _MM_HINT_T0);
-                }
                 __m256i dot[T] = {};
                 for (int j = 0; j < 4; ++j) {
                     const __m256i bytes =
@@ -361,10 +356,9 @@ void verify_rows_pair(const Q4KTiledMatrix& w, const std::int8_t* __restrict__ c
             for (int r = 0; r < rows; ++r) {
                 const std::size_t at = begin + r * row_step + g * block_step;
                 const auto* b        = w.codes + at * kCodes;
-                if (g + 1 < blocks) {
-                    const auto* next_b = w.codes + (at + block_step) * kCodes;
-                    _mm_prefetch(reinterpret_cast<const char*>(next_b), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(next_b + 64), _MM_HINT_T0);
+                __m256i bytes[4];
+                for (int j = 0; j < 4; ++j) {
+                    bytes[j] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 * j));
                 }
                 const auto* meta = w.meta + at * stride;
                 __m256 f0, f1;
@@ -380,10 +374,8 @@ void verify_rows_pair(const Q4KTiledMatrix& w, const std::int8_t* __restrict__ c
                 const auto group = [&]<int N, int C0>() {
                     __m256i dot[N] = {};
                     for (int j = 0; j < 4; ++j) {
-                        const __m256i bj =
-                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 * j));
-                        const __m256i lo = _mm256_and_si256(bj, low);
-                        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bj, 4), low);
+                        const __m256i lo = _mm256_and_si256(bytes[j], low);
+                        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(bytes[j], 4), low);
                         for (int t = 0; t < N; ++t) {
                             const auto* p = a + 256 * (C0 + t) + 64 * j;
                             dot[t]        = dpbusd(dot[t], lo, _mm256_loadu_si256(
