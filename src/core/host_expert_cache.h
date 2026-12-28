@@ -96,6 +96,8 @@ public:
 
     void release_to_vram(std::size_t layer, std::int32_t expert) noexcept;
     void clear() noexcept;
+    // Observational item-5 capture: emit full pool/slot queue state without mutating it.
+    void replay_snapshot() const;
     [[nodiscard]] HostExpertCacheStats stats() const noexcept;
     // Read-only raw route score for narrow T3 acceptance fixtures. This does not include the
     // recency tie-breaker used by victim selection and does not mutate statistics.

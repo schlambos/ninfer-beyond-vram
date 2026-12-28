@@ -2,6 +2,7 @@
 // THP-backed zero-copy O_DIRECT staging, and score-gated LFU+recency / fixed S3-FIFO.
 
 #include "core/host_expert_cache.h"
+#include "core/replay_capture.h"
 
 #include <cuda_runtime.h>
 
@@ -118,6 +119,7 @@ bool alloc_pinned_chunk(std::size_t raw_bytes, bool prefer_thp, Chunk& out) noex
 
 struct HostExpertCache::Pool {
     mutable std::mutex mu;
+    std::size_t replay_index = 0; // observational sidecar identity; no policy effect
     std::size_t num_layers  = 0;
     std::size_t max_experts = 0;
     std::size_t blob_count  = 0;
@@ -583,6 +585,49 @@ struct HostExpertCache::Pool {
             q_push_tail(kQueueFree, static_cast<std::int32_t>(i));
         }
     }
+
+    // Caller holds mu when required by the operation being observed.
+    void replay_event(std::uint32_t type, const char* op, std::size_t layer, std::int32_t expert,
+                      std::int32_t slot = -1, std::int32_t result = -2,
+                      std::uint64_t flags = 0) const noexcept {
+        auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed);
+        if (!writer) { return; }
+        const Slot* sl = slot >= 0 && static_cast<std::size_t>(slot) < slots.size()
+                             ? &slots[static_cast<std::size_t>(slot)] : nullptr;
+        const std::int32_t score_key = sl ? sl->key
+            : (expert >= 0 && layer < num_layers ? make_key(layer, expert) : -1);
+        writer->event(type, writer->context_call(), static_cast<std::uint32_t>(layer),
+                      writer->context_aux(),
+                      {replay_capture::Field::S("op", op),
+                       replay_capture::Field::U("pool", replay_index),
+                       replay_capture::Field::I("expert", expert),
+                       replay_capture::Field::I("slot", slot),
+                       replay_capture::Field::I("result", result),
+                       replay_capture::Field::U("flags", flags),
+                       replay_capture::Field::I("key", sl ? sl->key : -1),
+                       replay_capture::Field::F("score", score_key >= 0 &&
+                           static_cast<std::size_t>(score_key) < scores.size()
+                           ? scores[static_cast<std::size_t>(score_key)] : 0.0F),
+                       replay_capture::Field::U("last_seen", score_key >= 0 &&
+                           static_cast<std::size_t>(score_key) < last_seen.size()
+                           ? last_seen[static_cast<std::size_t>(score_key)] : 0),
+                       replay_capture::Field::U("queue", sl ? sl->queue : 255),
+                       replay_capture::Field::I("prev", sl ? sl->prev : -1),
+                       replay_capture::Field::I("next", sl ? sl->next : -1),
+                       replay_capture::Field::U("epoch", sl ? sl->epoch : 0),
+                       replay_capture::Field::U("last_hit", sl ? sl->last_hit : 0),
+                       replay_capture::Field::U("freq", sl ? sl->freq : 0),
+                       replay_capture::Field::Bool("valid", sl && sl->valid),
+                       replay_capture::Field::Bool("staging", sl && sl->staging),
+                       replay_capture::Field::Bool("round_pin", sl && sl->round_pin),
+                       replay_capture::Field::U("pref_pins", sl ? sl->pref_pins : 0),
+                       replay_capture::Field::U("qfree", qcount[kQueueFree]),
+                       replay_capture::Field::U("qsmall", qcount[kQueueSmall]),
+                       replay_capture::Field::U("qmain", qcount[kQueueMain]),
+                       replay_capture::Field::U("prot_target", prot_target),
+                       replay_capture::Field::U("cur_epoch", cur_epoch),
+                       replay_capture::Field::U("pass_clock", pass_clock)});
+    }
 };
 
 HostExpertCache::HostExpertCache(std::uint64_t budget_bytes, std::size_t max_experts,
@@ -653,6 +698,7 @@ HostExpertCache::HostExpertCache(std::uint64_t budget_bytes, std::size_t max_exp
         remaining -= share;
         auto pool = std::make_unique<Pool>(share, n_layers, max_experts, classes[c].blobs,
                                            score_policy_, slru_policy, prefer_thp);
+        pool->replay_index = c;
         total_capacity_ += pool->slots.size();
         pinned_bytes_ += pool->pinned_bytes;
         using_thp_ = using_thp_ || pool->using_thp;
@@ -741,6 +787,7 @@ void HostExpertCache::on_route(std::size_t layer, std::int32_t expert, float wei
     const auto key = static_cast<std::size_t>(p.make_key(layer, expert));
     p.scores[key] += weight;
     p.last_seen[key] = p.pass_clock;
+    p.replay_event(replay_capture::kHostEvent, "on_route", layer, expert, -1, -2, 0);
 }
 
 void HostExpertCache::on_pass_end() noexcept {
@@ -753,11 +800,16 @@ void HostExpertCache::on_pass_end() noexcept {
             p->cold_buf.clear();
             p->cold_cursor = 0;
         }
+        p->replay_event(replay_capture::kHostEvent, "on_pass_end", 0, -1);
     }
 }
 
 void HostExpertCache::begin_epoch() noexcept {
-    for (auto& p : pools_) { std::lock_guard lk(p->mu); ++p->cur_epoch; }
+    for (auto& p : pools_) {
+        std::lock_guard lk(p->mu);
+        ++p->cur_epoch;
+        p->replay_event(replay_capture::kHostEvent, "begin_epoch", 0, -1);
+    }
 }
 
 void HostExpertCache::pin_for_rounds(std::int32_t slot) noexcept {
@@ -773,6 +825,11 @@ void HostExpertCache::pin_for_rounds(std::int32_t slot) noexcept {
         sl.round_pin = true;
         p.round_pinned.push_back(ls);
     }
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "pin_for_rounds",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, 1);
 }
 
 void HostExpertCache::release_round_pins() noexcept {
@@ -782,6 +839,7 @@ void HostExpertCache::release_round_pins() noexcept {
             p->slots[static_cast<std::size_t>(ls)].round_pin = false;
         }
         p->round_pinned.clear();
+        p->replay_event(replay_capture::kHostEvent, "release_round_pins", 0, -1);
     }
 }
 
@@ -793,7 +851,13 @@ void HostExpertCache::pin_pref(std::int32_t slot) noexcept {
     auto& p = *pools_[pi];
     std::lock_guard lk(p.mu);
     if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
-    ++p.slots[static_cast<std::size_t>(ls)].pref_pins;
+    auto& sl = p.slots[static_cast<std::size_t>(ls)];
+    ++sl.pref_pins;
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "pin_pref",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, 1);
 }
 
 void HostExpertCache::unpin_pref(std::int32_t slot) noexcept {
@@ -806,6 +870,11 @@ void HostExpertCache::unpin_pref(std::int32_t slot) noexcept {
     if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (sl.pref_pins > 0) { --sl.pref_pins; }
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "unpin_pref",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, 0);
 }
 
 std::int32_t HostExpertCache::lookup(std::size_t layer, std::int32_t expert,
@@ -819,11 +888,15 @@ std::int32_t HostExpertCache::lookup(std::size_t layer, std::int32_t expert,
     const std::int32_t ls  = p.index[static_cast<std::size_t>(key)];
     if (ls < 0) {
         if (count_stats) { ++p.misses; }
+        p.replay_event(replay_capture::kHostEvent, "lookup_miss", layer, expert, -1, -1,
+                       count_stats ? 1 : 0);
         return -1;
     }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (!sl.valid || sl.staging) {
         if (count_stats) { ++p.misses; }
+        p.replay_event(replay_capture::kHostEvent, "lookup_miss", layer, expert, ls, -1,
+                       count_stats ? 1 : 0);
         return -1;
     }
     sl.epoch = p.cur_epoch;
@@ -835,6 +908,8 @@ std::int32_t HostExpertCache::lookup(std::size_t layer, std::int32_t expert,
         p.slru_cap_protected();
     }
     if (count_stats) { ++p.hits; }
+    p.replay_event(replay_capture::kHostEvent, "lookup_hit", layer, expert, ls,
+                   encode_handle(pi, ls), count_stats ? 1 : 0);
     return encode_handle(pi, ls);
 }
 
@@ -877,12 +952,22 @@ std::int32_t HostExpertCache::stage_begin(std::size_t layer, std::int32_t expert
         return -1;
     }
     const std::int32_t key = p.make_key(layer, expert);
-    if (p.index[static_cast<std::size_t>(key)] >= 0) { return -1; }
+    if (p.index[static_cast<std::size_t>(key)] >= 0) {
+        p.replay_event(replay_capture::kHostEvent, "stage_begin_duplicate", layer, expert,
+                       p.index[static_cast<std::size_t>(key)], -1, bypass_gate ? 1 : 0);
+        return -1;
+    }
     const std::int32_t ls = p.score_policy ? p.pick_victim_score(key, bypass_gate)
                             : p.slru_policy ? p.evict_slru()
                                             : p.evict_s3fifo();
-    if (ls < 0) { return -1; }
+    if (ls < 0) {
+        p.replay_event(replay_capture::kHostEvent, "stage_begin_reject", layer, expert, -1, -1,
+                       bypass_gate ? 1 : 0);
+        return -1;
+    }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
+    p.replay_event(replay_capture::kHostEvent, "stage_victim", layer, expert, ls, ls,
+                   bypass_gate ? 1 : 0);
     sl.key = key;
     sl.epoch = p.cur_epoch;
     sl.last_hit = p.pass_clock;
@@ -890,6 +975,8 @@ std::int32_t HostExpertCache::stage_begin(std::size_t layer, std::int32_t expert
     sl.valid = false;
     sl.staging = true;
     for (std::size_t b = 0; b < p.blob_count; ++b) { sl.prefix[b] = prefixes[b]; }
+    p.replay_event(replay_capture::kHostEvent, "stage_begin", layer, expert, ls,
+                   encode_handle(pi, ls), bypass_gate ? 1 : 0);
     return encode_handle(pi, ls);
 }
 
@@ -902,12 +989,18 @@ void HostExpertCache::stage_commit(std::int32_t slot, bool force_main) noexcept 
     std::lock_guard lk(p.mu);
     if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
-    if (!sl.staging) { return; }
+    if (!sl.staging) {
+        p.replay_event(replay_capture::kHostEvent, "stage_commit_not_staging", 0, -1, ls, slot,
+                       force_main ? 1 : 0);
+        return;
+    }
     if (sl.key >= 0 && p.index[static_cast<std::size_t>(sl.key)] >= 0) {
         sl.staging = false;
         sl.valid = false;
         sl.key = -1;
         p.q_push_tail(kQueueFree, ls);
+        p.replay_event(replay_capture::kHostEvent, "stage_commit_duplicate", 0, -1, ls, slot,
+                       force_main ? 1 : 0);
         return;
     }
     sl.staging = false;
@@ -931,6 +1024,11 @@ void HostExpertCache::stage_commit(std::int32_t slot, bool force_main) noexcept 
         p.q_push_tail((to_main || in_ghost) ? kQueueMain : kQueueSmall, ls);
     }
     ++p.inserts;
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "stage_commit",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, force_main ? 1 : 0);
 }
 
 void HostExpertCache::stage_abort(std::int32_t slot) noexcept {
@@ -943,10 +1041,14 @@ void HostExpertCache::stage_abort(std::int32_t slot) noexcept {
     if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (!sl.staging) { return; }
+    const std::int32_t key = sl.key;
     sl.staging = false;
     sl.valid = false;
     sl.key = -1;
     p.q_push_tail(kQueueFree, ls);
+    p.replay_event(replay_capture::kHostEvent, "stage_abort",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1, ls, slot);
 }
 
 void HostExpertCache::release_to_vram(std::size_t layer, std::int32_t expert) noexcept {
@@ -975,6 +1077,8 @@ void HostExpertCache::release_to_vram(std::size_t layer, std::int32_t expert) no
             p.q_push_head(kQueueSmall, ls);
         }
     }
+    p.replay_event(replay_capture::kHostEvent, "release_to_vram", layer, expert, ls,
+                   encode_handle(layer_pool_[layer], ls), sl.valid ? 0 : 1);
 }
 
 std::int32_t HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_main) noexcept {
@@ -994,6 +1098,8 @@ std::int32_t HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_
         sl.key = -1;
         p.q_push_tail(kQueueFree, ls);
         ++p.slots[static_cast<std::size_t>(existing)].pref_pins;
+        p.replay_event(replay_capture::kHostEvent, "stage_commit_pinned_duplicate", 0, -1,
+                       existing, encode_handle(pi, existing), force_main ? 1 : 0);
         return encode_handle(pi, existing);
     }
     sl.staging = false;
@@ -1021,6 +1127,11 @@ std::int32_t HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_
         p.q_push_tail((to_main || in_ghost) ? kQueueMain : kQueueSmall, ls);
     }
     ++p.inserts;
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "stage_commit_pinned",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, force_main ? 1 : 0);
     return slot;
 }
 
@@ -1044,6 +1155,11 @@ void HostExpertCache::touch_hit(std::int32_t slot, bool count_stats) noexcept {
         ++sl.freq;
     }
     if (count_stats) { ++p.hits; }
+    const std::int32_t key = sl.key;
+    p.replay_event(replay_capture::kHostEvent, "touch_hit",
+                   key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0,
+                   key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1,
+                   ls, slot, count_stats ? 1 : 0);
 }
 
 void HostExpertCache::set_wide_slru_mode(bool wide_q) noexcept {
@@ -1055,6 +1171,7 @@ void HostExpertCache::set_wide_slru_mode(bool wide_q) noexcept {
             p->prot_target = want;
             p->slru_cap_protected();
         }
+        p->replay_event(replay_capture::kHostEvent, "set_wide_slru_mode", 0, -1, -1, -2, wide_q ? 1 : 0);
     }
 }
 
@@ -1073,6 +1190,21 @@ std::vector<std::pair<void*, std::size_t>> HostExpertCache::registered_regions()
 
 void HostExpertCache::clear() noexcept {
     for (auto& p : pools_) { std::lock_guard lk(p->mu); p->clear(); }
+}
+
+void HostExpertCache::replay_snapshot() const {
+    for (std::size_t pi = 0; pi < pools_.size(); ++pi) {
+        auto& p = *pools_[pi];
+        std::lock_guard lk(p.mu);
+        p.replay_event(replay_capture::kHostSnapshot, "pool", 0, -1);
+        for (std::size_t ls = 0; ls < p.slots.size(); ++ls) {
+            const std::int32_t key = p.slots[ls].key;
+            const std::size_t layer = key >= 0 ? static_cast<std::size_t>(key) / p.max_experts : 0;
+            const std::int32_t expert = key >= 0 ? key % static_cast<std::int32_t>(p.max_experts) : -1;
+            p.replay_event(replay_capture::kHostSnapshot, "slot", layer, expert,
+                           static_cast<std::int32_t>(ls), encode_handle(pi, static_cast<std::int32_t>(ls)));
+        }
+    }
 }
 
 HostExpertCacheStats HostExpertCache::stats() const noexcept {

@@ -297,12 +297,12 @@ void swiglu_q8_1(const float* gate, const float* up, int rows, int width, void* 
 // Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream);
+                    cudaStream_t stream, int census_layer = -1, int census_tokens = -1);
 // Fused clamped SwiGLU + planar Q8_1 quantization (reuses ops::gguf::quantize_q8_1_value<true>;
 // eliminates d_moe_mid_bf16 write/read and quantize_vector_kernel launch).
 void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                          const float* scale, int per_token, void* q8_out, bool transposed,
-                         cudaStream_t stream);
+                         cudaStream_t stream, int census_layer = -1, int census_tokens = -1);
 // CUDA-graph-safe Ampere L2 weight prefetcher (ported/adapted from Basalt-Ada @ 0d7ee9770).
 struct L2PrefetchArgs {
     static constexpr int kMaxRanges = 4;
@@ -314,7 +314,14 @@ void prefetch_l2_ranges(const L2PrefetchArgs& args, cudaStream_t stream);
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           int census_layer = -1, int census_tokens = -1);
+
+// Opt-in actual-output activation census. Initialization is called before any CUDA-graph capture;
+// dump is noexcept and uses exclusive file creation. Unset NINFER_HY4_ZERO_CENSUS changes no kernel.
+void initialize_zero_census(cudaStream_t stream);
+void dump_zero_census(cudaStream_t stream) noexcept;
+bool zero_census_enabled() noexcept;
 
 // y[t] = sum_k weights[t*top_k+k] * rows[t*top_k+k] (or from 2^-32 fixed-point sums),
 // optionally emitting BF16 in the same launch (bit-exact; eliminates trailing f32_to_bf16).

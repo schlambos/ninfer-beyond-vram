@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #    include <fcntl.h>
 #    include <linux/io_uring.h>
 #    include <sys/mman.h>
+#    include <sys/stat.h>
 #    include <sys/syscall.h>
 #    include <sys/uio.h>
 #    include <unistd.h>
@@ -514,6 +516,95 @@ struct FileReadQueue::Impl {
     std::array<std::size_t, 8> async_group_counts_{};
     std::size_t async_group_overflow_ = 0;
 
+    // Optional measurement only. The binary record is nine uint64_t fields followed by int64_t:
+    // tag, offset, submitted_ns, completed_ns, device, length, file, group, queue_id, result.
+    struct TraceSubmission {
+        std::uint64_t offset = 0;
+        std::uint64_t submitted_ns = 0;
+        std::uint64_t length = 0;
+        std::uint64_t file = 0;
+        std::uint64_t group = 0;
+    };
+    struct TraceRecord {
+        std::uint64_t tag = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t submitted_ns = 0;
+        std::uint64_t completed_ns = 0;
+        std::uint64_t device = 0;
+        std::uint64_t length = 0;
+        std::uint64_t file = 0;
+        std::uint64_t group = 0;
+        std::uint64_t queue_id = 0;
+        std::int64_t result = 0;
+    };
+    bool trace_enabled_ = false;
+    int trace_fd_ = -1;
+    std::string trace_path_;
+    std::uint64_t trace_queue_id_ = 0;
+    std::vector<std::uint64_t> trace_file_devices_;
+    std::unordered_map<std::uint64_t, TraceSubmission> trace_pending_;
+    std::vector<TraceRecord> trace_records_;
+
+    static std::uint64_t trace_now_ns() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    void flush_trace() {
+#if defined(__linux__)
+        if (!trace_enabled_) { return; }
+        const auto* data = reinterpret_cast<const std::uint8_t*>(trace_records_.data());
+        std::size_t done = 0;
+        const std::size_t bytes = trace_records_.size() * sizeof(TraceRecord);
+        while (done < bytes) {
+            const ssize_t n = ::write(trace_fd_, data + done, bytes - done);
+            if (n < 0 && errno == EINTR) { continue; }
+            if (n <= 0) { throw std::runtime_error("file read queue: cannot write SQE trace"); }
+            done += static_cast<std::size_t>(n);
+        }
+        trace_records_.clear();
+#endif
+    }
+
+    void write_trace_meta() {
+        if (!trace_enabled_) { return; }
+        const std::string meta_path = trace_path_ + ".files";
+        std::FILE* meta = std::fopen(meta_path.c_str(), "a");
+        if (!meta) { throw std::runtime_error("file read queue: cannot write SQE trace metadata"); }
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            const std::uint64_t device = i < trace_file_devices_.size()
+                ? trace_file_devices_[i] : 0;
+            std::fprintf(meta, "%llu %zu %llu %s\n",
+                         static_cast<unsigned long long>(trace_queue_id_), i,
+                         static_cast<unsigned long long>(device), paths[i].string().c_str());
+        }
+        if (std::fclose(meta) != 0) {
+            throw std::runtime_error("file read queue: cannot close SQE trace metadata");
+        }
+    }
+
+    void trace_completion(std::uint64_t tag, std::int64_t result) {
+        if (!trace_enabled_ || tag_is_cancel(tag)) { return; }
+        const std::uint64_t completed_ns = trace_now_ns();
+        const auto it = trace_pending_.find(tag);
+        if (it == trace_pending_.end()) { return; }
+        const auto& submission = it->second;
+        TraceRecord record;
+        record.tag = tag;
+        record.offset = submission.offset;
+        record.submitted_ns = submission.submitted_ns;
+        record.completed_ns = completed_ns;
+        record.device = submission.file < trace_file_devices_.size()
+            ? trace_file_devices_[static_cast<std::size_t>(submission.file)] : 0;
+        record.length = submission.length;
+        record.file = submission.file;
+        record.group = submission.group;
+        record.queue_id = trace_queue_id_;
+        record.result = result;
+        trace_records_.push_back(record);
+        trace_pending_.erase(it);
+    }
+
     Impl(bool direct_io, std::size_t depth)
         : direct(direct_io), slots(depth), async_meta_(depth) {
         async_free_slots_.reserve(depth);
@@ -521,17 +612,40 @@ struct FileReadQueue::Impl {
             slots[i - 1].done = true;
             async_free_slots_.push_back(i - 1);
         }
+        trace_queue_id_ = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(this));
+#if defined(__linux__)
+        if (const char* path = std::getenv("NINFER_FILE_READ_TRACE");
+            path && path[0] && path[0] != '0') {
+            trace_path_ = path;
+            trace_fd_ = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+            if (trace_fd_ < 0) {
+                throw std::runtime_error("file read queue: cannot open SQE trace");
+            }
+            trace_enabled_ = true;
+            trace_pending_.reserve(1024);
+            trace_records_.reserve(65536);
+        }
+#endif
     }
 
     ~Impl() {
         if (async_active_count_ > 0) {
             try { drain_async({}); } catch (...) {}
         }
+        try { flush_trace(); } catch (...) {}
+#if defined(__linux__)
+        if (trace_fd_ >= 0) {
+            ::fsync(trace_fd_);
+            ::close(trace_fd_);
+        }
+#endif
         if (ops.destroy) { ops.destroy(ops.ctx); ops.ctx = nullptr; }
     }
 
     bool initialize(std::span<const std::filesystem::path> input) {
         paths.assign(input.begin(), input.end());
+        trace_file_devices_.clear();
+        trace_file_devices_.reserve(paths.size());
 #if defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
         ops = test::make_ring_ops(slots.size(), direct);
         return ops.ctx != nullptr;
@@ -587,6 +701,9 @@ struct FileReadQueue::Impl {
                                          std::strerror(error));
             }
             ring->files.push_back(file);
+            struct stat st {};
+            trace_file_devices_.push_back(
+                ::fstat(file, &st) == 0 ? static_cast<std::uint64_t>(st.st_dev) : 0);
         }
         if (!ring->setup_ring_for_current_thread()) { delete ring; return false; }
         ops.ctx = ring;
@@ -599,6 +716,7 @@ struct FileReadQueue::Impl {
         ops.has_cqe = &IoUring::has_cqe;
         ops.destroy = &IoUring::destroy;
         ops.supports_submit_and_wait = true;
+        write_trace_meta();
         return true;
 #else
         (void)input;
@@ -688,14 +806,26 @@ struct FileReadQueue::Impl {
 
     // Hands one submission to the ring and records it in the driver's log. Returns false when the
     // submission could not be placed at all (never submitted).
-    bool enqueue(std::size_t index, std::size_t file) {
+    bool enqueue(std::size_t index, std::size_t file,
+                 std::uint64_t group = std::numeric_limits<std::uint64_t>::max()) {
         auto& slot = slots[index];
         ++slot.attempts;
         ++slot.seq;
         const auto offset = slot.offset + slot.have;
         const std::uint64_t tag = make_tag(index, slot.seq);
+        if (trace_enabled_) {
+            TraceSubmission submission;
+            submission.offset = offset;
+            submission.length = slot.requested - slot.have;
+            submission.file = file;
+            submission.group = group;
+            auto [it, inserted] = trace_pending_.insert_or_assign(tag, submission);
+            (void)inserted;
+            it->second.submitted_ns = trace_now_ns();
+        }
         if (!ops.queue_read(ops.ctx, index, tag, file, offset, slot.data + slot.have,
                             slot.requested - slot.have)) {
+            if (trace_enabled_) { trace_pending_.erase(tag); }
             return false;
         }
         pending_.push_back(PendingSubmission{index, tag, false});
@@ -1116,9 +1246,11 @@ struct FileReadQueue::Impl {
             std::uint64_t tag = 0;
             std::int64_t res = 0;
             while (ops.poll(ops.ctx, &tag, &res)) {
+                trace_completion(tag, res);
                 handle_completion(tag, res);
                 if (in_flight == 0) { break; }
             }
+            flush_trace();
             if (in_flight == 0) { break; }
             submit_and_wait();
         }
@@ -1379,6 +1511,7 @@ struct FileReadQueue::Impl {
         std::uint64_t tag = 0;
         std::int64_t res = 0;
         while (ops.poll(ops.ctx, &tag, &res)) {
+            trace_completion(tag, res);
             const std::size_t idx = tag_slot(tag);
             const bool is_cancel = tag_is_cancel(tag);
             if (!erase_outstanding_tag(idx, tag)) {
@@ -1409,7 +1542,7 @@ struct FileReadQueue::Impl {
                     slot.fate = QueuedReadFate::Failed;
                     slot.done = true;
                 } else if (slot.outstanding == 0) {
-                    if (!enqueue(idx, slot.file)) {
+                    if (!enqueue(idx, slot.file, async_meta_[idx].group)) {
                         ++slot.never_submitted_ops;
                         slot.error = EAGAIN;
                         slot.fate = QueuedReadFate::NeverSubmitted;
@@ -1424,6 +1557,7 @@ struct FileReadQueue::Impl {
                 async_complete_slot(idx, on_done);
             }
         }
+        flush_trace();
         if (need_resubmit && !pending_.empty()) {
             (void)async_flush_pending(/*wait=*/false, on_done);
         }
@@ -1472,9 +1606,9 @@ struct FileReadQueue::Impl {
             if (pending_.size() >= slots.size() / 2 && !pending_.empty()) {
                 (void)async_flush_pending(/*wait=*/false, on_done);
             }
-            if (!enqueue(s, r.file)) {
+            if (!enqueue(s, r.file, op.group)) {
                 (void)async_flush_pending(/*wait=*/false, on_done);
-                if (!enqueue(s, r.file)) {
+                if (!enqueue(s, r.file, op.group)) {
                     async_free_slots_.push_back(s);
                     break;
                 }

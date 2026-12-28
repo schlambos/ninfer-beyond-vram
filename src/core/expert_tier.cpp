@@ -1,10 +1,64 @@
 #include "core/expert_tier.h"
+#include "core/replay_capture.h"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace ninfer {
+
+void ExpertTier::replay_event(const char* op, std::size_t layer, std::int32_t expert, float pairs,
+                              const void* counts, std::size_t count_size,
+                              std::uint8_t count_bytes) const noexcept {
+    auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed);
+    if (!writer) { return; }
+    try {
+        const Entry* entry = nullptr;
+        std::size_t i = 0;
+        if (expert >= 0 && layer < experts_.size() && static_cast<std::uint32_t>(expert) < experts_[layer]) {
+            i = index(layer, expert);
+            entry = &entries_[i];
+        }
+        std::vector<float> post_counts, inflation(inflation_.begin(), inflation_.end());
+        if (counts && layer < experts_.size()) {
+            post_counts.reserve(experts_[layer]);
+            for (std::size_t e = 0; e < experts_[layer]; ++e) {
+                post_counts.push_back(entries_[offset_[layer] + e].count);
+            }
+        }
+        writer->event(replay_capture::kTierEvent, writer->context_call(),
+                      static_cast<std::uint32_t>(layer), writer->context_aux(),
+                      {replay_capture::Field::S("op", op),
+                       replay_capture::Field::I("expert", expert),
+                       replay_capture::Field::F("pairs", pairs),
+                       replay_capture::Field::F("count", entry ? entry->count : 0.0F),
+                       replay_capture::Field::F("age", entry ? entry->age : 0.0F),
+                       replay_capture::Field::U("stamp", entry ? entry->stamp : 0),
+                       replay_capture::Field::U("last_decode_pass", entry ? entry->last_decode_pass : 0),
+                       replay_capture::Field::U("state", entry ? static_cast<std::uint8_t>(entry->state) : 0),
+                       replay_capture::Field::Bool("file", entry && entry->file),
+                       replay_capture::Field::Bool("cpu", entry && entry->cpu),
+                       replay_capture::Field::U("clock", clock_),
+                       replay_capture::Field::U("decode_pass", decode_pass_),
+                       replay_capture::Field::U("passes", passes_),
+                       replay_capture::Field::Bool("prompt_active", prompt_active_),
+                       replay_capture::Field::U("prompt_generation", prompt_gen_),
+                       replay_capture::Field::U("decode_routes", stats_.decode_routes),
+                       replay_capture::Field::U("decode_passes", stats_.decode_passes),
+                       replay_capture::Field::U("rounds_run", stats_.rounds_run),
+                       replay_capture::Field::U("admit_queries", stats_.admit_queries),
+                       replay_capture::Field::U("admit_hits", stats_.admit_hits),
+                       replay_capture::Field::U("admit_rejected", stats_.admit_rejected),
+                       replay_capture::Field::B("inflation", inflation.data(),
+                                                inflation.size() * sizeof(inflation.front())),
+                       replay_capture::Field::B("input_counts", counts,
+                                                counts ? count_size * count_bytes : 0),
+                       replay_capture::Field::B("post_counts", post_counts.data(),
+                                                post_counts.size() * sizeof(post_counts.front()))});
+    } catch (...) {
+        // Observational allocation failure must not change serving behavior.
+    }
+}
 
 ExpertTier::ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint32_t> pools,
                        ExpertTierOptions options)
@@ -109,6 +163,7 @@ void ExpertTier::route(std::size_t layer, std::int32_t expert, float pairs) {
     entry.stamp = ++clock_;
     entry.last_decode_pass = decode_pass_ + 1U;
     ++stats_.decode_routes;
+    replay_event("route", layer, expert, pairs);
 }
 
 void ExpertTier::close_journal() noexcept {
@@ -121,6 +176,7 @@ void ExpertTier::spec_discard() noexcept {
     if (!spec_open_) { return; }
     close_journal();
     ++stats_.spec_rounds_discarded;
+    replay_event("spec_discard", 0, -1, 0.0F);
 }
 
 // A boundary that makes the journal's pass, ages or session no longer its own: the round can no
@@ -269,6 +325,16 @@ ExpertTier::spec_commit(std::span<const std::uint32_t> committed) {
     stats_.spec_committed_pairs += applied_pairs;
     stats_.spec_rejected_pairs  += rejected_pairs;
     close_journal();
+    if (auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed)) {
+        writer->event(replay_capture::kTierEvent, writer->context_call(), 0, writer->context_aux(),
+                      {replay_capture::Field::S("op", "spec_commit"),
+                       replay_capture::Field::U("committed_pairs", applied_pairs),
+                       replay_capture::Field::U("rejected_pairs", rejected_pairs),
+                       replay_capture::Field::B("committed", committed.data(),
+                                                committed.size() * sizeof(committed.front())),
+                       replay_capture::Field::B("applied", spec_applied_.data(),
+                                                spec_applied_.size() * sizeof(spec_applied_.front()))});
+    }
     return spec_applied_;
 }
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
@@ -282,6 +348,7 @@ void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
         entry.stamp = ++clock_;
     }
     entry.state = state;
+    replay_event("set", layer, expert, 0.0F);
 }
 
 ExpertTier::State ExpertTier::state(std::size_t layer, std::int32_t expert) const {
@@ -316,6 +383,7 @@ void ExpertTier::reset() {
     std::fill(cold_ordered_.begin(), cold_ordered_.end(), 0);
     passes_ = 0;
     stats_ = {};
+    replay_event("reset", 0, -1, 0.0F);
 }
 
 float ExpertTier::steady(float per_pass) const noexcept {
@@ -342,6 +410,7 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
         entry.last_decode_pass = 0;
     }
     refresh_cold();
+    replay_event("seed", layer, -1, per_pass, counts.data(), counts.size(), sizeof(counts[0]));
 }
 
 void ExpertTier::begin_prompt() {
@@ -442,6 +511,7 @@ void ExpertTier::prompt(std::size_t layer, std::span<const std::uint32_t> counts
     }
     ++stats_.prompt_routes_legacy;
     refresh_cold();
+    replay_event("prompt", layer, -1, per_pass, counts.data(), counts.size());
 }
 
 void ExpertTier::prompt_narrow(std::size_t layer, std::span<const std::uint32_t> counts,
@@ -456,6 +526,7 @@ void ExpertTier::prompt_narrow(std::size_t layer, std::span<const std::uint32_t>
     for (std::size_t e = 0; e < counts.size(); ++e) {
         if (counts[e] != 0) { route(layer, std::int32_t(e), float(counts[e])); }
     }
+    replay_event("prompt_narrow", layer, -1, per_pass, counts.data(), counts.size());
 }
 
 // Orders the leading `count` pairs of `list` ((key, entry), ascending; entries are unique, so
@@ -528,6 +599,19 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
             options_.min_gain;
         if (candidate >= prot_thr) {
             ++stats_.admit_hits;
+            if (auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed)) {
+                writer->event(replay_capture::kTierEvent, writer->context_call(),
+                              static_cast<std::uint32_t>(layer), writer->context_aux(),
+                              {replay_capture::Field::S("op", "admission_victim"),
+                               replay_capture::Field::I("expert", expert),
+                               replay_capture::Field::F("candidate", candidate),
+                               replay_capture::Field::U("pool", pool),
+                               replay_capture::Field::U("victim_layer", l),
+                               replay_capture::Field::I("victim_expert", e),
+                               replay_capture::Field::F("victim_raw_key", raw_vk),
+                               replay_capture::Field::F("victim_bonus", bonus),
+                               replay_capture::Field::F("threshold", prot_thr)});
+            }
             return {l, e};
         }
         if (bonus > 0.0F) {
@@ -538,6 +622,14 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
         }
     }
     ++stats_.admit_rejected;
+    if (auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed)) {
+        writer->event(replay_capture::kTierEvent, writer->context_call(),
+                      static_cast<std::uint32_t>(layer), writer->context_aux(),
+                      {replay_capture::Field::S("op", "admission_rejected"),
+                       replay_capture::Field::I("expert", expert),
+                       replay_capture::Field::F("candidate", candidate),
+                       replay_capture::Field::U("pool", pool)});
+    }
     return {};
 }
 
@@ -616,6 +708,14 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
         }
     }
     refresh_cold();
+    replay_event("end_pass", 0, -1, 0.0F);
+    if (auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed)) {
+        writer->event(replay_capture::kTierEvent, writer->context_call(), 0, writer->context_aux(),
+                      {replay_capture::Field::S("op", "end_pass_swaps"),
+                       replay_capture::Field::U("swaps", result.size()),
+                       replay_capture::Field::B("swap_data", result.data(),
+                                                result.size() * sizeof(result.front()))});
+    }
     return result;
 }
 
@@ -635,6 +735,14 @@ std::vector<ExpertTier::Swap> ExpertTier::settle() {
         else { ++stats_.swaps_evict_proposed; }
     }
     refresh_cold();
+    replay_event("settle", 0, -1, 0.0F);
+    if (auto* writer = replay_capture::Writer::current_.load(std::memory_order_relaxed)) {
+        writer->event(replay_capture::kTierEvent, writer->context_call(), 0, writer->context_aux(),
+                      {replay_capture::Field::S("op", "settle_swaps"),
+                       replay_capture::Field::U("swaps", result.size()),
+                       replay_capture::Field::B("swap_data", result.data(),
+                                                result.size() * sizeof(result.front()))});
+    }
     return result;
 }
 

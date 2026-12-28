@@ -501,6 +501,7 @@ struct Executor::Impl {
         : model(m), device(dev), options(std::move(opts)), cfg(m.config()) {
         device.activate_rank(0);
         stream = device.rank(0).stream;
+        kernels::initialize_zero_census(stream);
         if (options.sequences == 0 || options.sequences > ops::kMaximumDecodeRows) {
             throw std::invalid_argument("Hy4-Flash sequences must be in 1..64");
         }
@@ -1356,6 +1357,7 @@ struct Executor::Impl {
         if (spec_dfly_ready) { (void)cudaEventDestroy(spec_dfly_ready); }
         if (spec_dfly_fork) { (void)cudaEventDestroy(spec_dfly_fork); }
         if (spec_dfly_stream) { (void)cudaStreamDestroy(spec_dfly_stream); }
+        kernels::dump_zero_census(stream);
     }
 
     void recount_kv_bytes() noexcept {
@@ -2179,7 +2181,7 @@ struct Executor::Impl {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
                 kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf_p), pairs, width,
                                                cfg.swiglu_limit, x_guard, K, plan, sr.all, act_buf_p,
-                                               st);
+                                               st, pl.moe_idx);
                 gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, sr.matrix, max_a, pairs, true,
                                          act_buf_p, static_cast<float*>(dn_buf_p), st);
                 if (divided) {
@@ -2187,12 +2189,13 @@ struct Executor::Impl {
                         kernels::clamped_swiglu_q8_1(static_cast<const float*>(gu_buf_p),
                                                      std::int64_t(2) * width, pairs, width,
                                                      cfg.swiglu_limit, x_guard, K, act_buf_p,
-                                                     trans_dn, st);
+                                                     trans_dn, st, pl.moe_idx);
                     } else {
                         kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p),
                                                 std::int64_t(2) * width, pairs, width,
                                                 cfg.swiglu_limit, x_guard, K,
-                                                static_cast<__nv_bfloat16*>(mid_buf_p), width, st);
+                                                static_cast<__nv_bfloat16*>(mid_buf_p), width, st,
+                                                pl.moe_idx);
                         gguf::quantize_vector_activation(
                             static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr,
                             act_buf_p, st, trans_dn);
@@ -2207,12 +2210,12 @@ struct Executor::Impl {
                     kernels::clamped_swiglu_q8_1(static_cast<const float*>(gu_buf_p),
                                                  std::int64_t(2) * width, pairs, width,
                                                  cfg.swiglu_limit, x_guard, K, act_buf_p, trans_dn,
-                                                 st);
+                                                 st, pl.moe_idx);
                 } else {
                     kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p),
                                             std::int64_t(2) * width, pairs, width, cfg.swiglu_limit,
                                             x_guard, K, static_cast<__nv_bfloat16*>(mid_buf_p),
-                                            width, st);
+                                            width, st, pl.moe_idx);
                     gguf::quantize_vector_activation(
                         static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr,
                         act_buf_p, st, trans_dn);
@@ -2348,7 +2351,8 @@ struct Executor::Impl {
         if (use_mat_dn) {
             const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
             kernels::clamped_swiglu_matrix(static_cast<const float*>(d_moe_gu_out.p), pairs, width,
-                                           cfg.swiglu_limit, x_guard, K, plan, routing, d_mat_act.p, st);
+                                           cfg.swiglu_limit, x_guard, K, plan, routing, d_mat_act.p,
+                                           st, pl.moe_idx);
             gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, d_mat_act.p,
                                      static_cast<float*>(d_moe_dn_out.p), st);
             kernels::moe_weighted_rows_add(static_cast<const float*>(d_moe_dn_out.p), active_ids,
@@ -2356,7 +2360,8 @@ struct Executor::Impl {
         } else {
             kernels::clamped_swiglu(static_cast<const float*>(d_moe_gu_out.p),
                                     std::int64_t(2) * width, pairs, width, cfg.swiglu_limit, x_guard,
-                                    K, static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, st);
+                                    K, static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, st,
+                                    pl.moe_idx);
             gguf::quantize_vector_activation(
                 static_cast<const __nv_bfloat16*>(d_moe_mid_bf16.p), width, pairs, nullptr,
                 d_mat_act.p, st, gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
@@ -2600,7 +2605,7 @@ struct Executor::Impl {
                     kernels::clamped_swiglu_matrix(
                         static_cast<const float*>(d_moe_gu_out.p), M, width, cfg.swiglu_limit,
                         guard_dev ? static_cast<const float*>(d_comp_guard.p) : nullptr, 1, plan,
-                        routing, d_mat_act.p, stream);
+                        routing, d_mat_act.p, stream, pl.moe_idx, N_tok);
                     gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, M, true,
                                              d_mat_act.p, static_cast<float*>(d_moe_dn_out.p),
                                              stream);
@@ -2609,7 +2614,8 @@ struct Executor::Impl {
                         static_cast<const float*>(d_moe_gu_out.p), std::int64_t(2) * width, M,
                         width, cfg.swiglu_limit,
                         guard_dev ? static_cast<const float*>(d_comp_guard.p) : nullptr, 1,
-                        static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, stream);
+                        static_cast<__nv_bfloat16*>(d_moe_mid_bf16.p), width, stream, pl.moe_idx,
+                        N_tok);
                     gguf::quantize_vector_activation(
                         static_cast<const __nv_bfloat16*>(d_moe_mid_bf16.p), width, M, nullptr,
                         d_mat_act.p, stream, gguf::vector_activation_transposed(pl.exp_dn_ggml, M));

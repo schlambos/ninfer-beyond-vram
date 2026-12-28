@@ -3,6 +3,7 @@
 #include "core/expert_transport.h"
 #include "core/expert_prefetch_pins.h"
 #include "core/route_trace.h"
+#include "core/replay_capture.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/cuda_host_handshake.h"
@@ -449,6 +450,10 @@ struct ExpertDelivery::Impl {
 
     RankContext rank;
     ExpertDeliveryOptions options;
+    std::shared_ptr<replay_capture::Writer> replay_;
+    std::uint32_t replay_call_id_ = 0;
+    std::uint32_t replay_route_call_id_ = 0;
+    std::string replay_context_;
     std::vector<Layer> layers;
     std::uint32_t max_experts = 0;
     // Per blob: a lent slot's offset/size (aligned for the largest blob and tail of any layer), the
@@ -723,6 +728,8 @@ struct ExpertDelivery::Impl {
     std::atomic<std::int32_t> serve_cur_li{-1};
     bool mirror_is_full = false;
     std::uint32_t full_mirror_split_max_n = 8U;
+    bool tail_latency_aware_mirror = false;
+    bool group_physical_records = false;
     bool io_fixed_bufs = false;
     std::atomic<std::uint64_t> drive_inflight_bytes[2]{{0}, {0}};
     std::atomic<std::uint64_t> demand_inflight_bytes{0};
@@ -1186,6 +1193,149 @@ struct ExpertDelivery::Impl {
     std::vector<std::vector<std::uint32_t>> cpu_rans, cpu_pal2;
     std::vector<FileRead> cpu_reads;
 
+    void replay_context(const char* context, std::uint32_t call_id, std::uint32_t layer,
+                        std::uint64_t aux) noexcept {
+        replay_context_ = context;
+        replay_call_id_ = call_id;
+        if (replay_) { replay_->set_context(call_id, layer, aux); }
+    }
+
+    void replay_capacity(const char* op, std::uint32_t call_id, std::uint32_t layer,
+                         std::uint64_t aux) noexcept {
+        if (!replay_) { return; }
+        replay_context(op, call_id, layer, aux);
+        for (std::size_t pi = 0; pi < pools.size(); ++pi) {
+            const auto& pool = pools[pi];
+            replay_->event(replay_capture::kCapacity, call_id, layer, aux,
+                           {replay_capture::Field::S("op", op),
+                            replay_capture::Field::U("pool", pi),
+                            replay_capture::Field::I("first", pool.first),
+                            replay_capture::Field::U("count", pool.count),
+                            replay_capture::Field::U("capacity", pool.capacity),
+                            replay_capture::Field::U("layers", pool.layers),
+                            replay_capture::Field::U("slot_bytes", pool.slot_bytes),
+                            replay_capture::Field::U("free_count", pool.free.size()),
+                            replay_capture::Field::B("free", pool.free.data(),
+                                                     pool.free.size() * sizeof(pool.free.front())),
+                            replay_capture::Field::U("cache_bytes", allocation.cache_bytes),
+                            replay_capture::Field::U("cache_backing_bytes", cache.backing_bytes()),
+                            replay_capture::Field::U("cache_slots", allocation.cache_slots),
+                            replay_capture::Field::U("lent_slots", allocation.lent_slots),
+                            replay_capture::Field::U("mini_bank_cap", mini_bank_cap),
+                            replay_capture::Field::U("active_sweep_cap", active_sweep_cap),
+                            replay_capture::Field::Bool("active_split_bank0", active_sweep_split_bank0),
+                            replay_capture::Field::U("beside_banks", beside_banks)});
+        }
+    }
+
+    void replay_vram(const char* op, std::size_t li, std::int32_t e, std::int32_t s,
+                     bool pending) noexcept {
+        if (!replay_ || li >= layers.size() || s < 0 || static_cast<std::size_t>(s) >= slots.size()) {
+            return;
+        }
+        const auto& slot = slots[std::size_t(s)];
+        const auto& pool = pools[slot.pool];
+        replay_->event(replay_capture::kVramEvent, replay_call_id_, static_cast<std::uint32_t>(li),
+                       replay_->context_aux(),
+                       {replay_capture::Field::S("op", op),
+                        replay_capture::Field::S("context", replay_context_),
+                        replay_capture::Field::U("pool", slot.pool),
+                        replay_capture::Field::I("slot", s),
+                        replay_capture::Field::I("expert", e),
+                        replay_capture::Field::Bool("pending", pending),
+                        replay_capture::Field::U("layer_cached", layers[li].cached),
+                        replay_capture::Field::U("free_count", pool.free.size()),
+                        replay_capture::Field::U("tier_state",
+                                                 static_cast<std::uint8_t>(tier->state(li, e))),
+                        replay_capture::Field::F("tier_count", tier->count(li, e)),
+                        replay_capture::Field::F("tier_priority", tier->priority(li, e))});
+    }
+
+    void replay_call_end(const ExpertDeliveryStats& delta) noexcept {
+        if (!replay_) { return; }
+        replay_->event(replay_capture::kCallEnd, replay_route_call_id_,
+                       static_cast<std::uint32_t>(call_layer), replay_->context_aux(),
+                       {replay_capture::Field::U("sequence", call_sequence),
+                        replay_capture::Field::U("requests", delta.requests),
+                        replay_capture::Field::U("routes", delta.routes),
+                        replay_capture::Field::U("hits", delta.hits),
+                        replay_capture::Field::U("misses", delta.misses),
+                        replay_capture::Field::U("ram", delta.ram_miss_count),
+                        replay_capture::Field::U("file", delta.file_miss_count),
+                        replay_capture::Field::U("la_gpu", delta.la_gpu_hits),
+                        replay_capture::Field::U("la_nvme", delta.la_nvme_hits +
+                                                     delta.la_nvme_inflight_hits),
+                        replay_capture::Field::U("copied_bytes", delta.copied_bytes),
+                        replay_capture::Field::U("read_bytes", delta.read_bytes),
+                        replay_capture::Field::U("admissions", delta.admissions),
+                        replay_capture::Field::U("evictions", delta.evictions),
+                        replay_capture::Field::F("service_seconds", delta.service_seconds)});
+        replay_capacity("call_end", replay_route_call_id_,
+                        static_cast<std::uint32_t>(call_layer), replay_->context_aux());
+    }
+
+    void replay_prime_snapshot() noexcept {
+        if (!replay_) { return; }
+        replay_context("prime", 0, 0, 0);
+        replay_capacity("prime", 0, 0, 0);
+        for (std::size_t pi = 0; pi < pools.size(); ++pi) {
+            const auto& pool = pools[pi];
+            for (std::int32_t s = pool.first; s < pool.first + std::int32_t(pool.count); ++s) {
+                const auto& slot = slots[std::size_t(s)];
+                if (slot.layer < 0) { continue; }
+                replay_->event(replay_capture::kPrime, 0,
+                               static_cast<std::uint32_t>(slot.layer), s,
+                               {replay_capture::Field::U("pool", pi),
+                                replay_capture::Field::I("slot", s),
+                                replay_capture::Field::I("expert", slot.expert),
+                                replay_capture::Field::Bool("pending", slot.pending),
+                                replay_capture::Field::U("tier_state",
+                                    static_cast<std::uint8_t>(tier->state(
+                                        std::size_t(slot.layer), slot.expert)))});
+            }
+        }
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const std::size_t n = layers[li].source.experts.size();
+            std::vector<std::uint8_t> states(n);
+            std::vector<float> counts(n), host_scores(n);
+            for (std::size_t e = 0; e < n; ++e) {
+                states[e] = static_cast<std::uint8_t>(tier->state(li, std::int32_t(e)));
+                counts[e] = tier->count(li, std::int32_t(e));
+                host_scores[e] = host_cache ? host_cache->route_score(li, std::int32_t(e)) : 0.0F;
+            }
+            replay_->event(replay_capture::kTierSnapshot, 0, static_cast<std::uint32_t>(li), 0,
+                           {replay_capture::Field::U("pool", layers[li].pool),
+                            replay_capture::Field::U("cached", layers[li].cached),
+                            replay_capture::Field::B("states", states.data(), states.size()),
+                            replay_capture::Field::B("counts", counts.data(),
+                                                     counts.size() * sizeof(counts.front())),
+                            replay_capture::Field::B("host_scores", host_scores.data(),
+                                                     host_scores.size() * sizeof(host_scores.front()))});
+        }
+        if (host_cache) { host_cache->replay_snapshot(); }
+    }
+
+    void replay_ring(const char* consumer, std::uint32_t seq,
+                     const ExpertLookaheadSlot& slot, std::int32_t cur_li) noexcept {
+        if (!replay_) { return; }
+        const std::uint32_t count = std::min<std::uint32_t>(slot.count, kExpertLookaheadMaxIds);
+        replay_->event(replay_capture::kRing, replay_route_call_id_, slot.target_li, seq,
+                       {replay_capture::Field::S("consumer", consumer),
+                        replay_capture::Field::U("seq", seq),
+                        replay_capture::Field::U("slot_seq", slot.seq),
+                        replay_capture::Field::U("latest_seq", la_ring_host ? la_ring_host->latest_seq : 0),
+                        replay_capture::Field::U("target_li", slot.target_li),
+                        replay_capture::Field::U("tokens", slot.tokens),
+                        replay_capture::Field::U("top_k", slot.top_k),
+                        replay_capture::Field::U("count", count),
+                        replay_capture::Field::U("kind", slot.kind),
+                        replay_capture::Field::Bool("has_scores", slot.has_scores != 0),
+                        replay_capture::Field::I("cur_li", cur_li),
+                        replay_capture::Field::B("ids", slot.ids, count * sizeof(slot.ids[0])),
+                        replay_capture::Field::B("scores", slot.score_fp16,
+                                                 count * sizeof(slot.score_fp16[0]))});
+    }
+
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
         : rank(r), options(std::move(o)) {
@@ -1469,10 +1619,17 @@ struct ExpertDelivery::Impl {
                 const long v = std::strtol(sn, nullptr, 10);
                 if (v >= 0 && v <= 64) { full_mirror_split_max_n = std::uint32_t(v); }
             }
+            if (const char* ta = std::getenv("NINFER_FULL_MIRROR_TAIL_AWARE"); ta && ta[0]) {
+                tail_latency_aware_mirror = ta[0] == '1';
+            }
+            if (const char* pr = std::getenv("NINFER_EXPERT_PACK_RECORDS"); pr && pr[0]) {
+                group_physical_records = pr[0] == '1';
+            }
             if (artifact_files != 0) {
-                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s, split_max_n=%u)\n",
+                std::fprintf(stderr, "expert delivery: dual-NVMe mirror mode=%s (%s, split_max_n=%u, tail_aware=%d, pack_records=%d)\n",
                              mirror_is_full ? "full-hybrid" : "sparse-striped-62.5/37.5",
-                             options.disk.mirror.string().c_str(), full_mirror_split_max_n);
+                             options.disk.mirror.string().c_str(), full_mirror_split_max_n,
+                             tail_latency_aware_mirror ? 1 : 0, group_physical_records ? 1 : 0);
             }
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
@@ -2333,6 +2490,36 @@ struct ExpertDelivery::Impl {
                 }
             }
 #endif
+            if (const char* path = std::getenv("NINFER_REPLAY_CAPTURE"); path && path[0]) {
+                replay_ = replay_capture::Writer::activate(path, static_cast<std::uint32_t>(layers.size()),
+                                                           max_experts, static_cast<std::uint32_t>(pools.size()),
+                                                           options.top_k);
+                replay_context("activate", 0, 0, 0);
+                replay_->event(replay_capture::kNote, 0, 0, 0,
+                               {replay_capture::Field::S("op", "activate"),
+                                replay_capture::Field::U("tier_every", tier_opts.every),
+                                replay_capture::Field::U("tier_swaps", tier_opts.swaps),
+                                replay_capture::Field::F("tier_decay", tier_opts.decay),
+                                replay_capture::Field::F("tier_gain_ratio", tier_opts.gain_ratio),
+                                replay_capture::Field::F("tier_min_gain", tier_opts.min_gain),
+                                replay_capture::Field::F("tier_min_count", tier_opts.min_count),
+                                replay_capture::Field::F("tier_seed_scale", tier_opts.seed_scale),
+                                replay_capture::Field::F("tier_prompt_scale", tier_opts.prompt_scale),
+                                replay_capture::Field::U("tier_prompt_policy",
+                                                         static_cast<std::uint8_t>(tier_opts.prompt_policy)),
+                                replay_capture::Field::U("recent_protect", tier_opts.recent_protect_passes),
+                                replay_capture::Field::F("recent_bonus", tier_opts.recent_protect_bonus),
+                                replay_capture::Field::Bool("host_exclusive", host_exclusive),
+                                replay_capture::Field::Bool("host_demote", host_demote),
+                                replay_capture::Field::Bool("host_prefill_bypass", host_prefill_bypass),
+                                replay_capture::Field::U("demote_reserve", demote_reserve_env_set
+                                                                             ? demote_reserve_env
+                                                                             : options.demote_reserve),
+                                replay_capture::Field::Bool("decode_scratch_mode", decode_scratch_mode),
+                                replay_capture::Field::Bool("unified_async_io", unified_async_io),
+                                replay_capture::Field::Bool("pf_direct_host", pf_direct_host)});
+                replay_capacity("activate", 0, 0, 0);
+            }
             service = std::thread([this] { run(); });
         } catch (...) {
             if (fxs_rehyd_thread.joinable()) {
@@ -2562,6 +2749,9 @@ struct ExpertDelivery::Impl {
         for (auto stream : {copies, rounds, ahead_copies, la_copies, fxs_d2h, demote_stream}) {
             if (stream) { cudaStreamDestroy(stream); }
         }
+        replay_capacity("destructor", 0, 0, 0);
+        replay_capture::Writer::deactivate(replay_);
+        replay_.reset();
     }
 
     void check() const {
@@ -2584,6 +2774,24 @@ struct ExpertDelivery::Impl {
         if (bank.event_recorded && bank.ready_ev) {
             CUDA_CHECK(ninfer::wait_for_event(bank.ready_ev));
             bank.event_recorded = false;
+        }
+        if (replay_) {
+            std::vector<std::int32_t> ids;
+            std::vector<std::uint32_t> pslots;
+            for (const auto& entry : bank.entries) {
+                ids.push_back(entry.exp);
+                pslots.push_back(entry.pslot);
+            }
+            replay_->event(replay_capture::kGpuReady, replay_route_call_id_,
+                           bank.target_li >= 0 ? static_cast<std::uint32_t>(bank.target_li) : 0,
+                           static_cast<std::uint32_t>(&bank - gpu_pref),
+                           {replay_capture::Field::I("target_li", bank.target_li),
+                            replay_capture::Field::Bool("has_post", bank.has_post),
+                            replay_capture::Field::Bool("event_recorded", bank.event_recorded),
+                            replay_capture::Field::U("entries", bank.entries.size()),
+                            replay_capture::Field::B("ids", ids.data(), ids.size() * sizeof(ids.front())),
+                            replay_capture::Field::B("pslots", pslots.data(),
+                                                     pslots.size() * sizeof(pslots.front()))});
         }
     }
     // `bytes` from `source` to `target` on `stream`: a copy-engine copy, or a segment of the
@@ -5243,6 +5451,19 @@ struct ExpertDelivery::Impl {
         }
         if (any) { finish(la_stream()); }
         for (int b = 0; b < 2; ++b) {
+            if (replay_) {
+                std::vector<std::int32_t> ids;
+                for (const auto& entry : gpu_pref[b].entries) { ids.push_back(entry.exp); }
+                replay_->event(replay_capture::kGpuReady, replay_route_call_id_,
+                               gpu_pref[b].target_li >= 0
+                                   ? static_cast<std::uint32_t>(gpu_pref[b].target_li) : 0,
+                               static_cast<std::uint32_t>(b),
+                               {replay_capture::Field::S("op", "clear"),
+                                replay_capture::Field::I("target_li", gpu_pref[b].target_li),
+                                replay_capture::Field::U("entries", ids.size()),
+                                replay_capture::Field::B("ids", ids.data(),
+                                                         ids.size() * sizeof(ids.front()))});
+            }
             gpu_pref[b].target_li = -1;
             gpu_pref[b].has_post = false;
             gpu_pref[b].event_recorded = false;
@@ -5344,6 +5565,7 @@ struct ExpertDelivery::Impl {
                 }
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (sl.seq != seq || tli >= layers.size()) { continue; }
+                replay_ring("pf_worker", seq, sl, cur_li);
                 if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
                 // Accept multi-token pre-verify lookahead (L+2/L+3, toks>=4) during DFly non_s
                 // windows while honoring explicit NINFER_LA_NVME_PRE2=0 on per-layer single-token LA.
@@ -5552,6 +5774,7 @@ struct ExpertDelivery::Impl {
                 const auto s = alloc_slots[idx];
                 auto& ps = pf_slots[std::size_t(s)];
                 const auto& blobs = layers[std::size_t(ps.li)].source.experts[std::size_t(ps.exp)];
+                const int record_drive = packed_record_drive(blobs, pf_load, bw0, bw1);
                 for (std::size_t b = 0; b < blobs.size(); ++b) {
                     const auto& ex = blobs[b].extents[0];
                     auto* dst_base = (pf_direct_host && host_cache && ps.hslot >= 0)
@@ -5566,7 +5789,9 @@ struct ExpertDelivery::Impl {
                     if (mirror_is_full && artifact_files != 0) {
                         const double t0 = double(pf_load[0] + total) / bw0;
                         const double t1 = double(pf_load[1] + total) / bw1;
-                        const std::uint8_t drive = (t1 < t0) ? 1U : 0U;
+                        const std::uint8_t drive = record_drive >= 0
+                            ? static_cast<std::uint8_t>(record_drive)
+                            : (tail_latency_aware_mirror ? 1U : ((t1 < t0) ? 1U : 0U));
                         pf_load[drive] += total;
                         const std::size_t c_file = base_file + artifact_files * drive;
                         const std::size_t need = (ps.pfx[b] + total + 4095ULL) & ~4095ULL;
@@ -5883,6 +6108,32 @@ struct ExpertDelivery::Impl {
         if (slot_idx >= kAsyncPfSlots) { return; }
         auto& ps = async_pf_slots[slot_idx];
         if (ps.state != 1 || ps.gen != gen || piece_idx >= ps.total_pieces) { return; }
+        const auto replay_completion = [&](const char* op) noexcept {
+            if (!replay_) { return; }
+            replay_->event(replay_capture::kNvmeComplete, replay_route_call_id_,
+                           ps.li >= 0 ? static_cast<std::uint32_t>(ps.li) : 0, user_tag,
+                           {replay_capture::Field::S("op", op),
+                            replay_capture::Field::U("user_tag", user_tag),
+                            replay_capture::Field::U("slot_idx", slot_idx),
+                            replay_capture::Field::U("gen", gen),
+                            replay_capture::Field::U("piece_idx", piece_idx),
+                            replay_capture::Field::I("expert", ps.exp),
+                            replay_capture::Field::I("hslot", ps.hslot),
+                            replay_capture::Field::U("state", ps.state),
+                            replay_capture::Field::U("rem_pieces", ps.rem_pieces),
+                            replay_capture::Field::U("total_pieces", ps.total_pieces),
+                            replay_capture::Field::Bool("failed", ps.failed),
+                            replay_capture::Field::Bool("used", ps.used),
+                            replay_capture::Field::Bool("joined", ps.joined),
+                            replay_capture::Field::I("error", res.error),
+                            replay_capture::Field::U("fate", static_cast<std::uint8_t>(res.fate)),
+                            replay_capture::Field::U("bytes_read", res.bytes_read),
+                            replay_capture::Field::U("requested_bytes", res.requested_bytes),
+                            replay_capture::Field::U("aligned_bytes", res.aligned_bytes),
+                            replay_capture::Field::U("destination_bytes", res.destination_bytes),
+                            replay_capture::Field::Bool("active_h2d", active_h2d_stream != nullptr)});
+        };
+        replay_completion("begin");
         const std::uint8_t d = ps.piece_drive[piece_idx] < 2U ? ps.piece_drive[piece_idx] : std::uint8_t(0);
         const std::uint64_t plen = ps.piece_len[piece_idx];
         drive_inflight_bytes[d].fetch_sub(plen, std::memory_order_relaxed);
@@ -5935,6 +6186,7 @@ struct ExpertDelivery::Impl {
                 }
             }
         }
+        replay_completion("end");
     }
 
     void finalize_serve_async_joins() noexcept {
@@ -5942,6 +6194,7 @@ struct ExpertDelivery::Impl {
         for (const std::int16_t s : serve_async_joined_slots) {
             if (s < 0 || std::size_t(s) >= kAsyncPfSlots) { continue; }
             auto& ps = async_pf_slots[std::size_t(s)];
+            const std::int32_t replay_li = ps.li, replay_exp = ps.exp;
             if (ps.rem_pieces == 0) {
                 if (ps.li >= 0 && ps.exp >= 0) {
                     const std::size_t k = std::size_t(ps.li) * max_experts + std::size_t(ps.exp);
@@ -5963,6 +6216,18 @@ struct ExpertDelivery::Impl {
                 // Abnormal unwind before join completed: detach so future completion cleans up.
                 ps.joined = false;
                 ps.join_dst[0] = ps.join_dst[1] = nullptr;
+            }
+            if (replay_) {
+                replay_->event(replay_capture::kNvmeComplete, replay_route_call_id_,
+                               replay_li >= 0 ? static_cast<std::uint32_t>(replay_li) : 0, s,
+                               {replay_capture::Field::S("op", "finalize_join"),
+                                replay_capture::Field::I("slot_idx", s),
+                                replay_capture::Field::I("expert", replay_exp),
+                                replay_capture::Field::I("hslot", ps.hslot),
+                                replay_capture::Field::U("state", ps.state),
+                                replay_capture::Field::U("rem_pieces", ps.rem_pieces),
+                                replay_capture::Field::Bool("failed", ps.failed),
+                                replay_capture::Field::Bool("joined", ps.joined)});
             }
         }
         serve_async_joined_slots.clear();
@@ -6062,6 +6327,7 @@ struct ExpertDelivery::Impl {
             }
             std::atomic_thread_fence(std::memory_order_acquire);
             if (sl.seq != seq || tli >= layers.size()) { continue; }
+            replay_ring("pump_unified", seq, sl, cur_li);
             if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
 
             const bool wide_pre_dfly = (toks >= 4U);
@@ -6230,6 +6496,7 @@ struct ExpertDelivery::Impl {
             std::uint32_t n_pieces = 0;
             const std::uint16_t next_gen = static_cast<std::uint16_t>((ps.gen + 1U) & 0x7FFFU);
             bool plan_ok = true;
+            const int record_drive = packed_record_drive(blobs, load, bw0, bw1);
             for (std::size_t b = 0; b < blobs.size() && plan_ok; ++b) {
                 const auto& ex = blobs[b].extents[0];
                 auto* dst_base = host_cache->stage_buf(hslot, b);
@@ -6268,6 +6535,16 @@ struct ExpertDelivery::Impl {
                 };
 
                 if (mirror_is_full && artifact_files != 0) {
+                    if (record_drive >= 0) {
+                        push_piece(0, total, static_cast<std::uint8_t>(record_drive));
+                        continue;
+                    }
+                    if (tail_latency_aware_mirror) {
+                        // Asynchronous lookahead is throughput traffic: keep each blob whole on BG6
+                        // and leave SN850 free for latency-sensitive demand reads.
+                        push_piece(0, total, 1U);
+                        continue;
+                    }
                     if (total >= (1ULL << 20)) {
                         const double numer =
                             bw0 * (double(total) + double(load[1])) - bw1 * double(load[0]);
@@ -6332,9 +6609,36 @@ struct ExpertDelivery::Impl {
                 drive_inflight_bytes[ps.piece_drive[pi]].fetch_add(
                     ps.piece_len[pi], std::memory_order_relaxed);
             }
+            if (replay_) {
+                replay_->event(replay_capture::kNvmeSubmit, replay_route_call_id_,
+                               static_cast<std::uint32_t>(tli), static_cast<std::uint32_t>(slot_idx),
+                               {replay_capture::Field::S("op", "expert"),
+                                replay_capture::Field::I("slot_idx", slot_idx),
+                                replay_capture::Field::I("expert", e),
+                                replay_capture::Field::I("hslot", hslot),
+                                replay_capture::Field::U("gen", next_gen),
+                                replay_capture::Field::U("nb", ps.nb),
+                                replay_capture::Field::U("total_pieces", n_pieces),
+                                replay_capture::Field::U("rem_pieces", ps.rem_pieces),
+                                replay_capture::Field::U("async_inflight", async_pf_inflight_experts),
+                                replay_capture::Field::B("bytes", ps.bytes, ps.nb * sizeof(ps.bytes[0])),
+                                replay_capture::Field::B("prefixes", ps.pfx, ps.nb * sizeof(ps.pfx[0])),
+                                replay_capture::Field::B("piece_blob", ps.piece_blob, n_pieces),
+                                replay_capture::Field::B("piece_drive", ps.piece_drive, n_pieces),
+                                replay_capture::Field::B("piece_off", ps.piece_off,
+                                                         n_pieces * sizeof(ps.piece_off[0])),
+                                replay_capture::Field::B("piece_len", ps.piece_len,
+                                                         n_pieces * sizeof(ps.piece_len[0]))});
+            }
         }
         if (async_submit_buf.empty()) { return; }
         const std::size_t acc = cold_queue->submit_async(async_submit_buf, cb);
+        if (replay_) {
+            replay_->event(replay_capture::kNvmeSubmit, replay_route_call_id_, 0, acc,
+                           {replay_capture::Field::S("op", "queue_submit"),
+                            replay_capture::Field::U("accepted", acc),
+                            replay_capture::Field::U("requested", async_submit_buf.size())});
+        }
         if (acc < async_submit_buf.size()) {
             QueuedReadResult fail_r{};
             fail_r.error = EAGAIN;
@@ -6439,6 +6743,8 @@ struct ExpertDelivery::Impl {
             cfg.gate_up_first = false;
             cfg.full_mirror = mirror_is_full;
             cfg.full_mirror_split_max_n = full_mirror_split_max_n;
+            cfg.tail_latency_aware = tail_latency_aware_mirror;
+            cfg.group_physical_records = group_physical_records;
             cfg.drive_bw[0] = drive_bw_ewma[0].load(std::memory_order_relaxed);
             cfg.drive_bw[1] = drive_bw_ewma[1].load(std::memory_order_relaxed);
             cfg.drive_inflight[0] = drive_inflight_bytes[0].load(std::memory_order_relaxed);
@@ -6642,6 +6948,7 @@ struct ExpertDelivery::Impl {
             if (sl.seq != cur_s || tli >= layers.size()) { continue; }
             if (kind != kLookaheadPostL1 && kind != kLookaheadPreL1) { continue; }
             const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
+            replay_ring("poll_gpu", cur_s, sl, cur_li);
             if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) { continue; }
             const bool wrap_l0 = (tli == 0U && cur_li >= 0 && cur_li + 1 >= int(layers.size()));
             if (kind == kLookaheadPreL1 && cur_li >= 0 && int(tli) != cur_li + 1 && !wrap_l0) {
@@ -6700,9 +7007,12 @@ struct ExpertDelivery::Impl {
                 const std::byte* hp[2]{};
                 const std::byte* dp[2]{};
                 bool found = false;
+                std::int32_t source_hslot = -1;
+                std::int16_t source_pf = -1;
                 if (host_cache) {
                     const std::int32_t hslot = host_cache->lookup(tli, e, /*count_stats=*/false);
                     if (hslot >= 0) {
+                        source_hslot = hslot;
                         host_cache->pin_pref(hslot);
                         bank.host_pins.push_back(hslot);
                         for (std::size_t b = 0; b < blobs.size(); ++b) {
@@ -6717,6 +7027,7 @@ struct ExpertDelivery::Impl {
                     const std::int16_t s = pf_map[tli * max_experts + std::size_t(e)];
                     if (s >= 0 && pf_slots[std::size_t(s)].state.load(std::memory_order_acquire) == 2) {
                         auto& ps = pf_slots[std::size_t(s)];
+                        source_pf = s;
                         ++ps.pin_count;
                         bank.pf_pins.push_back(s);
                         for (std::size_t b = 0; b < blobs.size(); ++b) {
@@ -6731,7 +7042,9 @@ struct ExpertDelivery::Impl {
                 const std::uint32_t pslot = base_pslot + std::uint32_t(bank.entries.size());
                 std::byte* pbase = static_cast<std::byte*>(banks[0].p) + std::size_t(pslot) * slot_bytes;
                 cudaStream_t ls = la_stream();
+                std::uint64_t expert_bytes = 0;
                 for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    expert_bytes += blobs[b].bytes;
                     transfer(ls, pbase + slot_offset[b], hp[b], dp[b],
                              std::size_t(blobs[b].bytes), cudaMemcpyHostToDevice);
                 }
@@ -6743,6 +7056,19 @@ struct ExpertDelivery::Impl {
                 bank.entries.push_back({e, pslot});
                 ++queued_now;
                 for (const auto& blob : blobs) { queued_bytes += blob.bytes; } // T6
+                if (replay_) {
+                    replay_->event(replay_capture::kGpuQueue, replay_route_call_id_, tli, cur_s,
+                                   {replay_capture::Field::U("seq", cur_s),
+                                    replay_capture::Field::U("kind", kind),
+                                    replay_capture::Field::U("target_k", target_k),
+                                    replay_capture::Field::U("scaled_k", scaled_k),
+                                    replay_capture::Field::I("expert", e),
+                                    replay_capture::Field::U("pslot", pslot),
+                                    replay_capture::Field::I("source_hslot", source_hslot),
+                                    replay_capture::Field::I("source_pf", source_pf),
+                                    replay_capture::Field::U("bytes", expert_bytes),
+                                    replay_capture::Field::U("bank_entries", bank.entries.size())});
+                }
             }
             if (queued_now > 0) {
                 cudaStream_t ls = la_stream();
@@ -6790,6 +7116,17 @@ struct ExpertDelivery::Impl {
                             add_piece(target_fn(b), bcopy, tier_key_of(li, e, b),
                                       -1, 0, 0, scratch_bank, scratch_slot);
                         }
+                        if (replay_) {
+                            replay_->event(replay_capture::kNvmeJoin, replay_route_call_id_,
+                                           static_cast<std::uint32_t>(li), s,
+                                           {replay_capture::Field::S("op", "unified_ready"),
+                                            replay_capture::Field::I("slot_idx", s),
+                                            replay_capture::Field::I("expert", e),
+                                            replay_capture::Field::I("hslot", ps.hslot),
+                                            replay_capture::Field::U("state", ps.state),
+                                            replay_capture::Field::Bool("used", ps.used),
+                                            replay_capture::Field::Bool("joined", ps.joined)});
+                        }
                         return true;
                     }
                     if (ps.state == 1 && !ps.joined && ps.hslot >= 0) {
@@ -6813,6 +7150,21 @@ struct ExpertDelivery::Impl {
                                 serve_async_prelanded_copies.push_back(
                                     {ps.join_dst[b] + off, src, std::size_t(ps.piece_len[pi]), src});
                             }
+                        }
+                        if (replay_) {
+                            replay_->event(replay_capture::kNvmeJoin, replay_route_call_id_,
+                                           static_cast<std::uint32_t>(li), s,
+                                           {replay_capture::Field::S("op", "unified_inflight"),
+                                            replay_capture::Field::I("slot_idx", s),
+                                            replay_capture::Field::I("expert", e),
+                                            replay_capture::Field::I("hslot", ps.hslot),
+                                            replay_capture::Field::U("state", ps.state),
+                                            replay_capture::Field::U("rem_pieces", ps.rem_pieces),
+                                            replay_capture::Field::U("total_pieces", ps.total_pieces),
+                                            replay_capture::Field::Bool("used", ps.used),
+                                            replay_capture::Field::Bool("joined", ps.joined),
+                                            replay_capture::Field::Bool("join_admit_host", ps.join_admit_host),
+                                            replay_capture::Field::Bool("join_force_main", ps.join_force_main)});
                         }
                         return true;
                     }
@@ -6886,6 +7238,15 @@ struct ExpertDelivery::Impl {
                         add_piece(target_fn(b), bcopy, tier_key_of(li, e, b),
                                   -1, 0, 0, scratch_bank, scratch_slot);
                     }
+                    if (replay_) {
+                        replay_->event(replay_capture::kNvmeJoin, replay_route_call_id_,
+                                       static_cast<std::uint32_t>(li), ps_idx,
+                                       {replay_capture::Field::S("op", "legacy_ready"),
+                                        replay_capture::Field::I("slot_idx", ps_idx),
+                                        replay_capture::Field::I("expert", e),
+                                        replay_capture::Field::I("hslot", ps_hslot),
+                                        replay_capture::Field::U("state", ps_st)});
+                    }
                     return true;
                 }
                 ++serve_la_nvme_inflight_hits;
@@ -6914,6 +7275,16 @@ struct ExpertDelivery::Impl {
                     transport::rollback_pin_registration(table, serve_pf_pins, ps_idx,
                                                          references);
                     throw;
+                }
+                if (replay_) {
+                    replay_->event(replay_capture::kNvmeJoin, replay_route_call_id_,
+                                   static_cast<std::uint32_t>(li), ps_idx,
+                                   {replay_capture::Field::S("op", "legacy_inflight"),
+                                    replay_capture::Field::I("slot_idx", ps_idx),
+                                    replay_capture::Field::I("expert", e),
+                                    replay_capture::Field::I("hslot", ps_hslot),
+                                    replay_capture::Field::U("state", ps_st),
+                                    replay_capture::Field::Bool("admit_host", admit_host)});
                 }
                 return true;
             };
@@ -7042,6 +7413,25 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    // Return one LPT drive for a physically adjacent packed gate_up/down record, or -1 when the
+    // blobs are not a packed pair. This changes placement only, never the reads or their guards.
+    int packed_record_drive(const std::vector<ExpertBlob>& blobs,
+                            const std::uint64_t load[2], double bw0, double bw1) const noexcept {
+        if (!group_physical_records || blobs.size() != 2 ||
+            blobs[0].extents.size() != 1 || blobs[1].extents.size() != 1) {
+            return -1;
+        }
+        const auto& first = blobs[0].extents[0];
+        const auto& second = blobs[1].extents[0];
+        if (first.file != second.file || first.offset + first.bytes != second.offset) {
+            return -1;
+        }
+        const std::uint64_t bytes = first.bytes + second.bytes;
+        const double t0 = double(load[0] + bytes) / bw0;
+        const double t1 = double(load[1] + bytes) / bw1;
+        return (t1 < t0) ? 1 : 0;
+    }
+
     // Queue a host-to-device copy, extending the previous piece when both its source and its
     // target continue it.
     void add_piece(std::byte* target, const ExpertBlob& blob,
@@ -7145,6 +7535,8 @@ struct ExpertDelivery::Impl {
         cfg.max_gate_up_lead = cfg.gate_up_first ? xport_gate_up_lead : 0;
         cfg.full_mirror = mirror_is_full;
         cfg.full_mirror_split_max_n = full_mirror_split_max_n;
+        cfg.tail_latency_aware = tail_latency_aware_mirror;
+        cfg.group_physical_records = group_physical_records;
         cfg.drive_bw[0] = drive_bw_ewma[0].load(std::memory_order_relaxed);
         cfg.drive_bw[1] = drive_bw_ewma[1].load(std::memory_order_relaxed);
         cfg.drive_inflight[0] = drive_inflight_bytes[0].load(std::memory_order_relaxed);
@@ -8294,6 +8686,8 @@ struct ExpertDelivery::Impl {
 
     void evict(std::int32_t s, ExpertDeliveryStats& delta) {
         auto& slot = slots[std::size_t(s)];
+        const std::size_t replay_layer = std::size_t(slot.layer);
+        const std::int32_t replay_expert = slot.expert;
         fxs_record_bg_evict(false, s, delta);
         auto& layer = layers[std::size_t(slot.layer)];
         layer.slot_of[std::size_t(slot.expert)] = -1;
@@ -8304,6 +8698,7 @@ struct ExpertDelivery::Impl {
         slot.layer = slot.expert = -1;
         slot.pending = false;
         ++delta.evictions;
+        replay_vram("evict", replay_layer, replay_expert, s, false);
     }
 
     void flush_deferred_demotes() {
@@ -8530,6 +8925,7 @@ struct ExpertDelivery::Impl {
         ++layers[li].cached;
         if (vram_present && !pending) { vram_present[li * max_experts + std::size_t(e)].store(1, std::memory_order_relaxed); }
         tier->set(li, e, pending ? ExpertTier::State::Pending : ExpertTier::State::Held);
+        replay_vram("occupy", li, e, s, pending);
     }
 
     cudaEvent_t take_event() {
@@ -9390,6 +9786,9 @@ struct ExpertDelivery::Impl {
         const std::size_t li = request.tag;
         auto& layer = layers.at(li);
         call_layer = li;
+        replay_route_call_id_ = 0;
+        replay_context("serve", request.sequence, static_cast<std::uint32_t>(li), request.sequence);
+        replay_capacity("serve_begin", request.sequence, static_cast<std::uint32_t>(li), request.sequence);
         const auto* needed = static_cast<const std::uint32_t*>(needed_host->data());
         const int experts = int(layer.source.experts.size());
         delta.requests = 1;
@@ -9453,6 +9852,18 @@ struct ExpertDelivery::Impl {
         // Latch before any admission decision: helpers and post() must see the same phase.
         call_phase = phase;
         call_prompt_transport = isolate_prompt ? is_prefill_call : prompting.load();
+        if (replay_) {
+            replay_->event(replay_capture::kCallBegin, request.sequence, static_cast<std::uint32_t>(li),
+                           request.sequence,
+                           {replay_capture::Field::U("phase", static_cast<std::uint8_t>(phase)),
+                            replay_capture::Field::U("pairs", request.width),
+                            replay_capture::Field::U("routes", routes),
+                            replay_capture::Field::Bool("wide", wide),
+                            replay_capture::Field::Bool("cpu_operands", cpu_operands),
+                            replay_capture::Field::Bool("prefill", is_prefill_call),
+                            replay_capture::Field::Bool("speculative", is_speculative_call),
+                            replay_capture::Field::Bool("prompt_transport", call_prompt_transport)});
+        }
         if (prompting && is_prefill_call) {
             layer.last_prompt.assign(call_count.begin(), call_count.begin() + experts);
             for (int e = 0; e < experts; ++e) {
@@ -9960,6 +10371,19 @@ struct ExpertDelivery::Impl {
                 const auto pslot = std::size_t(gpu_pref_slot_of[e]);
                 const std::byte* pbase = static_cast<const std::byte*>(banks[0].p) + pslot * slot_bytes;
                 const auto& blobs = layer.source.experts[std::size_t(e)];
+                const auto replay_gpu_use = [&](const char* outcome, std::int32_t dst) noexcept {
+                    if (!replay_) { return; }
+                    std::uint64_t bytes = 0;
+                    for (const auto& blob : blobs) { bytes += blob.bytes; }
+                    replay_->event(replay_capture::kGpuUse, replay_route_call_id_,
+                                   static_cast<std::uint32_t>(li), pslot,
+                                   {replay_capture::Field::S("outcome", outcome),
+                                    replay_capture::Field::I("expert", e),
+                                    replay_capture::Field::U("pslot", pslot),
+                                    replay_capture::Field::I("destination_slot", dst),
+                                    replay_capture::Field::U("bytes", bytes)});
+                };
+                replay_gpu_use("offer", -1);
                 if (!wide && !is_prefill_call && !options.fxs && s < 0) {
                     const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta,
                                                  /*is_host_hit=*/true);
@@ -9973,6 +10397,7 @@ struct ExpertDelivery::Impl {
                         if (host_exclusive && was_in_host) { serve_host_releases.emplace_back(li, e); }
                         ++delta.admissions;
                         point_slot(li, e, slot);
+                        replay_gpu_use("persistent", slot);
                         continue;
                     }
                 }
@@ -9980,6 +10405,7 @@ struct ExpertDelivery::Impl {
                       [&](std::size_t b) { return blobs[b].pal2_bytes != 0; });
                 scratch_used.push_back({li, e});
                 ++delta.lent_admissions;
+                replay_gpu_use("scratch", -1);
                 continue;
             }
             if (!wide && !is_prefill_call && !options.fxs && s < 0) {
@@ -10357,6 +10783,7 @@ struct ExpertDelivery::Impl {
             call.flags        = std::uint8_t((wide ? route_trace_v3::kCallWide : 0) |
                                              (cpu_operands ? route_trace_v3::kCallCpu : 0));
             const std::uint32_t index = options.trace->call(call);
+            replay_route_call_id_ = index;
             for (unsigned i = 0; i + k <= request.width; i += k) {
                 unsigned hits = 0, file = 0;
                 for (unsigned j = 0; j < k; ++j) {
@@ -10384,6 +10811,7 @@ struct ExpertDelivery::Impl {
             }
         }
         add(delta);
+        replay_call_end(delta);
     }
 
     // After the call's experts are ready: a wide call joins its routes to the tier's counts (with
@@ -10394,6 +10822,8 @@ struct ExpertDelivery::Impl {
     void post(std::uint32_t served) {
         const auto started = std::chrono::steady_clock::now();
         poll_demotes(/*wait_all=*/false);
+        replay_context("post", served, static_cast<std::uint32_t>(call_layer), served);
+        replay_capacity("post_begin", served, static_cast<std::uint32_t>(call_layer), served);
         if (options.fxs) {
             // Release H2D source host slots immediately (copies stream already finished in serve())
             // and poll D2H completions non-blockingly so post() never stalls the next layer's serve().
@@ -10451,13 +10881,17 @@ struct ExpertDelivery::Impl {
                         fxs_issue_rehydrate(rounds, 2, kFxsRehydMaxInflight, any_lent(), delta);
                 }
             }
-            if (queued.empty() && ahead.bank < 0 && fxs_issued == 0 && !bg_activity) { return; }
+            if (queued.empty() && ahead.bank < 0 && fxs_issued == 0 && !bg_activity) {
+                replay_capacity("post_end", served, static_cast<std::uint32_t>(call_layer), served);
+                return;
+            }
             issue_rounds(delta);
             if (ahead.bank >= 0) { fill_ahead(served, delta); }
             delta.service_seconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
             delta.post_seconds = delta.service_seconds;
             add(delta);
+            replay_capacity("post_end", served, static_cast<std::uint32_t>(call_layer), served);
             return;
         }
         const std::size_t li = call_layer;
@@ -10534,6 +10968,7 @@ struct ExpertDelivery::Impl {
             std::chrono::steady_clock::now() - started).count();
         delta.post_seconds = delta.service_seconds;
         add(delta);
+        replay_capacity("post_end", served, static_cast<std::uint32_t>(call_layer), served);
     }
 
     // Fills the next layer's bank a batch at a time, after the first one only until a request follows
@@ -10938,6 +11373,8 @@ struct ExpertDelivery::Impl {
     // do a round's candidates whose copies were not issued yet.
     std::uint64_t shrink(std::uint64_t bytes) {
         const std::uint64_t before = cache.growable.mapped_bytes();
+        replay_context("shrink", 0, 0, bytes);
+        replay_capacity("shrink_begin", 0, 0, bytes);
         if (cache_slots() == 0 || bytes == 0) { return 0; }
         const std::uint64_t g    = cache.growable.granule();
         const std::uint64_t drop = (std::min(bytes, before) + g - 1) / g * g;
@@ -11126,6 +11563,8 @@ struct ExpertDelivery::Impl {
                     slru_remove(from);
                     slru_push_seg(to, seg ? seg : 1);
                 }
+                replay_vram("compact_target", std::size_t(source.layer), source.expert, to, false);
+                replay_vram("compact_source", std::size_t(source.layer), source.expert, from, false);
                 source.layer = source.expert = -1;
             }
             pool.free  = std::move(inside);
@@ -11143,7 +11582,16 @@ struct ExpertDelivery::Impl {
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
         counters = counters + delta;
-        return before - cache.growable.mapped_bytes();
+        const std::uint64_t freed = before - cache.growable.mapped_bytes();
+        if (replay_) {
+            replay_->event(replay_capture::kShrink, 0, 0, bytes,
+                           {replay_capture::Field::U("before", before),
+                            replay_capture::Field::U("after", cache.growable.mapped_bytes()),
+                            replay_capture::Field::U("freed", freed),
+                            replay_capture::Field::U("requested", bytes)});
+        }
+        replay_capacity("shrink_end", 0, 0, bytes);
+        return freed;
     }
 
     // An elastic cache, quiesced and locked: empty slots in the free device memory beyond
@@ -11151,6 +11599,8 @@ struct ExpertDelivery::Impl {
     // supplies, to the pools whose layers hold the fewest each (fill_pools).
     std::uint64_t grow() {
         const std::uint64_t before = cache.growable.mapped_bytes();
+        replay_context("grow", 0, 0, 0);
+        replay_capacity("grow_begin", 0, 0, 0);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t g    = cache.growable.granule();
@@ -11203,7 +11653,15 @@ struct ExpertDelivery::Impl {
         // The most slot memory the cache held beside both banks: banks[1] is unmapped whenever
         // grow() runs, so this is the size a sweep would find the cache at rest.
         beside_banks = std::max(beside_banks, cache.growable.mapped_bytes());
-        return cache.growable.mapped_bytes() - before;
+        const std::uint64_t grew = cache.growable.mapped_bytes() - before;
+        if (replay_) {
+            replay_->event(replay_capture::kGrow, 0, 0, 0,
+                           {replay_capture::Field::U("before", before),
+                            replay_capture::Field::U("after", cache.growable.mapped_bytes()),
+                            replay_capture::Field::U("grew", grew)});
+        }
+        replay_capacity("grow_end", 0, 0, 0);
+        return grew;
     }
 };
 
@@ -12060,6 +12518,8 @@ ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
 
 void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profile) {
     auto& p = *impl_;
+    p.replay_context("prime", 0, 0, 0);
+    p.replay_capacity("prime_begin", 0, 0, 0);
     if (p.all_resident) {
         drain();
     } else {
@@ -12086,7 +12546,10 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         }
     }
     p.set_free();
-    if (profile == nullptr) { return; }
+    if (profile == nullptr) {
+        p.replay_prime_snapshot();
+        return;
+    }
     const auto& counts = *profile;
     if (counts.size() != p.layers.size()) {
         throw std::invalid_argument("expert delivery: the profile describes other layers");
@@ -12403,6 +12866,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         p.fxs_log_residency();
     }
     p.counters = p.counters + delta;
+    p.replay_prime_snapshot();
 }
 
 void ExpertDelivery::preload_ranks(std::span<ExpertDelivery* const> ranks) {
@@ -12572,6 +13036,8 @@ std::uint32_t ExpertDelivery::mini_bank_slots() const noexcept {
 void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_banks) {
     auto& p = *impl_;
     if (p.mini_bank_cap == 0) { return; }
+    p.replay_context("sweep_prepare", 0, 0, need_full_banks ? 1 : 0);
+    p.replay_capacity("sweep_prepare_begin", 0, 0, need_full_banks ? 1 : 0);
     drain();
     DeviceBinding bind(p.rank.device);
     ExpertDeliveryStats delta{};
@@ -12669,6 +13135,7 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;
     }
+    p.replay_capacity("sweep_prepare_end", 0, 0, need_full_banks ? 1 : 0);
 }
 
 void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_host,
@@ -12677,6 +13144,10 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
                                       std::vector<std::vector<std::int32_t>>& out_chunks,
                                       Phase phase) {
     auto& p = *impl_;
+    p.replay_route_call_id_ = 0;
+    p.replay_context("sweep_plan", 0, static_cast<std::uint32_t>(li), static_cast<std::uint8_t>(phase));
+    p.replay_capacity("sweep_plan_begin", 0, static_cast<std::uint32_t>(li),
+                      static_cast<std::uint8_t>(phase));
     if (p.host_cache) {
         // lookup() and stage_commit() mark the current epoch non-evictable. Rotating
         // per chunk exposed the *other* bank's RAM to stage_begin() before its copy
@@ -12774,6 +13245,7 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
         call.slots        = 0;
         call.flags        = route_trace_v3::kCallSweep;
         const std::uint32_t index = p.options.trace->call(call);
+        p.replay_route_call_id_ = index;
         for (std::size_t i = 0; i + k <= num_ids; i += k) {
             unsigned hits = 0, file = 0;
             for (unsigned j = 0; j < k; ++j) {
@@ -12792,9 +13264,30 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
 
     out_chunks.clear();
     const std::size_t total_miss = ram_hits.size() + nvme_misses.size();
-    if (total_miss == 0) { return; }
     const std::size_t cap = std::max<std::size_t>(1, p.active_sweep_cap ? p.active_sweep_cap : p.mini_bank_cap);
-    const std::size_t n_chunks = (total_miss + cap - 1) / cap;
+    const std::size_t n_chunks = total_miss ? (total_miss + cap - 1) / cap : 0;
+    const auto replay_plan = [&]() noexcept {
+        if (!p.replay_) { return; }
+        p.replay_->event(replay_capture::kSweepPlan, p.replay_route_call_id_,
+                         static_cast<std::uint32_t>(li), static_cast<std::uint8_t>(phase),
+                         {replay_capture::Field::U("routes", delta.routes),
+                          replay_capture::Field::U("hits", delta.hits),
+                          replay_capture::Field::U("ram", delta.ram_miss_count),
+                          replay_capture::Field::U("file", delta.file_miss_count),
+                          replay_capture::Field::U("total_miss", total_miss),
+                          replay_capture::Field::U("cap", cap),
+                          replay_capture::Field::U("n_chunks", n_chunks),
+                          replay_capture::Field::B("ram_hits", ram_hits.data(),
+                                                   ram_hits.size() * sizeof(ram_hits.front())),
+                          replay_capture::Field::B("nvme_misses", nvme_misses.data(),
+                                                   nvme_misses.size() * sizeof(nvme_misses.front()))});
+        p.replay_capacity("sweep_plan_end", p.replay_route_call_id_,
+                          static_cast<std::uint32_t>(li), static_cast<std::uint8_t>(phase));
+    };
+    if (total_miss == 0) {
+        replay_plan();
+        return;
+    }
     out_chunks.resize(n_chunks);
     for (std::size_t c = 0; c < n_chunks; ++c) { out_chunks[c].reserve(cap); }
     std::size_t cursor = 0;
@@ -12804,6 +13297,7 @@ void ExpertDelivery::sweep_plan_layer(std::size_t li, const std::int32_t* ids_ho
     for (const auto e : nvme_misses) {
         out_chunks[cursor++ % n_chunks].push_back(e);
     }
+    replay_plan();
 }
 
 const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx,
@@ -12817,6 +13311,9 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
     const int k = bank_idx % int(p.banks.size());
     const auto& layer = p.layers.at(li);
     const std::size_t n = layer.source.experts.size();
+    p.replay_route_call_id_ = 0;
+    p.replay_context("sweep_chunk", 0, static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(k));
+    p.replay_capacity("chunk_begin", 0, static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(k));
 
     if (p.sweep_ready_recorded[std::size_t(k)]) {
         CUDA_CHECK(ninfer::wait_for_event(p.sweep_bank_ready[std::size_t(k)]));
@@ -12876,18 +13373,34 @@ const void* const* ExpertDelivery::sweep_load_chunk(std::size_t li, int bank_idx
         call.copied_bytes = delta.copied_bytes;
         call.read_bytes   = delta.read_bytes;
         call.flags        = std::uint8_t(route_trace_v3::kCallSweep | route_trace_v3::kCallChunk);
-        (void)p.options.trace->call(call);
+        p.replay_route_call_id_ = p.options.trace->call(call);
     }
     {
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;
     }
+    if (p.replay_) {
+        p.replay_->event(replay_capture::kChunk, p.replay_route_call_id_,
+                         static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(k),
+                         {replay_capture::Field::I("bank_idx", bank_idx),
+                          replay_capture::Field::Bool("admit_host", admit_host),
+                          replay_capture::Field::U("experts", chunk_experts.size()),
+                          replay_capture::Field::B("ids", chunk_experts.data(),
+                                                   chunk_experts.size() * sizeof(chunk_experts.front())),
+                          replay_capture::Field::U("copied_bytes", delta.copied_bytes),
+                          replay_capture::Field::U("read_bytes", delta.read_bytes),
+                          replay_capture::Field::F("service_seconds", delta.service_seconds)});
+    }
+    p.replay_capacity("chunk_end", p.replay_route_call_id_, static_cast<std::uint32_t>(li),
+                      static_cast<std::uint32_t>(k));
     return static_cast<const void* const*>(p.sweep_dev_tables[std::size_t(k)].p);
 }
 
 void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
     auto& p = *impl_;
     if (p.mini_bank_cap == 0) { return; }
+    p.replay_context("sweep_finish", 0, 0, 0);
+    p.replay_capacity("sweep_finish_begin", 0, 0, 0);
     DeviceBinding bind(p.rank.device);
     CUDA_CHECK(cudaEventRecord(p.sweep_compute_ev, compute_stream));
     CUDA_CHECK(cudaStreamWaitEvent(p.copies, p.sweep_compute_ev, 0));
@@ -12907,6 +13420,7 @@ void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
     p.active_sweep_cap = p.mini_bank_cap;
     p.quiet_passes = 2;
     p.last_narrow = -1;
+    p.replay_capacity("sweep_finish_end", 0, 0, 0);
 }
 
 } // namespace ninfer

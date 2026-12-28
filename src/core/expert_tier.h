@@ -272,6 +272,10 @@ private:
     std::vector<std::uint32_t> spec_counts_;
     std::uint32_t spec_columns_ = 0, spec_ppc_ = 0, spec_pass_ = 0, spec_filled_ = 0;
     bool spec_open_ = false;
+    // Observational item-5 sidecar hooks; no policy state is changed by these methods.
+    void replay_event(const char* op, std::size_t layer, std::int32_t expert, float pairs,
+                      const void* counts = nullptr, std::size_t count_size = 0,
+                      std::uint8_t count_bytes = 4) const noexcept;
     float key(std::size_t i, float extra = 0) const;
     float victim_bonus(std::size_t i) const noexcept;
     float victim_key(std::size_t i) const;

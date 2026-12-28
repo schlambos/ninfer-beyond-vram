@@ -1,5 +1,9 @@
 """Repack encoded NInfer weights or verify a package without a GPU."""
 
+# Hy4 stacked-bank packing adapts the SGLang Expert Pack builder approach at 81c9f837f
+# (Apache-2.0; see LICENSE-sglang-expert-pack). Changes are Hy4 gate_up/down bank slicing,
+# route-derived order input, and embedded pack provenance. The NInfer v4 extent emitter is retained.
+
 import argparse
 import hashlib
 import json
@@ -28,6 +32,56 @@ def _spec(obj):
     return TensorSpec(obj.id, obj.shape, obj.format, obj.layout, obj.divisors)
 
 
+def _hy4_bank_spans(name, binding, by_id, config):
+    """Return (layer prefix, role, [(expert, logical start, bytes)]) for Hy4's stacked banks.
+
+    Hy4 stores each expert's gate rows followed by its up rows in one gate_up object, then a
+    separate down object. The combined gate_up span is intentional: StoredExpertBanks reads that
+    same logical blob, so packing must not split it into additional runtime extents.
+    """
+    if config.get("model_type") != "hy4_flash":
+        return None
+    match = re.fullmatch(r"text/layers/(\d+)/moe/(gate_up|down)", name)
+    if match is None:
+        return None
+    layer = int(match[1])
+    role = match[2]
+    dense = int(config["first_k_dense_replace"])
+    if layer < dense or layer >= int(config["num_hidden_layers"]):
+        raise ArtifactError(f"{name}: routed layer is outside the Hy4 model")
+    parts = binding_parts(binding, by_id)
+    if len(parts) != 1:
+        raise ArtifactError(f"{name}: expected one stacked expert bank")
+    oid, begin, end = parts[0]
+    obj = by_id[oid]
+    if obj.layout != "gguf_blocks_v1" or len(obj.shape) != 2:
+        raise ArtifactError(f"{name}: Hy4 packing requires a two-dimensional GGUF bank")
+    rows, width = obj.shape
+    if not rows or obj.bytes % rows:
+        raise ArtifactError(f"{name}: invalid stacked-bank row geometry")
+    row_bytes = obj.bytes // rows
+    experts = int(config["n_routed_experts"])
+    intermediate = int(config["moe_intermediate_size"])
+    latent = int(config["routed_expert_hidden_size"])
+    if role == "gate_up":
+        expected_shape = (experts * 2 * intermediate, latent)
+        rows_per_expert = 2 * intermediate
+    else:
+        expected_shape = (experts * latent, intermediate)
+        rows_per_expert = latent
+    if (rows, width) != expected_shape:
+        raise ArtifactError(
+            f"{name}: shape {(rows, width)} != expected {expected_shape}")
+    if begin != 0 or end != rows * width:
+        raise ArtifactError(f"{name}: Hy4 packing requires the complete stacked bank")
+    prefix = f"text/layers/{layer}/moe"
+    spans = []
+    for expert in range(experts):
+        start = obj.offset + expert * rows_per_expert * row_bytes
+        spans.append((expert, start, rows_per_expert * row_bytes))
+    return prefix, role, spans
+
+
 def plan_storage(directory, objects, *, group=False, pages=False, order=None):
     """Permute encoded row ranges and their scales. The logical bank and bindings stay intact."""
     if not group and not pages:
@@ -38,6 +92,14 @@ def plan_storage(directory, objects, *, group=False, pages=False, order=None):
     for name, binding in directory.bindings.items():
         match = re.fullmatch(r"(.*/moe)/experts/(\d+)/(gate|up|down)", name)
         table = name in ("ngram/table", "engram/table")
+        if group:
+            hy4 = _hy4_bank_spans(
+                name, binding, by_id, directory.components.get("text", {}).get("config", {}))
+            if hy4 is not None:
+                layer, role, spans = hy4
+                for expert, start, size in spans:
+                    groups[(layer, expert)][role] = [(start, size)]
+                continue
         if not ((match and group) or (table and pages)):
             continue
         parts = binding_parts(binding, by_id)
@@ -90,10 +152,15 @@ def plan_storage(directory, objects, *, group=False, pages=False, order=None):
     # projections together when its first source bank appears.
     by_layer = defaultdict(list)
     for (layer, expert), parts in groups.items():
-        if set(parts) != {"gate", "up", "down"}:
-            raise ArtifactError(f"{layer}: incomplete expert {expert}")
+        roles = set(parts)
+        if roles == {"gate", "up", "down"}:
+            role_order = ("gate", "up", "down")
+        elif roles == {"gate_up", "down"}:
+            role_order = ("gate_up", "down")
+        else:
+            raise ArtifactError(f"{layer}: incomplete expert {expert}: {sorted(roles)}")
         by_layer[layer].append(
-            (expert, [span for k in ("gate", "up", "down") for span in parts[k]])
+            (expert, [span for k in role_order for span in parts[k]])
         )
     spans = {}
     for layer, experts in by_layer.items():
@@ -180,9 +247,13 @@ def repack(
     profile=None,
     order=None,
     max_file_bytes=None,
+    provenance_extra=None,
 ):
     with Artifact(source) as a:
         d = a.directory
+        provenance = dict(d.provenance or {})
+        if provenance_extra is not None:
+            provenance["expert_pack"] = provenance_extra
         specs = [_spec(obj) for obj in a.objects]
         counts = a.profile
         if profile is not None:
@@ -228,7 +299,7 @@ def repack(
             bindings=d.bindings,
             uses=d.uses,
             metadata=d.metadata,
-            provenance=d.provenance,
+            provenance=provenance,
             version=version,
             storage=storage,
             profile=counts,
@@ -254,6 +325,8 @@ def main():
     p.add_argument("--page-rows", action="store_true")
     p.add_argument("--profile", type=Path)
     p.add_argument("--order", type=Path)
+    p.add_argument("--pack-provenance", type=Path,
+                   help="JSON merged under provenance.expert_pack")
     p.add_argument("--max-file-bytes", type=int)
     args = parser.parse_args()
     if args.action == "verify":
@@ -274,6 +347,8 @@ def main():
             profile=json.loads(args.profile.read_bytes()) if args.profile else None,
             order=json.loads(args.order.read_bytes()) if args.order else None,
             max_file_bytes=args.max_file_bytes,
+            provenance_extra=(json.loads(args.pack_provenance.read_bytes())
+                              if args.pack_provenance else None),
         )
 
 

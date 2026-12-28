@@ -13,13 +13,34 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ninfer::models::hy4_flash::kernels {
+
+void launch_zero_census_bf16(const __nv_bfloat16* out, int rows, int width,
+                             std::int64_t out_stride, int per_token, int layer, int tokens,
+                             cudaStream_t stream);
+void launch_zero_census_q8(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, const std::int8_t* qs,
+                           const half2* ds, bool transposed, int layer, int tokens,
+                           cudaStream_t stream);
+template <class Act>
+void launch_zero_census_matrix(const Act& act, const ops::gguf::MoeMatrixActivation& plan,
+                               const ops::gguf::MoeRouting& routing, int pairs, const void* out,
+                               int per_token, int layer, int tokens, cudaStream_t stream);
+
 // Adapted from d0d20224e engram_gather_kernel / engram_fill_kernel.
 // Keep GGUF bytes intact for the native engram_decode_norm kernel.
 __global__ void engram_gather_kernel(const int2* slots, const std::uint8_t* fetched,
@@ -3170,23 +3191,31 @@ void swiglu_q8_1(const float* gate, const float* up, int rows, int width, void* 
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, int census_layer, int census_tokens) {
     dim3 block(256);
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
         x, x_stride, rows, width, limit, scale, per_token, out, out_stride);
     NINFER_CUDA_CHECK(cudaGetLastError());
+    if (zero_census_enabled()) {
+        launch_zero_census_bf16(out, rows, width, out_stride, per_token, census_layer,
+                                census_tokens, stream);
+    }
 }
 
 void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                          const float* scale, int per_token, void* q8_out, bool transposed,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, int census_layer, int census_tokens) {
     if (rows <= 0 || width <= 0) { return; }
     const auto sink = ops::gguf::make_q8_sink(q8_out, width, rows, transposed);
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_q8_1_kernel<<<grid, 256, 0, stream>>>(
         x, x_stride, rows, width, limit, scale, per_token, sink.qs, sink.ds, transposed);
     NINFER_CUDA_CHECK(cudaGetLastError());
+    if (zero_census_enabled()) {
+        launch_zero_census_q8(x, x_stride, rows, width, limit, scale, per_token, sink.qs, sink.ds,
+                              transposed, census_layer, census_tokens, stream);
+    }
 }
 
 void prefetch_l2_ranges(const L2PrefetchArgs& args, cudaStream_t stream) {
@@ -3218,10 +3247,14 @@ struct ClampedMiddle {
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
-    ops::gguf::quantize_moe_glu_activation(
-        plan, routing, pairs, ClampedMiddle{x, width, limit, scale, std::max(per_token, 1)}, out,
-        stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           int census_layer, int census_tokens) {
+    const ClampedMiddle middle{x, width, limit, scale, std::max(per_token, 1)};
+    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, middle, out, stream);
+    if (zero_census_enabled()) {
+        launch_zero_census_matrix(middle, plan, routing, pairs, out, per_token, census_layer,
+                                  census_tokens, stream);
+    }
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
@@ -3805,6 +3838,344 @@ void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* 
     dfly21_confidence_head_kernel<<<1, 256, 0, stream>>>(h_s, lc_low, conf_w, conf_b, d, rank,
                                                          with_lc, out_prob);
     NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+enum CensusField {
+    V_VALUES,
+    V_BF16_ZERO,
+    V_BF16_NEG_ZERO,
+    V_Q8_ZERO,
+    V_BF16_NONZERO_Q8_ZERO,
+    V_BLOCKS,
+    V_BF16_ZERO_BLOCKS,
+    V_Q8_ZERO_BLOCKS,
+    V_Q8_ZERO_CORRECTION_NONZERO_BLOCKS,
+    M_VALUES,
+    M_BF16_ZERO,
+    M_BF16_NEG_ZERO,
+    M_Q8_ZERO,
+    M_BF16_NONZERO_Q8_ZERO,
+    M_UNSUPPORTED_VALUES,
+    CENSUS_FIELD_COUNT
+};
+
+struct ZeroCensusCounts {
+    unsigned long long v[CENSUS_FIELD_COUNT];
+};
+
+constexpr int kCensusAggregate = 64;
+constexpr int kCensusDomains = 3;
+constexpr int kCensusRecords = (kCensusAggregate + 1) * kCensusDomains;
+ZeroCensusCounts* g_zero_counts = nullptr;
+const char* g_zero_path = nullptr;
+bool g_zero_enabled = false;
+
+const char* const kCensusFieldNames[CENSUS_FIELD_COUNT] = {
+    "vector_values", "vector_bf16_zero", "vector_bf16_negative_zero", "vector_q8_zero",
+    "vector_bf16_nonzero_q8_zero", "vector_blocks", "vector_bf16_zero_blocks",
+    "vector_q8_zero_blocks", "vector_q8_zero_correction_nonzero_blocks", "matrix_values",
+    "matrix_bf16_zero", "matrix_bf16_negative_zero", "matrix_q8_zero",
+    "matrix_bf16_nonzero_q8_zero", "matrix_unsupported_values"};
+
+int zero_census_domain(int rows, int per_token) {
+    const int tokens = rows / std::max(per_token, 1);
+    return tokens <= 24 ? 1 : 2;
+}
+
+int zero_census_domain_override(int rows, int per_token, int tokens) {
+    return tokens > 0 ? (tokens <= 24 ? 1 : 2) : zero_census_domain(rows, per_token);
+}
+
+const char* zero_census_domain_name(int domain) {
+    static const char* const names[kCensusDomains] = {"all", "narrow", "wide"};
+    return names[domain];
+}
+
+__device__ void zero_census_atomic_add(ZeroCensusCounts* counts, int layer, int domain, int field,
+                                       unsigned int value) {
+    if (value == 0) { return; }
+    const int li = layer >= 0 && layer < kCensusAggregate ? layer : kCensusAggregate;
+    atomicAdd(&counts[li * kCensusDomains + domain].v[field],
+              static_cast<unsigned long long>(value));
+    if (domain != 0) {
+        atomicAdd(&counts[li * kCensusDomains].v[field],
+                  static_cast<unsigned long long>(value));
+    }
+    if (li != kCensusAggregate) {
+        atomicAdd(&counts[kCensusAggregate * kCensusDomains + domain].v[field],
+                  static_cast<unsigned long long>(value));
+        if (domain != 0) {
+            atomicAdd(&counts[kCensusAggregate * kCensusDomains].v[field],
+                      static_cast<unsigned long long>(value));
+        }
+    }
+}
+
+__device__ void zero_census_reduce_add(ZeroCensusCounts* counts, int layer, int domain,
+                                       unsigned int* delta) {
+    for (int field = 0; field < CENSUS_FIELD_COUNT; ++field) {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            delta[field] += __shfl_down_sync(0xffffffffU, delta[field], offset);
+        }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        for (int field = 0; field < CENSUS_FIELD_COUNT; ++field) {
+            zero_census_atomic_add(counts, layer, domain, field, delta[field]);
+        }
+    }
+}
+
+__global__ void zero_census_bf16_kernel(const __nv_bfloat16* __restrict__ out, int rows, int width,
+                                        std::int64_t out_stride, int blocks_per_row, int total,
+                                        int layer, int domain, ZeroCensusCounts* counts) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int linear = int(blockIdx.x) * 8 + warp;
+    const int row = linear / blocks_per_row;
+    const int block = linear - row * blocks_per_row;
+    const int i = block * 32 + lane;
+    const bool valid = linear < total && row < rows && i < width;
+    const bool full = linear < total && row < rows && block * 32 + 31 < width;
+    const unsigned short bits =
+        valid ? __bfloat16_as_ushort(out[std::int64_t(row) * out_stride + i]) : 0;
+    const bool zero = valid && (bits & 0x7fffU) == 0;
+    const unsigned int zero_mask = __ballot_sync(0xffffffffU, zero);
+    unsigned int delta[CENSUS_FIELD_COUNT] = {};
+    delta[V_VALUES] = valid;
+    delta[V_BF16_ZERO] = zero;
+    delta[V_BF16_NEG_ZERO] = valid && bits == 0x8000U;
+    delta[V_BLOCKS] = full && lane == 0;
+    delta[V_BF16_ZERO_BLOCKS] = full && lane == 0 && zero_mask == 0xffffffffU;
+    zero_census_reduce_add(counts, layer, domain, delta);
+}
+
+__device__ std::int64_t zero_census_q8_index(int row, int i, int width, bool transposed) {
+    if (!transposed) { return std::int64_t(row) * width + i; }
+    const int e = i % 128;
+    return std::int64_t(row) * width + (e / 16) * (width / 128) * 16 + (i / 128) * 16 + e % 16;
+}
+
+__global__ void zero_census_q8_kernel(
+    const float* __restrict__ x, std::int64_t x_stride, int rows, int width, float limit,
+    const float* __restrict__ scale, int per_token, const std::int8_t* __restrict__ qs,
+    const half2* __restrict__ ds, bool transposed, int blocks_per_row, int total, int layer,
+    int domain, ZeroCensusCounts* counts) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int linear = int(blockIdx.x) * 8 + warp;
+    const int row = linear / blocks_per_row;
+    const int block = linear - row * blocks_per_row;
+    const int i = block * 32 + lane;
+    const bool valid = linear < total && row < rows && i < width;
+    const bool full = linear < total && row < rows && block * 32 + 31 < width;
+    float value = 0.0F;
+    int q = 0;
+    if (valid) {
+        const float sc = scale != nullptr ? scale[row / per_token] : 1.0F;
+        const float* p = x + std::int64_t(row) * x_stride;
+        const float g = fminf(p[i] * sc, limit);
+        const float u = fminf(fmaxf(p[width + i] * sc, -limit), limit);
+        value = __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
+        q = qs[zero_census_q8_index(row, i, width, transposed)];
+    }
+    const unsigned int bits = __float_as_uint(value);
+    const bool bf16_zero = valid && (bits & 0x7fffffffU) == 0;
+    const bool q8_zero = valid && q == 0;
+    const unsigned int bf16_mask = __ballot_sync(0xffffffffU, bf16_zero);
+    const unsigned int q8_mask = __ballot_sync(0xffffffffU, q8_zero);
+    bool correction_nonzero = false;
+    if (full) {
+        const half2 meta = ds[std::int64_t(row) * (width / 32) + block];
+        correction_nonzero = transposed ? __half_as_short(meta.y) != 0
+                                        : __half2float(meta.y) != 0.0F;
+    }
+    unsigned int delta[CENSUS_FIELD_COUNT] = {};
+    delta[V_VALUES] = valid;
+    delta[V_BF16_ZERO] = bf16_zero;
+    delta[V_BF16_NEG_ZERO] = valid && bits == 0x80000000U;
+    delta[V_Q8_ZERO] = q8_zero;
+    delta[V_BF16_NONZERO_Q8_ZERO] = valid && !bf16_zero && q8_zero;
+    delta[V_BLOCKS] = full && lane == 0;
+    delta[V_BF16_ZERO_BLOCKS] = full && lane == 0 && bf16_mask == 0xffffffffU;
+    delta[V_Q8_ZERO_BLOCKS] = full && lane == 0 && q8_mask == 0xffffffffU;
+    delta[V_Q8_ZERO_CORRECTION_NONZERO_BLOCKS] =
+        full && lane == 0 && q8_mask == 0xffffffffU && correction_nonzero;
+    zero_census_reduce_add(counts, layer, domain, delta);
+}
+
+template <class Act>
+__global__ void zero_census_matrix_kernel(
+    Act act, const std::int32_t* __restrict__ sorted,
+    const ops::gguf::matrix_detail::Block* __restrict__ blocks, int k, int columns, int layer,
+    int domain, ZeroCensusCounts* counts) {
+    const int column = int(blockIdx.x);
+    const std::int64_t i0 =
+        (std::int64_t(blockIdx.y) * blockDim.x + threadIdx.x) * 4;
+    const bool valid = i0 < k;
+    float4 values = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const ops::gguf::matrix_detail::Block* block = nullptr;
+    if (valid) {
+        values = act(sorted[column], int(i0));
+        block = blocks + (i0 / 128) * columns + column;
+    }
+    const float value[4] = {values.x, values.y, values.z, values.w};
+    unsigned int delta[CENSUS_FIELD_COUNT] = {};
+    for (int j = 0; j < 4; ++j) {
+        const bool element_valid = valid && i0 + j < k;
+        const unsigned int bits = __float_as_uint(value[j]);
+        const bool bf16_zero = element_valid && (bits & 0x7fffffffU) == 0;
+        const int q = element_valid ? block->qs[i0 % 128 + j] : 0;
+        const bool q8_zero = element_valid && q == 0;
+        delta[M_VALUES] += element_valid;
+        delta[M_BF16_ZERO] += bf16_zero;
+        delta[M_BF16_NEG_ZERO] += element_valid && bits == 0x80000000U;
+        delta[M_Q8_ZERO] += q8_zero;
+        delta[M_BF16_NONZERO_Q8_ZERO] += element_valid && !bf16_zero && q8_zero;
+    }
+    zero_census_reduce_add(counts, layer, domain, delta);
+}
+
+__global__ void zero_census_unsupported_kernel(int total, int layer, int domain,
+                                                ZeroCensusCounts* counts) {
+    unsigned int delta[CENSUS_FIELD_COUNT] = {};
+    for (int i = int(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += int(gridDim.x) * blockDim.x) {
+        delta[M_UNSUPPORTED_VALUES] += 1;
+    }
+    zero_census_reduce_add(counts, layer, domain, delta);
+}
+
+} // namespace
+
+bool zero_census_enabled() noexcept { return g_zero_enabled; }
+
+void initialize_zero_census(cudaStream_t stream) {
+    if (g_zero_enabled) { throw std::logic_error("hy4 zero census initialized twice"); }
+    const char* path = std::getenv("NINFER_HY4_ZERO_CENSUS");
+    if (path == nullptr || *path == '\0') { return; }
+    struct stat st {};
+    if (::stat(path, &st) == 0) {
+        throw std::runtime_error(std::string("hy4 zero census refuses existing path: ") + path);
+    }
+    if (errno != ENOENT) {
+        throw std::runtime_error(std::string("hy4 zero census stat failed: ") +
+                                 std::strerror(errno));
+    }
+    ZeroCensusCounts* counts = nullptr;
+    try {
+        NINFER_CUDA_CHECK(cudaMalloc(&counts, sizeof(ZeroCensusCounts) * kCensusRecords));
+        NINFER_CUDA_CHECK(cudaMemsetAsync(counts, 0, sizeof(ZeroCensusCounts) * kCensusRecords,
+                                         stream));
+        NINFER_CUDA_CHECK(cudaStreamSynchronize(stream));
+    } catch (...) {
+        if (counts != nullptr) { (void)cudaFree(counts); }
+        throw;
+    }
+    g_zero_counts = counts;
+    g_zero_path = path;
+    g_zero_enabled = true;
+}
+
+void launch_zero_census_bf16(const __nv_bfloat16* out, int rows, int width,
+                             std::int64_t out_stride, int per_token, int layer, int tokens,
+                             cudaStream_t stream) {
+    if (!g_zero_enabled || rows <= 0 || width <= 0) { return; }
+    const int blocks_per_row = (width + 31) / 32;
+    const int total = rows * blocks_per_row;
+    zero_census_bf16_kernel<<<(total + 7) / 8, 256, 0, stream>>>(
+        out, rows, width, out_stride, blocks_per_row, total, layer,
+        zero_census_domain_override(rows, per_token, tokens), g_zero_counts);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_zero_census_q8(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, const std::int8_t* qs,
+                           const half2* ds, bool transposed, int layer, int tokens,
+                           cudaStream_t stream) {
+    if (!g_zero_enabled || rows <= 0 || width <= 0) { return; }
+    const int blocks_per_row = (width + 31) / 32;
+    const int total = rows * blocks_per_row;
+    zero_census_q8_kernel<<<(total + 7) / 8, 256, 0, stream>>>(
+        x, x_stride, rows, width, limit, scale, per_token, qs, ds, transposed, blocks_per_row,
+        total, layer, zero_census_domain_override(rows, per_token, tokens), g_zero_counts);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Act>
+void launch_zero_census_matrix(const Act& act, const ops::gguf::MoeMatrixActivation& plan,
+                               const ops::gguf::MoeRouting& routing, int pairs, const void* out,
+                               int per_token, int layer, int tokens, cudaStream_t stream) {
+    if (!g_zero_enabled || pairs <= 0 || plan.k <= 0) { return; }
+    const int domain = zero_census_domain_override(pairs, per_token, tokens);
+    if (plan.sm70 || plan.fp4) {
+        const int total = pairs * plan.k;
+        zero_census_unsupported_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            total, layer, domain, g_zero_counts);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const dim3 grid(unsigned(pairs), unsigned((plan.k_padded + 4 * 128 - 1) / (4 * 128)));
+    zero_census_matrix_kernel<Act><<<grid, 128, 0, stream>>>(
+        act, routing.sorted, static_cast<const ops::gguf::matrix_detail::Block*>(out), plan.k,
+        pairs, layer, domain, g_zero_counts);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dump_zero_census(cudaStream_t stream) noexcept {
+    (void)stream;
+    if (!g_zero_enabled) { return; }
+    g_zero_enabled = false;
+    if (const cudaError_t error = cudaDeviceSynchronize(); error != cudaSuccess) {
+        std::fprintf(stderr, "hy4 zero census sync failed: %s\n", cudaGetErrorString(error));
+        return;
+    }
+    std::vector<ZeroCensusCounts> host(kCensusRecords);
+    if (const cudaError_t error =
+            cudaMemcpy(host.data(), g_zero_counts, sizeof(ZeroCensusCounts) * kCensusRecords,
+                       cudaMemcpyDeviceToHost);
+        error != cudaSuccess) {
+        std::fprintf(stderr, "hy4 zero census copy failed: %s\n", cudaGetErrorString(error));
+        return;
+    }
+    const int fd = ::open(g_zero_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        std::fprintf(stderr, "hy4 zero census open failed for %s: %s\n", g_zero_path,
+                     std::strerror(errno));
+        return;
+    }
+    std::FILE* file = fdopen(fd, "w");
+    if (file == nullptr) {
+        std::fprintf(stderr, "hy4 zero census fdopen failed for %s: %s\n", g_zero_path,
+                     std::strerror(errno));
+        close(fd);
+        return;
+    }
+    std::fprintf(file, "{\n  \"schema\": 1,\n  \"narrow_max_tokens\": 24,\n  \"records\": [");
+    bool first = true;
+    for (int li = 0; li <= kCensusAggregate; ++li) {
+        for (int domain = 0; domain < kCensusDomains; ++domain) {
+            const auto& counts = host[li * kCensusDomains + domain];
+            bool any = false;
+            for (int field = 0; field < CENSUS_FIELD_COUNT; ++field) {
+                any = any || counts.v[field] != 0;
+            }
+            if (!any) { continue; }
+            std::fprintf(file, "%s\n    {\"layer\": %d, \"domain\": \"%s\"", first ? "" : ",",
+                         li == kCensusAggregate ? -1 : li, zero_census_domain_name(domain));
+            first = false;
+            for (int field = 0; field < CENSUS_FIELD_COUNT; ++field) {
+                std::fprintf(file, ", \"%s\": %llu", kCensusFieldNames[field], counts.v[field]);
+            }
+            std::fprintf(file, "}");
+        }
+    }
+    std::fprintf(file, "\n  ]\n}\n");
+    std::fclose(file);
+    (void)cudaFree(g_zero_counts);
+    g_zero_counts = nullptr;
+    g_zero_path = nullptr;
 }
 
 } // namespace ninfer::models::hy4_flash::kernels

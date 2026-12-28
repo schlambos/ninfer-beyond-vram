@@ -173,6 +173,14 @@ struct ColdReadPlanConfig {
     // unsplit pieces (~60% drive 0 + ~40% drive 1, 1 SQE/drive/blob, zero 512K subchunking);
     // for larger batches (prefill / wide verify), keep whole-blob LPT. 0 = pure whole-blob LPT.
     std::uint32_t full_mirror_split_max_n = 8U;
+    // Tail-latency policy: small demand batches at the hybrid threshold stay whole on drive 0
+    // (SN850), asynchronous lookahead stays whole on drive 1 (BG6), and larger demand/prefill
+    // batches retain whole-blob LPT across both drives. False preserves the policies above exactly.
+    bool tail_latency_aware = false;
+    bool async_lookahead = false;
+    // Packed-layout option: in whole-blob LPT mode, physically adjacent logical blobs form one
+    // record for drive assignment only. Reads and their destination guards remain separate.
+    bool group_physical_records = false;
     double drive_bw[2] = {6.4e9, 4.3e9};
     std::uint64_t drive_inflight[2] = {0, 0};
 };
@@ -218,7 +226,14 @@ struct ColdReadPlanConfig {
             physical.push_back(p);
         };
         std::vector<std::size_t> remaining_lpt;
-        if (cfg.full_mirror_split_max_n > 0U && active.size() <= cfg.full_mirror_split_max_n) {
+        const bool tail_single_drive = cfg.tail_latency_aware &&
+            (cfg.async_lookahead ||
+             (cfg.full_mirror_split_max_n > 0U && active.size() <= cfg.full_mirror_split_max_n));
+        if (tail_single_drive) {
+            // Keep each latency-sensitive demand blob whole on SN850, or each asynchronous
+            // lookahead blob whole on BG6. Large demand/prefill batches continue below via LPT.
+            remaining_lpt = active;
+        } else if (cfg.full_mirror_split_max_n > 0U && active.size() <= cfg.full_mirror_split_max_n) {
             // Hybrid decode path (N <= 8 blobs = 1..4 cold experts): split each >=1 MiB blob
             // into 2 contiguous 4 KiB-aligned pieces (~60% drive 0 + ~40% drive 1) so both
             // SN850 and BG6 run in parallel at 1 SQE/drive/blob with zero 512 KiB subchunking
@@ -255,19 +270,54 @@ struct ColdReadPlanConfig {
             // Longest Processing Time (LPT) first across unsplit blobs (N >= 9 blobs: prefill &
             // wide verify, plus any <1 MiB residual blobs): balances Hy4 gate_up (2.53 MiB) and
             // down (1.27-1.85 MiB) across SN850/BG6 at ~59/41% with zero 512 KiB subchunk penalty.
-            std::stable_sort(remaining_lpt.begin(), remaining_lpt.end(),
-                             [&](std::size_t a, std::size_t b) {
-                                 return reads[a].bytes > reads[b].bytes;
-                             });
+            std::vector<std::vector<std::size_t>> record_groups;
+            if (cfg.group_physical_records && cfg.full_mirror_split_max_n == 0U &&
+                !tail_single_drive) {
+                // Form groups before sorting: only consecutive, physically adjacent blobs in the
+                // same file share a record. Destination guards and completion tracking are unchanged.
+                for (const std::size_t i : remaining_lpt) {
+                    if (!record_groups.empty()) {
+                        auto& group = record_groups.back();
+                        const std::size_t previous = group.back();
+                        if (reads[previous].file == reads[i].file &&
+                            reads[previous].offset + reads[previous].bytes == reads[i].offset &&
+                            reads[previous].order + 1 == reads[i].order) {
+                            group.push_back(i);
+                            continue;
+                        }
+                    }
+                    record_groups.push_back({i});
+                }
+                auto group_bytes = [&](const std::vector<std::size_t>& group) {
+                    std::uint64_t bytes = 0;
+                    for (const std::size_t i : group) { bytes += reads[i].bytes; }
+                    return bytes;
+                };
+                std::stable_sort(record_groups.begin(), record_groups.end(),
+                                 [&](const auto& a, const auto& b) {
+                                     return group_bytes(a) > group_bytes(b);
+                                 });
+            } else {
+                std::stable_sort(remaining_lpt.begin(), remaining_lpt.end(),
+                                 [&](std::size_t a, std::size_t b) {
+                                     return reads[a].bytes > reads[b].bytes;
+                                 });
+                for (const std::size_t i : remaining_lpt) { record_groups.push_back({i}); }
+            }
             std::vector<std::uint8_t> assigned(reads.size(), 0U);
             std::vector<std::uint8_t> in_lpt(reads.size(), 0U);
-            for (const std::size_t i : remaining_lpt) {
-                const auto bytes = reads[i].bytes;
+            for (const auto& group : record_groups) {
+                std::uint64_t bytes = 0;
+                for (const std::size_t i : group) { bytes += reads[i].bytes; }
                 const double t0 = double(load[0] + bytes) / bw0;
                 const double t1 = double(load[1] + bytes) / bw1;
-                const std::uint8_t drive = (t1 < t0) ? 1U : 0U;
-                assigned[i] = drive;
-                in_lpt[i] = 1U;
+                const std::uint8_t drive = tail_single_drive
+                    ? (cfg.async_lookahead ? std::uint8_t{1} : std::uint8_t{0})
+                    : ((t1 < t0) ? 1U : 0U);
+                for (const std::size_t i : group) {
+                    assigned[i] = drive;
+                    in_lpt[i] = 1U;
+                }
                 load[drive] += bytes;
             }
             for (std::size_t i = 0; i < reads.size(); ++i) {
