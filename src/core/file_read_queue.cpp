@@ -14,8 +14,9 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -95,6 +96,10 @@ struct ReadSlot {
     bool kernel_owns = false; // an accepted read may still write this slot's buffer
     bool quarantined = false; // never reused: the kernel may still own the buffer
     QueuedReadFate fate = QueuedReadFate::Pending;
+    std::uint64_t active_read_tag = 0;
+    std::uint64_t active_cancel_tag = 0;
+    bool has_active_read_tag = false;
+    bool has_active_cancel_tag = false;
 };
 
 #if defined(__linux__)
@@ -109,17 +114,28 @@ long current_tid() noexcept {
 // The io_uring ring plus the file descriptors. The submission log is kept by the driver, so this
 // struct only exposes ring memory and the syscall.
 struct IoUring {
+    struct FixedRegion {
+        std::uintptr_t base = 0;
+        std::uintptr_t end  = 0;
+        std::uint16_t idx   = 0;
+    };
+
     bool direct = false;
     int ring = -1;
     long ring_tid = -1;
     bool single_issuer = false;
+    bool sqpoll = false;
     bool fixed_files = false;
+    bool fixed_buffers = false;
     std::vector<int> files;
+    std::vector<std::pair<void*, std::size_t>> saved_regions;
+    std::vector<FixedRegion> fixed_regions;
     void* sq_map = MAP_FAILED;
     void* cq_map = MAP_FAILED;
     void* entries_map = MAP_FAILED;
     std::size_t sq_bytes = 0, cq_bytes = 0, entries_bytes = 0;
     unsigned *sq_head = nullptr, *sq_tail = nullptr, *sq_mask = nullptr, *sq_array = nullptr;
+    unsigned *sq_flags = nullptr;
     unsigned *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
     io_uring_sqe* entries = nullptr;
     io_uring_cqe* completions = nullptr;
@@ -133,33 +149,126 @@ struct IoUring {
         if (ring >= 0) { ::close(ring); ring = -1; }
         ring_tid = -1;
         single_issuer = false;
+        sqpoll = false;
         fixed_files = false;
+        fixed_buffers = false;
+        fixed_regions.clear();
+        sq_flags = nullptr;
+    }
+
+    // Register contiguous host slabs with IORING_REGISTER_BUFFERS (adapted from V3sr/chonk.cpp
+    // 98632185a fixed-buffer pattern). Splits any region > 1 GiB (kernel SZ_1G iovec cap) and
+    // gracefully falls back to IORING_OP_READ if RLIMIT_MEMLOCK or kernel rejects registration.
+    bool apply_fixed_buffers() noexcept {
+        fixed_buffers = false;
+        fixed_regions.clear();
+        if (ring < 0 || saved_regions.empty()) { return false; }
+        constexpr std::size_t kMaxIovecBytes = std::size_t(1) << 30;
+        constexpr std::size_t kMaxIovecs = 1024;
+        std::vector<iovec> iovs;
+        std::vector<FixedRegion> regs;
+        iovs.reserve(saved_regions.size());
+        regs.reserve(saved_regions.size());
+        for (const auto& [ptr, bytes] : saved_regions) {
+            if (!ptr || bytes == 0) { continue; }
+            auto* cur = static_cast<std::uint8_t*>(ptr);
+            std::size_t rem = bytes;
+            while (rem > 0 && iovs.size() < kMaxIovecs) {
+                const std::size_t take = std::min(rem, kMaxIovecBytes);
+                const auto idx = static_cast<std::uint16_t>(iovs.size());
+                iovs.push_back(iovec{cur, take});
+                const auto b = reinterpret_cast<std::uintptr_t>(cur);
+                regs.push_back(FixedRegion{b, b + take, idx});
+                cur += take;
+                rem -= take;
+            }
+        }
+        if (iovs.empty()) { return false; }
+        (void)::syscall(__NR_io_uring_register, ring, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+        if (::syscall(__NR_io_uring_register, ring, IORING_REGISTER_BUFFERS, iovs.data(),
+                      static_cast<unsigned>(iovs.size())) != 0) {
+            return false;
+        }
+        std::sort(regs.begin(), regs.end(),
+                  [](const FixedRegion& a, const FixedRegion& b) { return a.base < b.base; });
+        fixed_regions = std::move(regs);
+        fixed_buffers = true;
+        return true;
+    }
+
+    bool register_buffers(std::span<const std::pair<void*, std::size_t>> regions) {
+        saved_regions.assign(regions.begin(), regions.end());
+        return apply_fixed_buffers();
+    }
+
+    int find_fixed_buf(const void* addr, std::size_t len) const noexcept {
+        if (!fixed_buffers || fixed_regions.empty() || len == 0) { return -1; }
+        const auto a = reinterpret_cast<std::uintptr_t>(addr);
+        const auto e = a + len;
+        if (e < a) { return -1; }
+        std::size_t lo = 0, hi = fixed_regions.size();
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            if (fixed_regions[mid].base <= a) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        if (lo == 0) { return -1; }
+        const auto& r = fixed_regions[lo - 1];
+        return (a >= r.base && e <= r.end) ? static_cast<int>(r.idx) : -1;
     }
 
     bool setup_ring_for_current_thread() {
         close_ring();
         io_uring_params params{};
-        unsigned try_flags[] = {
+        const char* sqp_env = std::getenv("NINFER_IO_SQPOLL");
+        const bool want_sqpoll = (sqp_env && sqp_env[0] == '1' && sqp_env[1] == '\0');
+        unsigned sqpoll_cpu = 4;
+        if (const char* ce = std::getenv("NINFER_IO_SQPOLL_CPU"); ce && ce[0]) {
+            const long v = std::strtol(ce, nullptr, 10);
+            if (v >= 0 && v < 1024) { sqpoll_cpu = static_cast<unsigned>(v); }
+        }
+        if (want_sqpoll) {
+#ifdef IORING_SETUP_SQPOLL
+            params = {};
+            params.flags = IORING_SETUP_SQPOLL;
+#    ifdef IORING_SETUP_SQ_AFF
+            params.flags |= IORING_SETUP_SQ_AFF;
+            params.sq_thread_cpu = sqpoll_cpu;
+#    endif
+            params.sq_thread_idle = 2000;
+            ring = static_cast<int>(::syscall(__NR_io_uring_setup, depth, &params));
+            if (ring < 0 && (errno == EINVAL || errno == EPERM)) {
+                params = {};
+                params.flags = IORING_SETUP_SQPOLL;
+                params.sq_thread_idle = 2000;
+                ring = static_cast<int>(::syscall(__NR_io_uring_setup, depth, &params));
+            }
+            if (ring >= 0) { sqpoll = true; }
+#endif
+        }
+        if (ring < 0) {
+            unsigned try_flags[] = {
 #ifdef IORING_SETUP_DEFER_TASKRUN
-            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+                IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
 #endif
 #ifdef IORING_SETUP_COOP_TASKRUN
-            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
-            IORING_SETUP_COOP_TASKRUN,
+                IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
+                IORING_SETUP_COOP_TASKRUN,
 #endif
-            0U,
-        };
-        for (unsigned flags : try_flags) {
-            params = {};
-            params.flags = flags;
-            ring = static_cast<int>(::syscall(__NR_io_uring_setup, depth, &params));
-            if (ring >= 0) {
+                0U,
+            };
+            for (unsigned flags : try_flags) {
+                params = {};
+                params.flags = flags;
+                ring = static_cast<int>(::syscall(__NR_io_uring_setup, depth, &params));
+                if (ring >= 0) {
 #ifdef IORING_SETUP_SINGLE_ISSUER
-                single_issuer = (flags & IORING_SETUP_SINGLE_ISSUER) != 0;
+                    single_issuer = (flags & IORING_SETUP_SINGLE_ISSUER) != 0;
 #endif
-                break;
+                    break;
+                }
+                if (errno != EINVAL) { break; }
             }
-            if (errno != EINVAL) { break; }
         }
         if (ring < 0) {
             if (errno == EINVAL || errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EOPNOTSUPP) {
@@ -189,6 +298,7 @@ struct IoUring {
         sq_tail = field(sq_map, params.sq_off.tail);
         sq_mask = field(sq_map, params.sq_off.ring_mask);
         sq_array = field(sq_map, params.sq_off.array);
+        sq_flags = field(sq_map, params.sq_off.flags);
         cq_head = field(cq_map, params.cq_off.head);
         cq_tail = field(cq_map, params.cq_off.tail);
         cq_mask = field(cq_map, params.cq_off.ring_mask);
@@ -202,6 +312,9 @@ struct IoUring {
                 fixed_files = true;
             }
         }
+        if (!saved_regions.empty()) {
+            (void)apply_fixed_buffers();
+        }
         return true;
     }
 
@@ -212,7 +325,13 @@ struct IoUring {
         const unsigned entry = tail & *self->sq_mask;
         auto& sqe = self->entries[entry];
         sqe = {};
-        sqe.opcode = IORING_OP_READ;
+        const int bidx = self->find_fixed_buf(addr, len);
+        if (bidx >= 0) {
+            sqe.opcode = IORING_OP_READ_FIXED;
+            sqe.buf_index = static_cast<std::uint16_t>(bidx);
+        } else {
+            sqe.opcode = IORING_OP_READ;
+        }
         sqe.fd = self->fixed_files ? static_cast<int>(file) : self->files[file];
         if (self->fixed_files) { sqe.flags = IOSQE_FIXED_FILE; }
         sqe.off = offset;
@@ -247,13 +366,25 @@ struct IoUring {
 
     static void rollback(void* ctx) {
         auto* self = static_cast<IoUring*>(ctx);
-        release(self->sq_tail, acquire(self->sq_head));
+        if (!self->sqpoll) {
+            release(self->sq_tail, acquire(self->sq_head));
+        }
     }
 
     static int enter(void* ctx, unsigned to_submit, unsigned min_complete, bool wait) {
         auto* self = static_cast<IoUring*>(ctx);
+        unsigned flags = wait ? IORING_ENTER_GETEVENTS : 0U;
+        if (self->sqpoll) {
+            // Full barrier (matching liburing io_uring_smp_mb) between publishing sq_tail
+            // and reading sq_flags to prevent x86-64 store-load reordering missing SQ_NEED_WAKEUP.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const bool need_wake =
+                self->sq_flags && (acquire(self->sq_flags) & IORING_SQ_NEED_WAKEUP) != 0;
+            if (need_wake) { flags |= IORING_ENTER_SQ_WAKEUP; }
+            if (!wait && !need_wake) { return 0; }
+        }
         const long result = ::syscall(__NR_io_uring_enter, self->ring, to_submit, min_complete,
-                                      wait ? IORING_ENTER_GETEVENTS : 0U, nullptr, 0);
+                                      flags, nullptr, 0);
         if (result < 0) { return errno; }
         return 0;
     }
@@ -444,6 +575,7 @@ struct FileReadQueue::Impl {
         ops.poll = &IoUring::poll;
         ops.has_cqe = &IoUring::has_cqe;
         ops.destroy = &IoUring::destroy;
+        ops.supports_submit_and_wait = true;
         return true;
 #else
         (void)input;
@@ -612,8 +744,45 @@ struct FileReadQueue::Impl {
             });
         }
 
+        // Interleave across distinct files within each priority wave only when reads exceed
+        // queue depth (keeps both NVMe drives busy on giant batches while preserving exact
+        // (priority, offset, file) order whenever reads fit in depth or share one file).
+        if (reads.size() > slots.size() && paths.size() > 1) {
+            std::size_t run_begin = 0;
+            while (run_begin < order.size()) {
+                const auto prio = reads[order[run_begin]].priority;
+                std::size_t run_end = run_begin + 1;
+                while (run_end < order.size() && reads[order[run_end]].priority == prio) {
+                    ++run_end;
+                }
+                if (run_end - run_begin > slots.size()) {
+                    std::vector<std::vector<std::size_t>> buckets(paths.size());
+                    std::size_t active_files = 0;
+                    for (std::size_t k = run_begin; k < run_end; ++k) {
+                        const std::size_t f = reads[order[k]].file;
+                        if (f < buckets.size()) {
+                            if (buckets[f].empty()) { ++active_files; }
+                            buckets[f].push_back(order[k]);
+                        }
+                    }
+                    if (active_files > 1) {
+                        std::size_t out_pos = run_begin;
+                        std::vector<std::size_t> curs(buckets.size(), 0);
+                        while (out_pos < run_end) {
+                            for (std::size_t f = 0; f < buckets.size(); ++f) {
+                                if (curs[f] < buckets[f].size()) {
+                                    order[out_pos++] = buckets[f][curs[f]++];
+                                }
+                            }
+                        }
+                    }
+                }
+                run_begin = run_end;
+            }
+        }
+
         pending_.clear();
-        outstanding_tags_.clear();
+        clear_outstanding_tags();
         cancel_issued_ = false;
         enter_failures_ = 0;
         consumed_count_ = ops.consumed ? ops.consumed(ops.ctx) : 0;
@@ -623,7 +792,8 @@ struct FileReadQueue::Impl {
         std::size_t err_file = 0;
         std::exception_ptr callback_err, result_err, submitted_err;
 
-        std::vector<char> reported(reads.size(), 0);
+        reported_.assign(reads.size(), 0);
+        auto& reported = reported_;
 
         auto report_result = [&](std::size_t s) {
             auto& slot = slots[s];
@@ -754,7 +924,7 @@ struct FileReadQueue::Impl {
             if (idx >= slots.size()) { return; }
             auto& slot = slots[idx];
             const bool cancel = tag_is_cancel(tag);
-            if (outstanding_tags_.erase(tag) == 0) {
+            if (!erase_outstanding_tag(idx, tag)) {
                 // Late or duplicate completion for a submission we no longer track.
                 ++late_completions_;
                 if (idx < slots.size()) { ++slots[idx].late_ops; }
@@ -814,7 +984,7 @@ struct FileReadQueue::Impl {
                 const PendingSubmission entry = pending_.front();
                 pending_.pop_front();
                 ++consumed_count_;
-                outstanding_tags_.insert(entry.tag);
+                insert_outstanding_tag(entry.slot, entry.tag);
                 auto& slot = slots[entry.slot];
                 if (entry.cancel) { continue; }
                 ++slot.accepted_ops;
@@ -842,8 +1012,11 @@ struct FileReadQueue::Impl {
                                               ? submitted_total - consumed
                                               : 0);
                 const bool have_cqe = ops.has_cqe(ops.ctx);
-                // Blocking is only legitimate while an accepted submission can still complete.
-                const bool may_block = !outstanding_tags_.empty();
+                // Blocking is only legitimate while an accepted submission can still complete,
+                // or on Linux io_uring where enter(to_submit, 1, GETEVENTS) atomically submits
+                // and waits in one syscall (eliminating the double io_uring_enter on batch start).
+                const bool may_block =
+                    outstanding_count_ > 0 || (ops.supports_submit_and_wait && to_submit > 0);
                 if (to_submit == 0 && !have_cqe && !may_block) { return; }
                 const unsigned min_complete = (have_cqe || !may_block) ? 0U : 1U;
                 const int error = ops.enter(ops.ctx, to_submit, min_complete, min_complete != 0);
@@ -893,7 +1066,7 @@ struct FileReadQueue::Impl {
                         }
                     }
                 }
-                if (outstanding_tags_.empty() && !ops.has_cqe(ops.ctx)) {
+                if (outstanding_count_ == 0 && !ops.has_cqe(ops.ctx)) {
                     // Nothing is in flight and nothing can complete: never block here.
                     return;
                 }
@@ -966,11 +1139,81 @@ struct FileReadQueue::Impl {
         if (submitted_err) { std::rethrow_exception(submitted_err); }
     }
 
+    void clear_outstanding_tags() noexcept {
+        for (auto& s : slots) {
+            s.has_active_read_tag = false;
+            s.has_active_cancel_tag = false;
+            s.active_read_tag = 0;
+            s.active_cancel_tag = 0;
+        }
+        overflow_tags_.clear();
+        outstanding_count_ = 0;
+    }
+
+    void insert_outstanding_tag(std::size_t idx, std::uint64_t tag) {
+        if (idx < slots.size()) {
+            auto& s = slots[idx];
+            if (tag_is_cancel(tag)) {
+                if (!s.has_active_cancel_tag) {
+                    s.active_cancel_tag = tag;
+                    s.has_active_cancel_tag = true;
+                    ++outstanding_count_;
+                    return;
+                }
+                if (s.active_cancel_tag == tag) { return; }
+            } else {
+                if (!s.has_active_read_tag) {
+                    s.active_read_tag = tag;
+                    s.has_active_read_tag = true;
+                    ++outstanding_count_;
+                    return;
+                }
+                if (s.active_read_tag == tag) { return; }
+            }
+        }
+        if (std::find(overflow_tags_.begin(), overflow_tags_.end(), tag) == overflow_tags_.end()) {
+            overflow_tags_.push_back(tag);
+            ++outstanding_count_;
+        }
+    }
+
+    bool erase_outstanding_tag(std::size_t idx, std::uint64_t tag) noexcept {
+        if (idx < slots.size()) {
+            auto& s = slots[idx];
+            if (tag_is_cancel(tag)) {
+                if (s.has_active_cancel_tag && s.active_cancel_tag == tag) {
+                    s.has_active_cancel_tag = false;
+                    s.active_cancel_tag = 0;
+                    --outstanding_count_;
+                    return true;
+                }
+            } else {
+                if (s.has_active_read_tag && s.active_read_tag == tag) {
+                    s.has_active_read_tag = false;
+                    s.active_read_tag = 0;
+                    --outstanding_count_;
+                    return true;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < overflow_tags_.size(); ++i) {
+            if (overflow_tags_[i] == tag) {
+                overflow_tags_[i] = overflow_tags_.back();
+                overflow_tags_.pop_back();
+                --outstanding_count_;
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::deque<PendingSubmission> pending_;
-    // Exact set of submissions the kernel accepted and has not completed. A completion for a tag
-    // outside this set is late or duplicate and must never be applied to the current read.
-    std::unordered_set<std::uint64_t> outstanding_tags_;
-    std::uint64_t outstanding() const noexcept { return outstanding_tags_.size(); }
+    std::vector<char> reported_;
+    // O(1) zero-alloc flat per-slot active tag tracking (replaces std::unordered_set per-I/O heap
+    // churn); overflow_tags_ handles rare multi-tag edge cases with zero steady-state allocations.
+    std::vector<std::uint64_t> overflow_tags_;
+    std::size_t outstanding_count_ = 0;
+    std::uint64_t outstanding() const noexcept { return outstanding_count_; }
     std::uint64_t consumed_count_ = 0;
     bool cancel_issued_ = false;
     unsigned enter_failures_ = 0;
@@ -1013,6 +1256,35 @@ const char* FileReadQueue::backend() const noexcept {
     return "io_uring";
 #else
     return "none";
+#endif
+}
+
+bool FileReadQueue::register_buffers(std::span<const std::pair<void*, std::size_t>> regions) {
+#if defined(__linux__) && !defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+    if (!impl_ || !impl_->ops.ctx) { return false; }
+    auto* ring = static_cast<IoUring*>(impl_->ops.ctx);
+    return ring->register_buffers(regions);
+#else
+    (void)regions;
+    return false;
+#endif
+}
+
+bool FileReadQueue::using_fixed_buffers() const noexcept {
+#if defined(__linux__) && !defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+    if (!impl_ || !impl_->ops.ctx) { return false; }
+    return static_cast<const IoUring*>(impl_->ops.ctx)->fixed_buffers;
+#else
+    return false;
+#endif
+}
+
+bool FileReadQueue::using_sqpoll() const noexcept {
+#if defined(__linux__) && !defined(NINFER_FILE_READ_QUEUE_TEST_BACKEND)
+    if (!impl_ || !impl_->ops.ctx) { return false; }
+    return static_cast<const IoUring*>(impl_->ops.ctx)->sqpoll;
+#else
+    return false;
 #endif
 }
 

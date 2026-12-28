@@ -29,6 +29,10 @@ struct RingOps {
     bool (*poll)(void*, std::uint64_t* tag, std::int64_t* res) = nullptr;
     bool (*has_cqe)(void*) = nullptr;
     void (*destroy)(void*) = nullptr;
+    // True when enter(to_submit, 1, true) atomically submits SQEs and waits for >=1 CQE in one
+    // syscall (Linux io_uring), avoiding an extra round-trip on batch start while keeping fake
+    // fault-injection test rings on the two-step contract.
+    bool supports_submit_and_wait = false;
 };
 
 } // namespace ninfer::detail
