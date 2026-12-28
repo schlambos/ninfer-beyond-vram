@@ -10,6 +10,7 @@
 #include "models/dspine/runtime.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/raon1/kernels.h"
+#include "models/raon1/short_prompt.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -293,6 +294,18 @@ struct Executor::Impl {
     // Hybrid GPU/CPU MoE delivery + CPU AVX2 workers
     std::unique_ptr<inkling2::CpuExperts> cpu_experts;
     std::unique_ptr<ExpertDelivery> delivery;
+    // WP9: prompt-sized calls (9..short_width tokens) run their routed experts on the decode vector
+    // kernels with the CPU's share of the misses (short_prompt.h). `short_call` is set only while
+    // Executor::forward runs such a call, so verification, decode and the prompt-span paths never see it.
+    ShortPromptOptions short_cfg{};
+    int short_width  = 0; // 0: the hybrid is off (no CPU experts, or turned off)
+    bool short_call  = false;
+    struct ShortCallScope {
+        bool& flag;
+        bool prev;
+        ShortCallScope(bool& f, bool on) : flag(f), prev(f) { flag = on; }
+        ~ShortCallScope() { flag = prev; }
+    };
     ExpertDeliveryStats expert_startup_stats{};
     mutable std::mutex expert_stats_mutex;
     bool kv_grows = false;
@@ -820,9 +833,13 @@ struct Executor::Impl {
             dopts.device_waits    = options.cuda_graphs;
             dopts.residents       = expert_residents(model.storage_stats().device_bytes(0), 0, ws_bytes);
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
+                short_cfg = short_prompt_options_from_env();
+                short_width = short_cfg.enabled ? std::min<int>(short_cfg.width, max_T) : 0;
+                if (short_width <= 8) { short_width = 0; }
                 cpu_experts = std::make_unique<inkling2::CpuExperts>(
                     std::move(cpu_layers), std::move(empty_scales), H, W_moe, K, cfg.situ_beta,
-                    cfg.situ_linear_beta);
+                    cfg.situ_linear_beta,
+                    std::max(inkling2::CpuExperts::kMaxTokens, short_width));
                 dopts.cpu.products           = cpu_experts.get();
                 dopts.cpu.input_bytes        = cpu_experts->input_bytes();
                 dopts.cpu.product_bytes      = cpu_experts->product_bytes();
@@ -1370,6 +1387,10 @@ struct Executor::Impl {
         auto* h_ptr        = static_cast<float*>(d_h.p);
         const bool offload = delivery != nullptr;
         const bool wide    = T > 8;
+        // WP9: a wide call of a prompt-sized forward() keeps the matrix attention path but runs its
+        // routed experts on the decode vector kernels, with the CPU's operands (short_prompt.h).
+        const bool moe_hybrid = wide && short_call && short_width != 0 && T <= short_width &&
+                                cpu_experts != nullptr && delivery != nullptr;
         const auto& pl     = layers[il];
         // WP4: fused hc_post / MoE tail / multi-CTA hc_pre_norm (+ q8_1) for decode and verify widths.
         const bool hc_fused = !wide && kernels::hc_fused_supported(T, H);
@@ -1624,7 +1645,7 @@ struct Executor::Impl {
                 // (With the fused hc kernel the q8_1 is already in place: ffn_q8.)
                 void* prequant_act = nullptr;
                 const bool use_cpu_q8 =
-                    !wide && T <= gguf::vector_columns(pl.exp_gu_ggml) &&
+                    ((!wide && T <= gguf::vector_columns(pl.exp_gu_ggml)) || moe_hybrid) &&
                     !gguf::vector_activation_transposed(pl.exp_gu_ggml, T);
                 if (use_cpu_q8 && ffn_q8 != nullptr) {
                     prequant_act = ffn_q8;
@@ -1636,16 +1657,19 @@ struct Executor::Impl {
                     prequant_act = dst_q8;
                 }
 
+                // The shared experts' dense products take the shared q8_1 only where the vector kernel
+                // takes the columns; a wide hybrid call keeps their wide path.
+                const void* shared_q8 = T <= gguf::vector_columns(pl.exp_gu_ggml) ? prequant_act : nullptr;
                 const auto run_shared = [&]() {
-                    if (prequant_act != nullptr && !pl.shared_gate.is_bf16 &&
+                    if (shared_q8 != nullptr && !pl.shared_gate.is_bf16 &&
                         pl.shared_gate.ggml == pl.exp_gu_ggml) {
-                        project_f32_q8(pl.shared_gate, prequant_act, T, sh_gate);
+                        project_f32_q8(pl.shared_gate, shared_q8, T, sh_gate);
                     } else {
                         project_f32(pl.shared_gate, cur_bf16, T, sh_gate);
                     }
-                    if (prequant_act != nullptr && !pl.shared_up.is_bf16 &&
+                    if (shared_q8 != nullptr && !pl.shared_up.is_bf16 &&
                         pl.shared_up.ggml == pl.exp_gu_ggml) {
-                        project_f32_q8(pl.shared_up, prequant_act, T, sh_up);
+                        project_f32_q8(pl.shared_up, shared_q8, T, sh_up);
                     } else {
                         project_f32(pl.shared_up, cur_bf16, T, sh_up);
                     }
@@ -1658,7 +1682,7 @@ struct Executor::Impl {
                     std::array<ExpertDelivery::Input, 2> cpu_arr{};
                     std::span<const ExpertDelivery::Input> cpu_in;
                     if (cpu_experts != nullptr && use_cpu_q8 &&
-                        T <= inkling2::CpuExperts::kMaxTokens &&
+                        T <= cpu_experts->max_tokens() &&
                         cpu_experts->supports(std::size_t(pl.moe_idx))) {
                         cpu_arr[0] = {prequant_act, cpu_experts->activation_bytes(T)};
                         cpu_arr[1] = {e_wt, cpu_experts->weight_bytes(T)};
@@ -1671,8 +1695,8 @@ struct Executor::Impl {
                     if (reorder) { zero_fixed(); }
                     run_shared();
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
-                    run_experts_gpu(pl, tables, e_ids, e_wt, cur_bf16, prequant_act, T, wide,
-                                    fixed_s, &call);
+                    run_experts_gpu(pl, tables, e_ids, e_wt, cur_bf16, prequant_act, T,
+                                    wide && !moe_hybrid, fixed_s, &call);
                     if (call.products != nullptr) {
                         if (hc_fused) {
                             // folded into the fused tail kernel (add_fixed's statement, same flag)
@@ -1687,7 +1711,8 @@ struct Executor::Impl {
                     if (reorder) { zero_fixed(); }
                     run_shared();
                     run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p), e_ids,
-                                    e_wt, cur_bf16, prequant_act, T, wide, fixed_s, nullptr);
+                                    e_wt, cur_bf16, prequant_act, T, wide && !moe_hybrid, fixed_s,
+                                    nullptr);
                 }
 
                 if (hc_fused) {
@@ -3132,6 +3157,50 @@ struct Executor::Impl {
         for (auto& kv : mla_kv) { kv.ensure(seq, positions, delivery.get(), stream); }
     }
 
+    // WP9: whether a forward() call of `T` tokens takes the short-prompt hybrid path.
+    [[nodiscard]] bool short_prompt_applies(int T) const noexcept {
+        return short_width != 0 && cpu_experts != nullptr && delivery != nullptr && T > 8 &&
+               T <= std::max(short_cfg.max_tokens, short_width);
+    }
+
+    // WP9: a prompt-sized call (9..short_cfg.max_tokens tokens) as one hybrid call, or as equal pieces of at
+    // most short_width tokens: the matrix attention path with the routed experts on the vector kernels
+    // and the CPU's share of the misses (moe_hybrid in run_layer_step). The caller has checked the
+    // context limit, grown the logits buffer and the KV caches for the whole call, and handled a mid-call
+    // checkpoint. The DFlash2 taps commit per piece on the whole call's window, as one call commits them.
+    void run_short_prompt(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                          std::uint32_t logit_rows, std::uint32_t state_at) {
+        auto& st         = seqs.at(sequence);
+        const int T      = int(tokens.size());
+        const auto parts = plan_short_prompt(T, int(logit_rows), short_width);
+        const std::int64_t end =
+            state_at == 0 ? std::int64_t(st.position) + T : std::int64_t(state_at);
+        const ShortCallScope scope(short_call, true);
+        bool first = true;
+        for (const auto& part : parts) {
+            // upload_step_meta reuses one pinned staging buffer: the previous piece must have read it.
+            if (!first) { check_cuda(ninfer::wait_for_stream(stream), "short prompt piece sync"); }
+            first = false;
+            std::vector<std::int32_t> pos(std::size_t(part.count));
+            std::vector<float> alphas(std::size_t(part.count), st.effort_alpha);
+            for (int i = 0; i < part.count; ++i) { pos[std::size_t(i)] = int(st.position) + i; }
+            upload_step_meta(tokens.data() + part.first, pos.data(), alphas.data(), part.count);
+            const auto [splits, unused] = mla_splits_for(st.position, part.count);
+            (void)unused;
+            run_single_seq(sequence, part.count, part.logit_rows, true, false, splits,
+                           part.logit_dst);
+            if (spine) {
+                const int from = int(std::clamp<std::int64_t>(
+                    end - std::int64_t(spine->window()) - std::int64_t(st.position), 0, part.count));
+                if (from < part.count) {
+                    spine->commit(spine->lane(sequence, 0), st.position + std::uint32_t(from),
+                                  std::uint32_t(from), std::uint32_t(part.count - from), stream);
+                }
+            }
+            st.position += std::uint32_t(part.count);
+        }
+    }
+
     static std::pair<int, std::uint32_t> mla_splits_for(std::uint32_t, int T) noexcept {
         // 1 CTA = (token-tile, split) across all 40 heads: on Turing sm_75 (30 SMs),
         // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses MT4 Bc=16 with 12 splits.
@@ -3269,7 +3338,15 @@ ExpertRouteCounts Executor::expert_totals() const {
 }
 
 std::string Executor::expert_cpu_description() const {
-    return impl_->delivery ? impl_->delivery->cpu_description() : std::string();
+    if (!impl_->delivery) { return std::string(); }
+    std::string out = impl_->delivery->cpu_description();
+    // WP9: said once in the startup line, so a run shows whether the short-prompt hybrid is on.
+    if (!out.empty() && impl_->short_width != 0) {
+        out += ", prompts of 9 to " +
+               std::to_string(std::max(impl_->short_cfg.max_tokens, impl_->short_width)) +
+               " tokens on the vector kernels (NINFER_RAON_SHORT_HYBRID=0 turns that off)";
+    }
+    return out;
 }
 
 std::uint32_t Executor::prompt_step() const noexcept {
@@ -3307,6 +3384,10 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
         snapshot(sequence, snap);
         st.mid_ckpt_ready = true;
         forward(sequence, tokens.subspan(n1), logit_rows, state_at);
+        return;
+    }
+    if (impl_->short_prompt_applies(T)) {
+        impl_->run_short_prompt(sequence, tokens, logit_rows, state_at);
         return;
     }
     std::vector<std::int32_t> pos(T);
