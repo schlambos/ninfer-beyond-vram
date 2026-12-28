@@ -802,6 +802,13 @@ struct Executor::Impl {
             dopts.elastic         = kv_grows;
             dopts.device_waits    = options.cuda_graphs;
             dopts.residents       = expert_residents(model.storage_stats().device_bytes(0), 0, ws_bytes);
+            // The CPU/copy split's prices and the idle poll: NINFER_RAON_SPLIT="key=value,..."
+            // (core/expert_split.h); "legacy" is the balanced split and 20 us poll as they were.
+            const ExpertSplitPolicy split_policy =
+                expert_split_policy_from_env("NINFER_RAON_SPLIT", cfg.top_k_experts);
+            dopts.idle = split_policy.idle;
+            std::fprintf(stderr, "raon1: expert split policy: %s\n",
+                         describe_expert_split_policy(split_policy).c_str());
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<inkling2::CpuExperts>(
                     std::move(cpu_layers), std::move(empty_scales), H, W_moe, K, cfg.situ_beta,
@@ -839,6 +846,7 @@ struct Executor::Impl {
                 } else {
                     dopts.cpu.balance = true;
                 }
+                dopts.cpu.split = split_policy.split;
                 d_cpu_input_buf = alloc_ws(std::max(cpu_experts->input_bytes(),
                                                     gguf::vector_activation_bytes(H, max_verify_w * options.sequences)));
             }
