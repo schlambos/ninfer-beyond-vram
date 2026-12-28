@@ -22,6 +22,7 @@
 // constructor argument, and a call wider than the hybrid's width is cut into equal pieces.
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -52,10 +53,22 @@ inline int short_prompt_env_int(const char* name, int fallback) {
     return end != v && x >= 0 && x <= 1 << 20 ? int(x) : fallback;
 }
 
+// A switch: false/off/no and 0 turn it off, true/on/yes and any other whole number >= 1 turn it on, anything
+// else keeps `fallback` (WP9 review: "false"/"off" used to leave the hybrid on).
+inline bool short_prompt_env_flag(const char* name, bool fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') { return fallback; }
+    std::string s(v);
+    for (char& c : s) { c = char(std::tolower(static_cast<unsigned char>(c))); }
+    if (s == "false" || s == "off" || s == "no") { return false; }
+    if (s == "true" || s == "on" || s == "yes") { return true; }
+    return short_prompt_env_int(name, fallback ? 1 : 0) != 0;
+}
+
 // The options as the environment sets them (read when an executor is built).
 inline ShortPromptOptions short_prompt_options_from_env() {
     ShortPromptOptions o;
-    o.enabled    = short_prompt_env_int("NINFER_RAON_SHORT_HYBRID", 1) != 0;
+    o.enabled    = short_prompt_env_flag("NINFER_RAON_SHORT_HYBRID", true);
     o.width      = std::max(9, short_prompt_env_int("NINFER_RAON_SHORT_WIDTH", o.width));
     o.max_tokens = std::max(o.width, short_prompt_env_int("NINFER_RAON_SHORT_MAX", o.max_tokens));
     return o;
