@@ -159,17 +159,22 @@ void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor
  *   min(1,p(d)/q(d)); first rejection samples normalized max(p-q,0). After accepting all
  *   P drafts, the terminal token is sampled from target column P.
  *
- * Logical shapes and registered profile:
+ * Logical shapes and profile:
  *   All Tensor storage is contiguous. target_tokens/licensed_tokens are I32 [K+1,B].
- *   logits is BF16 or FP32 [248320,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
- *   proposal_q is FP32 [16,K,B]. current_extents, round_lengths, round_anchors,
- *   licensed_counts, and accepted_drafts are I32 [B].
- *   The registered domain is token_domain=248077, K=1..31 at B=1..8, or K=32..63
- *   at B=1. Each live draft
+ *   logits is BF16 or FP32 [rows,K+1,B] with rows >= token_domain; drafts is I32 [K,B];
+ *   candidate_ids is I32 [16,K,B]; proposal_q is FP32 [16,K,B]. current_extents, round_lengths,
+ *   round_anchors, licensed_counts, and accepted_drafts are I32 [B].
+ *   Any token_domain above one sampling tile that the multi-block sampling route represents is
+ *   served (upstream registered 248077 ids in 248320 rows; Raon-1 is 259840 in 259840), K=1..31
+ *   at B=1..8, or K=32..63 at B=1. With column_starts (device I32 [B]) the rows are packed at
+ *   their own widths instead, as in speculative_accept_coupled_drafts: target_tokens is I32
+ *   [columns] and logits [rows,columns], row b's column i at column_starts[b]+i for
+ *   i<=current_extents[b]; every other shape is unchanged. Each live draft
  *   position has distinct global candidate ids in [0,token_domain). proposal_q is the
  *   normalized FP32 distribution used to draw that draft; the draft occurs with positive q.
  *   For greedy rows without penalties, live target_tokens are the unpenalized target argmax
- *   over the valid token domain, with lower ids breaking ties.
+ *   over the valid token domain, with lower ids breaking ties (stochastic rows never read
+ *   target_tokens).
  *
  * Numeric:
  *   proposal_q is consumed directly; it is not reconstructed from selector scores or expanded to
@@ -200,7 +205,8 @@ void speculative_accept_sparse_drafts(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
+    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    const Tensor* column_starts = nullptr);
 
 /**
  * Op: speculative_select_accepted_hidden
