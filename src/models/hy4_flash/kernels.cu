@@ -1557,49 +1557,150 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
 
 namespace {
 
-// Direct Q8_0 batched-head GEMV for decode/verify T=1..8 (4 warps/block, 1 warp per output row).
-// Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT), modified to
-// keep exact BF16 activations and match slice_dequantize_kernel<Q8_0, bf16> weight rounding.
-template <int T>
-__global__ void __launch_bounds__(128) batched_head_gemv_q8_0_bf16_kernel(
-    int heads, int n, int k, const __nv_bfloat16* __restrict__ a, int a_head_stride,
+// Shared-head vectorized __dp4a Q8_0 batched-head GEMV for T=1..32 (4 warps/block, 1 warp per
+// output row, 4 lanes per 32-elem Q8_0 block -> 8 blocks in parallel per warp).
+// Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT), upgraded to
+// cooperative SMEM Q8_0 activation quantization + sm_86 __dp4a + optional fused pack_absorbed_q.
+template <int kMaxTc, bool FusedPack>
+__global__ void __launch_bounds__(128) batched_head_gemv_q8_0_dp4a_kernel(
+    int tokens, int heads, int n, int k, const __nv_bfloat16* __restrict__ a, int a_head_stride,
     int a_token_stride, const std::uint8_t* __restrict__ b, std::int64_t b_row_bytes,
-    float* __restrict__ out, int out_head_stride, int out_token_stride) {
+    float* __restrict__ out, int out_head_stride, int out_token_stride,
+    __half* __restrict__ out_q_packed, const float* __restrict__ q_pe, int qk_rope) {
     constexpr int kWarps = 4;
     const int warp       = threadIdx.x >> 5;
     const int lane       = threadIdx.x & 31;
-    const int hn         = int(blockIdx.x) * kWarps + warp;
-    if (hn >= heads * n) { return; }
-    const int h = hn / n;
-    const int r = hn - h * n;
+    const int h          = int(blockIdx.y);
+    const int t0         = int(blockIdx.z) * kMaxTc;
+    const int tc         = min(kMaxTc, tokens - t0);
+    if (h >= heads || tc <= 0) { return; }
 
-    const std::uint8_t* brow = b + std::int64_t(hn) * b_row_bytes;
-    const int nb             = k >> 5;
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) { acc[t] = 0.0F; }
+    const int nb = k >> 5; // <= 32 (k <= 1024)
+    __shared__ std::int32_t s_aq[kMaxTc][256]; // [tc][nb * 8] packed int8x4
+    __shared__ float s_ad[kMaxTc][32];         // [tc][nb] block scales
 
-    for (int blk = 0; blk < nb; ++blk) {
-        const std::uint8_t* bp = brow + blk * 34;
-        __half dh;
-        memcpy(&dh, bp, 2);
-        const float d  = __half2float(dh);
-        const float qv = float(static_cast<std::int8_t>(bp[2 + lane]));
-        const float wf = __bfloat162float(__float2bfloat16_rn(d * qv));
-        const int col  = (blk << 5) + lane;
+    // Step 1: Cooperatively quantize a[t0..t0+tc-1][h][0..k-1] into SMEM Q8_0 once for all 4 rows.
+    const int total_blks = tc * nb;
+    for (int bidx = warp; bidx < total_blks; bidx += kWarps) {
+        const int lt  = bidx / nb;
+        const int blk = bidx - lt * nb;
+        const float v = __bfloat162float(
+            a[std::int64_t(t0 + lt) * a_token_stride + std::int64_t(h) * a_head_stride +
+              (blk << 5) + lane]);
+        float amax = fabsf(v);
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float xv = __bfloat162float(
-                a[std::int64_t(t) * a_token_stride + std::int64_t(h) * a_head_stride + col]);
-            acc[t] = fmaf(wf, xv, acc[t]);
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, off));
+        }
+        const float dx     = amax * (1.0F / 127.0F);
+        const float inv_dx = (amax > 0.0F) ? (127.0F / amax) : 0.0F;
+        const int qi       = __float2int_rn(v * inv_dx);
+        const std::uint32_t b0 = static_cast<std::uint8_t>(static_cast<std::int8_t>(qi));
+        const std::uint32_t b1 = __shfl_down_sync(0xffffffffU, b0, 1);
+        const std::uint32_t b2 = __shfl_down_sync(0xffffffffU, b0, 2);
+        const std::uint32_t b3 = __shfl_down_sync(0xffffffffU, b0, 3);
+        if ((lane & 3) == 0) {
+            const std::uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            s_aq[lt][blk * 8 + (lane >> 2)] = static_cast<std::int32_t>(packed);
+        }
+        if (lane == 0) { s_ad[lt][blk] = dx; }
+    }
+    __syncthreads();
+
+    // Step 2: 1 warp per output row r = blockIdx.x * 4 + warp; 4 lanes/block => 8 blocks/iter.
+    const int r = int(blockIdx.x) * kWarps + warp;
+    if (r < n) {
+        const std::uint8_t* brow = b + std::int64_t(h * n + r) * b_row_bytes;
+        const int sub_blk        = lane >> 2;
+        const int pair_in_blk    = lane & 3;
+        float acc[kMaxTc];
+#pragma unroll
+        for (int lt = 0; lt < kMaxTc; ++lt) { acc[lt] = 0.0F; }
+
+        for (int blk0 = 0; blk0 < nb; blk0 += 8) {
+            const int blk = blk0 + sub_blk;
+            if (blk < nb) {
+                const std::uint8_t* bp = brow + blk * 34;
+                __half dh;
+                memcpy(&dh, bp, 2);
+                const float dw = __half2float(dh);
+                // bp + 2 + pair_in_blk * 8 is always 2-byte aligned (34-byte Q8_0 blocks).
+                const std::uint16_t* u16 =
+                    reinterpret_cast<const std::uint16_t*>(bp + 2 + pair_in_blk * 8);
+                const std::int32_t wq0 = static_cast<std::int32_t>(
+                    std::uint32_t(u16[0]) | (std::uint32_t(u16[1]) << 16));
+                const std::int32_t wq1 = static_cast<std::int32_t>(
+                    std::uint32_t(u16[2]) | (std::uint32_t(u16[3]) << 16));
+                const int aq_off = blk * 8 + pair_in_blk * 2;
+#pragma unroll
+                for (int lt = 0; lt < kMaxTc; ++lt) {
+                    if (lt < tc) {
+                        const std::int32_t aq0 = s_aq[lt][aq_off];
+                        const std::int32_t aq1 = s_aq[lt][aq_off + 1];
+                        int idot = __dp4a(wq0, aq0, 0);
+                        idot     = __dp4a(wq1, aq1, idot);
+                        acc[lt]  = fmaf(dw * s_ad[lt][blk], float(idot), acc[lt]);
+                    }
+                }
+            }
+        }
+
+        const int packed_dim = n + qk_rope;
+#pragma unroll
+        for (int lt = 0; lt < kMaxTc; ++lt) {
+            if (lt < tc) {
+                const float sum = warp_sum(acc[lt]);
+                if (lane == 0) {
+                    if constexpr (FusedPack) {
+                        const std::int64_t th = std::int64_t(t0 + lt) * heads + h;
+                        out_q_packed[th * packed_dim + r] = __float2half(sum);
+                    } else {
+                        out[std::int64_t(t0 + lt) * out_token_stride +
+                            std::int64_t(h) * out_head_stride + r] = sum;
+                    }
+                }
+            }
         }
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float sum = warp_sum(acc[t]);
-        if (lane == 0) {
-            out[std::int64_t(t) * out_token_stride + std::int64_t(h) * out_head_stride + r] = sum;
+
+    // Step 3: Fused pack_absorbed_q RoPE tail copy once per (head, token-chunk) in blockIdx.x == 0.
+    if constexpr (FusedPack) {
+        if (blockIdx.x == 0 && q_pe != nullptr && qk_rope > 0) {
+            const int packed_dim = n + qk_rope;
+            const int total_pe   = tc * qk_rope;
+            for (int idx = threadIdx.x; idx < total_pe; idx += blockDim.x) {
+                const int lt          = idx / qk_rope;
+                const int j           = idx - lt * qk_rope;
+                const std::int64_t th = std::int64_t(t0 + lt) * heads + h;
+                out_q_packed[th * packed_dim + n + j] =
+                    __float2half(q_pe[th * qk_rope + j]);
+            }
         }
+    }
+}
+
+template <bool FusedPack>
+void launch_head_q8_dp4a(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
+                         int a_head_stride, int a_token_stride, const std::uint8_t* b_q8,
+                         std::int64_t b_row_bytes, float* out, int out_head_stride,
+                         int out_token_stride, __half* out_q_packed, const float* q_pe,
+                         int qk_rope, cudaStream_t stream) {
+    const int nblocks = (n + 3) / 4;
+    if (tokens <= 2) {
+        dim3 grid(nblocks, heads, 1);
+        batched_head_gemv_q8_0_dp4a_kernel<2, FusedPack><<<grid, 128, 0, stream>>>(
+            tokens, heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out,
+            out_head_stride, out_token_stride, out_q_packed, q_pe, qk_rope);
+    } else if (tokens <= 4) {
+        dim3 grid(nblocks, heads, 1);
+        batched_head_gemv_q8_0_dp4a_kernel<4, FusedPack><<<grid, 128, 0, stream>>>(
+            tokens, heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out,
+            out_head_stride, out_token_stride, out_q_packed, q_pe, qk_rope);
+    } else {
+        dim3 grid(nblocks, heads, (tokens + 7) / 8);
+        batched_head_gemv_q8_0_dp4a_kernel<8, FusedPack><<<grid, 128, 0, stream>>>(
+            tokens, heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out,
+            out_head_stride, out_token_stride, out_q_packed, q_pe, qk_rope);
     }
 }
 
@@ -1608,55 +1709,21 @@ __global__ void __launch_bounds__(128) batched_head_gemv_q8_0_bf16_kernel(
 void batched_head_gemv_q8_0_bf16(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                  int a_head_stride, int a_token_stride,
                                  const std::uint8_t* b_q8, std::int64_t b_row_bytes, float* out,
-                                 int out_head_stride, int out_token_stride, cudaStream_t stream) {
+                                 int out_head_stride, int out_token_stride, cudaStream_t stream,
+                                 __half* out_q_packed, const float* q_pe, int qk_rope) {
     if (tokens <= 0 || heads <= 0 || n <= 0 || k <= 0) { return; }
-    if ((k & 31) != 0) {
-        throw std::invalid_argument("batched_head_gemv_q8_0_bf16: k must be a multiple of 32");
+    if ((k & 31) != 0 || k > 1024) {
+        throw std::invalid_argument(
+            "batched_head_gemv_q8_0_bf16: k must be a multiple of 32 and <= 1024");
     }
-    const int blocks = (heads * n + 3) / 4;
-    switch (tokens) {
-    case 1:
-        batched_head_gemv_q8_0_bf16_kernel<1><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 2:
-        batched_head_gemv_q8_0_bf16_kernel<2><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 3:
-        batched_head_gemv_q8_0_bf16_kernel<3><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 4:
-        batched_head_gemv_q8_0_bf16_kernel<4><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 5:
-        batched_head_gemv_q8_0_bf16_kernel<5><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 6:
-        batched_head_gemv_q8_0_bf16_kernel<6><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 7:
-        batched_head_gemv_q8_0_bf16_kernel<7><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    case 8:
-        batched_head_gemv_q8_0_bf16_kernel<8><<<blocks, 128, 0, stream>>>(
-            heads, n, k, a, a_head_stride, a_token_stride, b_q8, b_row_bytes, out, out_head_stride,
-            out_token_stride);
-        break;
-    default:
-        throw std::invalid_argument("batched_head_gemv_q8_0_bf16: tokens must be in 1..8");
+    if (out_q_packed != nullptr) {
+        launch_head_q8_dp4a<true>(tokens, heads, n, k, a, a_head_stride, a_token_stride, b_q8,
+                                  b_row_bytes, out, out_head_stride, out_token_stride, out_q_packed,
+                                  q_pe, qk_rope, stream);
+    } else {
+        launch_head_q8_dp4a<false>(tokens, heads, n, k, a, a_head_stride, a_token_stride, b_q8,
+                                   b_row_bytes, out, out_head_stride, out_token_stride, nullptr,
+                                   nullptr, 0, stream);
     }
     NINFER_CUDA_CHECK(cudaGetLastError());
 }

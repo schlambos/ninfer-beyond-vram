@@ -47,10 +47,15 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
 // materializing a BF16 copy into d_dequant (eliminating slice_dequantize_kernel + cuBLAS
 // GEMM). Rounds dequantized weights through BF16 to match head_weights_bf16 numerics.
 // Adapted from jesdga95/basalt @ dab75a331 src/models/hy4flash/kernels/mla.cu (MIT).
+// Direct Q8_0 batched-head GEMV for T=1..32 decode/verify using shared-head SMEM Q8_0 activation
+// quantization + sm_86 __dp4a. When `out_q_packed != nullptr`, writes F16 q_abs + q_pe directly
+// into absorbed Q [T][heads][n + qk_rope] (eliminating pack_absorbed_q_kernel and d_q_abs traffic).
 void batched_head_gemv_q8_0_bf16(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                  int a_head_stride, int a_token_stride,
                                  const std::uint8_t* b_q8, std::int64_t b_row_bytes, float* out,
-                                 int out_head_stride, int out_token_stride, cudaStream_t stream);
+                                 int out_head_stride, int out_token_stride, cudaStream_t stream,
+                                 __half* out_q_packed = nullptr, const float* q_pe = nullptr,
+                                 int qk_rope = 0);
 
 // Copy token embeddings [T][H] from BF16 table [vocab][H] into stream 0 of h [T][S][H] FP32.
 void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
