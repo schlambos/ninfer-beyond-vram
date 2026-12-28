@@ -453,6 +453,9 @@ struct Executor::Impl {
     };
     std::vector<StreamUnit> stream_units;
     DeviceBuffer stream_ring;
+    std::size_t restore_bytes = 0;
+    bool compact_gates = false;
+    int restored[2] = {-1, -1};
     std::size_t ring_bytes = 0, ring_head = 0;
     std::deque<RingEntry> held; // the ring's matrices, oldest first
     int next_issue = 0;         // the next unit a pass copies ahead
@@ -1799,7 +1802,43 @@ struct Executor::Impl {
                 loan_limit = std::size_t(std::atoll(v)) << 20;
             }
         }
+        if (const char* mode = std::getenv("NINFER_FFN_TRANSPORT"); mode && *mode != '0') {
+            const std::string format(mode);
+            if (format != "split134" && format != "huffman") {
+                throw std::invalid_argument("NINFER_FFN_TRANSPORT: expected split134 or huffman");
+            }
+            compact_gates = std::getenv("NINFER_FFN_COMPACT_GATES") != nullptr;
+            if (std::getenv("NINFER_VRAM_FILL_MODE") &&
+                std::string(std::getenv("NINFER_VRAM_FILL_MODE")) != "whole") {
+                throw std::invalid_argument("FFN transport requires whole-matrix fill");
+            }
+            for (const auto& job : jobs) {
+                const Route& r = placement_routes.at(job.key);
+                if (r.cls != ProjectionClass::GateUp && r.cls != ProjectionClass::Down) {
+                    continue;
+                }
+                if (job.parts.size() > 2) { continue; }
+                host_rows->pack_ffn(r.tag, r.cls == ProjectionClass::GateUp, format == "huffman",
+                                    compact_gates);
+                for (const auto* w : job.parts) {
+                    if (host_rows->transport(w->qdata)) {
+                        restore_bytes = std::max(restore_bytes, round_up(matrix_bytes(*w), kAlign));
+                    }
+                }
+            }
+            if (std::getenv("NINFER_FFN_VERIFY")) { host_rows->verify_transport(stream); }
+        }
         plan_loan();
+    }
+
+    std::size_t resident_size(int tag, std::size_t part) const {
+        const auto* packed = host_rows->transport(host_rows->part_host(tag, part), true);
+        return packed ? packed->data.size() : host_rows->part_bytes(tag, part);
+    }
+
+    const void* resident_source(const void* host) const {
+        const auto* packed = host_rows->transport(host, true);
+        return packed ? packed->data.data() : host;
     }
 
     void invalidate_loan_graphs() {
@@ -1860,7 +1899,7 @@ struct Executor::Impl {
                         continue;
                     }
                     const int tr = host_rows->part_rows(r->tag, part);
-                    const std::size_t b = host_rows->part_bytes(r->tag, part);
+                    const std::size_t b = resident_size(r->tag, part);
                     cands.push_back({r->tag, part, tr, b / std::size_t(tr), b,
                                      pr.cls == ProjectionClass::GateUp, np});
                     total_host_bytes += b;
@@ -1949,7 +1988,7 @@ struct Executor::Impl {
         for (const auto& p : plan) {
             auto* dst = static_cast<std::byte*>(vram_fill.p) + p.offset;
             const auto* host = host_rows->part_host(p.tag, p.part);
-            CUDA_CHECK(cudaMemcpyAsync(dst, host, p.bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst, resident_source(host), p.bytes, cudaMemcpyHostToDevice, stream));
             host_rows->set_share(p.tag, p.part, p.rows);
             host_rows->set_resident(p.tag, p.part, p.rows, dst);
             permanent_parts.push_back({p.tag, p.part, p.rows, dst});
@@ -1978,7 +2017,7 @@ struct Executor::Impl {
                                    std::size_t& at) {
             if (tag < 0 || part >= host_rows->parts(tag)) { return; }
             if (host_rows->resident_rows(tag, part) > 0) { return; }
-            const auto b = host_rows->part_bytes(tag, part);
+            const auto b = resident_size(tag, part);
             if (b > size - at || loaned.contains(host_rows->part_host(tag, part)) ||
                 std::any_of(idle_matrices.begin(), idle_matrices.end(),
                             [&](const auto& m) { return m.tag == tag && m.part == part; })) {
@@ -2011,7 +2050,7 @@ struct Executor::Impl {
                 spare = {static_cast<std::byte*>(base) + at, size - at};
             }
         };
-        lend(stream_ring.p, ring_bytes, 0);
+        lend(stream_ring.p, compact_gates ? ring_bytes : stream_ring.bytes, 0);
 
         if (mask_full.p && mask_full.bytes > 0) {
             lend(mask_full.p, mask_full.bytes, narrow * global_slots * 2);
@@ -2056,8 +2095,8 @@ struct Executor::Impl {
     void ensure_idle_matrices() {
         if (!idle_dirty) { return; }
         for (const auto& m : idle_matrices) {
-            CUDA_CHECK(cudaMemcpyAsync(m.data, host_rows->part_host(m.tag, m.part),
-                                       host_rows->part_bytes(m.tag, m.part),
+            CUDA_CHECK(cudaMemcpyAsync(m.data, resident_source(host_rows->part_host(m.tag, m.part)),
+                                       resident_size(m.tag, m.part),
                                        cudaMemcpyHostToDevice, stream));
         }
         if (full_stage_kv.p && full_stage_kv.bytes > 0) { full_stage_dirty = true; }
@@ -2136,7 +2175,7 @@ struct Executor::Impl {
         pick.insert(pick.end(), other.begin(), other.end());
         std::size_t bytes = 0;
         std::erase_if(pick, [&](const auto& item) {
-            const auto b = host_rows->part_bytes(item.first, item.second);
+            const auto b = resident_size(item.first, item.second);
             if (bytes + b > want) { return true; }
             bytes += b;
             return false;
@@ -2160,12 +2199,12 @@ struct Executor::Impl {
         loan_keep = loan_bytes = bytes;
         std::size_t at = 0;
         for (const auto& [tag, part] : pick) {
-            const std::uint64_t b = host_rows->part_bytes(tag, part);
+            const std::uint64_t b = resident_size(tag, part);
             auto* into           = static_cast<std::uint8_t*>(loan->data()) + at;
             const auto* host = host_rows->part_host(tag, part);
             const auto old = previous.find(host);
             if (old == previous.end() || old->second != at) {
-                CUDA_CHECK(cudaMemcpyAsync(into, host, b, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(into, resident_source(host), b, cudaMemcpyHostToDevice, stream));
             }
             use_matrix(tag, part, into);
             loaned.emplace(host, at);
@@ -2245,6 +2284,9 @@ struct Executor::Impl {
     void plan_streaming() {
         if (placement_routes.empty()) { return; }
         if (const char* v = std::getenv("NINFER_STREAM_ROWS")) { stream_rows = std::atoi(v); }
+        if (stream_rows <= 0 && restore_bytes) {
+            throw std::invalid_argument("FFN transport requires a prompt ring");
+        }
         if (stream_rows <= 0) { return; }
         // A pass too wide for the vector kernels' one-column form (GgufColumnsAlone) must stream,
         // or its device matrices would take the matrix kernels' order beside the CPU's.
@@ -2269,6 +2311,10 @@ struct Executor::Impl {
         const std::size_t bytes =
             std::max(least, round_up(std::min(want, spare), std::size_t(2) << 20));
         // The startup check already counted `least` beside that reserve.
+        if (restore_bytes && (bytes < least + restore_bytes || bytes > free_bytes ||
+                              logits_bf16.bytes < restore_bytes)) {
+            throw std::runtime_error("FFN transport: insufficient ring or idle logits");
+        }
         if (least == 0 || bytes > free_bytes) {
             std::fprintf(stderr,
                          "muse placement: NO ROOM for the %zu MiB prompt streaming ring (%zu MiB "
@@ -2288,8 +2334,14 @@ struct Executor::Impl {
                 }
             }
         }
-        ring_bytes  = bytes;
-        stream_ring = DeviceBuffer(ring_bytes);
+        // One raw slot at the ring tail and one in idle logits. Both live
+        // through all chunks of a streamed projection. Decode uses only the
+        // tail and may still lend the logits to the existing idle matrices.
+        ring_bytes  = bytes - restore_bytes;
+        stream_ring = DeviceBuffer(bytes);
+        if (restore_bytes) {
+            host_rows->set_restore_space(static_cast<std::byte*>(stream_ring.p) + ring_bytes);
+        }
         CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         for (StreamUnit& u : stream_units) {
             CUDA_CHECK(cudaEventCreateWithFlags(&u.landed, cudaEventDisableTiming));
@@ -2309,6 +2361,7 @@ struct Executor::Impl {
     };
 
     void stream_pass_begin(int rows) {
+        restored[0] = restored[1] = -1;
         streaming = !stream_units.empty() && rows >= stream_rows;
         held.clear();
         ring_head  = 0;
@@ -2321,7 +2374,8 @@ struct Executor::Impl {
                 continue;
             }
             const auto found = loaned.find(u.host);
-            u.resident = found != loaned.end() && found->second + u.bytes <= loan_keep
+            const auto* v = restore_bytes ? host_rows->transport(u.host, true) : nullptr;
+            u.resident = found != loaned.end() && found->second + (v ? v->data.size() : u.bytes) <= loan_keep
                              ? static_cast<const std::byte*>(loan->data()) + found->second
                              : nullptr;
         }
@@ -2362,11 +2416,13 @@ struct Executor::Impl {
             ++next_issue;
             return true;
         }
-        const std::size_t b  = round_up(su.bytes, kAlign);
+        const auto* v = restore_bytes ? host_rows->transport(su.host) : nullptr;
+        const std::size_t payload = v ? v->data.size() : su.bytes;
+        const std::size_t b  = round_up(payload, kAlign);
         if (b > ring_bytes) { throw std::logic_error("muse placement: ring below a matrix"); }
         std::size_t off = ring_head;
         if (off < ring_bytes && off + b > ring_bytes) { off = ring_bytes; }
-        if (off + b > ring_bytes + logits_bf16.bytes) { off = 0; }
+        if (off + b > ring_bytes + (restore_bytes ? 0 : logits_bf16.bytes)) { off = 0; }
         const auto overlapping = [&] {
             return std::any_of(held.begin(), held.end(), [&](const RingEntry& e) {
                 return e.offset < off + b && off < e.offset + e.bytes;
@@ -2378,12 +2434,12 @@ struct Executor::Impl {
                                            stream_units[std::size_t(held.front().unit)].done, 0));
             held.pop_front();
         }
-        CUDA_CHECK(cudaMemcpyAsync(ring_at(off), su.host, su.bytes, cudaMemcpyHostToDevice,
+        CUDA_CHECK(cudaMemcpyAsync(ring_at(off), v ? v->data.data() : su.host, payload, cudaMemcpyHostToDevice,
                                    copy_stream));
         CUDA_CHECK(cudaEventRecord(su.landed, copy_stream));
         held.push_back({next_issue, off, b, false});
         ring_head = off + b;
-        streamed_bytes += su.bytes;
+        streamed_bytes += payload;
         ++next_issue;
         return true;
     }
@@ -2444,6 +2500,12 @@ struct Executor::Impl {
         }
         std::vector<const void*> out;
         for (const int unit : units) {
+            // A compressed source is dead once its inverse has read it. The
+            // restored projection, however, stays live across every span chunk.
+            if (out.size() < 2 && restored[out.size()] == unit) {
+                out.push_back(nullptr);
+                continue;
+            }
             if (const auto* resident = stream_units[std::size_t(unit)].resident) {
                 out.push_back(resident);
                 continue;
@@ -2456,6 +2518,30 @@ struct Executor::Impl {
             }
             CUDA_CHECK(cudaStreamWaitEvent(stream, stream_units[std::size_t(unit)].landed, 0));
             out.push_back(ring_at(entry->offset));
+        }
+        if (restore_bytes) {
+            for (std::size_t i = 0; i < units.size(); ++i) {
+                const auto& u = stream_units[std::size_t(units[i])];
+                const auto* v = host_rows->transport(u.host, u.resident != nullptr);
+                if (!v) { continue; }
+                auto* dst = i == 0 ? static_cast<std::byte*>(stream_ring.p) + ring_bytes
+                                   : static_cast<std::byte*>(logits_bf16.p);
+                if (restored[i] != units[i]) {
+                    kernels::restore_ffn(out[i], dst, v->blocks, v->entropy, stream);
+                    restored[i] = units[i];
+                    if (!u.resident) {
+                        for (auto& e : held) {
+                            if (e.unit == units[i] && !e.released) {
+                                CUDA_CHECK(cudaEventRecord(u.done, stream));
+                                e.released = true;
+                                break;
+                            }
+                        }
+                        issue_ahead();
+                    }
+                }
+                out[i] = dst;
+            }
         }
         return out;
     }
@@ -3292,11 +3378,14 @@ struct Executor::Impl {
                          checkpoint);
             for (const StreamUnit& u : stream_units) {
                 const auto found = loaned.find(u.host);
-                if (found == loaned.end() || found->second + u.bytes <= loan_keep) { continue; }
+                if (found == loaned.end()) { continue; }
+                const auto* v = host_rows->transport(u.host, true);
+                const auto size = v ? v->data.size() : u.bytes;
+                if (found->second + size <= loan_keep) { continue; }
                 const auto skip = std::max(loan_keep, found->second) - found->second;
                 CUDA_CHECK(cudaMemcpyAsync(base + found->second + skip,
-                                           static_cast<const std::byte*>(u.host) + skip,
-                                           u.bytes - skip, cudaMemcpyHostToDevice, stream));
+                                           static_cast<const std::byte*>(resident_source(u.host)) + skip,
+                                           size - skip, cudaMemcpyHostToDevice, stream));
             }
             loan_keep = loan_bytes;
         } catch (...) {

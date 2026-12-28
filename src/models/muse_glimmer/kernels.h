@@ -14,6 +14,10 @@
 
 namespace ninfer::models::muse_glimmer::kernels {
 
+// Undo the transport view into ordinary aligned GGUF blocks. The products
+// keep the same weights, kernels and reduction order as the raw route.
+void restore_ffn(const void* compact, void* stored, int blocks, bool entropy, cudaStream_t stream);
+
 // The rows kernels below take a width of whole 512-value steps up to 16384 (a thread holds four
 // float4s of a row).
 

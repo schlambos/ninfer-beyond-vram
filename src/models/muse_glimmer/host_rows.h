@@ -86,6 +86,20 @@ public:
     [[nodiscard]] int max_tokens() const noexcept { return options_.max_tokens; }
     // True only after the CPU repacker has inspected every block of every part.
     [[nodiscard]] bool uniform_q4k(int tag) const;
+    // Independent of the CPU panel view. Only a complete gate can be compact
+    // in a resident product; one reserved decode scratch matrix suffices.
+    struct Transport {
+        PinnedHostBuffer data;
+        int blocks;
+        bool entropy, gate;
+    };
+    void pack_ffn(int tag, bool gate_up, bool entropy, bool compact_gates);
+    const Transport* transport(const void* host, bool resident = false) const {
+        auto it = transport_.find(host);
+        return it == transport_.end() || (resident && !it->second.gate) ? nullptr : &it->second;
+    }
+    void verify_transport(cudaStream_t stream) const;
+    void set_restore_space(void* p) { restore_space_ = p; }
 
     // On `stream`: out[c * rows(tag) + r] = row r of the projection . column c of x (BF16
     // [t][k(tag)]), for t columns. Capturable. With a GPU share, `workspace` holds its scratch.
@@ -204,6 +218,8 @@ private:
     DeviceBuffer sequence_;   // the handshake's device word
     DeviceBuffer activation_; // the GPU's quantized input
     DeviceSpan row_staging_{};
+    std::map<const void*, Transport> transport_;
+    void* restore_space_ = nullptr;
     std::unique_ptr<PinnedHostBuffer> input_, output_;
     DeviceBuffer device_counters_; // opt-in accounting, five uint64 values per tag
     bool device_stats_ = false;

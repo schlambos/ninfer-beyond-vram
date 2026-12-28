@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/ffn_codec.h"
 #include "core/fractional_q4.cuh"
 
 #include "core/pdl_arch.cuh"
@@ -1092,6 +1093,80 @@ void account_host_rows(unsigned long long* counters, int tag, int columns,
     account_host_rows_kernel<<<1, 1, 0, stream>>>(counters, tag, columns, mapped_bytes,
                                                   resident_bytes, logical_bytes);
     check_launch("account_host_rows");
+}
+
+namespace {
+// Inverse of gguf_cpu_q4k_tiled.cpp:pack_uniform, retaining both original halves.
+__device__ uint4 restore_header(const unsigned* d, int blocks, int i) {
+    const unsigned pair = reinterpret_cast<const unsigned short*>(d + blocks)[i];
+    const unsigned s = pair & 63U, m = (pair >> 8) & 63U;
+    return make_uint4(d[i], (s | ((s >> 4) << 6)) * 0x01010101U,
+                      (m | ((m >> 4) << 6)) * 0x01010101U,
+                      ((s & 15U) | ((m & 15U) << 4)) * 0x01010101U);
+}
+
+__global__ void restore_split(const unsigned* src, uint4* dst, int blocks) {
+    const int tid = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int b = tid / 8, lane = tid % 8;
+    if (b >= blocks) { return; }
+    const auto* codes     = reinterpret_cast<const uint4*>(src + 3 * blocks / 2);
+    dst[9 * b + 1 + lane] = codes[tid];
+    if (!lane) { dst[9 * b] = restore_header(src, blocks, b); }
+}
+
+__device__ __constant__ codec::Codebook device_book = codec::book;
+
+__global__ void restore_pairs(const unsigned* src, uint4* dst, int blocks) {
+    __shared__ unsigned char table[256];
+    table[threadIdx.x] = device_book.decode[threadIdx.x];
+    __syncthreads();
+    const int tid   = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int first = (tid / 32) * 16, lane = tid % 32;
+    if (first >= blocks) { return; }
+    if (lane < 16) { dst[9 * (first + lane)] = restore_header(src, blocks, first + lane); }
+    const auto* low     = reinterpret_cast<const unsigned short*>(src + blocks * 3 / 2);
+    const auto* index   = reinterpret_cast<const unsigned*>(low + blocks * 32);
+    const auto* offsets = reinterpret_cast<const unsigned short*>(index + blocks / 16);
+    const auto* bits    = src + index[first / 16];
+    unsigned pos = offsets[tid], word = pos / 32;
+    unsigned a = bits[word], b = bits[word + 1];
+    pos %= 32;
+    // A lane restores one word in each block. No dependencies between lanes.
+#pragma unroll 4
+    for (int i = first; i < first + 16; ++i) {
+        if (pos >= 32) {
+            a = b;
+            b = bits[++word + 1];
+            pos -= 32;
+        }
+        unsigned window = __funnelshift_l(b, a, pos);
+        unsigned value  = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned e = table[window >> 24];
+            const unsigned n = (e & 3) | ((e >> 2) & 12);
+            value |= (e & 0xcc) << (8 * j);
+            pos += n;
+            window <<= n;
+        }
+        const unsigned l = low[i * 32 + lane];
+        const unsigned r = (l | (l << 8)) & 0x00ff00ff;
+        const unsigned nibbles = r | (r << 4);
+        reinterpret_cast<unsigned*>(dst)[36 * i + 4 + lane] =
+            value | (nibbles & 0x03030303U) | ((nibbles & 0x0c0c0c0cU) << 2);
+    }
+}
+} // namespace
+
+void restore_ffn(const void* compact, void* stored, int blocks, bool entropy, cudaStream_t stream) {
+    const auto* src = static_cast<const unsigned*>(compact);
+    auto* dst       = static_cast<uint4*>(stored);
+    if (entropy) {
+        restore_pairs<<<(2 * blocks + 255) / 256, 256, 0, stream>>>(src, dst, blocks);
+    } else {
+        restore_split<<<(8 * blocks + 255) / 256, 256, 0, stream>>>(src, dst, blocks);
+    }
+    check_launch("restore_ffn");
 }
 
 } // namespace ninfer::models::muse_glimmer::kernels
