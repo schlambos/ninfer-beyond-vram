@@ -8,6 +8,14 @@ Convert GGUF or safetensors weights and attach the correct table.
 
 ### From Unsloth's GGUFs
 
+For Dynamic v3.5, pass the first shard as `--source gguf=...` and the existing BF16
+table as `--source ngram=/path/to/table.ninfer` with `--components text,vision,mtp`.
+The converter checks the table binding, shape and hash constants and uses the stored
+format and digest without rehashing the payload. Keep using that file with `--ngram-table`.
+For a new table, convert shard two or a separate Unsloth `.gguf_file` with
+`--components ngram`. Supported Unsloth rows: BF16, IQ4_NL, Q5_1 and Q8_0.
+The MTP block is already in the first shard.
+
 `qwen3_8_flash_next_gguf` reads Unsloth's GGUFs as it reads Flash-Next's: every matrix in its block
 format ([Published artifacts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts)). `--model` needs only the release's
 configuration and tokenizer files, not its safetensors. Each of Unsloth's quantized releases is

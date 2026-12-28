@@ -58,6 +58,24 @@ __global__ void __launch_bounds__(kMaxRowWidth)
     embedding[row * width + j] = __float2bfloat16_rn(scale * float(kIq4NlValues[code]));
 }
 
+// From upstream 6b8d71c06 ggml_bridge.cu::dequantize_rows_kernel<Q5_1>,
+// in the one-thread-per-value layout of ngram_iq4nl_rows_kernel.
+__global__ void __launch_bounds__(kMaxRowWidth)
+    ngram_q5_1_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t row_count,
+                           __nv_bfloat16* __restrict__ embedding) {
+    const std::int64_t row = blockIdx.x;
+    const int width        = blockDim.x;
+    const int i            = threadIdx.x;
+    if (row >= row_count) return;
+    const auto* block = rows + (row * (width / 32) + i / 32) * 24;
+    const auto dm     = __half22float2(*reinterpret_cast<const __half2*>(block));
+    const int j       = i % 32;
+    const auto* qs    = block + 8;
+    const int low     = j < 16 ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+    const int code    = low | (((block[4 + j / 8] >> (j % 8)) & 1) << 4);
+    embedding[row * width + i] = __float2bfloat16_rn(dm.x * float(code) + dm.y);
+}
+
 constexpr std::int32_t kQ8_0BlockBytes = 34;
 
 __global__ void __launch_bounds__(kMaxRowWidth)
@@ -99,6 +117,8 @@ std::uint32_t ngram_row_bytes(NgramRowFormat format, std::uint32_t width) {
         return width + 2;
     case NgramRowFormat::Iq4Nl:
         return width / 32 * kIq4NlBlockBytes;
+    case NgramRowFormat::Q5_1:
+        return width / 32 * 24;
     case NgramRowFormat::Q8_0:
         return width / 32 * kQ8_0BlockBytes;
     }
@@ -136,6 +156,8 @@ void ngram_embed_rows(const Tensor& rows, NgramRowFormat format, std::int32_t he
     auto* out        = static_cast<__nv_bfloat16*>(embedding.data);
     if (format == NgramRowFormat::Iq4Nl) {
         ngram_iq4nl_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
+    } else if (format == NgramRowFormat::Q5_1) {
+        ngram_q5_1_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     } else if (format == NgramRowFormat::Q8_0) {
         ngram_q8_0_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     } else {

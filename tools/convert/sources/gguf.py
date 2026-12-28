@@ -44,9 +44,7 @@ TYPE_I32 = 26
 TYPE_I64 = 27
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
-# ggml block types that no recipe stores, but that a release may use for a tensor its recipe does
-# not take (DealignAI's Qwen4-35B-A3B Q4_K_M embeds its n-gram table as Q5_1). Their geometry
-# lets the reader size the tensor directory and check the file's length.
+# Q4_1 is read for sizing only. Q5_1 is also stored in Qwen4 n-gram tables.
 TYPE_Q4_1 = 3
 TYPE_Q5_1 = 7
 

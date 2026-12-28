@@ -1077,15 +1077,15 @@ def _group_moe(recipe, m: str, experts: int, formats: dict[str, str]) -> None:
 
 
 def configure_ngram_gguf(model, recipe, table):
-    """Bind BF16, IQ4_NL or Q8_0 table rows and hash their unchanged stored bytes."""
+    """Bind BF16, IQ4_NL, Q5_1 or Q8_0 table rows and hash their unchanged stored bytes."""
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
     source = ngram_source(table, descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH))
     direct = source.read_encoded is None
     descriptor["format"] = "bf16" if direct else source.read_encoded(0, 1).format
-    if descriptor["format"] not in ("bf16", "gguf_iq4_nl", "gguf_q8_0"):
-        raise ValueError("the n-gram GGUF table must contain BF16, IQ4_NL or Q8_0 rows")
+    if descriptor["format"] not in ("bf16", "gguf_iq4_nl", "gguf_q5_1", "gguf_q8_0"):
+        raise ValueError("the n-gram GGUF table must contain BF16, IQ4_NL, Q5_1 or Q8_0 rows")
     size = table.info(NGRAM_TENSOR).nbytes
     print(f"hashing the n-gram table ({size / 1e9:.1f} GB)", flush=True)
     descriptor["table_sha256"] = table_digest(table)
@@ -1097,7 +1097,7 @@ def configure_ngram_gguf(model, recipe, table):
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
     """A Qwen4 / Qwen3.8-Flash-Next GGUF release (GSQ-RCO's two shards or a llama.cpp split) in its
     own block formats: the first shard as `--source gguf=SHARD1.gguf` (for the text component) and
-    the n-gram table shard (when the model has PLE), as `--source ngram=SHARD.gguf`. The Vision
+    the n-gram table shard (when the model has PLE), or existing table artifact as `--source ngram=PATH`. The Vision
     tower comes from the release's BF16 `mmproj` GGUF (`--source vision=mmproj.gguf`) and stays
     BF16; the MTP block from an MTP GGUF (`--source mtp=mtp-*.gguf`) or, without one, from the
     model's GGUF when it stores the block (nextn_block); its matrices keep their blocks. Every

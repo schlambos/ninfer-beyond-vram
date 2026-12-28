@@ -79,6 +79,7 @@ enum class QType : std::uint16_t {
     FRACTIONAL_Q4_G256 = 38,
     // Transpose each 4 x 4 array of code bytes for one K32 MMA fragment.
     FRACTIONAL_Q4_G256_MMA = 39,
+    GGUF_Q5_1 = 42, // As in 6b8d71c06; used by n-gram tables here.
 };
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
@@ -88,7 +89,7 @@ enum class QType : std::uint16_t {
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0;
+           format == QType::GGUF_PTQ1_0 || format == QType::GGUF_Q5_1;
 }
 
 struct GgufBlockShape {
@@ -100,6 +101,7 @@ struct GgufBlockShape {
 [[nodiscard]] constexpr GgufBlockShape gguf_block_shape(QType format) {
     switch (format) {
     case QType::GGUF_Q8_0: return {32, 34};
+    case QType::GGUF_Q5_1: return {32, 24};
     case QType::GGUF_Q2_K: return {256, 84};
     case QType::GGUF_Q3_K: return {256, 110};
     case QType::GGUF_Q4_K: return {256, 144};
