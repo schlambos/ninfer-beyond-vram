@@ -16,7 +16,6 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/prompt_steps.h"
-#include "core/route_trace.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/file_read_error.h"
@@ -569,8 +568,6 @@ struct SequenceCore<Instance>::Impl {
                          unsigned(image.hits), path_text(image.path));
         }
     }
-    RouteTrace* trace = nullptr;
-    bool trace_prompt = false;
     std::uint32_t decode_run                = 0;
     // Rounds that failed in a row and were recovered from (recover_from_failed_round): as many as
     // the Qwen3.5 core allows.
@@ -1949,7 +1946,6 @@ struct SequenceCore<Instance>::Impl {
                 } else if constexpr (requires { instance.executor->prompt_phase(true); }) {
                     instance.executor->prompt_phase(true);
                 }
-                if (trace) trace_prompt = true;
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
@@ -4601,7 +4597,6 @@ struct SequenceCore<Instance>::Impl {
                     ++raon_round.reject_coupled;
                 }
             }
-            if (trace) trace->draft(draft_extents[j], std::uint32_t(drafts_n));
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
