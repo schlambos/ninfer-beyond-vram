@@ -4,6 +4,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/prompt_steps.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/host_memory.h"
@@ -2635,6 +2636,9 @@ struct Qwen4ExpCore::Impl {
             const std::uint32_t lead_tokens = prompt_step(*prefilling, true).tokens;
             std::uint32_t tokens            = 0;
             try {
+                executor.prompt_phase(
+                    true, prefilling->reused,
+                    static_cast<std::uint32_t>(prefilling->prompt_tokens.size()));
                 if (!stable_chunk && executor.packs_prompts() && plain_prompt(*prefilling)) {
                     tokens = packed_prefill_step(prefilling);
                 } else {
@@ -2649,6 +2653,7 @@ struct Qwen4ExpCore::Impl {
             return true;
         }
         if (!decoding) { return false; }
+        executor.prompt_phase(false);
         decode_run += decode_step();
         return true;
     }
@@ -2798,7 +2803,8 @@ struct Qwen4ExpCore::Impl {
             }
             until = frontier;
         }
-        return {std::min(step, until > r.prefilled ? until - r.prefilled : 0U)};
+        const std::uint32_t remaining = until > r.prefilled ? until - r.prefilled : 0U;
+        return {remaining > step ? balanced_prompt_tail_step(remaining, step, false, 128U) : remaining};
     }
 
     // Publishes a committed preview with the logprob records it released, which a streaming

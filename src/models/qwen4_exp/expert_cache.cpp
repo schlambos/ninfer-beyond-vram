@@ -469,7 +469,19 @@ void ExpertCache::observe_locked(std::size_t index, std::span<const std::int32_t
             }
         }
     }
-    if (learn) { tier_->route(index, ids); }
+    if (learn) {
+        tier_->route(index, ids);
+    } else if (prompting_ && !prompt_continuation_ && index != mtp_) {
+        if (pending_prompt_counts_.size() != layers_.size()) {
+            pending_prompt_counts_.resize(layers_.size());
+        }
+        auto& acc = pending_prompt_counts_[index];
+        if (acc.size() != layer.experts()) { acc.assign(layer.experts(), 0U); }
+        for (const std::int32_t id : ids) {
+            if (id >= 0 && std::size_t(id) < acc.size()) { ++acc[std::size_t(id)]; }
+        }
+        pending_prompt_active_ = true;
+    }
     if (layer.has_fresh) {
         std::fill(layer.fresh.begin(), layer.fresh.end(), 0);
         layer.has_fresh = false;
@@ -610,8 +622,11 @@ ExpertCache::adapt_impl(const ExpertCacheDecodeContext* ctx) {
     // started swap's victim leaves the tables now, its candidate's copy starts once it has.
     auto round = tier_->end_pass();
     if (!round.empty()) { queued_ = std::move(round); }
+    const bool boost_active = post_prompt_boost_passes_ > 0;
+    if (boost_active) { --post_prompt_boost_passes_; }
     const std::uint32_t every = std::max<std::uint32_t>(tier_->options().every, 1);
-    const std::size_t share   = (std::size_t(tier_->options().swaps) + every - 1) / every;
+    const std::size_t base_share = (std::size_t(tier_->options().swaps) + every - 1) / every;
+    const std::size_t share      = boost_active ? base_share * 2 : base_share;
     const bool pace_hold      = bg_.enabled && bg_.pace_rounds &&
                            std::any_of(rank_side_idle.begin(), rank_side_idle.end(),
                                        [](unsigned char idle) { return idle == 0; });
@@ -791,10 +806,15 @@ ExpertCache::adapt_impl(const ExpertCacheDecodeContext* ctx) {
                 ordinary_bytes > 0 ? ctx->split.copy_us(double(ordinary_bytes) / 1e6) : 0.0;
             double planned_bg_copy_us = 0.0;
 
+            const std::uint32_t max_bg_fills =
+                boost_active ? std::max<std::uint32_t>(bg_.fills_per_token * 2U, 4U)
+                             : bg_.fills_per_token;
+            const std::uint64_t max_bg_bytes =
+                boost_active ? bg_.max_bytes_per_token * 2ULL : bg_.max_bytes_per_token;
             for (const RankedBg& item : ranked) {
                 if (bg_.fills_per_token == 0 || bg_.max_bytes_per_token == 0 ||
-                    bg_selected >= bg_.fills_per_token ||
-                    bg_selected_bytes + item.bytes > bg_.max_bytes_per_token) {
+                    bg_selected >= max_bg_fills ||
+                    bg_selected_bytes + item.bytes > max_bg_bytes) {
                     ++stats_.cpu_bg_skip_budget;
                     continue;
                 }
@@ -1427,14 +1447,33 @@ void ExpertCache::refill(std::size_t index, std::uint32_t first, std::uint32_t e
     const std::size_t rank = layer.banks.rank;
     const auto count       = [&](std::int32_t expert) { return tier_->count(index, expert); };
     std::vector<std::int32_t> missing;
+    std::vector<unsigned char> picked(layer.experts(), 0);
+    // On continuations, prioritize experts that were resident in the reclaimed lent slots first.
+    if (prompt_continuation_ && index < saved_lent_.size()) {
+        for (const std::int32_t expert : saved_lent_[index]) {
+            if (expert >= 0 && std::size_t(expert) < layer.experts() &&
+                layer.slot_of[std::size_t(expert)] < 0 && !picked[std::size_t(expert)]) {
+                picked[std::size_t(expert)] = 1;
+                missing.push_back(expert);
+            }
+        }
+    }
+    const std::size_t saved_n = missing.size();
+    const float floor_count =
+        post_prompt_boost_passes_ > 0 ? 0.01F : tier_->options().min_count;
     for (std::int32_t expert = 0; expert < std::int32_t(layer.experts()); ++expert) {
-        if (layer.slot_of[std::size_t(expert)] < 0 && count(expert) >= tier_->options().min_count) {
+        if (layer.slot_of[std::size_t(expert)] < 0 && !picked[std::size_t(expert)] &&
+            count(expert) >= floor_count) {
             missing.push_back(expert);
         }
     }
-    const std::size_t take = std::min<std::size_t>(end - first, missing.size());
-    std::partial_sort(missing.begin(), missing.begin() + std::ptrdiff_t(take), missing.end(),
-                      [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
+    const std::size_t cap  = end - first;
+    const std::size_t take = std::min<std::size_t>(cap, missing.size());
+    if (saved_n < take) {
+        std::partial_sort(missing.begin() + std::ptrdiff_t(saved_n),
+                          missing.begin() + std::ptrdiff_t(take), missing.end(),
+                          [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
+    }
     cudaEvent_t done = nullptr;
     std::vector<ExpertFiles::Item> items;
     std::vector<Copy> located;
@@ -1708,12 +1747,27 @@ void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
     wait_side(rank);
     land();
     cudaStream_t compute = nullptr;
+    const bool capture_saved = !saved_lent_captured_;
+    if (capture_saved) {
+        saved_lent_.assign(layers_.size(), {});
+    }
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         Layer& layer = layers_[index];
         if (layer.banks.rank != rank || layer.lent_end() == layer.lent_first) { continue; }
+        if (capture_saved) {
+            auto& dst = saved_lent_[index];
+            for (auto slot = layer.lent_first; slot < layer.lent_end(); ++slot) {
+                const auto e = layer.expert_of[slot];
+                if (e >= 0) { dst.push_back(e); }
+            }
+            std::stable_sort(dst.begin(), dst.end(), [&](std::int32_t a, std::int32_t b) {
+                return tier_->count(index, a) > tier_->count(index, b);
+            });
+        }
         compute = layer.banks.stream;
         vacate(index, layer.lent_first, layer.lent_end(), layer.base_slots + layer.extra_live);
     }
+    if (capture_saved) { saved_lent_captured_ = true; }
     if (compute != nullptr) {
         CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
         CUDA_CHECK(cudaStreamWaitEvent(transfer, handover_[rank], 0));
@@ -1748,6 +1802,33 @@ void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
         refill(index, layer.lent_first, layer.lent_end());
     }
     holding_[rank] = 1;
+}
+
+void ExpertCache::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
+    std::lock_guard lock(mutex_);
+    if (prompting_ == active) { return; }
+    prompting_ = active;
+    if (active) {
+        prompt_continuation_   = (total > 0U && double(reused) >= 0.5 * double(total));
+        saved_lent_captured_   = false;
+        pending_prompt_active_ = false;
+        for (auto& acc : pending_prompt_counts_) { acc.clear(); }
+    } else {
+        if (!prompt_continuation_ && pending_prompt_active_) {
+            for (std::size_t i = 0; i < layers_.size(); ++i) {
+                if (i == mtp_ || i >= pending_prompt_counts_.size() ||
+                    pending_prompt_counts_[i].empty()) {
+                    continue;
+                }
+                tier_->prompt(i, std::span(pending_prompt_counts_[i].data(),
+                                           pending_prompt_counts_[i].size()),
+                              8.0F);
+            }
+        }
+        pending_prompt_active_ = false;
+        for (auto& acc : pending_prompt_counts_) { acc.clear(); }
+        post_prompt_boost_passes_ = 24;
+    }
 }
 
 } // namespace ninfer::models::qwen4_exp
