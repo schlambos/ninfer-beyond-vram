@@ -2010,9 +2010,7 @@ struct Executor::Impl {
             }
         };
         lend(stream_ring.p, ring_bytes, 0);
-        if (full_stage_kv.p && full_stage_kv.bytes > 0) {
-            lend(full_stage_kv.p, full_stage_kv.bytes, 0);
-        }
+
         if (mask_full.p && mask_full.bytes > 0) {
             lend(mask_full.p, mask_full.bytes, narrow * global_slots * 2);
         }
