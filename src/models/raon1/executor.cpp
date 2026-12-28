@@ -3,12 +3,14 @@
 #include "core/decode_graph.h"
 #include "core/device_wait.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
 #include "models/dspine/runtime.h"
 #include "models/inkling2/cpu_experts.h"
+#include "models/raon1/image_layout.h"
 #include "models/raon1/kernels.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
@@ -271,6 +273,9 @@ struct Executor::Impl {
     std::vector<int> rda_layers;
     std::vector<int> mla_layers;
     std::vector<SeqState> seqs;
+    // Per sequence, the lowest position it moved back to since its last saved or loaded image: the
+    // host pages an image shares with the sequence stop there (core/image_blocks.h).
+    ImageFloors image_floors;
 
     // RDA recurrent states: [2 * sequences] (slot 0 / slot 1 ping-pong), each [rda_count][40][128][128] FP32
     std::size_t rda_s_elems    = 0;
@@ -548,6 +553,7 @@ struct Executor::Impl {
 
         // Sequence states
         seqs.resize(options.sequences);
+        image_floors.assign(options.sequences);
         const float def_alpha = cfg.resolve_effort_alpha(std::nullopt, true);
         for (auto& s : seqs) { s.effort_alpha = def_alpha; }
 
@@ -2989,6 +2995,85 @@ struct Executor::Impl {
         for (auto& kv : mla_kv) { kv.ensure(seq, positions, delivery.get(), stream); }
     }
 
+    [[nodiscard]] ImageShape image_shape() const {
+        return ImageShape{
+            .mla_layers      = std::uint32_t(mla_layers.size()),
+            .mla_row_bytes   = std::uint64_t(cfg.mla_kv_width()) * sizeof(__nv_bfloat16),
+            .rda_state_bytes = rda_layers.size() * rda_s_elems * sizeof(float),
+            .rda_conv_bytes  = rda_layers.size() * rda_conv_elems * sizeof(float),
+        };
+    }
+
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const {
+        return image_shape().context_bytes(positions);
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        return image_shape().state_bytes() + context_bytes(position) +
+               (spine ? spine->image_bytes(position) : 0);
+    }
+
+    // Copies a sequence's state, or its checkpoint's, between the device and the host pages of an
+    // image (save: device to host), in the order of image_layout.h: with --host-cache-sharing the
+    // MLA rows of the whole blocks come first, block after block, so an image's leading pages are
+    // those of every other image of the same sequence state; pages before `first_page` are the
+    // store's shared ones, held already, and are neither read nor written.
+    // Ported/adapted from iamwavecut/ninfer-all@4dd9a2934 src/models/inkling2/executor.cpp copy_image
+    // (Apache-2.0).
+    void copy_image(std::uint32_t sequence, std::uint32_t position, bool checkpoint, bool save,
+                    std::span<std::byte* const> pages, std::size_t page_bytes,
+                    std::size_t first_page = 0) {
+        if (page_bytes == 0 || position > options.max_context ||
+            pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
+            throw std::invalid_argument("raon1: invalid context image");
+        }
+        std::size_t at = 0;
+        const auto transfer = [&](void* pointer, std::size_t bytes) {
+            auto* device = static_cast<std::byte*>(pointer);
+            while (bytes > 0) {
+                const std::size_t page   = at / page_bytes;
+                const std::size_t within = at % page_bytes;
+                const std::size_t take   = std::min(bytes, page_bytes - within);
+                if (page >= first_page) {
+                    std::byte* host = pages[page] + within;
+                    if (save) {
+                        check_cuda(cudaMemcpyAsync(host, device, take, cudaMemcpyDeviceToHost, stream),
+                                   "save_image D2H");
+                    } else {
+                        check_cuda(cudaMemcpyAsync(device, host, take, cudaMemcpyHostToDevice, stream),
+                                   "load_image H2D");
+                    }
+                }
+                device += take;
+                at += take;
+                bytes -= take;
+            }
+        };
+        const auto& st       = seqs.at(sequence);
+        const auto live_slot = std::size_t(st.rda_live_slot) * options.sequences + sequence;
+        walk_image(image_shape(), position, options.image_blocks, [&](const ImageRun& run) {
+            switch (run.part) {
+            case ImagePart::MlaRows: {
+                auto& kv = mla_kv.at(run.layer);
+                transfer(reinterpret_cast<std::byte*>(kv.ptr) +
+                             std::size_t(sequence) * kv.seq_stride_bytes + run.offset,
+                         run.bytes);
+                break;
+            }
+            case ImagePart::RdaState:
+                transfer(checkpoint ? rda_s_ckpt[sequence].p : rda_s_slots[live_slot].p, run.bytes);
+                break;
+            case ImagePart::RdaConv:
+                transfer(checkpoint ? rda_conv_ckpt[sequence].p : rda_conv_live[sequence].p,
+                         run.bytes);
+                break;
+            }
+        });
+        if (spine) {
+            spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, transfer);
+        }
+    }
+
     static std::pair<int, std::uint32_t> mla_splits_for(std::uint32_t, int T) noexcept {
         // 1 CTA = (token-tile, split) across all 40 heads: on Turing sm_75 (30 SMs),
         // T=1 uses MT3 Bc=32 with 30 splits (1 CTA/SM) and T=2..8 uses MT4 Bc=16 with 12 splits.
@@ -3037,6 +3122,7 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
 
 void Executor::reset(std::uint32_t sequence, bool) {
     auto& st = impl_->seqs.at(sequence);
+    impl_->image_floors.lower(sequence, 0);
     st.position           = 0;
     st.effort_alpha       = 0.0F;
     st.lora_key           = {};
@@ -3087,8 +3173,7 @@ void Executor::prompt_phase(bool active) {
 }
 
 std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
-    return std::uint64_t(positions) * impl_->mla_layers.size() * impl_->cfg.mla_kv_width() *
-           sizeof(__nv_bfloat16);
+    return impl_->context_bytes(positions);
 }
 
 std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
@@ -3430,6 +3515,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
                                 impl_->stream);
     }
     st.position           = st.ckpt_pos;
+    impl_->image_floors.lower(sequence, st.position);
     st.effort_alpha       = st.ckpt_effort_alpha;
     st.lora_key           = st.ckpt_lora;
     st.has_pending_verify = false;
@@ -3458,15 +3544,20 @@ bool Executor::rewind(std::uint32_t, std::uint32_t tokens) { return tokens == 0;
 std::uint32_t Executor::rewind_reach(std::uint32_t, std::uint32_t) const { return 0; }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const {
-    const std::uint64_t rda_s = impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float);
-    const std::uint64_t rda_c = impl_->rda_layers.size() * impl_->rda_conv_elems * sizeof(float);
-    const std::uint64_t mla   = context_bytes(position);
-    const std::uint64_t dft   = impl_->spine ? impl_->spine->image_bytes(position) : 0;
-    return rda_s + rda_c + mla + dft;
+    return impl_->image_bytes(position);
 }
 
-std::uint64_t Executor::image_stable_bytes(std::uint32_t) const { return 0; }
-std::uint32_t Executor::take_image_floor(std::uint32_t) { return 0; }
+// The stable bytes at the start of an image at `position` (the MLA rows of its whole blocks, which
+// every later image of the same sequence state repeats at the same place), so that the context cache
+// shares their host pages between a sequence's checkpoint, anchor and endpoint images
+// (--host-cache-sharing, ExecutorOptions::image_blocks; none without it).
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return stable_image_bytes(impl_->image_shape(), position, impl_->options.image_blocks);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
+}
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
                                    std::span<std::byte* const> pages, std::size_t page_bytes,
@@ -3475,45 +3566,7 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
     const bool use_ckpt     = at != nullptr;
     const std::uint32_t pos = use_ckpt ? at->position : st.position;
     const float alpha       = use_ckpt ? at->effort_alpha : st.effort_alpha;
-    std::size_t page_idx    = first_page;
-    std::size_t page_off    = 0;
-
-    auto write_dev = [&](const void* dev_ptr, std::size_t n) {
-        const auto* src = static_cast<const std::uint8_t*>(dev_ptr);
-        while (n > 0) {
-            const std::size_t take = std::min(n, page_bytes - page_off);
-            check_cuda(cudaMemcpyAsync(pages[page_idx] + page_off, src, take,
-                                       cudaMemcpyDeviceToHost, impl_->stream),
-                       "save_image D2H");
-            src += take;
-            page_off += take;
-            n -= take;
-            if (page_off == page_bytes) { ++page_idx; page_off = 0; }
-        }
-    };
-
-    const void* rda_s_ptr =
-        use_ckpt
-            ? impl_->rda_s_ckpt[sequence].p
-            : impl_->rda_s_slots[std::size_t(st.rda_live_slot) * impl_->options.sequences + sequence].p;
-    const void* rda_c_ptr =
-        use_ckpt ? impl_->rda_conv_ckpt[sequence].p : impl_->rda_conv_live[sequence].p;
-    write_dev(rda_s_ptr, impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float));
-    write_dev(rda_c_ptr, impl_->rda_layers.size() * impl_->rda_conv_elems * sizeof(float));
-
-    const std::size_t mla_bytes =
-        std::size_t(pos) * impl_->cfg.mla_kv_width() * sizeof(__nv_bfloat16);
-    if (mla_bytes > 0) {
-        for (const auto& kv : impl_->mla_kv) {
-            const auto* base = reinterpret_cast<const std::uint8_t*>(kv.ptr) +
-                               std::size_t(sequence) * kv.seq_stride_bytes;
-            write_dev(base, mla_bytes);
-        }
-    }
-    if (impl_->spine) {
-        const std::uint32_t lane = impl_->spine->lane(sequence, use_ckpt ? 1 : 0);
-        impl_->spine->copy_image(lane, pos, [&](const void* d, std::size_t b) { write_dev(d, b); });
-    }
+    impl_->copy_image(sequence, pos, use_ckpt, /*save=*/true, pages, page_bytes, first_page);
     check_cuda(ninfer::wait_for_stream(impl_->stream), "save_image sync");
     SequenceImage img;
     img.position     = pos;
@@ -3526,43 +3579,12 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
     auto& st                = impl_->seqs.at(sequence);
     const std::uint32_t pos = image.position;
+    if (pos > impl_->options.max_context) {
+        throw std::invalid_argument("raon1: context image exceeds the loaded context");
+    }
     impl_->ensure_mla_kv(sequence, pos);
-    std::size_t page_idx = 0;
-    std::size_t page_off = 0;
-
-    auto read_dev = [&](void* dev_ptr, std::size_t n) {
-        auto* dst = static_cast<std::uint8_t*>(dev_ptr);
-        while (n > 0) {
-            const std::size_t take = std::min(n, page_bytes - page_off);
-            check_cuda(cudaMemcpyAsync(dst, pages[page_idx] + page_off, take,
-                                       cudaMemcpyHostToDevice, impl_->stream),
-                       "load_image H2D");
-            dst += take;
-            page_off += take;
-            n -= take;
-            if (page_off == page_bytes) { ++page_idx; page_off = 0; }
-        }
-    };
-
-    void* rda_s_ptr =
-        impl_->rda_s_slots[std::size_t(st.rda_live_slot) * impl_->options.sequences + sequence].p;
-    read_dev(rda_s_ptr, impl_->rda_layers.size() * impl_->rda_s_elems * sizeof(float));
-    read_dev(impl_->rda_conv_live[sequence].p,
-             impl_->rda_layers.size() * impl_->rda_conv_elems * sizeof(float));
-
-    const std::size_t mla_bytes =
-        std::size_t(pos) * impl_->cfg.mla_kv_width() * sizeof(__nv_bfloat16);
-    if (mla_bytes > 0) {
-        for (auto& kv : impl_->mla_kv) {
-            auto* base = reinterpret_cast<std::uint8_t*>(kv.ptr) +
-                         std::size_t(sequence) * kv.seq_stride_bytes;
-            read_dev(base, mla_bytes);
-        }
-    }
-    if (impl_->spine) {
-        const std::uint32_t lane = impl_->spine->lane(sequence, 0);
-        impl_->spine->copy_image(lane, pos, [&](void* d, std::size_t b) { read_dev(d, b); });
-    }
+    impl_->copy_image(sequence, pos, /*checkpoint=*/false, /*save=*/false, pages, page_bytes);
+    impl_->image_floors.loaded(sequence);
     st.position           = pos;
     st.lora_key           = image.lora;
     st.effort_alpha       = decode_effort_alpha(image.lora);
