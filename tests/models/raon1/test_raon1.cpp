@@ -854,6 +854,7 @@ void test_rda_recurrence_chunk16_tc_and_overflow(cudaStream_t stream) {
 } // namespace
 
 void run_raon1_wp4_tests(cudaStream_t stream); // test_raon1_wp4.cpp
+void run_raon1_wp9_tests(cudaStream_t stream); // test_raon1_wp9.cpp
 
 int main() {
     int dev_count = 0;
@@ -878,6 +879,7 @@ int main() {
     test_hc_pre_norm_wide_and_rda_conv_2d(stream);
     test_rda_recurrence_chunk16_tc_and_overflow(stream);
     run_raon1_wp4_tests(stream);
+    run_raon1_wp9_tests(stream);
 
     CUDA_OK(cudaStreamDestroy(stream));
     std::printf("ALL RAON-1 MINI UNIT TESTS PASSED!\n");
