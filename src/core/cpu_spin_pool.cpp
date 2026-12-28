@@ -388,25 +388,27 @@ __attribute__((target("waitpkg"))) inline void waitpkg_wait(const std::atomic<st
 }
 #endif
 
-void spin_hint(const std::atomic<std::uint64_t>* addr = nullptr,
-               std::uint64_t seen = 0) noexcept {
+void spin_hint() noexcept {
 #if defined(_WIN32)
-    (void)addr; (void)seen;
     YieldProcessor();
-#elif (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+static void spin_hint_wait(const std::atomic<std::uint64_t>* addr, std::uint64_t seen) noexcept {
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_WIN32) && defined(__GNUC__)
     static const bool has_waitpkg = detect_waitpkg();
     if (has_waitpkg && addr != nullptr) {
         waitpkg_wait(addr, seen);
         return;
     }
-    __builtin_ia32_pause();
-#elif defined(__x86_64__) || defined(__i386__)
-    (void)addr; (void)seen;
-    __builtin_ia32_pause();
 #else
     (void)addr; (void)seen;
-    std::this_thread::yield();
 #endif
+    spin_hint();
 }
 
 CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first) {
@@ -495,7 +497,7 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         if (wake_line_.spinning.load(std::memory_order_relaxed)) {
-            spin_hint(&wake_line_.posted, seen);
+            spin_hint_wait(&wake_line_.posted, seen);
             continue;
         }
         std::unique_lock lock(mutex_);
