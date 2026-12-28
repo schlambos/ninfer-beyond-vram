@@ -487,6 +487,12 @@ ExpertAutoPolicy parse_expert_auto_policy(std::string_view spec, ExpertAutoPolic
             throw std::invalid_argument("expert policy: unknown key '" + key + "'");
         }
     }
+    // The end-of-token gate sits inside the paced rounds: eot_only without pace does nothing, so refuse it
+    // rather than print an eot_only=1 policy that is not in force (WP1 review).
+    if (base.eot_only && !base.pace_rounds) {
+        throw std::invalid_argument(
+            "expert policy: eot_only=1 needs pace=1 (the end-of-token gate is part of the paced rounds)");
+    }
     return base;
 }
 

@@ -641,12 +641,12 @@ void auto_policy() {
             "preset words, bare or as preset=");
     const auto custom = parse_expert_auto_policy(
         "legacy, cost_aware=0;every=8 swaps=32\tdecay=0.99 min_gain=3 min_count=1.5 gain_ratio=2 "
-        "promote=1 bg=3 bg_mib=24 pace=off eot_only=on eot_mib=32 eot_frac=0.5 queue_max=7");
+        "promote=1 bg=3 bg_mib=24 pace=on eot_only=on eot_mib=32 eot_frac=0.5 queue_max=7");
     require(!custom.tier.cost_aware && custom.tier.every == 8 && custom.tier.swaps == 32 &&
                 near(custom.tier.decay, 0.99F) && near(custom.tier.min_gain, 3.0F) &&
                 near(custom.tier.min_count, 1.5F) && near(custom.tier.gain_ratio, 2.0F) &&
                 custom.promote_misses == 1 && custom.bg_fills_per_token == 3 &&
-                custom.bg_fill_max_bytes == (24ULL << 20) && !custom.pace_rounds && custom.eot_only &&
+                custom.bg_fill_max_bytes == (24ULL << 20) && custom.pace_rounds && custom.eot_only &&
                 custom.eot_round_bytes == (32ULL << 20) && near(custom.eot_gap_fraction, 0.5F) &&
                 custom.round_queue_max == 7,
             "every key, in order, over a preset");
@@ -656,7 +656,7 @@ void auto_policy() {
             "items apply in order");
     for (const char* bad : {"cost_aware=2", "every=-1", "every=x", "decay=1.5", "decay=nan",
                             "gain_ratio=0.5", "eot_frac=0", "bg_mib=", "nosuchkey=1", "nosuchpreset",
-                            "promote=999", "pace=maybe"}) {
+                            "promote=999", "pace=maybe", "pace=off,eot_only=on", "quiet,pace=0"}) {
         require(throws(bad), std::string("rejects '") + bad + "'");
     }
     // Every policy the parser builds is a tier the ExpertTier constructor accepts.
