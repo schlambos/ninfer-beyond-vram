@@ -338,6 +338,33 @@ struct SequenceCore<Instance>::Impl {
     runtime::DraftBlock raon_block;
     // NINFER_RAON_CARRY (default on): verify the leftover drafts of a block in place of drafting.
     bool raon_carry = true;
+    // Rejection-sampling verification of sampled drafts (WP11), for an executor that keeps its
+    // drafter's proposal on the device (Raon-1's DFlash2). A request that samples (temperature >
+    // 0) has its drafter draw each draft from its proposal law instead of taking the argmax, and
+    // the round accepts a draft d with probability min(1, p(d) / q(d)), correcting a rejection
+    // from max(p - q, 0) (speculative_accept_sparse_drafts): the committed tokens follow the
+    // target's own law exactly, as under the coupled verification, but a drafter whose law is near
+    // the target's keeps more of its drafts than the p(argmax) the greedy draft keeps. A greedy
+    // request, a lookup round and a round without its drafter's proposal on the device verify as
+    // before. The draws differ from the coupled ones (a new random stream): the distribution is
+    // the target's, the seed's tokens are not.
+    //   NINFER_RAON_REJECT          (default on)  0: every round verifies as before
+    //   NINFER_RAON_REJECT_TEMP     (percent, default 100)  the proposal's temperature, a share of
+    //                               the request's (lower sharpens it toward the greedy draft)
+    //   NINFER_RAON_REJECT_FILTER   (default on)  the target's top_k/top_p/min_p applied to the
+    //                               drafter's candidates before the draw
+    //   NINFER_RAON_REJECT_PENALTY  (default on)  the target's presence/frequency penalties applied
+    //                               to the drafter's candidates
+    static constexpr bool kRejection = requires(Instance& i) { i.executor->proposal_planes(); };
+    bool raon_reject         = true;
+    float raon_reject_temp   = 1.0F;
+    bool raon_reject_filter  = true;
+    bool raon_reject_penalty = true;
+    // The proposal serial of the drafter run `raon_block` came from, and of the run the model drafts
+    // of the round being planned come from (0: none) with the first draft's step in its planes.
+    std::uint64_t raon_block_serial  = 0;
+    std::uint64_t round_plane_serial = 0;
+    std::size_t round_plane_offset   = 0;
     // NINFER_RAON_ROUND_LOG=N (default 512; 0 off): a line of round counters and the policy's
     // cost table to stderr every N Raon rounds.
     std::uint32_t raon_log_every = 512;
@@ -354,6 +381,8 @@ struct SequenceCore<Instance>::Impl {
     struct RaonRoundStats {
         RaonRoundClass plain, fresh, demoted, carried, lookup;
         std::uint64_t declined = 0; // leftover drafts available, the drafter asked instead
+        // Rounds verified by rejection sampling, and the drafts they verified and kept.
+        std::uint64_t reject_rounds = 0, reject_drafted = 0, reject_accepted = 0;
         double draft_ms        = 0.0;
         std::uint64_t drafts   = 0;
     } raon_round;
@@ -419,6 +448,9 @@ struct SequenceCore<Instance>::Impl {
     // round, which a round that keeps fewer tokens than it licensed restores.
     DeviceBuffer spec_drafts, spec_targets, spec_extents, spec_lengths, spec_licensed, spec_counts,
         spec_accepted, spec_anchors, spec_columns, counts_backup;
+    // Scratch proposal planes (candidate ids, probabilities) of the warm-up's rejection-sampling
+    // acceptance; a round reads its drafter's own planes in place.
+    DeviceBuffer spec_proposal_ids, spec_proposal_q;
     std::unique_ptr<PinnedHostBuffer> host_spec;
 
     // Device-chained single-token decode (Item 4) + CUPTI-free inter-step host timing state.
@@ -565,6 +597,13 @@ struct SequenceCore<Instance>::Impl {
                                         static_cast<std::int32_t>(domain), 1,
                                         static_cast<std::int32_t>(drafts), 1,
                                         static_cast<std::int32_t>(rows)));
+            if constexpr (kRejection) {
+                workspace = std::max(
+                    workspace, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                                   static_cast<std::int32_t>(domain), {false}, 1,
+                                   static_cast<std::int32_t>(drafts), 1,
+                                   static_cast<std::int32_t>(rows)));
+            }
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
@@ -578,6 +617,12 @@ struct SequenceCore<Instance>::Impl {
             spec_anchors  = plane(1);
             spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
+            if constexpr (kRejection) {
+                spec_proposal_ids = DeviceBuffer(rows * 16 * drafts * sizeof(std::int32_t));
+                spec_proposal_q   = DeviceBuffer(rows * 16 * drafts * sizeof(float));
+                CUDA_CHECK(ninfer::fill_and_wait(spec_proposal_ids.p, 0, spec_proposal_ids.bytes));
+                CUDA_CHECK(ninfer::fill_and_wait(spec_proposal_q.p, 0, spec_proposal_q.bytes));
+            }
             host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
                                                                sizeof(std::int32_t));
         }
@@ -665,6 +710,18 @@ struct SequenceCore<Instance>::Impl {
                     targets.view({columns, 1}), logits.view({logits.ne[0], columns, 1}), drafted,
                     extents, lengths, anchors, licensed, counts, accepted, vocab, config,
                     *sample_workspace, stream);
+                if constexpr (kRejection) {
+                    // The rejection-sampling acceptance's own finalize kernel, over scratch
+                    // proposal planes: loaded now like the others.
+                    const Tensor candidates(spec_proposal_ids.p, DType::I32,
+                                            {16, static_cast<std::int32_t>(k), 1});
+                    const Tensor proposal_q(spec_proposal_q.p, DType::FP32,
+                                            {16, static_cast<std::int32_t>(k), 1});
+                    ops::speculative_accept_sparse_drafts(
+                        targets.view({columns, 1}), logits.view({logits.ne[0], columns, 1}),
+                        drafted, candidates, proposal_q, extents, lengths, anchors, licensed,
+                        counts, accepted, vocab, config, {false}, *sample_workspace, stream);
+                }
             }
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
@@ -2959,14 +3016,27 @@ struct SequenceCore<Instance>::Impl {
                           instance.executor->draft(sequences, anchors, steps, drafted, confidence, s);
                       }) {
             // A Gumbel row (--gumbel-sampling above temperature 0) proposes the drafter's own
-            // draws under the target's noise (runtime/contract/draft_sampling.h); without one
-            // every row drafts greedily.
+            // draws under the target's noise (runtime/contract/draft_sampling.h), a sampled row
+            // under rejection sampling a draw of its proposal law; without one every row drafts
+            // greedily.
             std::vector<ops::SamplingConfig> samplers;
             for (const auto& request : rows) {
-                samplers.push_back(runtime::draft_sampling(*sample_row(*request).params));
+                const SampleRow row = sample_row(*request);
+                if (kRejection && raon_reject && row.params->temperature > 0.0F) {
+                    // The proposal the round's rejection-sampling verification takes: a draw of
+                    // the drafter's law, under the target's filters and penalties.
+                    samplers.push_back(runtime::proposal_sampling(
+                        *row.params, raon_reject_temp, raon_reject_filter,
+                        raon_reject_penalty && !row.exempt_penalties && row.counts,
+                        row.counts ? static_cast<std::int32_t*>(token_counts.p) +
+                                         std::size_t(row.slot) * domain
+                                   : nullptr));
+                } else {
+                    samplers.push_back(runtime::draft_sampling(*row.params));
+                }
             }
             if (std::none_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
-                    return c.draw == ops::kSampleDrawGumbel;
+                    return c.draw == ops::kSampleDrawGumbel || c.draw == ops::kSampleDrawProposal;
                 })) {
                 samplers.clear();
             }
@@ -3028,6 +3098,10 @@ struct SequenceCore<Instance>::Impl {
                                                  -50L, 200L)) / 100.0;
         raon_policy->set_regime(regime);
         raon_carry     = raon_env_switch("NINFER_RAON_CARRY", true);
+        raon_reject         = raon_env_switch("NINFER_RAON_REJECT", true);
+        raon_reject_temp    = float(std::clamp(raon_env_long("NINFER_RAON_REJECT_TEMP", 100), 5L, 400L)) / 100.0F;
+        raon_reject_filter  = raon_env_switch("NINFER_RAON_REJECT_FILTER", true);
+        raon_reject_penalty = raon_env_switch("NINFER_RAON_REJECT_PENALTY", true);
         raon_log_every = std::uint32_t(std::max(0L, raon_env_long("NINFER_RAON_ROUND_LOG", 512)));
     }
 
@@ -3036,11 +3110,13 @@ struct SequenceCore<Instance>::Impl {
     // them. The anchor's position and token pin the block to the fed ledger, so a request that was
     // rewound, restored or replaced finds nothing. False when the block is spent, missed, or not
     // this request's.
-    bool raon_leftover(const Request& r, std::vector<TokenId>& tokens, std::vector<float>& confidence) const {
+    bool raon_leftover(const Request& r, std::vector<TokenId>& tokens, std::vector<float>& confidence,
+                       std::size_t* confirmed = nullptr) const {
         if (r.feed.size() != 1) { return false; }
         const std::vector<TokenId>& fed = slots[r.slot].fed;
         const std::size_t m = runtime::confirmed_drafts(raon_block, r.id, r.position, fed, r.feed.front());
         if (m == 0) { return false; }
+        if (confirmed != nullptr) { *confirmed = m; }
         tokens.assign(raon_block.drafts.begin() + std::ptrdiff_t(m), raon_block.drafts.end());
         confidence.assign(raon_block.confidence.begin() + std::ptrdiff_t(m), raon_block.confidence.end());
         return true;
@@ -3088,6 +3164,12 @@ struct SequenceCore<Instance>::Impl {
                      t.plain_ms > 0 ? 1.0 / t.plain_ms : 0.0,
                      t.probing_plain ? "probing-plain" : t.drafting ? "drafting" : "plain", t.left,
                      t.pause);
+        if constexpr (kRejection) {
+            std::fprintf(stderr, " | reject %llu rounds, %llu of %llu drafts kept",
+                         static_cast<unsigned long long>(s.reject_rounds),
+                         static_cast<unsigned long long>(s.reject_accepted),
+                         static_cast<unsigned long long>(s.reject_drafted));
+        }
         if constexpr (requires { instance.executor->round_counters(); }) {
             const auto g = instance.executor->round_counters();
             std::fprintf(stderr,
@@ -3113,6 +3195,8 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::vector<TokenId>> proposals;
         // Model-drafted prefix of each proposal; zero marks a lookup-only proposal.
         std::vector<std::uint32_t> model_prefix;
+        round_plane_serial = 0;
+        round_plane_offset = 0;
         std::size_t decoding = 0;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
@@ -3280,7 +3364,8 @@ struct SequenceCore<Instance>::Impl {
                 // stepping and asking the drafter again.
                 std::vector<TokenId> left;
                 std::vector<float> left_conf;
-                if (raon_leftover(*raon_req, left, left_conf)) {
+                std::size_t left_from = 0;
+                if (raon_leftover(*raon_req, left, left_conf, &left_from)) {
                     const auto rem  = raon_req->output.model_token_budget_remaining(
                         raon_req->budget->remaining());
                     const int max_n = int(std::min<std::size_t>(left.size(), rem > 0 ? rem - 1 : 0));
@@ -3292,6 +3377,9 @@ struct SequenceCore<Instance>::Impl {
                         drafted.emplace_back(std::move(left));
                         raon_carried  = true;
                         raon_chosen_t = pick.t;
+                        // The leftover's proposal planes are the block's, from its step on.
+                        round_plane_serial = raon_block_serial;
+                        round_plane_offset = left_from;
                     } else {
                         ++raon_round.declined;
                     }
@@ -3301,6 +3389,10 @@ struct SequenceCore<Instance>::Impl {
                 const auto t_draft = Clock::now();
                 drafted            = drafter_proposals(drafting, window, raon_lone ? &raon_last_conf : nullptr);
                 const auto t_done  = Clock::now();
+                if constexpr (kRejection) {
+                    round_plane_serial = instance.executor->proposal_planes().serial;
+                    round_plane_offset = 0;
+                }
                 // The call is the drafter's graph and the wait for its drafts.
                 decode_device_wait_ns += elapsed_ns(t_draft, t_done);
                 if (raon_lone) {
@@ -3316,6 +3408,7 @@ struct SequenceCore<Instance>::Impl {
                 raon_drafted_round = true;
                 if (!raon_carried) {
                     // The whole block, for the rounds after this one to take what is left of.
+                    raon_block_serial = round_plane_serial;
                     raon_block = runtime::DraftBlock{.request         = raon_req->id,
                                                      .anchor_position = raon_req->position,
                                                      .anchor_token    = raon_req->feed.front(),
@@ -3774,6 +3867,25 @@ struct SequenceCore<Instance>::Impl {
         const auto t_sample0 = Clock::now();
         std::vector<SampleRow> rows;
         for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
+        // Rejection-sampling verification: a lone sampling request whose every verified draft is
+        // the drafter's own, its proposal still on the device (a lookup's drafts, and a draft of
+        // a proposal a later drafter run overwrote, verify by the coupled draw, which is exact for
+        // any draft). The drafts' candidates and probabilities are read in place.
+        bool sparse                       = false;
+        const std::int32_t* proposal_ids = nullptr;
+        const float* proposal_q          = nullptr;
+        if constexpr (kRejection) {
+            if (raon_reject && !tree && b == 1 && k >= 1 && draft_extents[0] == k &&
+                model_prefix[0] >= k && rows[0].params->temperature > 0.0F) {
+                const auto planes = instance.executor->proposal_planes();
+                if (round_plane_serial != 0 && planes.serial == round_plane_serial &&
+                    planes.steps >= round_plane_offset + k) {
+                    sparse       = true;
+                    proposal_ids = planes.ids + round_plane_offset * 16;
+                    proposal_q   = planes.q + round_plane_offset * 16;
+                }
+            }
+        }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
         auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
@@ -3868,7 +3980,9 @@ struct SequenceCore<Instance>::Impl {
                                        cudaMemcpyDeviceToHost, stream));
         }
         for (std::size_t j = 0; j < b; ++j) {
-            if (!rows[j].counts) { continue; }
+            // The rejection-sampling acceptance leaves the counts alone: the tokens the request
+            // keeps are counted below.
+            if (sparse || !rows[j].counts) { continue; }
             const std::size_t at = std::size_t(rows[j].slot) * domain * sizeof(std::int32_t);
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(counts_backup.p) + at,
                                        static_cast<const std::byte*>(token_counts.p) + at,
@@ -3876,7 +3990,8 @@ struct SequenceCore<Instance>::Impl {
                                        cudaMemcpyDeviceToDevice, stream));
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
-        ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
+        // A sampling row's acceptance never reads the argmax.
+        if (!sparse) { ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream); }
         auto* host = staged + b * (k + 2);
         std::array<std::int32_t, 16> path{};
         if (tree) {
@@ -3904,10 +4019,26 @@ struct SequenceCore<Instance>::Impl {
             {
                 auto scope = sample_workspace->scope();
                 const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
-                ops::speculative_accept_coupled_drafts(
-                    targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
-                    accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                    stream, &column_starts);
+                if constexpr (kRejection) {
+                    if (sparse) {
+                        const Tensor candidate_ids(const_cast<std::int32_t*>(proposal_ids),
+                                                   DType::I32,
+                                                   {16, static_cast<std::int32_t>(k), rows_n});
+                        const Tensor q(const_cast<float*>(proposal_q), DType::FP32,
+                                       {16, static_cast<std::int32_t>(k), rows_n});
+                        ops::speculative_accept_sparse_drafts(
+                            targets, logits, drafted, candidate_ids, q, extents, lengths,
+                            round_anchors, licensed, counts, accepted,
+                            static_cast<std::int32_t>(domain), device_config, {false},
+                            *sample_workspace, stream, &column_starts);
+                    }
+                }
+                if (!sparse) {
+                    ops::speculative_accept_coupled_drafts(
+                        targets, logits, drafted, extents, lengths, round_anchors, licensed,
+                        counts, accepted, static_cast<std::int32_t>(domain), device_config,
+                        *sample_workspace, stream, &column_starts);
+                }
             }
             CUDA_CHECK(
                 cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
@@ -3962,6 +4093,11 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
             r.speculative.rounds += 1;
+            if (sparse) {
+                ++raon_round.reject_rounds;
+                raon_round.reject_drafted += draft_extents[j];
+                raon_round.reject_accepted += std::uint32_t(drafts_n);
+            }
             if (trace) trace->draft(draft_extents[j], std::uint32_t(drafts_n));
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
@@ -4002,7 +4138,17 @@ struct SequenceCore<Instance>::Impl {
             const bool rewound = r.words_rewind.has_value();
             kept[j] = rewound ? taken + 1 : std::max<std::uint32_t>(taken, 1);
             const std::uint32_t counted = rewound ? taken : kept[j];
-            if (counted < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
+            if (sparse) {
+                // The acceptance counted nothing; the request's counts take the tokens it kept.
+                if (counted > 0 && active(request) && rows[j].counts) {
+                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
+                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
+                                          std::size_t(r.slot) * domain,
+                                      DType::I32, {static_cast<std::int32_t>(domain)});
+                    ops::increment_token_counts(ids, row_counts, stream);
+                }
+            } else if (counted < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
                 // The acceptance counted the whole run; the request keeps only its prefix.
                 const std::size_t at = std::size_t(r.slot) * domain * sizeof(std::int32_t);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(token_counts.p) + at,
