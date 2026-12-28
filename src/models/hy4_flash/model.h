@@ -12,6 +12,7 @@
 #include "models/expert_parallel.h"
 #include "models/hy4_flash/config.h"
 #include "models/hy4_flash/bf16e4_head.h"
+#include "models/hy4_flash/dense_requant.h"
 #include "models/hy4_flash/engram.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -138,6 +139,9 @@ public:
     }
     [[nodiscard]] const MmapEmbedding& mmap_embedding() const noexcept { return mmap_embedding_; }
     [[nodiscard]] const Bf16E4HeadSource& bf16e4_head_source() const noexcept { return bf16e4_head_source_; }
+    [[nodiscard]] const RequantMatrix& requant_matrix(WeightId id) const {
+        return dense_requant_.at(requant_weight_index(id));
+    }
     [[nodiscard]] const std::optional<EngramTableSource>& engram_table() const noexcept {
         return engram_table_;
     }
@@ -170,6 +174,7 @@ private:
     std::optional<EngramTableSource> engram_table_;
     MmapEmbedding mmap_embedding_;
     Bf16E4HeadSource bf16e4_head_source_;
+    DenseRequantPool dense_requant_;
 };
 
 [[nodiscard]] bool is_hy4_flash(const artifact::Reader& reader);

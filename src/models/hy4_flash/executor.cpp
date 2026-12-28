@@ -100,6 +100,18 @@ struct LinearMatrix {
 
 LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
     LinearMatrix m;
+    if (is_requant_weight_id(id)) {
+        const auto& rq = model.requant_matrix(id);
+        m.w.qtype      = rq.qtype;
+        m.w.n          = rq.rows;
+        m.w.k          = rq.cols;
+        m.w.qdata      = rq.device_ptr;
+        m.rows         = rq.rows;
+        m.k            = rq.cols;
+        m.ggml         = ops::detail::gguf_type(rq.qtype);
+        m.row_bytes    = rq.row_bytes;
+        return m;
+    }
     const auto& bw = model.weight(id);
     if (has_use) {
         m.w = ops::prepare_linear_weight(model.input(id)).weight;
@@ -1405,7 +1417,8 @@ struct Executor::Impl {
         if (T <= gguf::vector_columns(m.ggml)) {
             const bool guard = gguf::vector_activation_f16_sums(m.ggml);
             const void* act_p = d_mat_act.p;
-            if (cached_q8 != nullptr && !guard && m.w.qtype == QType::GGUF_Q8_0) {
+            if (cached_q8 != nullptr && !guard &&
+                (m.w.qtype == QType::GGUF_Q8_0 || m.w.qtype == QType::GGUF_Q6_K)) {
                 act_p = cached_q8;
             } else {
                 const __nv_bfloat16* xin = x;
@@ -1762,7 +1775,8 @@ struct Executor::Impl {
                          items.size() <= std::size_t(gguf::kMaxVectorJobs);
         if (can_batch) {
             const LinearMatrix& m0 = *items[0].m;
-            if (m0.is_bf16 || m0.w.qtype != QType::GGUF_Q8_0 ||
+            if (m0.is_bf16 ||
+                (m0.w.qtype != QType::GGUF_Q8_0 && m0.w.qtype != QType::GGUF_Q6_K) ||
                 T < 1 || T > gguf::vector_columns(m0.ggml) ||
                 gguf::vector_activation_f16_sums(m0.ggml)) {
                 can_batch = false;
@@ -1797,7 +1811,8 @@ struct Executor::Impl {
     // Helper: quantize a Q8_1 activation buffer once for sibling Q8_0 decode projections.
     const void* maybe_cache_q8(const LinearMatrix& ref, const __nv_bfloat16* x, int T,
                                DeviceBuffer& dst) {
-        if (!cache_q8_act_enabled || ref.is_bf16 || ref.w.qtype != QType::GGUF_Q8_0 ||
+        if (!cache_q8_act_enabled || ref.is_bf16 ||
+            (ref.w.qtype != QType::GGUF_Q8_0 && ref.w.qtype != QType::GGUF_Q6_K) ||
             T < 1 || T > kMaxDecodeGraphT || T > gguf::vector_columns(ref.ggml) ||
             gguf::vector_activation_f16_sums(ref.ggml) || dst.p == nullptr) {
             return nullptr;
