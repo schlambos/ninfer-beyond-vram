@@ -2,6 +2,7 @@
 
 #include "core/expert_disk.h"
 #include "core/expert_route_bias.h"
+#include "core/expert_split.h"
 #include "core/expert_tier.h"
 
 #include <cuda_runtime.h>
@@ -146,6 +147,11 @@ struct ExpertCpuOptions {
     // round's victims leave their slots when the swap is queued, so a queue the paced drain cannot
     // empty only loses hits.
     std::uint32_t round_queue_max = 0;
+    // How `balance` prices a call: the CPU's pair cost, what a copy costs the call besides its
+    // line, the DMA's contention with the CPU's reads, the probes of the unused side and the
+    // width that is a single token's (core/expert_split.h). The defaults are the balanced split
+    // as it was.
+    ExpertSplitOptions split{};
 };
 
 // Fixed-size per-blob pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
@@ -242,6 +248,9 @@ struct ExpertDeliveryOptions {
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
+    // How the service thread polls for a request once 500 ms have passed since its last call
+    // (core/expert_split.h); the default is the 20 us sleep it always took.
+    ExpertIdlePoll idle{};
     std::shared_ptr<RouteTrace> trace;
 };
 // ExpertDeliveryOptions::residents from what the owner placed on the device: its share of the
