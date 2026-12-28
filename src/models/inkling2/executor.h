@@ -322,6 +322,8 @@ public:
                     std::span<std::byte* const> pages, std::size_t page_bytes);
 
     // Whether prompt calls may carry images.
+    void prompt_phase(bool active, std::uint32_t reused_tokens = 0,
+                      std::uint32_t total_tokens = 0);
     [[nodiscard]] bool vision() const noexcept;
     // The span rows of an image of grid_w x grid_h patches (BF16 [grid_h * grid_w][patch
     // features], row-major) into `out` (BF16 [rows][hidden], host memory); returns the rows.

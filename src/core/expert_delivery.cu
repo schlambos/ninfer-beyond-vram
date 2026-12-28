@@ -533,6 +533,18 @@ struct ExpertDelivery::Impl {
     bool previous_wide          = false;
     // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
     bool settle_pending         = false;
+    // Continuation-aware prompt residency (ported/adapted from capy-flash 9a871e94).
+    static constexpr double kKeepMinCached         = 0.5;
+    static constexpr std::uint32_t kBoostPasses    = 16;
+    bool prompt_active                             = false;
+    bool prompt_new                                = true;
+    bool pending_prompt                            = false;
+    bool lent_saved_this_prompt                    = false;
+    bool shrink_saved_this_prompt                  = false;
+    std::uint32_t boost_passes_left                = 0;
+    std::vector<std::vector<std::uint32_t>> pending_prompt_counts;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_lent_profile;
+    std::vector<std::pair<std::size_t, std::int32_t>> saved_shrink_profile;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
     bool call_wide              = false;
@@ -1267,6 +1279,22 @@ struct ExpertDelivery::Impl {
     // A wide call takes bank k back: the experts of its slots leave (the call read their entries
     // as misses).
     void reclaim_bank(int k, ExpertDeliveryStats& delta) {
+        if (!lent_saved_this_prompt) {
+            struct Saved { std::uint64_t used; float count; std::size_t li; std::int32_t e; };
+            std::vector<Saved> rec;
+            rec.reserve(per_bank);
+            for (std::uint32_t i = 0; i < per_bank; ++i) {
+                const auto& slot = lent_slots[std::size_t(k) * per_bank + i];
+                if (slot.layer < 0) { continue; }
+                const auto li = std::size_t(slot.layer);
+                rec.push_back({slot.used, tier ? tier->count(li, slot.expert) : 0.0F, li, slot.expert});
+            }
+            std::stable_sort(rec.begin(), rec.end(), [](const Saved& a, const Saved& b) {
+                if (a.used != b.used) { return a.used > b.used; }
+                return a.count > b.count;
+            });
+            for (const auto& s : rec) { saved_lent_profile.emplace_back(s.li, s.e); }
+        }
         for (std::uint32_t i = 0; i < per_bank; ++i) {
             const auto& slot = lent_slots[std::size_t(k) * per_bank + i];
             if (slot.layer < 0) { continue; }
@@ -1996,9 +2024,10 @@ struct ExpertDelivery::Impl {
                 ++delta.cpu_bg_skip_lent;
                 continue;
             }
-            if (clayer.cpu_misses.empty() ||
+            const bool boost_free = boost_passes_left > 0 && !pool_of(cand.layer).free.empty();
+            if (!boost_free && (clayer.cpu_misses.empty() ||
                 clayer.cpu_misses[std::size_t(cand.expert)] <
-                    std::min<std::uint32_t>(255, options.cpu.promote_misses + 1)) {
+                    std::min<std::uint32_t>(255, options.cpu.promote_misses + 1))) {
                 ++delta.cpu_bg_skip_one_off;
                 continue;
             }
@@ -2023,7 +2052,8 @@ struct ExpertDelivery::Impl {
             float victim_count     = 0.0F;
             ExpertTier::Victim victim;
             if (has_free) {
-                if (cand_count < tier->options().min_count) {
+                const float min_c = boost_passes_left > 0 ? 1.0F : tier->options().min_count;
+                if (cand_count < min_c) {
                     ++delta.cpu_bg_skip_unprofitable;
                     continue;
                 }
@@ -2063,9 +2093,15 @@ struct ExpertDelivery::Impl {
         });
         std::uint32_t selected       = 0;
         std::uint64_t selected_bytes = 0;
+        const std::uint32_t fill_cap = boost_passes_left > 0
+            ? std::max<std::uint32_t>(options.cpu.bg_fills_per_token * 2u, 8u)
+            : options.cpu.bg_fills_per_token;
+        const std::uint64_t byte_cap = boost_passes_left > 0
+            ? options.cpu.bg_fill_max_bytes * 2u
+            : options.cpu.bg_fill_max_bytes;
         for (const auto& item : eligible) {
-            if (selected >= options.cpu.bg_fills_per_token ||
-                selected_bytes + item.bytes > options.cpu.bg_fill_max_bytes) {
+            if (selected >= fill_cap ||
+                selected_bytes + item.bytes > byte_cap) {
                 ++delta.cpu_bg_skip_budget;
                 continue;
             }
@@ -2445,7 +2481,7 @@ struct ExpertDelivery::Impl {
         // A prompt's first wide call clears the CPU-miss history: what the last reply kept
         // computing on the CPU is no evidence about this one. A small wide call inside a reply
         // (a thinking-control feed) is not a prompt and clears nothing.
-        if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide) {
+        if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide && prompt_new) {
             cpu_passes = 0;
             for (auto& l : layers) {
                 std::fill(l.cpu_misses.begin(), l.cpu_misses.end(), std::uint8_t{0});
@@ -2458,6 +2494,22 @@ struct ExpertDelivery::Impl {
         }
         // The bank filled ahead is this call's, or any other layer's call may take it.
         if (!wide || previous_layer != std::int64_t(li)) { leave_ahead(); }
+        if (!wide && previous_wide && pending_prompt) {
+            if (prompt_new && options.top_k != 0) {
+                std::lock_guard lock(mutex);
+                for (std::size_t l = 0; l < layers.size(); ++l) {
+                    if (l < pending_prompt_counts.size() && !pending_prompt_counts[l].empty() &&
+                        pool_of(l).count != 0) {
+                        tier->prompt(l, std::span(pending_prompt_counts[l].data(),
+                                                  pending_prompt_counts[l].size()),
+                                     float(options.top_k));
+                        settle_pending = true;
+                    }
+                }
+            }
+            pending_prompt = false;
+            pending_prompt_counts.clear();
+        }
         previous_layer = std::int64_t(li);
         previous_wide  = wide;
         const bool new_pass = !wide && last_narrow >= 0 && std::int64_t(li) < last_narrow;
@@ -2498,6 +2550,7 @@ struct ExpertDelivery::Impl {
                 for (auto& c : l.cpu_misses) { c >>= 1; }
             }
         }
+        if (!wide && new_pass && boost_passes_left > 0) { --boost_passes_left; }
         if (!wide && new_pass && li == 0) { bg_candidates.clear(); }
         const std::vector<std::int32_t> no_cpu;
         const auto& cpu = cpu_operands ? cpu_share(li, needed, held, promoting) : no_cpu;
@@ -2513,7 +2566,8 @@ struct ExpertDelivery::Impl {
                     auto& misses             = layer.cpu_misses[std::size_t(e)];
                     const std::uint8_t prior = misses;
                     if (misses < std::uint8_t{255}) { ++misses; }
-                    if (prior < options.cpu.promote_misses) {
+                    const bool boost_free = boost_passes_left > 0 && !pool_of(li).free.empty();
+                    if (!boost_free && prior < options.cpu.promote_misses) {
                         ++delta.cpu_bg_skip_one_off;
                     } else {
                         ++delta.cpu_bg_nominations;
@@ -2687,11 +2741,16 @@ struct ExpertDelivery::Impl {
         // A small wide call's routes stay out of the tier: joined and settled, a control feed's
         // near-uniform experts would evict the surrounding decode's hot set at the reply's first
         // token, for a placement the decode's own rounds reach within a few passes anyway.
-        if (!call_small_wide && options.top_k != 0 && pool_of(li).count != 0) {
-            std::lock_guard lock(mutex);
-            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
-                         float(options.top_k));
-            settle_pending = true;
+        if (!call_small_wide && options.top_k != 0 && pool_of(li).count != 0 && prompt_new) {
+            if (pending_prompt_counts.size() != layers.size()) {
+                pending_prompt_counts.resize(layers.size());
+            }
+            auto& acc = pending_prompt_counts[li];
+            if (acc.size() != layer.source.experts.size()) {
+                acc.assign(layer.source.experts.size(), 0u);
+            }
+            for (std::size_t e = 0; e < acc.size(); ++e) { acc[e] += call_count[e]; }
+            pending_prompt = true;
         }
         if (pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
@@ -2957,7 +3016,13 @@ struct ExpertDelivery::Impl {
             std::stable_sort(held.begin(), held.end(), [&](std::int32_t a, std::int32_t b) {
                 return rank_of(a) > rank_of(b);
             });
-            for (std::size_t i = keep[p]; i < held.size(); ++i) { evict(held[i], delta); }
+            for (std::size_t i = keep[p]; i < held.size(); ++i) {
+                const auto& sv = slots[std::size_t(held[i])];
+                if (prompt_active && !prompt_new && !shrink_saved_this_prompt && sv.layer >= 0) {
+                    saved_shrink_profile.emplace_back(std::size_t(sv.layer), sv.expert);
+                }
+                evict(held[i], delta);
+            }
             held.resize(std::min<std::size_t>(held.size(), keep[p]));
             std::vector<std::int32_t> inside;
             for (std::int32_t s = end - 1; s >= pool.first; --s) {
@@ -3129,6 +3194,144 @@ void ExpertDelivery::check() const { impl_->check(); }
 void ExpertDelivery::drain() {
     impl_->quiesce();
     impl_->check();
+}
+
+bool ExpertDelivery::service_submits() const noexcept { return !impl_->copy_kernel; }
+
+void ExpertDelivery::prompt_phase(bool active, std::uint32_t reused_tokens,
+                                  std::uint32_t total_tokens) {
+    auto& p = *impl_;
+    if (p.released || p.all_resident) { return; }
+    if (active) {
+        if (p.prompt_active) { return; }
+        drain();
+        std::lock_guard lock(p.mutex);
+        p.prompt_active = true;
+        p.prompt_new = (total_tokens == 0u) ||
+                       (double(reused_tokens) < Impl::kKeepMinCached * double(total_tokens));
+        p.pending_prompt = false;
+        p.lent_saved_this_prompt = false;
+        p.shrink_saved_this_prompt = false;
+        p.saved_lent_profile.clear();
+        p.saved_shrink_profile.clear();
+        for (auto& c : p.pending_prompt_counts) { std::fill(c.begin(), c.end(), 0u); }
+        return;
+    }
+    if (!p.prompt_active) { return; }
+    drain();
+    DeviceBinding bind(p.rank.device);
+    std::lock_guard lock(p.mutex);
+    p.prompt_active = false;
+    p.lent_saved_this_prompt = true;
+    p.shrink_saved_this_prompt = true;
+    ExpertDeliveryStats delta;
+    if (p.prompt_new && p.pending_prompt && p.options.top_k != 0) {
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            if (p.pool_of(li).count == 0 || li >= p.pending_prompt_counts.size() ||
+                p.pending_prompt_counts[li].empty()) { continue; }
+            p.tier->prompt(li, std::span(p.pending_prompt_counts[li]), float(p.options.top_k));
+            std::fill(p.pending_prompt_counts[li].begin(), p.pending_prompt_counts[li].end(), 0u);
+        }
+        p.settle_pending = true;
+        p.pending_prompt = false;
+    }
+    bool any_changed = false;
+    if (p.per_bank) {
+        for (std::size_t b = 0; b < p.banks.size(); ++b) {
+            if (!p.bank_lent[b]) {
+                p.lend_bank(int(b));
+                any_changed = true;
+            }
+        }
+        if (any_changed) { p.quiet_passes = 2; }
+    }
+    const auto in_ram = [&](std::size_t li, std::int32_t e) -> bool {
+        for (const auto& blob : p.layers[li].source.experts[std::size_t(e)]) {
+            if (blob.pinned) { continue; }
+            if (blob.extents.empty()) { return false; }
+            for (const auto& ext : blob.extents) {
+                if (ext.memory == nullptr) { return false; }
+            }
+        }
+        return true;
+    };
+    auto refill_order = !p.prompt_new ? p.saved_shrink_profile : std::vector<std::pair<std::size_t, std::int32_t>>{};
+    if (!p.prompt_new) {
+        for (const auto& it : p.saved_lent_profile) { refill_order.push_back(it); }
+    } else {
+        struct Hot { float c; std::size_t li; std::int32_t e; };
+        std::vector<Hot> hots;
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            const auto E = std::int32_t(p.layers[li].source.experts.size());
+            for (std::int32_t e = 0; e < E; ++e) {
+                if (p.layers[li].slot_of[std::size_t(e)] >= 0 || p.layers[li].lent_of[std::size_t(e)] >= 0) { continue; }
+                const float c = p.tier ? p.tier->count(li, e) : 0.0F;
+                if (c > 0.0F) { hots.push_back({c, li, e}); }
+            }
+        }
+        std::stable_sort(hots.begin(), hots.end(), [](const Hot& a, const Hot& b) { return a.c > b.c; });
+        for (const auto& h : hots) { refill_order.emplace_back(h.li, h.e); }
+    }
+    std::vector<std::int32_t> free_lent;
+    if (p.per_bank) {
+        for (std::size_t b = 0; b < p.bank_lent.size(); ++b) {
+            if (!p.bank_lent[b]) { continue; }
+            for (std::uint32_t i = 0; i < p.per_bank; ++i) {
+                const auto l = std::int32_t(b * p.per_bank + i);
+                if (p.lent_slots[std::size_t(l)].layer < 0) { free_lent.push_back(l); }
+            }
+        }
+    }
+    std::size_t lent_cursor = 0;
+    for (const auto& [li, e] : refill_order) {
+        if (li >= p.layers.size() || e < 0 || std::size_t(e) >= p.layers[li].slot_of.size()) { continue; }
+        auto& layer = p.layers[li];
+        if (layer.slot_of[std::size_t(e)] >= 0 || layer.lent_of[std::size_t(e)] >= 0) { continue; }
+        if (!in_ram(li, e)) { continue; }
+        auto& pool = p.pool_of(li);
+        if (!pool.free.empty()) {
+            const auto s = pool.free.back();
+            pool.free.pop_back();
+            p.occupy(s, li, e, false);
+            auto& written   = p.slots[std::size_t(s)].written;
+            std::byte* base = p.slot_base(s);
+            const auto& blobs = layer.source.experts[std::size_t(e)];
+            for (std::size_t b = 0; b < blobs.size(); ++b) {
+                p.add_piece(base + pool.offset[b], blobs[b]);
+                if (written[b] > blobs[b].bytes) {
+                    p.zeroes.push_back({base + pool.offset[b] + blobs[b].bytes, written[b] - blobs[b].bytes});
+                }
+                written[b] = blobs[b].bytes;
+            }
+            p.point_slot(li, e, s);
+            ++delta.admissions;
+            any_changed = true;
+        } else if (lent_cursor < free_lent.size()) {
+            const auto l = free_lent[lent_cursor++];
+            p.admit_lent(l, li, e, delta);
+            any_changed = true;
+        }
+        if (p.pieces.size() >= 256) {
+            p.flush_pieces(delta, p.copies);
+            p.launch(p.copies);
+            p.finish(p.copies);
+        }
+    }
+    if (any_changed || !p.pieces.empty() || !p.zeroes.empty() || p.ranges_dirty) {
+        p.flush_pieces(delta, p.copies);
+        if (p.ranges_dirty) {
+            p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(), p.host_ranges->size(),
+                       cudaMemcpyHostToDevice);
+            p.ranges_dirty = false;
+        }
+        p.upload_tables();
+        p.launch(p.copies);
+        p.finish(p.copies);
+    }
+    p.saved_lent_profile.clear();
+    p.saved_shrink_profile.clear();
+    p.boost_passes_left = Impl::kBoostPasses;
+    p.add(delta);
 }
 void ExpertDelivery::invalidate() {
     auto& p = *impl_;

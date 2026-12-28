@@ -379,6 +379,11 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
+    // Continuation-aware prompt phase notification (ported/adapted from capy-flash
+    // 9a871e94 m5_experts.h/.cpp & qwen4_experts.h/.cpp).
+    void prompt_phase(bool active, std::uint32_t reused_tokens = 0,
+                      std::uint32_t total_tokens = 0);
+    [[nodiscard]] bool service_submits() const noexcept;
     void invalidate();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency

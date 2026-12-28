@@ -4,6 +4,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/prompt_steps.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
@@ -1853,12 +1854,16 @@ struct Inkling2Core::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
+                instance.executor->prompt_phase(
+                    true, prefilling->reused,
+                    static_cast<std::uint32_t>(prefilling->prompt_tokens.size()));
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
+        instance.executor->prompt_phase(false);
         decode_step();
         return true;
     }
@@ -1884,7 +1889,8 @@ struct Inkling2Core::Impl {
             })) {
             step = chunk;
         }
-        return std::min(step, until - r.prefilled);
+        const std::uint32_t remaining = until - r.prefilled;
+        return remaining > step ? balanced_prompt_step(remaining, step, false, 128U) : remaining;
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured

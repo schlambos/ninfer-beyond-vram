@@ -13,6 +13,7 @@
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/tensor_parallel.h"
+#include "core/prompt_steps.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
 #include "models/divided_head.h"
@@ -841,8 +842,9 @@ struct Executor::Impl {
     // The weight read-ahead of narrow decode calls over GGUF rows, with device experts on one
     // device. An RTX 3090's L2 cache admits no launch (ops::weight_read_ahead_budget).
     void plan_ahead() {
-        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel() ||
-            bf16_rows) {
+        if (model.expert_parallel() || bf16_rows) { return; }
+        if (model.expert_residency() != ExpertResidency::Device &&
+            (!delivery || delivery->service_submits())) {
             return;
         }
         ahead = std::make_unique<models::WeightReadAhead>();
@@ -871,22 +873,25 @@ struct Executor::Impl {
     // Visit v's launch, at its start, in a call of `rows` rows: its layer's output projection and
     // router, then the next visit's query, key and value rows where the room holds them too.
     // Nothing where it does not hold the visit's own.
-    void read_weights_ahead(std::size_t v, int rows, bool guessed) {
+    // Retimed L2 prefetch (adapted from capy-flash v0.21.0 9a871e94 residual.h/moe.h):
+    // visit v's output+router preload before visit v; visit v+1's Q/K/V preload AFTER
+    // visit v's routed experts finish so routed experts do not evict next-visit weights.
+    void read_weights_ahead_visit(std::size_t v, int rows, bool guessed) {
         const LayerPlan& p      = layers[visits[v].layer];
-        const std::int64_t room = ahead_room(p, rows, guessed);
+        const std::int64_t room = std::max<std::int64_t>(ahead_room(p, rows, guessed), ahead->budget() / 2);
         models::WeightSpans spans;
         spans.add(p.output);
         spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4);
-        if (spans.bytes() > room) { return; }
-        if (v + 1 < main_visits) {
-            const LayerPlan& n = layers[visits[v + 1].layer];
-            models::WeightSpans next;
-            for (const Weight& w : n.query) { next.add(w); }
-            next.add(n.key);
-            next.add(n.value);
-            if (spans.bytes() + next.bytes() <= room) { spans.add(next); }
-        }
-        ahead->launch(spans, stream);
+        if (spans.bytes() <= room) { ahead->launch(spans, stream); }
+    }
+    void read_weights_ahead_next(std::size_t next_v) {
+        if (next_v >= main_visits) { return; }
+        const LayerPlan& n = layers[visits[next_v].layer];
+        models::WeightSpans next;
+        for (const Weight& w : n.query) { next.add(w); }
+        next.add(n.key);
+        next.add(n.value);
+        if (next.bytes() <= ahead->budget()) { ahead->launch(next, stream); }
     }
 
     void plan_guess() {
@@ -4326,7 +4331,9 @@ struct Executor::Impl {
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, const ScoreRows& score = {}) {
         const int n = int(tokens.size());
-        const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
+        const int max_c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
+        const int c = int(balanced_prompt_step(std::uint32_t(n), std::uint32_t(max_c),
+                                               score.take == nullptr && !model.expert_banks().empty(), 128U));
         const int last_t = n - (n - 1) / c * c;
         if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
@@ -4352,8 +4359,10 @@ struct Executor::Impl {
         // so a span shrinks the expert cache by one call less and the prompt keeps the
         // experts that shrink would have evicted and its banks then recopied.
         const bool first_in_workspace = span_borrow && n > c;
-        const std::size_t borrow_bytes =
-            span_buffers(std::size_t(n)) - (first_in_workspace ? call_bytes(c) : 0);
+        std::size_t borrow_bytes = 0;
+        for (int row = first_in_workspace ? c : 0; row < n; row += c) {
+            borrow_bytes += call_bytes(std::min(c, n - row));
+        }
         DeviceBuffer* borrowed = nullptr;
         if (span_borrow) {
             if (span_held.p && span_held.bytes < borrow_bytes) {
@@ -4612,9 +4621,11 @@ struct Executor::Impl {
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
         const bool ahead_call = ahead != nullptr && !c.chunk && c.q8;
+        if (ahead_call) { read_weights_ahead_next(0); }
         for (std::size_t v = 0; v < main_visits; ++v) {
-            if (ahead_call) { read_weights_ahead(v, c.t, c.guess); }
+            if (ahead_call) { read_weights_ahead_visit(v, c.t, c.guess); }
             visit(c, v);
+            if (ahead_call && v + 1 < main_visits) { read_weights_ahead_next(v + 1); }
             if (spine) {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
             }
@@ -5370,6 +5381,13 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
     return impl_->rewind(sequence, tokens);
 }
 
+void Executor::prompt_phase(bool active, std::uint32_t reused_tokens,
+                            std::uint32_t total_tokens) {
+    if (!active) { impl_->release_prompt_memory(); }
+    if (impl_->delivery && impl_->options.sequences == 1) {
+        impl_->delivery->prompt_phase(active, reused_tokens, total_tokens);
+    }
+}
 bool Executor::vision() const noexcept { return impl_->tower != nullptr; }
 
 std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
