@@ -56,6 +56,9 @@ from .neutrino2 import build_model as build_neutrino2
 from .sources.fermion import FermionDraftSource, FermionSource
 from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
 from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
+from .raon1 import ARCHITECTURES as RAON1_ARCHITECTURES
+from .raon1 import RECIPES as RAON1_RECIPES
+from .raon1 import build_model as build_raon1
 from .muse_glimmer import build_model as build_muse_glimmer
 from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
