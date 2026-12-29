@@ -571,6 +571,273 @@ struct ExpertDelivery::Impl {
     std::unique_ptr<HostExpertCache> host_cache;
     bool host_exclusive         = true;
     bool host_prewarm           = true;
+    // Hidden-state router lookahead (ported from rectified/qlayer2, adapted for native STQ+Q4):
+    // GPU writes predicted (layer, expert, weight) into mapped ExpertLookaheadRing; worker
+    // submits Group-1 async io_uring O_DIRECT reads straight into HostExpertCache (zero copy,
+    // zero QD=0 drain with Group-0 demand reads).
+    static constexpr std::uint64_t kLaTagBit     = (1ULL << 63);
+    static constexpr std::size_t   kAsyncLaSlots = 32;
+    struct AsyncLaSlot {
+        int          li     = -1;
+        int          exp    = -1;
+        std::int32_t hslot  = -1;
+        int          rem    = 0;
+        bool         failed = false;
+        std::array<std::uint8_t, 64>  chunk_drive{};
+        std::array<std::uint64_t, 64> chunk_bytes{};
+    };
+    bool          la_enabled        = false;
+    bool          calibrated_la     = false;
+    bool          layer_la          = false;
+    std::uint32_t la_nvme_k_pre1    = 3;
+    std::uint32_t la_nvme_k_post1   = 3;
+    std::uint32_t la_nvme_k_pre2    = 3;
+    std::uint32_t la_nvme_k_pre3    = 2;
+    std::uint32_t la_nvme_max_inf   = 8;
+    float         la_nvme_min_w     = 0.18F;
+    float         la_nvme_min_w_l2  = 0.25F;
+    float         la_nvme_min_w_l3  = 0.32F;
+    ExpertLookaheadRing* la_ring_host = nullptr;
+    ExpertLookaheadRing* la_ring_dev  = nullptr;
+    DeviceBuffer         d_la_seq;
+    std::uint32_t        la_last_seq     = 0;
+    std::size_t          la_max_experts  = 0;
+    std::uint32_t        la_inflight     = 0;
+    std::size_t          la_slot_cursor  = 0;
+    std::array<AsyncLaSlot, kAsyncLaSlots> la_slots{};
+    std::vector<std::int16_t>              la_inflight_map;
+    std::uint64_t la_nvme_issued    = 0;
+    std::uint64_t la_nvme_committed = 0;
+    std::uint64_t la_nvme_filtered  = 0;
+    std::uint8_t  la_drive_rr       = 0;
+
+    // Generalized qlayer2 calibrated lookahead floor (ported from qlayer2 score.inc/layer.inc,
+    // extended so STQ and mixed Q4/STQ expert sizes map to the small-expert class rather than 0).
+    float issue_floor(bool gpu, std::size_t li, unsigned q, std::size_t depth) const {
+        if (!calibrated_la || li >= layers.size() || layers[li].source.experts.empty()) {
+            return 0.0F;
+        }
+        #include "core/score.inc"
+        #include "core/layer.inc"
+        const auto& blobs = layers[li].source.experts.front();
+        std::uint64_t bytes = 0;
+        for (const auto& b : blobs) { bytes += b.bytes; }
+        if (bytes == 0) { return 0.0F; }
+        const unsigned large = (bytes >= 4200000ULL) ? 1U : 0U;
+        const unsigned width = std::min(q, 8U);
+        if (layer_la && li < 41) {
+            return gpu ? gpu_layer_cut[li][width][large][std::min<std::size_t>(4, depth + 1)]
+                       : nvme_layer_cut[li][width][large][std::min<std::size_t>(10, depth + 1)];
+        }
+        return gpu ? gpu_cut[width][large][std::min<std::size_t>(4, depth + 1)]
+                   : nvme_cut[width][large][std::min<std::size_t>(10, depth + 1)];
+    }
+
+    void handle_la_cqe(std::uint64_t tag, const QueuedReadResult& res) noexcept {
+        const std::size_t sidx = std::size_t((tag >> 16) & 0xFFFFULL);
+        const std::size_t cidx = std::size_t(tag & 0xFFFFULL);
+        if (sidx >= kAsyncLaSlots) { return; }
+        auto& sl = la_slots[sidx];
+        if (cidx < sl.chunk_drive.size()) {
+            drive_inflight_bytes[sl.chunk_drive[cidx]].fetch_sub(
+                sl.chunk_bytes[cidx], std::memory_order_relaxed);
+        }
+        if (res.error != 0 || res.fate != QueuedReadFate::Completed) { sl.failed = true; }
+        if (sl.rem > 0 && --sl.rem == 0) {
+            if (la_inflight > 0) { --la_inflight; }
+            if (sl.li >= 0 && sl.exp >= 0) {
+                const std::size_t k = std::size_t(sl.li) * la_max_experts + std::size_t(sl.exp);
+                if (k < la_inflight_map.size() && la_inflight_map[k] == std::int16_t(sidx)) {
+                    la_inflight_map[k] = -1;
+                }
+            }
+            if (host_cache && sl.hslot >= 0) {
+                if (!sl.failed) {
+                    host_cache->stage_commit(sl.hslot, /*force_main=*/false);
+                    ++la_nvme_committed;
+                } else {
+                    host_cache->stage_abort(sl.hslot);
+                }
+            }
+            sl.li     = -1;
+            sl.exp    = -1;
+            sl.hslot  = -1;
+            sl.failed = false;
+        }
+    }
+
+    void drain_lookahead_nvme() noexcept {
+        if (!direct_queue || !la_enabled) { return; }
+        if (la_inflight == 0) { return; }
+        const auto cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+            if ((tag & kLaTagBit) != 0) { handle_la_cqe(tag, res); }
+        };
+        direct_queue->wait_async_group(1, cb);
+    }
+
+    void poll_lookahead_nvme() noexcept {
+        if (!la_enabled || !la_ring_host || !direct_queue || !host_cache) { return; }
+        const auto cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
+            if ((tag & kLaTagBit) != 0) { handle_la_cqe(tag, res); }
+        };
+        direct_queue->poll_async(cb);
+        const std::uint32_t latest =
+            __atomic_load_n(&la_ring_host->latest_seq, __ATOMIC_ACQUIRE);
+        if (latest == 0 || latest == la_last_seq) { return; }
+        std::uint32_t start = la_last_seq + 1;
+        if (latest > kExpertLookaheadRingSize && start + kExpertLookaheadRingSize <= latest) {
+            start = latest - std::uint32_t(kExpertLookaheadRingSize) + 1;
+        }
+        for (std::uint32_t seq = start; seq <= latest; ++seq) {
+            const auto& slot = la_ring_host->slots[seq & (kExpertLookaheadRingSize - 1)];
+            if (__atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE) != seq) { continue; }
+            const std::size_t li = std::size_t(slot.target_li);
+            if (li >= layers.size()) { continue; }
+            std::uint32_t k_lim = 0;
+            float min_w = la_nvme_min_w;
+            switch (slot.kind) {
+                case kLookaheadPreL1:  k_lim = la_nvme_k_pre1;  min_w = la_nvme_min_w;    break;
+                case kLookaheadPostL1: k_lim = la_nvme_k_post1; min_w = la_nvme_min_w;    break;
+                case kLookaheadPreL2:  k_lim = la_nvme_k_pre2;  min_w = la_nvme_min_w_l2; break;
+                case kLookaheadPreL3:  k_lim = la_nvme_k_pre3;  min_w = la_nvme_min_w_l3; break;
+                default: continue;
+            }
+            if (k_lim == 0) { continue; }
+            const std::uint32_t n = std::min<std::uint32_t>(slot.count, kExpertLookaheadMaxIds);
+            const auto& layer = layers[li];
+            std::uint32_t issued_here = 0;
+            for (std::uint32_t i = 0; i < n && issued_here < k_lim; ++i) {
+                if (la_inflight >= la_nvme_max_inf) { break; }
+                const std::int32_t e = slot.ids[i];
+                if (e < 0 || std::size_t(e) >= layer.source.experts.size()) { continue; }
+                if (layer.slot_of[std::size_t(e)] >= 0) { continue; }
+                if (host_cache->contains(li, e)) { continue; }
+                const std::size_t key = li * la_max_experts + std::size_t(e);
+                if (key >= la_inflight_map.size() || la_inflight_map[key] >= 0) { continue; }
+                float w = 1.0F;
+                if (slot.has_scores) {
+                    const std::uint16_t h = slot.score_fp16[i];
+                    const std::uint32_t s = (std::uint32_t(h & 0x8000U) << 16);
+                    const std::uint32_t exp = (h >> 10) & 0x1FU;
+                    const std::uint32_t man = h & 0x3FFU;
+                    std::uint32_t fbits = 0;
+                    if (exp == 0) {
+                        if (man != 0) {
+                            int e_shift = -14;
+                            std::uint32_t m = man;
+                            while ((m & 0x400U) == 0) { m <<= 1; --e_shift; }
+                            m &= 0x3FFU;
+                            fbits = s | (std::uint32_t(e_shift + 127) << 23) | (m << 13);
+                        } else {
+                            fbits = s;
+                        }
+                    } else if (exp == 31) {
+                        fbits = s | 0x7F800000U | (man << 13);
+                    } else {
+                        fbits = s | ((exp + 112U) << 23) | (man << 13);
+                    }
+                    std::memcpy(&w, &fbits, sizeof(w));
+                }
+                const float floor_w =
+                    std::max(min_w, issue_floor(false, li, n, la_inflight));
+                if (w > 0.0F && w < floor_w) {
+                    ++la_nvme_filtered;
+                    continue;
+                }
+                const auto& blobs = layer.source.experts[std::size_t(e)];
+                if (blobs.empty()) { continue; }
+                bool ok_blobs = true;
+                std::vector<std::uint32_t> prefixes;
+                prefixes.reserve(blobs.size());
+                for (const auto& b : blobs) {
+                    if (b.pinned || b.extents.size() != 1) { ok_blobs = false; break; }
+                    const auto& ext = b.extents[0];
+                    const std::uint64_t aligned = ext.offset & ~std::uint64_t(4095);
+                    prefixes.push_back(std::uint32_t(ext.offset - aligned));
+                }
+                if (!ok_blobs) { continue; }
+                int sidx = -1;
+                for (std::size_t t = 0; t < kAsyncLaSlots; ++t) {
+                    const std::size_t cand = (la_slot_cursor + t) % kAsyncLaSlots;
+                    if (la_slots[cand].rem == 0 && la_slots[cand].li < 0) {
+                        sidx = int(cand);
+                        la_slot_cursor = (cand + 1) % kAsyncLaSlots;
+                        break;
+                    }
+                }
+                if (sidx < 0) { break; }
+                const std::int32_t hslot =
+                    host_cache->stage_begin(li, e, prefixes, /*bypass_gate=*/false);
+                if (hslot < 0) { continue; }
+                auto& sl = la_slots[std::size_t(sidx)];
+                std::vector<FileReadQueue::AsyncReadOp> ops;
+                ops.reserve(blobs.size() * 8);
+                const std::uint64_t chunk_lim =
+                    std::max<std::uint64_t>(4096ULL, std::uint64_t(cold_subchunk_bytes));
+                // Pick less-loaded drive when dual-NVMe mirror is active (LPT).
+                std::uint8_t drv = 0;
+                if (artifact_files > 0) {
+                    const auto b0 = drive_inflight_bytes[0].load(std::memory_order_relaxed);
+                    const auto b1 = drive_inflight_bytes[1].load(std::memory_order_relaxed);
+                    if (b0 != b1) { drv = (b1 < b0) ? 1 : 0; }
+                    else { drv = la_drive_rr++ & 1; }
+                }
+                bool too_many = false;
+                for (std::size_t bi = 0; bi < blobs.size(); ++bi) {
+                    const auto& ext = blobs[bi].extents[0];
+                    const std::uint64_t aligned = ext.offset & ~std::uint64_t(4095);
+                    const std::uint64_t cover   = (ext.bytes + (ext.offset - aligned) + 4095ULL) & ~std::uint64_t(4095);
+                    std::uint8_t* dst_base = host_cache->stage_buf(hslot, bi);
+                    const std::size_t file_id =
+                        artifact_files > 0
+                            ? ((ext.file % artifact_files) + std::size_t(drv) * artifact_files)
+                            : ext.file;
+                    for (std::uint64_t off = 0; off < cover; off += chunk_lim) {
+                        const std::uint64_t len = std::min<std::uint64_t>(chunk_lim, cover - off);
+                        const std::size_t cidx  = ops.size();
+                        if (cidx >= sl.chunk_drive.size()) { too_many = true; break; }
+                        sl.chunk_drive[cidx] = drv;
+                        sl.chunk_bytes[cidx] = len;
+                        FileReadQueue::AsyncReadOp op{};
+                        op.read.file        = file_id;
+                        op.read.offset      = aligned + off;
+                        op.read.destination = std::span<std::uint8_t>(dst_base + off, std::size_t(len));
+                        op.read.priority    = 2;
+                        op.group            = 1;
+                        op.user_tag = kLaTagBit | (std::uint64_t(sidx) << 16) | std::uint64_t(cidx);
+                        ops.push_back(op);
+                    }
+                    if (too_many) { break; }
+                }
+                if (too_many || ops.empty()) {
+                    host_cache->stage_abort(hslot);
+                    continue;
+                }
+                sl.li     = int(li);
+                sl.exp    = int(e);
+                sl.hslot  = hslot;
+                sl.rem    = int(ops.size());
+                sl.failed = false;
+                la_inflight_map[key] = std::int16_t(sidx);
+                ++la_inflight;
+                ++la_nvme_issued;
+                ++issued_here;
+                std::size_t off = 0;
+                while (off < ops.size()) {
+                    const std::size_t acc =
+                        direct_queue->submit_async({ops.data() + off, ops.size() - off}, cb);
+                    for (std::size_t k = 0; k < acc; ++k) {
+                        const std::size_t cidx = std::size_t(ops[off + k].user_tag & 0xFFFFULL);
+                        drive_inflight_bytes[sl.chunk_drive[cidx]].fetch_add(
+                            sl.chunk_bytes[cidx], std::memory_order_relaxed);
+                    }
+                    off += acc;
+                    if (off < ops.size()) { direct_queue->poll_async(cb); }
+                }
+            }
+        }
+        la_last_seq = latest;
+    }
     std::size_t demote_reserve  = 6;
     cudaStream_t demote_stream  = nullptr;
     std::vector<PendingDemote> pending_demotes;
@@ -1286,6 +1553,19 @@ struct ExpertDelivery::Impl {
         }
         for (auto event : sweep_bank_ready) { if (event) { cudaEventDestroy(event); } }
         if (sweep_compute_ev) { cudaEventDestroy(sweep_compute_ev); }
+        drain_lookahead_nvme();
+        if (la_enabled) {
+            std::fprintf(stderr,
+                         "expert delivery: lookahead summary: issued=%llu committed=%llu filtered=%llu\n",
+                         static_cast<unsigned long long>(la_nvme_issued),
+                         static_cast<unsigned long long>(la_nvme_committed),
+                         static_cast<unsigned long long>(la_nvme_filtered));
+        }
+        if (la_ring_host) {
+            cudaFreeHost(la_ring_host);
+            la_ring_host = nullptr;
+            la_ring_dev  = nullptr;
+        }
         if (host_cache) {
             poll_demotes(true);
             const auto hs = host_cache->stats();
@@ -2168,6 +2448,10 @@ struct ExpertDelivery::Impl {
             if (fits) {
                 int first_err = 0;
                 const auto on_done = [&](std::uint64_t tag, const QueuedReadResult& res) {
+                    if ((tag & kLaTagBit) != 0) {
+                        handle_la_cqe(tag, res);
+                        return;
+                    }
                     const auto& job = jobs[std::size_t(tag)];
                     drive_inflight_bytes[job.drive].fetch_sub(job.bytes, std::memory_order_relaxed);
                     if (res.error != 0 || res.fate != QueuedReadFate::Completed) {
@@ -2210,7 +2494,10 @@ struct ExpertDelivery::Impl {
                 }
                 return;
             }
-            // If a huge batch exceeded staging, reset counters & fall through to multi-part staging.
+            // If a huge batch exceeded staging, drain async lookahead & fall through to multi-part staging.
+            drain_lookahead_nvme();
+        } else if (la_inflight > 0) {
+            drain_lookahead_nvme();
         }
         // Step 4: Submit Tier-2 cold gate_up reads asynchronously (before RAM down!).
         if (!cold_gu.empty()) {
@@ -2574,6 +2861,62 @@ struct ExpertDelivery::Impl {
                      static_cast<unsigned long long>(hs.slots_total),
                      double(hs.pinned_bytes) / double(1ULL << 30), demote_reserve);
         if (host_prewarm) { prewarm_host_tier(nullptr); }
+        const char* la_env = std::getenv("NINFER_HY4_LOOKAHEAD");
+        const bool la_opt  = !(la_env && la_env[0] == '0');
+        if (la_opt && host_cache && direct_queue && !layers.empty()) {
+            const auto parse_u = [](const char* name, std::uint32_t def, std::uint32_t lo,
+                                    std::uint32_t hi) {
+                if (const char* e = std::getenv(name)) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    return std::uint32_t(std::clamp<long>(v, lo, hi));
+                }
+                return def;
+            };
+            const auto parse_f = [](const char* name, float def, float lo, float hi) {
+                if (const char* e = std::getenv(name)) {
+                    const float v = std::strtof(e, nullptr);
+                    return std::clamp(v, lo, hi);
+                }
+                return def;
+            };
+            la_nvme_k_pre1   = parse_u("NINFER_LA_NVME_PRE1", 3U, 0U, 12U);
+            la_nvme_k_post1  = parse_u("NINFER_LA_NVME_POST1", 3U, 0U, 12U);
+            la_nvme_k_pre2   = parse_u("NINFER_LA_NVME_PRE2", 3U, 0U, 12U);
+            la_nvme_k_pre3   = parse_u("NINFER_LA_NVME_PRE3", 2U, 0U, 12U);
+            la_nvme_max_inf  = parse_u("NINFER_LA_NVME_MAX_INF", 8U, 1U, 24U);
+            la_nvme_min_w    = parse_f("NINFER_LA_NVME_MIN_W", 0.18F, 0.0F, 10.0F);
+            la_nvme_min_w_l2 = parse_f("NINFER_LA_NVME_MIN_W_L2", 0.25F, 0.0F, 10.0F);
+            la_nvme_min_w_l3 = parse_f("NINFER_LA_NVME_MIN_W_L3", 0.32F, 0.0F, 10.0F);
+            if (const char* cal = std::getenv("NINFER_HY4_CALIBRATED_LA")) {
+                calibrated_la = (cal[0] != '0' && cal[0] != '\0');
+                layer_la      = (cal[0] == '2');
+            }
+            la_max_experts = 0;
+            for (const auto& l : layers) {
+                la_max_experts = std::max(la_max_experts, l.source.experts.size());
+            }
+            if (la_max_experts > 0 &&
+                (la_nvme_k_pre1 > 0 || la_nvme_k_post1 > 0 || la_nvme_k_pre2 > 0 ||
+                 la_nvme_k_pre3 > 0)) {
+                CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&la_ring_host),
+                                         sizeof(ExpertLookaheadRing), cudaHostAllocMapped));
+                std::memset(la_ring_host, 0, sizeof(ExpertLookaheadRing));
+                void* la_dev_p = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&la_dev_p, la_ring_host, 0));
+                la_ring_dev = static_cast<ExpertLookaheadRing*>(la_dev_p);
+                d_la_seq    = DeviceBuffer(sizeof(std::uint32_t));
+                CUDA_CHECK(cudaMemset(d_la_seq.p, 0, sizeof(std::uint32_t)));
+                la_inflight_map.assign(layers.size() * la_max_experts, -1);
+                la_enabled = true;
+                std::fprintf(stderr,
+                             "expert delivery: Group-1 NVMe lookahead enabled "
+                             "(k=%u/%u/%u/%u min_w=%.2f/%.2f/%.2f max_inf=%u calibrated=%d layer=%d)\n",
+                             la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, la_nvme_k_pre3,
+                             double(la_nvme_min_w), double(la_nvme_min_w_l2),
+                             double(la_nvme_min_w_l3), la_nvme_max_inf, calibrated_la ? 1 : 0,
+                             layer_la ? 1 : 0);
+            }
+        }
     }
 
     void prewarm_host_tier(const std::vector<std::vector<std::uint64_t>>* profile) {
@@ -3613,6 +3956,7 @@ struct ExpertDelivery::Impl {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         if (!call_wide) {
+            if (la_enabled) { poll_lookahead_nvme(); }
             if (queued.empty()) { return; }
             issue_rounds(delta);
             delta.service_seconds = std::chrono::duration<double>(
@@ -3784,6 +4128,7 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
+                if (la_enabled) { poll_lookahead_nvme(); }
                 if (now < active_until) { std::this_thread::yield(); }
                 else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
                 continue;
@@ -3846,6 +4191,7 @@ struct ExpertDelivery::Impl {
         for (auto stream : {copies, rounds, ahead_copies}) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
         }
+        drain_lookahead_nvme();
     }
 
     // An elastic cache, quiesced and locked: gives back at least `bytes` of whole granules, or
@@ -4126,6 +4472,16 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
 bool ExpertDelivery::streaming_ready() const noexcept {
     return impl_->stream_enabled && !impl_->copy_kernel;
 }
+
+bool ExpertDelivery::lookahead_enabled() const noexcept { return impl_->la_enabled; }
+
+std::uint32_t* ExpertDelivery::lookahead_seq_device() const noexcept {
+    return static_cast<std::uint32_t*>(impl_->d_la_seq.p);
+}
+
+ExpertLookaheadRing* ExpertDelivery::lookahead_ring_device() const noexcept {
+    return impl_->la_ring_dev;
+}
 ExpertDelivery::Call ExpertDelivery::begin_streaming(std::size_t index, const std::int32_t* ids,
                                                      std::uint32_t pairs, cudaStream_t stream,
                                                      std::span<const Input> inputs) {
@@ -4286,6 +4642,7 @@ void ExpertDelivery::invalidate() {
     p.previous_wide  = false;
     p.last_narrow = -1;
     p.all_resident    = false;
+    p.drain_lookahead_nvme();
     p.prev_stream_seq = 0;
     if (p.stream_enabled) {
         p.stream_ctrl_buf.fill();

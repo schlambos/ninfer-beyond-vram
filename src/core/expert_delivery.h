@@ -2,6 +2,7 @@
 
 #include "core/expert_disk.h"
 #include "core/expert_route_bias.h"
+#include "core/expert_lookahead.h"
 #include "core/expert_tier.h"
 #include "core/streaming_expert_sync.h"
 
@@ -327,6 +328,9 @@ public:
                                        std::uint32_t pairs, cudaStream_t stream,
                                        std::span<const Input> inputs = {});
     [[nodiscard]] bool streaming_ready() const noexcept;
+    [[nodiscard]] bool lookahead_enabled() const noexcept;
+    [[nodiscard]] std::uint32_t* lookahead_seq_device() const noexcept;
+    [[nodiscard]] ExpertLookaheadRing* lookahead_ring_device() const noexcept;
     void await(cudaStream_t stream);
     // Before the launch of a graph that captured calls: ends the copies that earlier eager calls
     // left under way, which could wait for the graph while it waits for the service, and stops the

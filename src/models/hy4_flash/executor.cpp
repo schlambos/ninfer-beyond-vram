@@ -452,6 +452,14 @@ struct Executor::Impl {
     Region d_shared_gate, d_shared_up; // [max_t][shared] F32
     Region d_shared_mid;               // [max_t][shared] BF16
     Region d_router_lg;         // [max_t][num_experts] F32
+    // Decode-only hidden-state router lookahead scratch (< 1.5 MiB) + low-priority stream
+    DeviceBuffer d_la_h, d_la_scr, d_la_pre, d_la_post, d_la_nf, d_la_nb, d_la_rlg, d_la_ids, d_la_wt;
+    cudaStream_t la_stream       = nullptr;
+    cudaEvent_t  la_fork         = nullptr;
+    cudaEvent_t  la_done         = nullptr;
+    bool         la_stream_en    = true;
+    bool         la_l0_en        = true;
+    bool         la_pending      = false;
     Region d_exp_ids;           // [max_t][top_k] I32
     Region d_exp_wt;            // [max_t][top_k] F32
     Region d_routed_in;         // [max_t][exp_lat] F32
@@ -1008,6 +1016,34 @@ struct Executor::Impl {
         d_slots       = alloc(std::size_t(max_t) * 4);
         d_h           = alloc(std::size_t(max_t) * cfg.hc_mult * H * 4);
         d_hc_scratch  = alloc(kernels::ihc_mix_scratch_floats(max_t, int(cfg.hc_mult)) * 4);
+        if (delivery && delivery->lookahead_enabled()) {
+            const std::size_t la_t = std::size_t(kMaxDecodeGraphT);
+            d_la_h    = alloc(la_t * cfg.hc_mult * H * 4);
+            d_la_scr  = alloc(kernels::ihc_mix_scratch_floats(kMaxDecodeGraphT, int(cfg.hc_mult)) * 4);
+            d_la_pre  = alloc(la_t * cfg.hc_mult * 4);
+            d_la_post = alloc(la_t * cfg.hc_mult * 4);
+            d_la_nf   = alloc(la_t * H * 4);
+            d_la_nb   = alloc(la_t * H * 2);
+            d_la_rlg  = alloc(la_t * cfg.num_experts * 4);
+            d_la_ids  = alloc(la_t * 24 * 4);
+            d_la_wt   = alloc(la_t * 24 * 4);
+            if (const char* e = std::getenv("NINFER_HY4_LA_STREAM")) { la_stream_en = (e[0] != '0'); }
+            if (const char* e = std::getenv("NINFER_HY4_LA_L0")) { la_l0_en = (e[0] != '0'); }
+            if (la_stream_en) {
+                int least_prio = 0, greatest_prio = 0;
+                if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess &&
+                    least_prio != greatest_prio) {
+                    check_cuda(cudaStreamCreateWithPriority(&la_stream, cudaStreamNonBlocking,
+                                                            least_prio),
+                               "create la_stream");
+                } else {
+                    check_cuda(cudaStreamCreateWithFlags(&la_stream, cudaStreamNonBlocking),
+                               "create la_stream");
+                }
+                check_cuda(cudaEventCreateWithFlags(&la_fork, cudaEventDisableTiming), "la_fork");
+                check_cuda(cudaEventCreateWithFlags(&la_done, cudaEventDisableTiming), "la_done");
+            }
+        }
         d_pre         = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
         d_post        = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
         d_norm_bf16   = alloc(std::size_t(max_t) * H * 2);
@@ -1325,6 +1361,10 @@ struct Executor::Impl {
     ~Impl() {
         // A graph of rank 0's stream also has work on the peers' devices, which their services
         // must outlive.
+        if (la_stream) { (void)cudaStreamSynchronize(la_stream); }
+        if (la_done) { (void)cudaEventDestroy(la_done); }
+        if (la_fork) { (void)cudaEventDestroy(la_fork); }
+        if (la_stream) { (void)cudaStreamDestroy(la_stream); }
         if (!expert_peers.empty()) { (void)ninfer::wait_for_stream(stream); }
         for (auto event : sweep_bank_done) { if (event) { cudaEventDestroy(event); } }
         release_expert_peers();
@@ -3062,6 +3102,70 @@ struct Executor::Impl {
         graph_waits = delivery != nullptr;
     }
 
+    void join_lookahead() {
+        if (la_pending && la_done != nullptr) {
+            check_cuda(cudaStreamWaitEvent(stream, la_done, 0), "la join");
+            la_pending = false;
+        }
+    }
+
+    void emit_lookahead_multi(const float* h_ptr, int T,
+                              const PreparedLayer* t1, std::uint32_t k1,
+                              const PreparedLayer* t2 = nullptr, std::uint32_t k2 = 0,
+                              const PreparedLayer* t3 = nullptr, std::uint32_t k3 = 0) {
+        if (!delivery || !delivery->lookahead_enabled() || T <= 0 || T > kMaxDecodeGraphT ||
+            d_la_h.p == nullptr || (!t1 && !t2 && !t3)) {
+            return;
+        }
+        const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
+        join_lookahead();
+        const bool use_ls     = (la_stream != nullptr);
+        const cudaStream_t ls = use_ls ? la_stream : stream;
+        if (use_ls) {
+            check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "la h snapshot");
+            check_cuda(cudaEventRecord(la_fork, stream), "la fork");
+            check_cuda(cudaStreamWaitEvent(ls, la_fork, 0), "la wait fork");
+        } else {
+            check_cuda(cudaMemcpyAsync(d_la_h.p, h_ptr, std::size_t(T) * S * H * 4,
+                                       cudaMemcpyDeviceToDevice, ls),
+                       "la h snapshot");
+        }
+        auto run_one = [&](const PreparedLayer& tgt, std::uint32_t kind) {
+            if (tgt.router == nullptr || tgt.is_dense) { return; }
+            kernels::ihc_mix_split({static_cast<float*>(d_la_h.p), tgt.hc_ffn.fn,
+                                    static_cast<float*>(d_la_scr.p), T, S, H, tgt.hc_ffn.scale,
+                                    tgt.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
+                                    static_cast<float*>(d_la_pre.p),
+                                    static_cast<float*>(d_la_post.p)},
+                                   ls);
+            kernels::ihc_pre_norm(static_cast<const float*>(d_la_h.p),
+                                  static_cast<const float*>(d_la_pre.p), tgt.ffn_norm, T, S, H,
+                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_la_nb.p),
+                                  static_cast<float*>(d_la_nf.p), ls);
+            kernels::gemm_f32(int(cfg.num_experts), T, H, tgt.router,
+                              static_cast<const float*>(d_la_nf.p),
+                              static_cast<float*>(d_la_rlg.p), ls);
+            kernels::route_sigmoid_bias(static_cast<const float*>(d_la_rlg.p), tgt.router_bias, T,
+                                        int(cfg.num_experts), 24, cfg.routed_scaling_factor,
+                                        static_cast<std::int32_t*>(d_la_ids.p),
+                                        static_cast<float*>(d_la_wt.p), ls, {});
+            kernels::publish_expert_lookahead(static_cast<const std::int32_t*>(d_la_ids.p), T, 24,
+                                              std::uint32_t(tgt.moe_idx), kind,
+                                              delivery->lookahead_seq_device(),
+                                              delivery->lookahead_ring_device(), ls,
+                                              static_cast<const float*>(d_la_wt.p));
+        };
+        if (t1) { run_one(*t1, k1); }
+        if (t2) { run_one(*t2, k2); }
+        if (t3) { run_one(*t3, k3); }
+        if (use_ls) {
+            check_cuda(cudaEventRecord(la_done, ls), "la done");
+            la_pending = true;
+        }
+    }
+
     // Token embeddings -> stream 0, then replicated across the streams.
     void embed(const std::int32_t* tokens, int T, float* h) {
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
@@ -3072,10 +3176,20 @@ struct Executor::Impl {
             ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
         }
         kernels::expand_streams(h, T, S, H, stream);
+        if (la_l0_en && delivery && delivery->lookahead_enabled() && T <= kMaxDecodeGraphT &&
+            cfg.num_hidden_layers > 1 && !layers[1].is_dense) {
+            const PreparedLayer* t2 =
+                (cfg.num_hidden_layers > 2 && !layers[2].is_dense) ? &layers[2] : nullptr;
+            const PreparedLayer* t3 =
+                (cfg.num_hidden_layers > 3 && !layers[3].is_dense) ? &layers[3] : nullptr;
+            emit_lookahead_multi(h, T, &layers[1], kLookaheadPreL1, t2, kLookaheadPreL2, t3,
+                                 kLookaheadPreL3);
+        }
     }
 
     // Output iHC collapse + final norm + output head for the last `logit_rows` of the T rows at h.
     void head(const float* h, int T, int logit_rows, int logit_dst_row) {
+        join_lookahead();
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
         float* head_f32 =
             (dfly21 && logit_rows <= kMaxLogitRows) ? static_cast<float*>(d_dfly_h_cand.p) : nullptr;
@@ -3468,6 +3582,23 @@ struct Executor::Impl {
                         run_delivered_mini_bank(pl, ids, wt, latent, exp_guard, T, scratch,
                                                 fixed_sums, stream);
                     } else {
+                        if (!rows.prompt && !wide && T <= kMaxDecodeGraphT &&
+                            delivery->lookahead_enabled()) {
+                            const PreparedLayer* t1 =
+                                (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense)
+                                    ? &layers[il + 1]
+                                    : nullptr;
+                            const PreparedLayer* t2 =
+                                (il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense)
+                                    ? &layers[il + 2]
+                                    : nullptr;
+                            const PreparedLayer* t3 =
+                                (il + 3 < cfg.num_hidden_layers && !layers[il + 3].is_dense)
+                                    ? &layers[il + 3]
+                                    : nullptr;
+                            emit_lookahead_multi(h_ptr, T, t1, kLookaheadPreL1, t2, kLookaheadPreL2,
+                                                 t3, kLookaheadPreL3);
+                        }
                         std::function<void()> overlap;
                         if (!wide && T <= ops::detail::kStqDecodeTokens) {
                             overlap = run_shared_expert;
@@ -3518,6 +3649,19 @@ struct Executor::Impl {
                           cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
         kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
                           static_cast<const float*>(d_post.p), T, S, H, stream);
+        if (offload && !rows.prompt && T <= kMaxDecodeGraphT && delivery->lookahead_enabled()) {
+            const PreparedLayer* t1 =
+                (il + 1 < cfg.num_hidden_layers && !layers[il + 1].is_dense) ? &layers[il + 1]
+                                                                             : nullptr;
+            const PreparedLayer* t2 =
+                (il + 2 < cfg.num_hidden_layers && !layers[il + 2].is_dense) ? &layers[il + 2]
+                                                                             : nullptr;
+            const PreparedLayer* t3 =
+                (il + 3 < cfg.num_hidden_layers && !layers[il + 3].is_dense) ? &layers[il + 3]
+                                                                             : nullptr;
+            emit_lookahead_multi(h_ptr, T, t1, kLookaheadPostL1, t2, kLookaheadPreL2, t3,
+                                 kLookaheadPreL3);
+        }
     }
 
     // The table rows of `toks` as [engram block][token][column] in h_engram_ids, and which tokens
