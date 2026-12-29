@@ -93,6 +93,7 @@ struct Hy4StreamGuArgs {
     const float* x_guard;                  // optional [T] guard scale (or nullptr)
     std::int8_t* out_qs;                   // [pairs][width] output Q8_1 middle qs
     half2* out_ds;                         // [pairs][width/32] output Q8_1 middle ds
+    float* out_fp32;                       // optional [pairs][2*width] FP32 [gate; up] for Q4->STQ
     // Streaming sync (null for cached straight-through pass):
     ninfer::streaming::StreamLayerCtrl* ctrl;
     const std::uint32_t* d_sequence;       // device monotonic epoch counter
@@ -103,7 +104,7 @@ struct Hy4StreamGuArgs {
 // across all routed pairs of `e` (C=1,2,4 columns at a time), fusing gate+up x_q8 reuse,
 // exact clamped SwiGLU + BF16 rounding, and warp-level Q8_1 quantization straight to out_qs/out_ds.
 // Zero FP32 d_moe_gu_out global round-trip, zero separate clamped_swiglu_q8_1 launch!
-template <int T, bool Streaming>
+template <int T, bool Streaming, bool OutFp32 = false>
 __launch_bounds__(128, 4) __global__ void hy4_moe_gu_clamped_q8_kernel(Hy4StreamGuArgs p) {
     ninfer::pdl::arch_enter();
     constexpr int kWarps = 4; // 128 threads/CTA -> 8 rows/warp = 32 rows/tile (= 1 Q8_1 group)
@@ -344,23 +345,33 @@ __launch_bounds__(128, 4) __global__ void hy4_moe_gu_clamped_q8_kernel(Hy4Stream
                             if (lane == 0 && j < m) {
                                 const float sc =
                                     p.x_guard != nullptr ? p.x_guard[s_tokens[c0 + j]] : 1.0f;
-                                const float g = fminf(vg * sc, p.swiglu_limit);
-                                const float u = fminf(fmaxf(vu * sc, -p.swiglu_limit), p.swiglu_limit);
-                                s_mid[j][warp * kRowsPerWarp + subp * R + r] =
-                                    __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
+                                const int local_r = warp * kRowsPerWarp + subp * R + r;
+                                if constexpr (OutFp32) {
+                                    float* dst = p.out_fp32 +
+                                                 std::int64_t(s_pairs[c0 + j]) * (2 * p.width);
+                                    dst[row_base + local_r]           = vg * sc;
+                                    dst[p.width + row_base + local_r] = vu * sc;
+                                } else {
+                                    const float g = fminf(vg * sc, p.swiglu_limit);
+                                    const float u =
+                                        fminf(fmaxf(vu * sc, -p.swiglu_limit), p.swiglu_limit);
+                                    s_mid[j][local_r] = __bfloat162float(
+                                        __float2bfloat16(ops::portable_silu(g) * u));
+                                }
                             }
                         }
                     }
                 }
-                __syncthreads();
-
-                // Quantize all `m` pairs' 32-element Q8_1 blocks in parallel across the 4 warps!
-                if (warp < m) {
-                    const float v = s_mid[warp][lane];
-                    ops::gguf::quantize_q8_1_value<true>(v, row_base + lane, s_pairs[c0 + warp],
-                                                         p.out_qs, p.out_ds, p.width, false);
+                if constexpr (!OutFp32) {
+                    __syncthreads();
+                    // Quantize all `m` pairs' 32-element Q8_1 blocks in parallel across the 4 warps!
+                    if (warp < m) {
+                        const float v = s_mid[warp][lane];
+                        ops::gguf::quantize_q8_1_value<true>(v, row_base + lane, s_pairs[c0 + warp],
+                                                             p.out_qs, p.out_ds, p.width, false);
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             };
 
             if constexpr (kChunkMax == 1) {

@@ -490,6 +490,7 @@ struct Hy4StreamGuLaunch {
     const void* x_q8                = nullptr;
     const float* x_guard            = nullptr;
     void* out_q8                    = nullptr;
+    float* out_fp32                 = nullptr; // if non-null, write FP32 [pairs][2*width] (for Q4 gu + STQ dn)
     void* ctrl                      = nullptr; // ninfer::streaming::StreamLayerCtrl* (or nullptr)
     const std::uint32_t* d_sequence = nullptr;
 };

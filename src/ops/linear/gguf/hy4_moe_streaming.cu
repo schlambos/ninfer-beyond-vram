@@ -24,20 +24,34 @@ void hy4_moe_gu_clamped_q8(const Hy4StreamGuLaunch& args, cudaStream_t stream) {
     p.x_qs         = static_cast<const std::int8_t*>(args.x_q8);
     p.x_ds         = reinterpret_cast<const half2*>(static_cast<const std::byte*>(args.x_q8) + x_off);
     p.x_guard      = args.x_guard;
-    p.out_qs       = static_cast<std::int8_t*>(args.out_q8);
-    p.out_ds       = reinterpret_cast<half2*>(static_cast<std::byte*>(args.out_q8) + out_off);
+    p.out_qs       = args.out_q8 ? static_cast<std::int8_t*>(args.out_q8) : nullptr;
+    p.out_ds       = args.out_q8
+                         ? reinterpret_cast<half2*>(static_cast<std::byte*>(args.out_q8) + out_off)
+                         : nullptr;
+    p.out_fp32     = args.out_fp32;
     p.ctrl         = static_cast<ninfer::streaming::StreamLayerCtrl*>(args.ctrl);
     p.d_sequence   = args.d_sequence;
 
-    const int blocks = multiprocessor_count();
-    const bool st    = args.ctrl != nullptr;
+    const int blocks  = multiprocessor_count();
+    const bool st     = args.ctrl != nullptr;
+    const bool fp32   = args.out_fp32 != nullptr;
     auto go = [&]<int T>() {
-        if (st) {
-            ninfer::pdl::launch_arch(blocks, 128, 0, stream,
-                                     detail::vec::hy4_moe_gu_clamped_q8_kernel<T, true>, p);
+        if (fp32) {
+            if (st) {
+                ninfer::pdl::launch_arch(blocks, 128, 0, stream,
+                                         detail::vec::hy4_moe_gu_clamped_q8_kernel<T, true, true>, p);
+            } else {
+                ninfer::pdl::launch_arch(blocks, 128, 0, stream,
+                                         detail::vec::hy4_moe_gu_clamped_q8_kernel<T, false, true>, p);
+            }
         } else {
-            ninfer::pdl::launch_arch(blocks, 128, 0, stream,
-                                     detail::vec::hy4_moe_gu_clamped_q8_kernel<T, false>, p);
+            if (st) {
+                ninfer::pdl::launch_arch(blocks, 128, 0, stream,
+                                         detail::vec::hy4_moe_gu_clamped_q8_kernel<T, true, false>, p);
+            } else {
+                ninfer::pdl::launch_arch(blocks, 128, 0, stream,
+                                         detail::vec::hy4_moe_gu_clamped_q8_kernel<T, false, false>, p);
+            }
         }
     };
     if (args.tokens <= 1) { go.template operator()<1>(); }

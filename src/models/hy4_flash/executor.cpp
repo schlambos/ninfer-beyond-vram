@@ -2282,8 +2282,83 @@ struct Executor::Impl {
             return;
         }
 
-        // Case (b): (GGUF gate_up, STQ down)
+        // Case (b): (GGUF gate_up, STQ down) — Quant-Eng #19 top sensitivity candidate!
         const RpbhInput& down_basis = pl.down_basis[rank];
+        if (use_fused_gguf_moe && split != nullptr && rank == 0 && !is_wide && T > 0 &&
+            T <= ops::detail::kStqDecodeTokens && K <= ops::detail::kStqDecodeTop && !pl.exp.split &&
+            pl.exp.gate_up_type == gguf::GgmlType::Q4_K && widths.down.own_code() &&
+            (lat % 32 == 0) && (width % 32 == 0) && d_moe_x_q8.p != nullptr &&
+            gu_buf.bytes >= ops::detail::stq_decode_state_bytes(lat, width, T, K)) {
+            ops::StqMoeWeights stq_w;
+            stq_w.gate_up    = nullptr;
+            stq_w.down       = &widths.down;
+            stq_w.down_norms = tables + E;
+            stq_w.middle     = down_basis;
+            ops::GgufMoeWeights banks;
+            banks.gate.experts = nullptr;
+            banks.down.experts = tables + 3 * E;
+            banks.top          = K;
+            banks.stq          = &stq_w;
+            if (ops::detail::stq_decode_down_supported(banks, width, T)) {
+                ops::GgufMoeDecode dec;
+                dec.tokens = T;
+                dec.hidden = lat;
+                dec.width  = width;
+                dec.top    = K;
+                dec.stq    = gu_buf.p;
+                float* plane         = ops::detail::stq_decode_plane(dec);
+                const bool streaming = split->stream_ctrl != nullptr;
+
+                // Quantize x_bf16 ONCE into dedicated d_moe_x_q8 (disjoint from d_mat_act).
+                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
+                                                 /*transposed=*/false);
+                // 1. Cached Q4_K gate_up -> FP32 stq_decode_plane.
+                gguf::Hy4StreamGuLaunch gu_c;
+                gu_c.gu_tables    = tables + 2 * E;
+                gu_c.row_bytes    = pl.exp.gate_up_row_bytes;
+                gu_c.width        = width;
+                gu_c.lat          = lat;
+                gu_c.top_k        = K;
+                gu_c.tokens       = T;
+                gu_c.swiglu_limit = cfg.swiglu_limit;
+                gu_c.ids          = split->cached_ids;
+                gu_c.expert_list  = split->cached_experts;
+                gu_c.x_q8         = d_moe_x_q8.p;
+                gu_c.x_guard      = x_guard;
+                gu_c.out_fp32     = plane;
+                gguf::hy4_moe_gu_clamped_q8(gu_c, st);
+
+                // 2. Shared expert overlap behind missing-expert delivery!
+                if (from.before_await) { from.before_await(); }
+                if (!streaming) { from.delivery->await(st); }
+
+                // 3. Missing Q4_K gate_up -> FP32 stq_decode_plane (VRAM streaming!).
+                gguf::Hy4StreamGuLaunch gu_m = gu_c;
+                gu_m.ids         = split->missing_ids;
+                gu_m.expert_list = split->missing_experts;
+                if (streaming) {
+                    gu_m.ctrl       = split->stream_ctrl;
+                    gu_m.d_sequence = split->stream_seq;
+                }
+                gguf::hy4_moe_gu_clamped_q8(gu_m, st);
+
+                // 4. Populate STQ records + clamped SwiGLU + middle RPBH + STQ down streaming!
+                ops::detail::StqDecodeSum sum;
+                sum.ids          = split->cached_ids;
+                sum.missing_ids  = split->missing_ids;
+                sum.weights      = weights;
+                sum.fixed        = fixed_sums;
+                sum.swiglu_limit = cfg.swiglu_limit;
+                sum.gated        = true;
+                ops::detail::StqStreamSync sync{split->stream_ctrl, split->stream_retire,
+                                                split->stream_seq, split->missing_experts,
+                                                int(split->stream_layer)};
+                ops::detail::stq_decode_down_from_plane(dec, banks, sum,
+                                                        streaming ? &sync : nullptr,
+                                                        /*norm_offsets=*/false, st);
+                return;
+            }
+        }
         const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
         const auto route = [&](const std::int32_t* active_ids) {
             return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
@@ -2601,11 +2676,26 @@ struct Executor::Impl {
                 }
             } else if (mixed) {
                 const auto& w = pl.stq_widths[rank];
-                can_stream =
-                    gu_stq && !pl.exp.dn_is_stq() && !pl.exp.split && w.gate_up.own_code() &&
-                    (pl.exp.down_type == gguf::GgmlType::Q4_K ||
-                     pl.exp.down_type == gguf::GgmlType::Q6_K) &&
-                    (lat % 32 == 0) && (width % 32 == 0);
+                if (gu_stq && !pl.exp.dn_is_stq()) {
+                    can_stream = !pl.exp.split && w.gate_up.own_code() &&
+                                 (pl.exp.down_type == gguf::GgmlType::Q4_K ||
+                                  pl.exp.down_type == gguf::GgmlType::Q6_K) &&
+                                 (lat % 32 == 0) && (width % 32 == 0);
+                } else if (!gu_stq && pl.exp.dn_is_stq() && use_fused_gguf_moe && !pl.exp.split &&
+                           pl.exp.gate_up_type == gguf::GgmlType::Q4_K && w.down.own_code() &&
+                           (lat % 32 == 0) && (width % 32 == 0) && d_moe_x_q8.p != nullptr &&
+                           scratch.gate_up.bytes >=
+                               ops::detail::stq_decode_state_bytes(lat, width, T, K)) {
+                    ops::StqMoeWeights stq_w;
+                    stq_w.down       = &w.down;
+                    stq_w.down_norms = from.tables(block) + E;
+                    stq_w.middle     = pl.down_basis[rank];
+                    ops::GgufMoeWeights banks;
+                    banks.down.experts = from.tables(block) + 3 * E;
+                    banks.top          = K;
+                    banks.stq          = &stq_w;
+                    can_stream         = ops::detail::stq_decode_down_supported(banks, width, T);
+                }
             } else {
                 can_stream =
                     use_fused_gguf_moe && !pl.exp.split &&

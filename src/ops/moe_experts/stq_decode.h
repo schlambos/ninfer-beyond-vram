@@ -31,6 +31,11 @@ inline constexpr std::int32_t kStqDecodeTop    = 16;
 // without an activation codebook.
 [[nodiscard]] bool stq_decode_supported(const GgufMoeWeights& banks, std::int32_t width,
                                         std::int32_t tokens);
+// Down-only support check for native mixed (GGUF gate_up, STQ down) layers.
+[[nodiscard]] bool stq_decode_down_supported(const GgufMoeWeights& banks, std::int32_t width,
+                                             std::int32_t tokens);
+// Pointer to the FP32 [pairs][2*width] gate_up plane inside state.stq.
+[[nodiscard]] float* stq_decode_plane(const GgufMoeDecode& state);
 // Whether they also take the shared expert of banks.stq.
 [[nodiscard]] bool stq_decode_shared_supported(const GgufMoeWeights& banks, std::int32_t width);
 
@@ -96,5 +101,12 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
 void stq_decode_down_streaming(const GgufMoeDecode& state, const GgufMoeWeights& banks,
                                const StqDecodeSum& sum, const StqStreamSync& sync,
                                cudaStream_t stream);
+
+// Native mixed (GGUF gate_up, STQ down) fast narrow path: populates STQ records from
+// sum.ids (cached) and sum.missing_ids (missing) after GGUF gate_up filled stq_decode_plane(state),
+// then runs stq_decode_middle + stq_decode_down (or stq_decode_down_streaming if sync != nullptr).
+void stq_decode_down_from_plane(const GgufMoeDecode& state, const GgufMoeWeights& banks,
+                                const StqDecodeSum& sum, const StqStreamSync* sync,
+                                bool norm_offsets, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

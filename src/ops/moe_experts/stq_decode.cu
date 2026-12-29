@@ -1309,6 +1309,54 @@ std::int32_t stq_decode_tokens() {
 }
 } // namespace
 
+__global__ void stq_decode_populate_records_kernel(Bank down, const std::int32_t* cached_ids,
+                                                   const std::int32_t* missing_ids, int pairs,
+                                                   bool streaming, Record* records) {
+    const int slot = int(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    if (slot >= pairs) { return; }
+    const int ec         = cached_ids[slot];
+    const int em         = missing_ids != nullptr ? missing_ids[slot] : -1;
+    const bool is_miss   = (ec < 0 && em >= 0);
+    const int e          = is_miss ? em : ec;
+    const std::int32_t* src = is_miss ? missing_ids : cached_ids;
+    int n                = 0;
+    if (e >= 0) {
+        bool listed = false;
+        for (int base = 0; base < slot; base += 32) {
+            const int q = base + lane;
+            listed |= __any_sync(0xFFFFFFFFU, q < slot && src[q] == e) != 0;
+        }
+        for (int base = slot; base < pairs && !listed; base += 32) {
+            const int q          = base + lane;
+            const bool mine      = q < pairs && src[q] == e;
+            const unsigned found = __ballot_sync(0xFFFFFFFFU, mine);
+            const int at         = n + __popc(found & ((1U << lane) - 1U));
+            if (mine && at < kStqDecodeTokens) { records[slot].pairs[at] = q; }
+            n += __popc(found);
+        }
+    }
+    if (lane == 0) {
+        const int capped     = min(n, kStqDecodeTokens);
+        records[slot].n      = capped;
+        records[slot].expert = (streaming && is_miss && capped > 0) ? e : -1;
+        if (capped > 0) { records[slot].down = down.of(e); }
+    }
+}
+
+bool stq_decode_down_supported(const GgufMoeWeights& banks, std::int32_t width,
+                               std::int32_t tokens) {
+    if (banks.stq == nullptr || banks.stq->down == nullptr || tokens <= 0 ||
+        tokens > kStqDecodeTokens || banks.top <= 0 || banks.top > kStqDecodeTop || width <= 0 ||
+        width % kTile != 0) {
+        return false;
+    }
+    const StqMoeWeights& stq = *banks.stq;
+    return stq.down->own_code() && basis_supported(stq.middle, width);
+}
+
+float* stq_decode_plane(const GgufMoeDecode& state) { return state_of(state).plane; }
+
 bool stq_decode_supported(const GgufMoeWeights& banks, std::int32_t width, std::int32_t tokens) {
     const StqMoeWeights* stq = banks.stq;
     return stq != nullptr && tokens > 0 && tokens <= stq_decode_tokens() && banks.top >= 0 &&
@@ -1532,6 +1580,24 @@ void stq_decode_down_streaming(const GgufMoeDecode& state, const GgufMoeWeights&
                                        : stq_decode_down_streaming_kernel<kStqDecodeTokens>,
                      down, sync);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void stq_decode_down_from_plane(const GgufMoeDecode& state, const GgufMoeWeights& banks,
+                                const StqDecodeSum& sum, const StqStreamSync* sync,
+                                bool norm_offsets, cudaStream_t stream) {
+    const StqMoeWeights& stq = *banks.stq;
+    const State s            = state_of(state);
+    const Bank down_bank =
+        bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle, norm_offsets);
+    const int pairs = state.tokens * state.top;
+    pdl::launch_arch(dim3(unsigned(pairs)), 32, 0, stream, stq_decode_populate_records_kernel,
+                     down_bank, sum.ids, sum.missing_ids, pairs, sync != nullptr, s.records);
+    CUDA_CHECK(cudaGetLastError());
+    if (sync != nullptr) {
+        stq_decode_down_streaming(state, banks, sum, *sync, stream);
+    } else {
+        stq_decode_down(state, banks, sum, stream);
+    }
 }
 
 } // namespace ninfer::ops::detail
