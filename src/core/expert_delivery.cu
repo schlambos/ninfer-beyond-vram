@@ -772,8 +772,8 @@ struct ExpertDelivery::Impl {
                 auto& sl = la_slots[std::size_t(sidx)];
                 std::vector<FileReadQueue::AsyncReadOp> ops;
                 ops.reserve(blobs.size() * 8);
-                const std::uint64_t chunk_lim =
-                    std::max<std::uint64_t>(4096ULL, std::uint64_t(cold_subchunk_bytes));
+                const std::uint64_t chunk_lim = std::max<std::uint64_t>(
+                    4096ULL, std::uint64_t(cold_subchunk_bytes) & ~std::uint64_t(4095));
                 // Pick less-loaded drive when dual-NVMe mirror is active (LPT).
                 std::uint8_t drv = 0;
                 if (artifact_files > 0) {
@@ -802,6 +802,8 @@ struct ExpertDelivery::Impl {
                         op.read.file        = file_id;
                         op.read.offset      = aligned + off;
                         op.read.destination = std::span<std::uint8_t>(dst_base + off, std::size_t(len));
+                        op.read.direct_buf  = dst_base + off;
+                        op.read.direct_cap  = std::size_t(len);
                         op.read.priority    = 2;
                         op.group            = 1;
                         op.user_tag = kLaTagBit | (std::uint64_t(sidx) << 16) | std::uint64_t(cidx);
@@ -2359,6 +2361,17 @@ struct ExpertDelivery::Impl {
             auto* stage_base = static_cast<std::uint8_t*>(staging->data());
 
             // Pre-plan drive assignment once for all cold pieces (LPT / SN850 small-batch bias).
+            struct MemCopyJob {
+                std::uint8_t*       stage;
+                const std::uint8_t* src;
+                std::byte*          dst;
+                std::size_t         bytes;
+                std::int32_t        stream_expert;
+                std::uint8_t        stream_proj;
+            };
+            std::vector<MemCopyJob> mem_jobs;
+            std::uint64_t staged_read_bytes   = 0;
+            std::uint64_t staged_copied_bytes = 0;
             auto build_ops = [&](const std::vector<const Piece*>& bucket, std::uint32_t prio,
                                  std::uint64_t& cursor, std::vector<UringJob>& jobs,
                                  std::vector<FileReadQueue::AsyncReadOp>& ops) -> bool {
@@ -2400,11 +2413,10 @@ struct ExpertDelivery::Impl {
                     const Piece* p = bucket[read_piece_idx[i]];
                     const std::uint64_t bytes = r.destination.size();
                     if (r.source != nullptr) {
-                        std::memcpy(r.destination.data(), r.source, bytes);
-                        transfer(stream, p->target + read_dst_off[i], r.destination.data(), bytes,
-                                 cudaMemcpyHostToDevice);
-                        stream_note_copied(stream, p->stream_expert, p->stream_proj, bytes);
-                        delta.copied_bytes += bytes;
+                        mem_jobs.push_back({r.destination.data(), r.source,
+                                            p->target + read_dst_off[i], std::size_t(bytes),
+                                            p->stream_expert, p->stream_proj});
+                        staged_copied_bytes += bytes;
                         continue;
                     }
                     const std::uint8_t drv =
@@ -2431,8 +2443,8 @@ struct ExpertDelivery::Impl {
                     op.group            = 0;
                     op.user_tag         = std::uint64_t(tag);
                     ops.push_back(op);
-                    delta.read_bytes += bytes;
-                    delta.copied_bytes += bytes;
+                    staged_read_bytes += bytes;
+                    staged_copied_bytes += bytes;
                 }
                 return true;
             };
@@ -2446,6 +2458,13 @@ struct ExpertDelivery::Impl {
                 build_ops(cold_gu, 0, staging_cur, jobs, gu_ops) &&
                 build_ops(cold_dn, 1, staging_cur, jobs, dn_ops);
             if (fits) {
+                delta.read_bytes   += staged_read_bytes;
+                delta.copied_bytes += staged_copied_bytes;
+                for (const auto& mj : mem_jobs) {
+                    std::memcpy(mj.stage, mj.src, mj.bytes);
+                    transfer(stream, mj.dst, mj.stage, mj.bytes, cudaMemcpyHostToDevice);
+                    stream_note_copied(stream, mj.stream_expert, mj.stream_proj, mj.bytes);
+                }
                 int first_err = 0;
                 const auto on_done = [&](std::uint64_t tag, const QueuedReadResult& res) {
                     if ((tag & kLaTagBit) != 0) {

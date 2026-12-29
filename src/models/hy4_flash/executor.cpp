@@ -3035,8 +3035,9 @@ struct Executor::Impl {
             T > (is_prefill ? 8 : kMaxDecodeGraphT);
         SweepScope sweep_scope(*this, mini_bank_wide);
         if (mini_bank_wide) { delivery->sweep_prepare(stream, T > 256); }
-        embed(static_cast<const std::int32_t*>(d_tokens.p), T, rows.h);
+        embed(static_cast<const std::int32_t*>(d_tokens.p), T, rows.h, !is_prefill);
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) { run_block(il, rows); }
+        join_lookahead();
         if (mini_bank_wide) { sweep_scope.finish(); }
         if (logit_rows > 0) { head(rows.h, T, logit_rows, logit_dst_row); }
     }
@@ -3094,6 +3095,7 @@ struct Executor::Impl {
             if (!ensure_lazy_graph_room(T)) {
                 throw InsufficientMemory("Hy4-Flash: insufficient free device memory for CUDA graph capture");
             }
+            join_lookahead();
             entry.def.capture(stream, body);
             entry.exec.instantiate(entry.def);
         }
@@ -3167,7 +3169,7 @@ struct Executor::Impl {
     }
 
     // Token embeddings -> stream 0, then replicated across the streams.
-    void embed(const std::int32_t* tokens, int T, float* h) {
+    void embed(const std::int32_t* tokens, int T, float* h, bool emit_la = false) {
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
         if (token_embedding.is_stq) {
             ops::detail::orbit_table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H,
@@ -3176,7 +3178,7 @@ struct Executor::Impl {
             ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
         }
         kernels::expand_streams(h, T, S, H, stream);
-        if (la_l0_en && delivery && delivery->lookahead_enabled() && T <= kMaxDecodeGraphT &&
+        if (emit_la && la_l0_en && delivery && delivery->lookahead_enabled() && T <= kMaxDecodeGraphT &&
             cfg.num_hidden_layers > 1 && !layers[1].is_dense) {
             const PreparedLayer* t2 =
                 (cfg.num_hidden_layers > 2 && !layers[2].is_dense) ? &layers[2] : nullptr;
@@ -3796,7 +3798,7 @@ struct Executor::Impl {
             hash_engram(std::span<const std::uint32_t>(&sequence, 1), tokens, true);
             upload(valid, h_engram_valid->data(), std::size_t(n));
         }
-        embed(d_tok, n, h);
+        embed(d_tok, n, h, false);
         const std::int64_t row_floats = std::int64_t(cfg.hc_mult) * cfg.hidden_size;
         // run_block() uses the same compact banks as execute_body(), so hold one sweep across the
         // span. The widest chunk selects the same bank policy as an individual execute_body() call.
@@ -3826,6 +3828,7 @@ struct Executor::Impl {
                                .engram_valid  = valid + row});
             }
         }
+        join_lookahead();
         if (mini_bank_wide) { sweep_scope.finish(); }
         staged->record(stream);
         if (logit_rows > 0) { head(h, n, int(logit_rows), 0); }
