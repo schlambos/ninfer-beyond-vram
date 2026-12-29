@@ -343,6 +343,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         instance->default_lora_key =
             models::qwen3_5::lora_identity(lora->steering, instance->default_lora);
     }
+    run.engram_graft              = options.engram_graft;
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.base_artifact_id(),
