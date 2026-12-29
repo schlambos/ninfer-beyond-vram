@@ -95,6 +95,8 @@ constexpr std::uint32_t kCountMask = (1u << 30) - 1;
 constexpr std::uint32_t kCpuCall = 1;
 // Request flag: a captured call whose copies run in the graph (ExpertDeliveryOptions::copy_kernel).
 constexpr std::uint32_t kReplayed = 2;
+// Request flag: GPU-driven VRAM-signaled streaming execution (no await() barrier).
+constexpr std::uint32_t kStreamCall = 4;
 constexpr std::uint32_t kHit     = 1u << 30;
 constexpr std::uint32_t kMiss    = 1u << 31;
 // The split's shared count of an expert whose table entry hits.
@@ -192,7 +194,8 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
                              std::int32_t* missing, std::int32_t* cached_experts,
                              std::int32_t* missing_experts, std::uint32_t* needed,
                              HostCopies copies, handshake::DeviceMailbox mailbox, std::uint32_t tag,
-                             std::uint32_t flags) {
+                             std::uint32_t flags,
+                             streaming::StreamLayerCtrl* stream_ctrl = nullptr) {
     extern __shared__ std::uint32_t counts[];
     __shared__ std::uint32_t routes, sets[2][32], listed[2];
     if (threadIdx.x == 0) {
@@ -286,6 +289,15 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
             for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) { target[i] = source[i]; }
         }
     }
+    if (stream_ctrl != nullptr) {
+        for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+            if (e < int(streaming::kMaxStreamExperts)) {
+                stream_ctrl->d_gu_tile_cursor[e] = 0u;
+                stream_ctrl->d_dn_tile_cursor[e] = 0u;
+            }
+        }
+        if (threadIdx.x == 0) { stream_ctrl->d_dn_done_tiles = 0u; }
+    }
     // The host reads the mask and the copies once it sees the request.
     __threadfence_system();
     __syncthreads();
@@ -328,6 +340,7 @@ struct ExpertDelivery::Impl {
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
         std::vector<std::int8_t> bank_of;
+        std::vector<std::uint8_t> blob_is_down; // 0 = gate_up, 1 = down
     };
     struct Bank {
         std::int64_t layer = -1;
@@ -386,6 +399,8 @@ struct ExpertDelivery::Impl {
         std::uint64_t bytes = 0;
         // Original blob identity used only by whole-blob LPT placement. It is not a file offset.
         std::uintptr_t transport_group = 0;
+        std::int32_t stream_expert     = -1;
+        std::uint8_t stream_proj       = 0;
     };
 
     RankContext rank;
@@ -506,7 +521,13 @@ struct ExpertDelivery::Impl {
     std::atomic<bool> settling{false};
     // The staging memory's parts take turns: one is filled, up to two are read, the copies of the
     // others run (submit_reads). The direct path's window has two, read where they are submitted.
-    struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
+    struct StagedCopy {
+        std::byte* target;
+        const std::uint8_t* source;
+        std::size_t bytes;
+        std::int32_t stream_expert = -1;
+        std::uint8_t stream_proj   = 0;
+    };
     struct StagingPart {
         cudaEvent_t copied = nullptr;   // its last copies left
         std::vector<StagedCopy> copies; // copy i takes the bytes of read i
@@ -584,6 +605,42 @@ struct ExpertDelivery::Impl {
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
     std::vector<std::pair<std::byte*, std::uint64_t>> zeroes;
+    // GPU-driven VRAM-signaled streaming controls (Directions 1 & 2).
+    Storage stream_ctrl_buf;
+    std::unique_ptr<PinnedHostBuffer> stream_retire_buf;
+    streaming::StreamHostRetire* stream_retire_host = nullptr;
+    streaming::StreamHostRetire* stream_retire_dev  = nullptr;
+    bool stream_enabled                             = false;
+    bool stream_use_mem_ops                         = false;
+    std::uint64_t sn850_bias_bytes                  = 0;
+    bool call_stream                                = false;
+    std::uint32_t call_stream_seq                   = 0;
+    std::size_t prev_stream_li                      = 0;
+    std::uint32_t prev_stream_seq                   = 0;
+    std::int32_t stream_tag_expert                  = -1;
+    std::uint8_t stream_tag_proj                    = 0;
+    std::vector<std::uint64_t> stream_gu_rem_bytes;
+    std::vector<std::uint64_t> stream_dn_rem_bytes;
+
+    [[nodiscard]] streaming::StreamLayerCtrl* stream_ctrl_ptr(std::size_t li) const noexcept {
+        return static_cast<streaming::StreamLayerCtrl*>(stream_ctrl_buf.p) + li;
+    }
+
+    void stream_note_copied(cudaStream_t stream, std::int32_t e, std::uint8_t proj,
+                            std::uint64_t bytes) {
+        if (!call_stream || e < 0 || bytes == 0 || !stream_enabled) { return; }
+        auto& rem = (proj == 0) ? stream_gu_rem_bytes[std::size_t(e)]
+                                : stream_dn_rem_bytes[std::size_t(e)];
+        if (rem == 0) { return; }
+        if (rem <= bytes) {
+            rem = 0;
+            auto* ctrl          = stream_ctrl_ptr(call_layer);
+            std::uint32_t* flag = (proj == 0) ? &ctrl->d_gu_ready[e] : &ctrl->d_dn_ready[e];
+            streaming::enqueue_vram_ready(stream, flag, call_stream_seq, stream_use_mem_ops);
+        } else {
+            rem -= bytes;
+        }
+    }
 
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
@@ -725,6 +782,15 @@ struct ExpertDelivery::Impl {
                 layer.upload[u] = std::make_unique<PinnedHostBuffer>(bytes);
                 CUDA_CHECK(cudaEventCreateWithFlags(&layer.uploaded[u], cudaEventDisableTiming));
                 allocation.pinned_bytes += bytes;
+            }
+            layer.blob_is_down.assign(blobs, 0);
+            if (spec.aliases.size() == 4) {
+                const std::size_t dn_main = spec.aliases[3].blob;
+                if (dn_main < blobs) { layer.blob_is_down[dn_main] = 1; }
+                const std::size_t a1 = spec.aliases[1].blob;
+                if (a1 > dn_main && a1 < blobs) { layer.blob_is_down[a1] = 1; }
+            } else if (blobs > 1) {
+                layer.blob_is_down[blobs - 1] = 1;
             }
             layer.source = std::move(spec);
             allocation.pinned_bytes += bytes;
@@ -1030,6 +1096,41 @@ struct ExpertDelivery::Impl {
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));
+        if (layers.size() <= streaming::kMaxStreamLayers &&
+            max_experts <= streaming::kMaxStreamExperts) {
+            stream_ctrl_buf = Storage(layers.size() * sizeof(streaming::StreamLayerCtrl),
+                                      rank.device, options.suspendable);
+            stream_ctrl_buf.fill();
+            allocation.metadata_bytes += stream_ctrl_buf.backing_bytes();
+            stream_retire_buf =
+                std::make_unique<PinnedHostBuffer>(sizeof(streaming::StreamHostRetire));
+            std::memset(stream_retire_buf->data(), 0, stream_retire_buf->size());
+            stream_retire_host =
+                static_cast<streaming::StreamHostRetire*>(stream_retire_buf->data());
+            void* dev_retire = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&dev_retire, stream_retire_buf->data(), 0));
+            stream_retire_dev = static_cast<streaming::StreamHostRetire*>(dev_retire);
+            allocation.pinned_bytes += stream_retire_buf->size();
+            stream_gu_rem_bytes.assign(max_experts, 0);
+            stream_dn_rem_bytes.assign(max_experts, 0);
+            stream_enabled = true;
+            const char* env_mo = std::getenv("NINFER_HY4_STREAM_MEM_OPS");
+            const bool force_off = env_mo != nullptr && std::string(env_mo) == "0";
+            stream_use_mem_ops =
+                !force_off && streaming::probe_stream_mem_ops_supported(rank.device);
+            std::fprintf(stderr,
+                         "expert delivery: StreamingExpertSync ready (layers=%zu, max_experts=%u, "
+                         "mem_ops=%d)\n",
+                         layers.size(), max_experts, int(stream_use_mem_ops));
+        }
+        {
+            // Small-batch SN850 demand bias: default 6 MiB on full mirror (0 disables).
+            std::uint64_t bias_mb = 6;
+            if (const char* env_b = std::getenv("NINFER_HY4_SN850_BIAS_MB"); env_b && *env_b) {
+                bias_mb = std::strtoull(env_b, nullptr, 10);
+            }
+            sn850_bias_bytes = bias_mb << 20;
+        }
         copy_kernel = options.device_waits &&
                       options.copy_kernel.value_or(copy_kernel_default(options.device_waits));
         copies      = create_copy_stream();
@@ -1522,8 +1623,8 @@ struct ExpertDelivery::Impl {
     void add_piece(std::byte* target, const ExpertBlob& blob, std::uintptr_t group = 0) {
         const bool whole_blob_lpt = mirror_is_full && full_mirror_split_max_n == 0U;
         if (group == 0) { group = reinterpret_cast<std::uintptr_t>(&blob); }
-        // LPT needs one identity per original blob. Other modes retain the old coalescing path.
-        if (!whole_blob_lpt && !pieces.empty()) {
+        // LPT and streaming mode preserve per-blob identity. Other modes retain coalescing.
+        if (!whole_blob_lpt && !call_stream && !pieces.empty()) {
             auto& last = pieces.back();
             const bool target_follows = last.target + last.bytes == target;
             if (target_follows && blob.pinned && last.pinned && blob.pinned_region != 0 &&
@@ -1559,6 +1660,8 @@ struct ExpertDelivery::Impl {
         piece.extents = blob.extents;
         piece.bytes = blob.bytes;
         piece.transport_group = group;
+        piece.stream_expert   = stream_tag_expert;
+        piece.stream_proj     = stream_tag_proj;
         pieces.push_back(std::move(piece));
     }
 
@@ -1641,6 +1744,19 @@ struct ExpertDelivery::Impl {
             logical[group].bytes += read.destination.size();
         }
         if (logical.empty()) { return striped_reads; }
+        if (sn850_bias_bytes > 0) {
+            std::uint64_t total_cold = 0;
+            for (const auto& item : logical) { total_cold += item.bytes; }
+            if (total_cold <= sn850_bias_bytes &&
+                drive_inflight_bytes[0].load(std::memory_order_relaxed) == 0) {
+                for (std::size_t i = 0; i < reads.size(); ++i) {
+                    if (read_group[i] != npos) {
+                        striped_reads[i].file = striped_reads[i].file % artifact_files;
+                    }
+                }
+                return striped_reads;
+            }
+        }
 
         transport::ColdReadPlanConfig cfg;
         cfg.artifact_files = artifact_files;
@@ -1705,6 +1821,7 @@ struct ExpertDelivery::Impl {
             direct->read(direct_reads);
             for (const auto& copy : batch_copies) {
                 transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyDefault);
+                stream_note_copied(stream, copy.stream_expert, copy.stream_proj, copy.bytes);
             }
             record(part.copied, stream);
         } else {
@@ -1738,6 +1855,7 @@ struct ExpertDelivery::Impl {
                 if (i >= part.copies.size()) { return; } // the CPU share's bytes
                 const auto& copy = part.copies[i];
                 transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
+                stream_note_copied(stream, copy.stream_expert, copy.stream_proj, copy.bytes);
             });
         } catch (...) {
             record(part.copied, stream); // the copies that left still read this part
@@ -1772,7 +1890,8 @@ struct ExpertDelivery::Impl {
                                             part_bytes - staging_cursor - direct_lead(offset));
                 direct_reads.push_back({window_file(extent.file, offset), offset, bytes, at});
                 batch_copies.push_back({piece.target + destination,
-                                        in_window(at + direct_lead(offset)), std::size_t(bytes)});
+                                        in_window(at + direct_lead(offset)), std::size_t(bytes),
+                                        piece.stream_expert, piece.stream_proj});
                 staging_cursor += direct_cover(offset, bytes);
                 destination += bytes;
                 within += bytes;
@@ -1799,7 +1918,8 @@ struct ExpertDelivery::Impl {
                     piece.transport_group,
                     extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
                                   : nullptr));
-                batch_copies.push_back({piece.target + destination, buffer, std::size_t(bytes)});
+                batch_copies.push_back({piece.target + destination, buffer, std::size_t(bytes),
+                                        piece.stream_expert, piece.stream_proj});
                 staging_cursor += bytes;
                 destination += bytes;
                 within += bytes;
@@ -1821,6 +1941,98 @@ struct ExpertDelivery::Impl {
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
         pieces.clear();
         zeroes.clear();
+    }
+
+    // Priority streaming flush:
+    //   1. Zero any slot tails (disjoint from piece destinations) before ready flags can fire.
+    //   2. Upload pointer tables and stamp d_tables_ready == seq (plus already-resident misses).
+    //   3. Transfer Tier-1 RAM gate_up -> fire d_gu_ready[e] immediately.
+    //   4. Submit Tier-2 cold NVMe gate_up reads asynchronously (starts NVMe seek right away!).
+    //   5. Transfer Tier-1 RAM down -> fire d_dn_ready[e] while NVMe reads are in flight.
+    //   6. Submit Tier-2 cold NVMe down reads (overlapped with gate_up in 4-part staging),
+    //      then land all reads per-CQE so fast SN850 experts wake GPU before slow BG6 tails.
+    void flush_pieces_streaming(std::size_t li, const std::uint32_t* needed,
+                                ExpertDeliveryStats& delta, cudaStream_t stream) {
+        const auto& layer = layers[li];
+        const int experts = int(layer.source.experts.size());
+        std::fill_n(stream_gu_rem_bytes.begin(), experts, 0ULL);
+        std::fill_n(stream_dn_rem_bytes.begin(), experts, 0ULL);
+        for (const auto& piece : pieces) {
+            if (piece.stream_expert >= 0 && piece.stream_expert < experts) {
+                if (piece.stream_proj == 0) {
+                    stream_gu_rem_bytes[std::size_t(piece.stream_expert)] += piece.bytes;
+                } else {
+                    stream_dn_rem_bytes[std::size_t(piece.stream_expert)] += piece.bytes;
+                }
+            }
+        }
+        // Step 1: Zero tails first so every slot tail is zero before its ready flag lands.
+        for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
+        zeroes.clear();
+        // Step 2: Upload tables & stamp d_tables_ready + any already-resident missing experts.
+        upload_ranges();
+        upload_tables();
+        auto* ctrl = stream_ctrl_ptr(li);
+        streaming::enqueue_vram_ready(stream, &ctrl->d_tables_ready, call_stream_seq,
+                                      stream_use_mem_ops);
+        for (int e = 0; e < experts; ++e) {
+            if (!(needed[e] & kMiss) || call_cpu[std::size_t(e)]) { continue; }
+            const bool gu_done = stream_gu_rem_bytes[std::size_t(e)] == 0;
+            const bool dn_done = stream_dn_rem_bytes[std::size_t(e)] == 0;
+            if (gu_done && dn_done) {
+                streaming::enqueue_vram_ready_pair(stream, &ctrl->d_gu_ready[e],
+                                                   &ctrl->d_dn_ready[e], call_stream_seq,
+                                                   stream_use_mem_ops);
+            } else if (gu_done) {
+                streaming::enqueue_vram_ready(stream, &ctrl->d_gu_ready[e], call_stream_seq,
+                                              stream_use_mem_ops);
+            } else if (dn_done) {
+                streaming::enqueue_vram_ready(stream, &ctrl->d_dn_ready[e], call_stream_seq,
+                                              stream_use_mem_ops);
+            }
+        }
+        // Partition pieces into 4 priority buckets.
+        std::vector<const Piece*> ram_gu, ram_dn, cold_gu, cold_dn;
+        ram_gu.reserve(pieces.size());
+        ram_dn.reserve(pieces.size());
+        cold_gu.reserve(pieces.size());
+        cold_dn.reserve(pieces.size());
+        for (const auto& piece : pieces) {
+            if (piece.pinned != nullptr) {
+                if (piece.stream_proj == 0) { ram_gu.push_back(&piece); }
+                else { ram_dn.push_back(&piece); }
+            } else {
+                if (piece.stream_proj == 0) { cold_gu.push_back(&piece); }
+                else { cold_dn.push_back(&piece); }
+            }
+        }
+        // Step 3: Tier-1 RAM gate_up H2D + immediate d_gu_ready stamps.
+        for (const Piece* p : ram_gu) {
+            transfer(stream, p->target, p->pinned, p->bytes, cudaMemcpyHostToDevice);
+            stream_note_copied(stream, p->stream_expert, p->stream_proj, p->bytes);
+            delta.copied_bytes += p->bytes;
+        }
+        // Step 4: Submit Tier-2 cold gate_up reads asynchronously (before RAM down!).
+        if (!cold_gu.empty()) {
+            for (const Piece* p : cold_gu) {
+                stage(*p, delta, stream);
+                delta.copied_bytes += p->bytes;
+            }
+            submit_reads(stream, nullptr);
+        }
+        // Step 5: Tier-1 RAM down H2D while cold gate_up reads are in flight on NVMe.
+        for (const Piece* p : ram_dn) {
+            transfer(stream, p->target, p->pinned, p->bytes, cudaMemcpyHostToDevice);
+            stream_note_copied(stream, p->stream_expert, p->stream_proj, p->bytes);
+            delta.copied_bytes += p->bytes;
+        }
+        // Step 6: Submit Tier-2 cold down reads (overlaps with cold_gu in 4-part staging) & drain.
+        for (const Piece* p : cold_dn) {
+            stage(*p, delta, stream);
+            delta.copied_bytes += p->bytes;
+        }
+        flush_reads(stream, direct ? nullptr : share_reads);
+        pieces.clear();
     }
 
     // The bytes an expert's blobs outside pinned memory take of a replayed call's parts.
@@ -2284,7 +2496,10 @@ struct ExpertDelivery::Impl {
             hslot = host_cache->lookup(li, e, /*count_stats=*/true);
             if (hslot >= 0) { host_cache->pin_for_rounds(hslot); }
         }
+        const auto& is_down = layers[li].blob_is_down;
         for (std::size_t b = 0; b < blobs.size(); ++b) {
+            stream_tag_expert = e;
+            stream_tag_proj   = b < is_down.size() ? is_down[b] : 0;
             if (hslot >= 0) {
                 ExpertBlob tmp{};
                 const std::byte* hp = host_cache->blob_data(hslot, b);
@@ -2298,6 +2513,8 @@ struct ExpertDelivery::Impl {
                 add_piece(target_of(b), blobs[b]);
             }
         }
+        stream_tag_expert = -1;
+        stream_tag_proj   = 0;
         if (hslot >= 0 && will_reside_in_vram && host_exclusive) {
             pending_vram_releases.emplace_back(li, e);
         }
@@ -2629,10 +2846,14 @@ struct ExpertDelivery::Impl {
             }
         } else {
             for (std::size_t b = 0; b < blobs; ++b) {
+                stream_tag_proj = b < layer.blob_is_down.size() ? layer.blob_is_down[b] : 0;
                 for (const auto e : experts) {
+                    stream_tag_expert = e;
                     add_piece(bank_blob(k, li, e, b), layer.source.experts[std::size_t(e)][b]);
                 }
             }
+            stream_tag_expert = -1;
+            stream_tag_proj   = 0;
         }
         for (const auto e : experts) { bank.valid[std::size_t(e)] = 1; }
         for (std::size_t b = 0; b < blobs; ++b) {
@@ -2907,8 +3128,19 @@ struct ExpertDelivery::Impl {
         ExpertDeliveryStats delta;
         const std::size_t li = request.tag;
         auto& layer = layers.at(li);
-        call_layer = li;
-        call_replayed        = (request.flags & kReplayed) != 0;
+        if (prev_stream_seq != 0 && stream_retire_host != nullptr) {
+            const volatile std::uint32_t* epoch_ptr =
+                &stream_retire_host->h_retired_epoch[prev_stream_li];
+            while (!stopping.load(std::memory_order_acquire)) {
+                if (*epoch_ptr >= prev_stream_seq) { break; }
+                std::this_thread::yield();
+            }
+            prev_stream_seq = 0;
+        }
+        call_layer      = li;
+        call_replayed   = (request.flags & kReplayed) != 0;
+        call_stream     = stream_enabled && !call_replayed && (request.flags & kStreamCall) != 0;
+        call_stream_seq = request.sequence;
         if (!call_replayed) {
             side_copies.store(true, std::memory_order_release);
         } else if (side_copies.load(std::memory_order_acquire)) {
@@ -3127,7 +3359,11 @@ struct ExpertDelivery::Impl {
 
         const auto issue = [&] {
             if (timed) { record(copies_begun, copies); }
-            flush_pieces(delta, copies);
+            if (call_stream) {
+                flush_pieces_streaming(li, needed, delta, copies);
+            } else {
+                flush_pieces(delta, copies);
+            }
             if (timed) { record(copies_done, copies); }
             learn();
         };
@@ -3138,9 +3374,18 @@ struct ExpertDelivery::Impl {
         } else {
             issue();
         }
-        handshake->phase("serving: uploading the call's tables");
-        upload_ranges();
-        upload_tables();
+        if (call_stream) {
+            // Tables for `li` were already uploaded and d_tables_ready stamped inside
+            // flush_pieces_streaming; upload any dirty tables from learn()/round() evictions.
+            upload_ranges();
+            upload_tables();
+            prev_stream_li  = li;
+            prev_stream_seq = call_stream_seq;
+        } else {
+            handshake->phase("serving: uploading the call's tables");
+            upload_ranges();
+            upload_tables();
+        }
         handshake->phase("serving: waiting for the call's copies");
         finish(copies);
         if (timed) {
@@ -3305,6 +3550,14 @@ struct ExpertDelivery::Impl {
             fail_lists(*request);
             if (cpu_flag.bytes) { *static_cast<std::int32_t*>(host_flag->data()) = 0; }
             return;
+        }
+        if (request && stream_enabled && (request->flags & kStreamCall) &&
+            request->tag < layers.size()) {
+            auto* ctrl = stream_ctrl_ptr(request->tag);
+            streaming::enqueue_vram_ready_pair(copies, &ctrl->d_layer_abort,
+                                               &ctrl->d_tables_ready, request->sequence,
+                                               stream_use_mem_ops);
+            prev_stream_seq = 0;
         }
         if (request) {
             cudaMemsetAsync(missing_ids.p, 0xff, std::size_t(request->width) * 4, copies);
@@ -3669,6 +3922,66 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
     if (replayed) { p.routes_split = capture_dependencies(stream); }
     return call;
 }
+bool ExpertDelivery::streaming_ready() const noexcept {
+    return impl_->stream_enabled && !impl_->copy_kernel;
+}
+ExpertDelivery::Call ExpertDelivery::begin_streaming(std::size_t index, const std::int32_t* ids,
+                                                     std::uint32_t pairs, cudaStream_t stream,
+                                                     std::span<const Input> inputs) {
+    auto& p = *impl_;
+    p.check();
+    if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
+    const auto& layer = p.layers.at(index);
+    if (!ids || !pairs || pairs > p.options.pair_capacity || stream != p.rank.stream) {
+        throw std::invalid_argument("expert delivery: invalid call or compute stream");
+    }
+    if (!p.stream_enabled || p.copy_kernel) {
+        return begin(index, ids, pairs, stream, inputs);
+    }
+    const auto low    = reinterpret_cast<std::uintptr_t>(p.cache.p);
+    const int experts = int(layer.source.experts.size());
+    Call call{static_cast<const std::int32_t*>(p.cached_ids.p),
+              static_cast<const std::int32_t*>(p.missing_ids.p), p.cached_experts,
+              p.missing_experts};
+    call.stream_ctrl   = p.stream_ctrl_ptr(index);
+    call.stream_retire = p.stream_retire_dev;
+    call.stream_seq    = p.handshake->device().sequence;
+    call.stream_layer  = std::uint32_t(index);
+    const bool cpu     = p.host_flag && layer.cpu && !inputs.empty();
+    HostCopies copies;
+    if (cpu) {
+        if (inputs.size() > std::size_t(kCpuInputs)) {
+            throw std::invalid_argument("expert delivery: more than three CPU inputs");
+        }
+        copies.source[0] = reinterpret_cast<const std::byte*>(ids);
+        copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);
+        copies.bytes[0]  = pairs * 4;
+        std::size_t at   = 0;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const auto& input = inputs[i];
+            if (input.bytes > p.options.cpu.input_bytes - std::min(at, p.options.cpu.input_bytes)) {
+                throw std::invalid_argument("expert delivery: CPU inputs exceed their buffer");
+            }
+            copies.source[1 + i] = static_cast<const std::byte*>(input.data);
+            copies.target[1 + i] = static_cast<std::byte*>(p.host_inputs_mapped) + at;
+            copies.bytes[1 + i]  = std::uint32_t(input.bytes);
+            at += input.bytes;
+        }
+        call.products = p.products.p;
+        call.cpu      = static_cast<const std::int32_t*>(p.cpu_flag.p);
+    }
+    p.awaited_lists    = 0;
+    p.awaited_products = false;
+    split_routes<<<1, 1024, std::size_t(experts) * 4, stream>>>(
+        ids, pairs, experts, static_cast<const void* const*>(layer.tables.p), low,
+        low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
+        static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
+        p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
+        p.handshake->device(), std::uint32_t(index), (cpu ? kCpuCall : 0) | kStreamCall,
+        call.stream_ctrl);
+    CUDA_CHECK(cudaGetLastError());
+    return call;
+}
 void ExpertDelivery::await(cudaStream_t stream) {
     auto& p = *impl_;
     if (p.awaited_lists == 0) {
@@ -3771,7 +4084,12 @@ void ExpertDelivery::invalidate() {
     p.previous_layer = -1;
     p.previous_wide  = false;
     p.last_narrow = -1;
-    p.all_resident   = false;
+    p.all_resident    = false;
+    p.prev_stream_seq = 0;
+    if (p.stream_enabled) {
+        p.stream_ctrl_buf.fill();
+        std::memset(p.stream_retire_buf->data(), 0, p.stream_retire_buf->size());
+    }
     if (p.host_flag) {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
         p.cpu_flag.fill();

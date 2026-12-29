@@ -17,7 +17,9 @@
 //     Apache-2.0, src/memcpy_batch.h).
 //   - Dynamic device-epoch replay & abort semantics adapted from ninfer T2 (f960d949e, Apache-2.0).
 
+#ifdef __CUDACC__
 #include "core/device_poll.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -116,11 +118,18 @@ __global__ inline void stamp_ready_pair_kernel(std::uint32_t* a, std::uint32_t* 
 inline bool probe_stream_mem_ops_supported(int device_ordinal) noexcept {
     CUdevice dev = 0;
     if (cuDeviceGet(&dev, device_ordinal) != CUDA_SUCCESS) { return false; }
-    int v1 = 0;
-#ifdef CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1
-    if (cuDeviceGetAttribute(&v1, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, dev) ==
+    int v = 0;
+#ifdef CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, dev) ==
             CUDA_SUCCESS &&
-        v1 != 0) {
+        v != 0) {
+        return true;
+    }
+#endif
+#ifdef CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1
+    if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, dev) ==
+            CUDA_SUCCESS &&
+        v != 0) {
         return true;
     }
 #endif

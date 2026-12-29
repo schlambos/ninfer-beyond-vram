@@ -3,6 +3,7 @@
 #include "core/expert_disk.h"
 #include "core/expert_route_bias.h"
 #include "core/expert_tier.h"
+#include "core/streaming_expert_sync.h"
 
 #include <cuda_runtime.h>
 
@@ -299,6 +300,11 @@ public:
         // valid when *cpu is nonzero.
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
+        // GPU-driven VRAM-signaled streaming controls (populated only by begin_streaming()).
+        streaming::StreamLayerCtrl* stream_ctrl    = nullptr;
+        streaming::StreamHostRetire* stream_retire = nullptr;
+        const std::uint32_t* stream_seq            = nullptr;
+        std::uint32_t stream_layer                 = 0;
     };
     struct Input {
         const void* data = nullptr;
@@ -313,6 +319,14 @@ public:
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
+    // GPU-driven VRAM-signaled streaming variant of begin(): publishes d_tables_ready,
+    // d_gu_ready[e], and d_dn_ready[e] directly from the H2D copy stream via cuStreamWriteValue32
+    // so persistent GPU consumers run ready experts incrementally without await().
+    // Caller MUST launch a streaming consumer that stamps stream_retire->h_retired_epoch[layer].
+    [[nodiscard]] Call begin_streaming(std::size_t layer, const std::int32_t* ids,
+                                       std::uint32_t pairs, cudaStream_t stream,
+                                       std::span<const Input> inputs = {});
+    [[nodiscard]] bool streaming_ready() const noexcept;
     void await(cudaStream_t stream);
     // Before the launch of a graph that captured calls: ends the copies that earlier eager calls
     // left under way, which could wait for the graph while it waits for the service, and stops the

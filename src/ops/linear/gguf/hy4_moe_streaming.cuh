@@ -483,6 +483,10 @@ __launch_bounds__(128, 4) __global__ void hy4_moe_down_streaming_kernel(Hy4Strea
                 }
                 if (chosen_e < 0 && unfinished) {
                     if (ninfer::streaming::ld_acquire_gpu_u32(&p.ctrl->d_layer_abort) == seq) {
+                        if (blockIdx.x == 0 && p.retire != nullptr) {
+                            ninfer::streaming::st_release_sys_u32(
+                                &p.retire->h_retired_epoch[p.layer_idx], seq);
+                        }
                         unfinished = 0;
                     } else {
                         ninfer::core::device_poll_pause(10);
