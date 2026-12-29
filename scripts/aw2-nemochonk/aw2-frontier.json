@@ -1,0 +1,247 @@
+{
+  "embed_g": {
+    "eval65": {
+      "n": 65,
+      "prefix_em": 58,
+      "contains_em": 56,
+      "errors": 0,
+      "by_domain": {
+        "factual": {
+          "n": 30,
+          "prefix": 28,
+          "contains": 27
+        },
+        "code": {
+          "n": 15,
+          "prefix": 11,
+          "contains": 11
+        },
+        "math": {
+          "n": 10,
+          "prefix": 10,
+          "contains": 10
+        },
+        "prose": {
+          "n": 10,
+          "prefix": 9,
+          "contains": 8
+        }
+      }
+    },
+    "agreement": [
+      "93.77 %  (36445/38866)",
+      "94.36 %  (22115/23437)"
+    ],
+    "mean_nll": [
+      "1.4129  test 1.4267  over 38866 tokens",
+      "0.4322  test 0.4570  over 23437 tokens"
+    ],
+    "benchmark": [
+      "10 done-lines for 10 requests",
+      "     code: median   43.40  [44.7, 42.1]",
+      "    story: median   42.80  [42.5, 43.1]",
+      " thinking: median   40.90  [40.4, 41.4]",
+      "  chinese: median   47.75  [47.0, 48.5]",
+      "   french: median   43.65  [43.3, 44.0]",
+      "MEAN of medians: 43.70 tok/s (min 40.4, max 48.5)",
+      "MTP: 0/10 requests drafted; accepted 0/0 = 0.0%",
+      "experts: 721463/1220240 hit = 59.1%; slots 1283; moved 486.5 GiB; cpu_routes 202456; miss_read 0.00 GiB"
+    ]
+  },
+  "half_g": {
+    "eval65": {
+      "n": 65,
+      "prefix_em": 58,
+      "contains_em": 55,
+      "errors": 0,
+      "by_domain": {
+        "factual": {
+          "n": 30,
+          "prefix": 28,
+          "contains": 27
+        },
+        "code": {
+          "n": 15,
+          "prefix": 11,
+          "contains": 10
+        },
+        "math": {
+          "n": 10,
+          "prefix": 10,
+          "contains": 10
+        },
+        "prose": {
+          "n": 10,
+          "prefix": 9,
+          "contains": 8
+        }
+      }
+    },
+    "agreement": [
+      "94.89 %  (36880/38866)",
+      "95.30 %  (22336/23437)"
+    ],
+    "mean_nll": [
+      "1.4129  test 1.4198  over 38866 tokens",
+      "0.4322  test 0.4468  over 23437 tokens"
+    ],
+    "benchmark": [
+      "10 done-lines for 10 requests",
+      "     code: median   43.15  [44.4, 41.9]",
+      "    story: median   43.40  [43.4, 43.4]",
+      " thinking: median   41.00  [40.8, 41.2]",
+      "  chinese: median   47.55  [47.3, 47.8]",
+      "   french: median   43.35  [43.4, 43.3]",
+      "MEAN of medians: 43.69 tok/s (min 40.8, max 47.8)",
+      "MTP: 0/10 requests drafted; accepted 0/0 = 0.0%",
+      "experts: 684490/1220240 hit = 56.1%; slots 1187; moved 395.5 GiB; cpu_routes 302692; miss_read 0.00 GiB"
+    ]
+  },
+  "exactbanks_g": {
+    "eval65": {
+      "n": 65,
+      "prefix_em": 58,
+      "contains_em": 56,
+      "errors": 0,
+      "by_domain": {
+        "factual": {
+          "n": 30,
+          "prefix": 28,
+          "contains": 27
+        },
+        "code": {
+          "n": 15,
+          "prefix": 11,
+          "contains": 11
+        },
+        "math": {
+          "n": 10,
+          "prefix": 10,
+          "contains": 10
+        },
+        "prose": {
+          "n": 10,
+          "prefix": 9,
+          "contains": 8
+        }
+      }
+    },
+    "agreement": [
+      "95.93 %  (37286/38866)",
+      "96.12 %  (22529/23438)"
+    ],
+    "mean_nll": [
+      "1.4129  test 1.4153  over 38866 tokens",
+      "0.4322  test 0.4406  over 23438 tokens"
+    ],
+    "benchmark": [
+      "10 done-lines for 10 requests",
+      "     code: median   54.60  [54.0, 55.2]",
+      "    story: median   55.10  [54.6, 55.6]",
+      " thinking: median   54.80  [54.5, 55.1]",
+      "  chinese: median   54.30  [53.7, 54.9]",
+      "   french: median   54.80  [54.5, 55.1]",
+      "MEAN of medians: 54.72 tok/s (min 53.7, max 55.6)",
+      "MTP: 0/10 requests drafted; accepted 0/0 = 0.0%",
+      "experts: 612438/1220240 hit = 50.2%; slots 1094; moved 316.0 GiB; cpu_routes 494540; miss_read 0.00 GiB"
+    ]
+  },
+  "dense6_g": {
+    "eval65": {
+      "n": 65,
+      "prefix_em": 56,
+      "contains_em": 54,
+      "errors": 0,
+      "by_domain": {
+        "factual": {
+          "n": 30,
+          "prefix": 26,
+          "contains": 26
+        },
+        "code": {
+          "n": 15,
+          "prefix": 11,
+          "contains": 10
+        },
+        "math": {
+          "n": 10,
+          "prefix": 10,
+          "contains": 10
+        },
+        "prose": {
+          "n": 10,
+          "prefix": 9,
+          "contains": 8
+        }
+      }
+    },
+    "agreement": [
+      "96.85 %  (37642/38866)",
+      "96.84 %  (22697/23437)"
+    ],
+    "mean_nll": [
+      "1.4129  test 1.4148  over 38866 tokens",
+      "0.4322  test 0.4365  over 23437 tokens"
+    ],
+    "benchmark": [
+      "10 done-lines for 10 requests",
+      "     code: median   49.10  [49.1, 49.1]",
+      "    story: median   49.40  [49.3, 49.5]",
+      " thinking: median   49.20  [49.6, 48.8]",
+      "  chinese: median   48.50  [47.5, 49.5]",
+      "   french: median   48.25  [47.4, 49.1]",
+      "MEAN of medians: 48.89 tok/s (min 47.4, max 49.6)",
+      "MTP: 0/10 requests drafted; accepted 0/0 = 0.0%",
+      "experts: 594043/1220240 hit = 48.7%; slots 988; moved 339.0 GiB; cpu_routes 496619; miss_read 0.00 GiB"
+    ]
+  },
+  "dense6_plain": {
+    "eval65": {
+      "n": 65,
+      "prefix_em": 56,
+      "contains_em": 54,
+      "errors": 0,
+      "by_domain": {
+        "factual": {
+          "n": 30,
+          "prefix": 26,
+          "contains": 26
+        },
+        "code": {
+          "n": 15,
+          "prefix": 11,
+          "contains": 10
+        },
+        "math": {
+          "n": 10,
+          "prefix": 10,
+          "contains": 10
+        },
+        "prose": {
+          "n": 10,
+          "prefix": 9,
+          "contains": 8
+        }
+      }
+    },
+    "agreement": [
+      "96.96 %  (37683/38866)",
+      "96.88 %  (22705/23437)"
+    ],
+    "mean_nll": [
+      "1.4129  test 1.4153  over 38866 tokens",
+      "0.4322  test 0.4369  over 23437 tokens"
+    ],
+    "benchmark": [
+      "10 done-lines for 10 requests",
+      "     code: median   52.95  [53.3, 52.6]",
+      "    story: median   52.70  [52.6, 52.8]",
+      " thinking: median   52.80  [52.8, 52.8]",
+      "  chinese: median   52.05  [52.1, 52.0]",
+      "   french: median   52.55  [52.6, 52.5]",
+      "MEAN of medians: 52.61 tok/s (min 52.0, max 53.3)",
+      "MTP: 0/10 requests drafted; accepted 0/0 = 0.0%",
+      "experts: 619630/1220240 hit = 50.8%; slots 1093; moved 318.8 GiB; cpu_routes 485149; miss_read 0.00 GiB"
+    ]
+  }
+}

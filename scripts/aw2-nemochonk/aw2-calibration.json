@@ -1,0 +1,176 @@
+{
+  "stq-graft/runs/dev_base": {
+    "mean_nll": 1.5362505651094849,
+    "perplexity": 4.647133440551737,
+    "scored_tokens": 25575,
+    "total_nll": 39289.608202675074
+  },
+  "stq-graft/runs/dev_stq_shuf": {
+    "mean_nll": 1.5363322743120986,
+    "perplexity": 4.647513169633073,
+    "scored_tokens": 25575,
+    "total_nll": 39291.69791553192
+  },
+  "stq-graft/runs/dev_stq_vertex": {
+    "mean_nll": 1.535696836918148,
+    "perplexity": 4.644560904065519,
+    "scored_tokens": 25575,
+    "total_nll": 39275.446604181634
+  },
+  "stq-graft/runs/dev_t150_cf010": {
+    "mean_nll": 1.5359418804011948,
+    "perplexity": 4.645699162902433,
+    "scored_tokens": 25575,
+    "total_nll": 39281.71359126056
+  },
+  "stq-graft/runs/dev_t150_cf025": {
+    "mean_nll": 1.5365437605091863,
+    "perplexity": 4.648496158459854,
+    "scored_tokens": 25575,
+    "total_nll": 39297.10667502244
+  },
+  "stq-graft/runs/dev_t150_cf050": {
+    "mean_nll": 1.5406691438548863,
+    "perplexity": 4.667712597429793,
+    "scored_tokens": 25575,
+    "total_nll": 39402.61335408872
+  },
+  "stq-graft/runs/dev_t500_cf010": {
+    "mean_nll": 1.5360628798124834,
+    "perplexity": 4.6462613237760495,
+    "scored_tokens": 25575,
+    "total_nll": 39284.80815120426
+  },
+  "stq-graft/runs/dev_t500_cf025": {
+    "mean_nll": 1.536436555249869,
+    "perplexity": 4.647997841935305,
+    "scored_tokens": 25575,
+    "total_nll": 39294.3649005154
+  },
+  "stq-graft/runs/dev_t500_cf050": {
+    "mean_nll": 1.5359788411562556,
+    "perplexity": 4.645870874624557,
+    "scored_tokens": 25575,
+    "total_nll": 39282.65886257124
+  },
+  "stq-graft/runs/dev_t650_cf010": {
+    "mean_nll": 1.535692308158821,
+    "perplexity": 4.644539870014633,
+    "scored_tokens": 25575,
+    "total_nll": 39275.33078116184
+  },
+  "stq-graft/runs/dev_t650_cf025": {
+    "mean_nll": 1.5364092560030251,
+    "perplexity": 4.6478709568268295,
+    "scored_tokens": 25575,
+    "total_nll": 39293.66672227737
+  },
+  "stq-graft/runs/dev_t650_cf050": {
+    "mean_nll": 1.5368228182141692,
+    "perplexity": 4.649793538142935,
+    "scored_tokens": 25575,
+    "total_nll": 39304.24357582738
+  },
+  "stq-graft/runs/dev_t800_cf010": {
+    "mean_nll": 1.5368411030697273,
+    "perplexity": 4.649878559723456,
+    "scored_tokens": 25575,
+    "total_nll": 39304.711211008274
+  },
+  "stq-graft/runs/dev_t800_cf025": {
+    "mean_nll": 1.5368593154388959,
+    "perplexity": 4.6499632457995395,
+    "scored_tokens": 25575,
+    "total_nll": 39305.17699234976
+  },
+  "stq-graft/runs/dev_t800_cf050": {
+    "mean_nll": 1.5371174280209285,
+    "perplexity": 4.651163614727768,
+    "scored_tokens": 25575,
+    "total_nll": 39311.77822163525
+  },
+  "stq-graft/runs/dev_t960_cf010": {
+    "mean_nll": 1.5367871467988523,
+    "perplexity": 4.649627676384777,
+    "scored_tokens": 25575,
+    "total_nll": 39303.33127938065
+  },
+  "stq-graft/runs/dev_t960_cf025": {
+    "mean_nll": 1.5367617629484942,
+    "perplexity": 4.649509652429577,
+    "scored_tokens": 25575,
+    "total_nll": 39302.68208740774
+  },
+  "stq-graft/runs/dev_t960_cf050": {
+    "mean_nll": 1.5374118552250933,
+    "perplexity": 4.652533245445341,
+    "scored_tokens": 25575,
+    "total_nll": 39319.30819738176
+  },
+  "stq-graft/runs/dev_trace": {
+    "mean_nll": 1.5362505651094849,
+    "perplexity": 4.647133440551737,
+    "scored_tokens": 25575,
+    "total_nll": 39289.608202675074
+  },
+  "stq-graft/runs/dev_unbound": {
+    "mean_nll": 1.5363219210959913,
+    "perplexity": 4.6474650531739465,
+    "scored_tokens": 25575,
+    "total_nll": 39291.433132029975
+  },
+  "stq-graft/runs/dev_unbound_shuf": {
+    "mean_nll": 1.536418708696721,
+    "perplexity": 4.647914891934974,
+    "scored_tokens": 25575,
+    "total_nll": 39293.90847491864
+  },
+  "stq-graft/runs/ho_base": {
+    "mean_nll": 1.519878021600213,
+    "perplexity": 4.571667516442459,
+    "scored_tokens": 12276,
+    "total_nll": 18658.022593164216
+  },
+  "stq-graft/runs/ho_stq_shuf": {
+    "mean_nll": 1.5199078933208494,
+    "perplexity": 4.571804082057068,
+    "scored_tokens": 12276,
+    "total_nll": 18658.389298406746
+  },
+  "stq-graft/runs/ho_t650_cf010": {
+    "mean_nll": 1.5197056495330368,
+    "perplexity": 4.570879556575294,
+    "scored_tokens": 12276,
+    "total_nll": 18655.90655366756
+  },
+  "stq-graft/runs/ho_unbound": {
+    "mean_nll": 1.5196901652880956,
+    "perplexity": 4.570808780504602,
+    "scored_tokens": 12276,
+    "total_nll": 18655.716469076662
+  },
+  "stq-graft/runs/ho_unbound_shuf": {
+    "mean_nll": 1.5198698765044836,
+    "perplexity": 4.571630279924542,
+    "scored_tokens": 12276,
+    "total_nll": 18657.92260396904
+  },
+  "stq-frontier/runs/ho_dense6_g": {
+    "mean_nll": 1.5047853510632923,
+    "perplexity": 4.503186922256112,
+    "scored_tokens": 12276,
+    "total_nll": 18472.744969652977
+  },
+  "stq-frontier/runs/ho_dense6_plain": {
+    "mean_nll": 1.5049202754967481,
+    "perplexity": 4.503794553191551,
+    "scored_tokens": 12276,
+    "total_nll": 18474.40130199808
+  },
+  "stq-frontier/runs/ho_exactbanks_g": {
+    "mean_nll": 1.506620854038954,
+    "perplexity": 4.511460125673869,
+    "scored_tokens": 12276,
+    "total_nll": 18495.2776041822
+  }
+}

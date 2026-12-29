@@ -1,0 +1,179 @@
+{
+  "corpus_id": "unbound-calib-dev-24x1k",
+  "streams": [
+    {
+      "id": "wikipedia_en-00",
+      "domain": "wikipedia_en",
+      "path": "data/wikipedia_en/00.txt"
+    },
+    {
+      "id": "wikipedia_en-01",
+      "domain": "wikipedia_en",
+      "path": "data/wikipedia_en/01.txt"
+    },
+    {
+      "id": "wikipedia_en-02",
+      "domain": "wikipedia_en",
+      "path": "data/wikipedia_en/02.txt"
+    },
+    {
+      "id": "wikipedia_en-03",
+      "domain": "wikipedia_en",
+      "path": "data/wikipedia_en/03.txt"
+    },
+    {
+      "id": "wikipedia_zh-00",
+      "domain": "wikipedia_zh",
+      "path": "data/wikipedia_zh/00.txt"
+    },
+    {
+      "id": "wikipedia_zh-01",
+      "domain": "wikipedia_zh",
+      "path": "data/wikipedia_zh/01.txt"
+    },
+    {
+      "id": "wikipedia_zh-02",
+      "domain": "wikipedia_zh",
+      "path": "data/wikipedia_zh/02.txt"
+    },
+    {
+      "id": "wikipedia_zh-03",
+      "domain": "wikipedia_zh",
+      "path": "data/wikipedia_zh/03.txt"
+    },
+    {
+      "id": "arxiv-00",
+      "domain": "arxiv",
+      "path": "data/arxiv/00.txt"
+    },
+    {
+      "id": "arxiv-01",
+      "domain": "arxiv",
+      "path": "data/arxiv/01.txt"
+    },
+    {
+      "id": "arxiv-02",
+      "domain": "arxiv",
+      "path": "data/arxiv/02.txt"
+    },
+    {
+      "id": "arxiv-03",
+      "domain": "arxiv",
+      "path": "data/arxiv/03.txt"
+    },
+    {
+      "id": "github_code-00",
+      "domain": "github_code",
+      "path": "data/github_code/00.txt"
+    },
+    {
+      "id": "github_code-01",
+      "domain": "github_code",
+      "path": "data/github_code/01.txt"
+    },
+    {
+      "id": "github_code-02",
+      "domain": "github_code",
+      "path": "data/github_code/02.txt"
+    },
+    {
+      "id": "github_code-03",
+      "domain": "github_code",
+      "path": "data/github_code/03.txt"
+    },
+    {
+      "id": "own_code-00",
+      "domain": "own_code",
+      "path": "data/own_code/00.txt"
+    },
+    {
+      "id": "own_code-01",
+      "domain": "own_code",
+      "path": "data/own_code/01.txt"
+    },
+    {
+      "id": "own_code-02",
+      "domain": "own_code",
+      "path": "data/own_code/02.txt"
+    },
+    {
+      "id": "own_code-03",
+      "domain": "own_code",
+      "path": "data/own_code/03.txt"
+    },
+    {
+      "id": "synthetic_chat-00",
+      "domain": "synthetic_chat",
+      "path": "data/synthetic_chat/00.txt"
+    },
+    {
+      "id": "synthetic_chat-01",
+      "domain": "synthetic_chat",
+      "path": "data/synthetic_chat/01.txt"
+    },
+    {
+      "id": "synthetic_chat-02",
+      "domain": "synthetic_chat",
+      "path": "data/synthetic_chat/02.txt"
+    },
+    {
+      "id": "synthetic_chat-03",
+      "domain": "synthetic_chat",
+      "path": "data/synthetic_chat/03.txt"
+    }
+  ],
+  "modes": {
+    "quick": [
+      "wikipedia_en-00",
+      "wikipedia_en-01",
+      "wikipedia_en-02",
+      "wikipedia_en-03",
+      "wikipedia_zh-00",
+      "wikipedia_zh-01",
+      "wikipedia_zh-02",
+      "wikipedia_zh-03",
+      "arxiv-00",
+      "arxiv-01",
+      "arxiv-02",
+      "arxiv-03",
+      "github_code-00",
+      "github_code-01",
+      "github_code-02",
+      "github_code-03",
+      "own_code-00",
+      "own_code-01",
+      "own_code-02",
+      "own_code-03",
+      "synthetic_chat-00",
+      "synthetic_chat-01",
+      "synthetic_chat-02",
+      "synthetic_chat-03"
+    ],
+    "full": [
+      "wikipedia_en-00",
+      "wikipedia_en-01",
+      "wikipedia_en-02",
+      "wikipedia_en-03",
+      "wikipedia_zh-00",
+      "wikipedia_zh-01",
+      "wikipedia_zh-02",
+      "wikipedia_zh-03",
+      "arxiv-00",
+      "arxiv-01",
+      "arxiv-02",
+      "arxiv-03",
+      "github_code-00",
+      "github_code-01",
+      "github_code-02",
+      "github_code-03",
+      "own_code-00",
+      "own_code-01",
+      "own_code-02",
+      "own_code-03",
+      "synthetic_chat-00",
+      "synthetic_chat-01",
+      "synthetic_chat-02",
+      "synthetic_chat-03"
+    ]
+  }
+}
