@@ -1,0 +1,24 @@
+{
+  "engram_file": "/home/matt/engram-donor/ds41-l1/model-00047-of-00048.safetensors",
+  "donor_vocab": "/home/matt/engram-donor/ds41-l1-ninfer",
+  "meta_json": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/ds41_engram_meta.json",
+  "token_map": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/ds41_token_map.bin",
+  "kv_bin": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/slot0_kv_f16.bin",
+  "gate_bin": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/slot0_gate_f32.bin",
+  "alpha": [
+    0.788856,
+    0.0
+  ],
+  "tau": [
+    0.5,
+    0.0
+  ],
+  "stream_mask": [
+    0.0,
+    0.0,
+    1.0
+  ],
+  "window_tokens": 16,
+  "mode": "true",
+  "ram_mib": 0
+}
