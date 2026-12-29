@@ -2114,6 +2114,12 @@ struct Executor::Impl {
     // run_experts_gpu of a layer whose banks are STQ rows, with the rank's tables of their input
     // bases and `input` from stq_input. A pair's rows are the same bits whatever route or split its
     // call takes.
+    static bool is_capturing(cudaStream_t st) noexcept {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        return cudaStreamIsCapturing(st, &status) == cudaSuccess &&
+               status != cudaStreamCaptureStatusNone;
+    }
+
     void run_stq_experts(const PreparedLayer& pl, const ExpertSource& from, const std::int32_t* ids,
                          const float* weights, const ops::StqExpertInput& input, int T,
                          bool is_wide, const ExpertScratch& scratch, unsigned long long* fixed_sums,
@@ -2170,6 +2176,7 @@ struct Executor::Impl {
                                                true, input.codes, input.scales,
                                                /*norm_offsets=*/false);
                     if (from.before_await) { from.before_await(); }
+                    if (!is_capturing(st)) { from.delivery->await(st); }
                     ops::detail::StqStreamSync sync{split->stream_ctrl, split->stream_retire,
                                                     split->stream_seq, split->missing_experts,
                                                     int(split->stream_layer)};
@@ -2311,6 +2318,7 @@ struct Executor::Impl {
                                            gate_up);
                 if (from.before_await) { from.before_await(); }
                 if (streaming) {
+                    if (!is_capturing(st)) { from.delivery->await(st); }
                     ops::detail::StqStreamSync sync{split->stream_ctrl, split->stream_retire,
                                                     split->stream_seq, split->missing_experts,
                                                     int(split->stream_layer)};
@@ -2462,7 +2470,7 @@ struct Executor::Impl {
 
                 // 2. Shared expert overlap behind missing-expert delivery!
                 if (from.before_await) { from.before_await(); }
-                if (!streaming) { from.delivery->await(st); }
+                if (!streaming || !is_capturing(st)) { from.delivery->await(st); }
 
                 // 3. Missing Q4_K gate_up -> FP32 stq_decode_plane (VRAM streaming!).
                 gguf::Hy4StreamGuLaunch gu_m = gu_c;
@@ -2630,7 +2638,7 @@ struct Executor::Impl {
 
             // 2. Shared expert overlap behind missing-expert delivery!
             if (from.before_await) { from.before_await(); }
-            if (!streaming) { from.delivery->await(st); }
+            if (!streaming || !is_capturing(st)) { from.delivery->await(st); }
 
             // 3. Missing experts: streaming VRAM work-stealing (or non-streaming after await).
             gguf::Hy4StreamGuLaunch gu_m = gu_c;
