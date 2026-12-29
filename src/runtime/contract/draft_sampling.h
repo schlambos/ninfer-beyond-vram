@@ -14,34 +14,6 @@ namespace ninfer::runtime {
 // two distributions do; the verification keeps exactly the target's draws either way. Every other
 // row (temperature 0, or an inverse-CDF target, whose one uniform per position couples the two
 // draws only through their cumulative orders) drafts the argmax: temperature 0.
-
-// A drafting row's sampler for rejection-sampling verification (from G7 Raon-1 b52c484a1).
-[[nodiscard]] inline ops::SamplingConfig proposal_sampling(
-    const ResolvedSamplingParameters& sampling, float temperature_scale, bool filters,
-    bool penalize, std::int32_t* counts) noexcept {
-    ops::SamplingConfig config;
-    config.non_finite_token = 0;
-    if (!(sampling.temperature > 0.0F)) { return config; }
-    config.temperature = sampling.temperature * temperature_scale;
-    if (filters) {
-        config.top_k = sampling.top_k;
-        config.top_p = sampling.top_p;
-        config.min_p = sampling.min_p;
-    } else {
-        config.top_k = 0;
-        config.top_p = 1.0F;
-        config.min_p = 0.0F;
-    }
-    config.seed = sampling.seed;
-    config.draw = ops::kSampleDrawProposal;
-    if (penalize) {
-        config.presence_penalty  = sampling.presence_penalty;
-        config.frequency_penalty = sampling.frequency_penalty;
-        config.token_counts      = counts;
-    }
-    return config;
-}
-
 [[nodiscard]] inline ops::SamplingConfig draft_sampling(const ops::SamplingConfig& target) noexcept {
     ops::SamplingConfig config;
     config.non_finite_token = 0;

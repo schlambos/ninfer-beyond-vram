@@ -27,7 +27,6 @@ include(models/dspine/tests.cmake)
 include(models/dflash/tests.cmake)
 include(models/eagle3/tests.cmake)
 include(models/muse_glimmer/tests.cmake)
-include(models/raon1/tests.cmake)
 include(ops/tests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)
