@@ -3408,10 +3408,9 @@ inline constexpr int kDownParts = kDecodeWideSlots / kDecodeTokens; // the most 
 template <ggml_type type, int T, int W, int DownWarps, bool SmemMiddles>
 __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
-    const bool scaled       = kMoeDecodeScaled<type> && p.scales != nullptr;
-    using D                 = FastDecoder<type>;
+    const bool scaled       = kMultiplied<type> && p.scales != nullptr;
+    using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
-    constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int slices    = W / 32;
     constexpr int kHalves   = kDownHalves<slices>;
     constexpr int kLanes    = 32 / kHalves;
@@ -3490,9 +3489,8 @@ __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kern
 #pragma unroll
         for (int r = 0; r < kOwn; ++r) {
             const int row = min(row0 + half + kHalves * r, p.rows - 1);
-            decode_slice<D>(base + std::int64_t(row) * p.row_bytes +
-                                std::int64_t(s / kPerBlock) * D::kBlockBytes,
-                            s % kPerBlock, table, next[r]);
+            decode_slice<D>(base + row_offset<D>(base, row, p.row_bytes, W) + block_offset<D>(s),
+                            slice_place<D>(s), table, next[r]);
         }
     };
     const auto add = [&](int group) {
@@ -3576,9 +3574,6 @@ __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kern
     add((end - 1) / experts);
 }
 
-
-template <ggml_type type, int T, int W>
-__launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
 
 template <ggml_type type, int T, int W, bool Wide = false>
 __launch_bounds__(kDownWarps * 32) __global__
@@ -3950,9 +3945,8 @@ __launch_bounds__(GWarps * 32)
     __global__ void moe_decode_up_g32_kernel(MoeDecodeUpArgs p) {
     static_assert(GWarps * GChunks == QK8_1);
     ninfer::pdl::arch_enter();
-    using D                   = FastDecoder<type>;
+    using D                   = Decoder<type>;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
-    constexpr int kPerBlock   = D::kBlockElems / 32;
     constexpr int k           = K;
     constexpr int slices      = k / 32;
     constexpr int kSliceIters = (slices + 31) / 32;
@@ -4038,7 +4032,7 @@ __launch_bounds__(GWarps * 32)
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
     const int grp_begin        = blockIdx.x * QK8_1;
-    const bool scaled          = kMoeDecodeScaled<type> && p.scales != nullptr;
+    const bool scaled          = kMultiplied<type> && p.scales != nullptr;
     const float gate_scale     = scaled ? p.scales[3 * expert] : 1.0f;
     const float up_scale       = scaled ? p.scales[3 * expert + 1] : 1.0f;
 
@@ -4078,11 +4072,13 @@ __launch_bounds__(GWarps * 32)
             for (int it = 0; it < kSliceIters; ++it) {
                 const bool live = lane + 32 * it < slices;
                 const int s     = min(lane + 32 * it, slices - 1);
-                const std::int64_t at = std::int64_t(row) * p.row_bytes +
-                                        std::int64_t(s / kPerBlock) * D::kBlockBytes;
+                const std::int64_t gate_at =
+                    row_offset<D>(first, row, p.row_bytes, k) + block_offset<D>(s);
+                const std::int64_t up_at =
+                    row_offset<D>(second, row, p.row_bytes, k) + block_offset<D>(s);
                 Slice gate_slice, up_slice;
-                decode_slice<D, Cooperative>(first + at, s % kPerBlock, table, gate_slice);
-                decode_slice<D, Cooperative>(second + at, s % kPerBlock, table, up_slice);
+                decode_slice<D, Cooperative>(first + gate_at, slice_place<D>(s), table, gate_slice);
+                decode_slice<D, Cooperative>(second + up_at, slice_place<D>(s), table, up_slice);
 #pragma unroll
                 for (int j = 0; j < C; ++j) {
                     const float g = dot_slice<D>(gate_slice, a[it][j], d[it][j], sum[it][j], qs_sum[it][j]);
@@ -4175,7 +4171,8 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if constexpr ((type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ||
                    type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
                    type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ1_M) && T <= 4) {
-        if (args.middle_qs != nullptr && args.rows % QK8_1 == 0 && args.qs != nullptr && K == 2048) {
+        if (!args.middle_places && args.middle_qs != nullptr && args.rows % QK8_1 == 0 &&
+            args.qs != nullptr && K == 2048) {
             const int g = args.rows / QK8_1;
             ninfer::pdl::launch_arch(dim3(g, args.slots, 1), 8 * 32, shared_bytes, stream,
                                      moe_decode_up_g32_kernel<type, T, Cooperative, K, 8, 4>, args);
@@ -4183,7 +4180,6 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
             return;
         }
     }
-    const int groups = (args.rows + kUpRows - 1) / kUpRows;
     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kUpWarps * 32, shared_bytes, stream,
                              moe_decode_up_kernel<type, T, Cooperative, K>, args);
     check(cudaGetLastError(), "moe decode up launch");
