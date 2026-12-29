@@ -979,6 +979,9 @@ struct Core : Products {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
             ExpertDeliveryOptions transport;
+            // On AW2 use the existing single-bank delivery path. The second transfer
+            // bank would reserve a whole MXFP4 layer even for a single such layer.
+            if (std::getenv("NINFER_NANO_ONE_BANK")) { transport.banks = 1; }
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
             // Nano's cache halves its counts every four decode passes where the other families keep
@@ -2132,7 +2135,7 @@ struct Core : Products {
     // The formats of each bank's w1 and w2, where some layer's take the GGUF kernels.
     std::vector<CpuExperts::Formats> bank_formats() const {
         std::vector<CpuExperts::Formats> formats;
-        if (!model.gguf_experts) { return formats; }
+        if (!model.gguf_experts && model.stq.empty()) { return formats; }
         formats.resize(std::size_t(model.routed));
         const auto add = [&](const Layer& l) {
             if (l.bank >= 0) { formats[std::size_t(l.bank)] = {l.up_format, l.down_format}; }
