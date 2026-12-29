@@ -123,7 +123,12 @@ bool CpuExperts::blocks(std::size_t layer) const {
 }
 
 bool CpuExperts::supports(std::size_t layer) const {
-    if (!stq_.empty()) { return layer < stq_.size() && stq_[layer].up_basis != nullptr; }
+    if (!stq_.empty()) {
+        if (layer >= stq_.size()) { return false; }
+        if (stq_[layer].up_basis != nullptr) { return true; }
+        // Hybrid Nano: an MXFP4 bank has no STQ basis. Keep unsupported STQ banks on GPU.
+        return layer < formats_.size() && !blocks(layer);
+    }
     return !blocks(layer) || (ops::gguf_cpu_supported(formats_[layer].up) &&
                               ops::gguf_cpu_supported(formats_[layer].down));
 }
@@ -327,7 +332,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
-    if (!stq_.empty()) { return compute_stq(work); }
+    if (!stq_.empty() && stq_.at(work.layer).up_basis) { return compute_stq(work); }
     if (blocks(work.layer)) { return compute_blocks(work); }
     const int latent = latent_, width = width_;
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
