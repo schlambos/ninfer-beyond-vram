@@ -4087,9 +4087,47 @@ __launch_bounds__(256) __global__
 
 } // namespace vec
 
+namespace vec {
+__global__ inline void slice_dequantize_q8_0_bf16_warp_kernel(
+    const std::uint8_t* __restrict__ weight, std::int64_t row_bytes,
+    const std::int32_t* __restrict__ row_ids, int rows, int k, __nv_bfloat16* __restrict__ out,
+    std::int64_t out_row_stride) {
+    ninfer::pdl::arch_enter();
+    const int slices         = k >> 5;
+    const std::int64_t total = std::int64_t(rows) * slices;
+    const int lane           = int(threadIdx.x & 31);
+    const std::int64_t warp_global =
+        (std::int64_t(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const std::int64_t warp_stride = std::int64_t(gridDim.x) * (blockDim.x >> 5);
+    for (std::int64_t i = warp_global; i < total; i += warp_stride) {
+        const int row         = int(i / slices);
+        const int slice       = int(i % slices);
+        const std::int64_t at = row_ids != nullptr ? row_ids[row] : row;
+        const std::uint8_t* blk = weight + at * row_bytes + std::int64_t(slice) * 34;
+        const float d           = __half2float(*reinterpret_cast<const __half*>(blk));
+        const std::int8_t q     = reinterpret_cast<const std::int8_t*>(blk + 2)[lane];
+        out[std::int64_t(row) * out_row_stride + std::int64_t(slice) * 32 + lane] =
+            __float2bfloat16(float(q) * d);
+    }
+}
+} // namespace vec
+
 template <ggml_type type, typename dst_t>
 void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const std::int32_t* row_ids,
                       int rows, dst_t* out, std::int64_t out_row_stride, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q8_0 && std::is_same_v<dst_t, __nv_bfloat16>) {
+        if (k % 32 == 0 && rows > 0) {
+            const std::int64_t warps  = std::int64_t(rows) * (k / 32);
+            const int blocks = int(std::min<std::int64_t>((warps + 7) / 8,
+                                                          std::int64_t(device_facts().sm_count) * 8));
+            ninfer::pdl::launch_arch(blocks, 256, 0, stream,
+                                     vec::slice_dequantize_q8_0_bf16_warp_kernel,
+                                     static_cast<const std::uint8_t*>(weight), row_bytes, row_ids,
+                                     rows, k, out, out_row_stride);
+            check(cudaGetLastError(), "slice dequantize q8_0 warp launch");
+            return;
+        }
+    }
     using D = vec::Decoder<type>;
     if (!kSliceDequantize<type> || k % D::kBlockElems != 0 || rows <= 0 ||
         out_row_stride % 8 != 0 || reinterpret_cast<std::uintptr_t>(out) % 16 != 0) {

@@ -142,7 +142,8 @@ using CallOf = std::conditional_t<kBits == kAny, AnyCall, Call>;
 // the rows. A lane decodes the weights of outputs lane / 4 and lane / 4 + 8 for the inputs
 // i, i + 1, i + 8 and i + 9 of a tile, i = 2 (lane % 4).
 constexpr int kPairs = 4;
-using Partial        = int[kWarps][8][kTile];
+template <int Pairs = 8>
+using Partial = int[kWarps][Pairs][kTile];
 
 // How few_pairs decodes a tile. On RTX 3090 (sm_86), Tensor Core WarpWindow (kTensor=true) beats
 // LaneWindow by 8-13% across 1.5/1.75/2/2.5/3/5 bits while 4-bit favors LaneWindow.
@@ -241,9 +242,10 @@ struct RowsWindow<kAny> {
     using few  = void;
 };
 
-template <int kBits>
-__device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial& partial) {
-    const int begin = c.begin_of(e), end = c.end_of(e);
+template <int kBits, int kP = 8>
+__device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial<kP>& partial) {
+    const int begin = kP == 1 ? int(blockIdx.y) : c.begin_of(e);
+    const int end   = kP == 1 ? begin + 1 : c.end_of(e);
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
     const int band = int(blockIdx.x), columns = c.k / kTile;
     const Decoder<kBits, typename RowsWindow<kBits>::few> decoder(c, e, lane);
@@ -333,7 +335,7 @@ __device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial
     }
 #endif
     for (int g = begin; g < end; g += kPairs) {
-        const int n = min(kPairs, end - g);
+        const int n = kP == 1 ? 1 : min(kPairs, end - g);
         std::int64_t at[kPairs]; // of a pair's input, in words
         int sums[kPairs][2];
 #pragma unroll
@@ -379,7 +381,7 @@ __device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial
                 }
             }
         }
-        __syncthreads(); // the previous group's sums have been read
+        if constexpr (kP != 1) { __syncthreads(); } // the previous group's sums have been read
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
             if (p >= n) { break; }
@@ -433,15 +435,27 @@ __device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial
         }                                                                                          \
     }
 
-template <int kBits>
+template <int kBits, int kP = 8>
 __global__ void __launch_bounds__(kThreads)
     stq_rows_kernel(CallOf<kBits> c, const std::int32_t* __restrict__ active,
                     const std::int32_t* __restrict__ active_count) {
     ninfer::pdl::arch_enter();
     if (active_count != nullptr && int(blockIdx.y) >= *active_count) { return; }
-    __shared__ Partial partial;
+    __shared__ Partial<kP> partial;
     const int e = active != nullptr ? active[blockIdx.y] : 0;
-    NINFER_STQ_WIDTH(few_pairs, c, e, partial)
+    if constexpr (kP == 1) {
+        switch (c.bits_of(e)) {
+        case 24: few_pairs<24, 1>(c, e, partial); break;
+        case 28: few_pairs<28, 1>(c, e, partial); break;
+        case 40: few_pairs<40, 1>(c, e, partial); break;
+        case 3:  few_pairs<3, 1>(c, e, partial); break;
+        case 4:  few_pairs<4, 1>(c, e, partial); break;
+        case 5:  few_pairs<5, 1>(c, e, partial); break;
+        default: few_pairs<2, 1>(c, e, partial); break;
+        }
+    } else {
+        NINFER_STQ_WIDTH(few_pairs, c, e, partial)
+    }
 }
 
 // The inputs of up to 64 pairs of one expert, sorted[g .. g + n), on their way through shared memory

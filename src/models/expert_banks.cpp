@@ -175,20 +175,26 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
         const auto downs = stored_bank(reader, down_reference, down_rows, shape.width, shape,
                                        shape.down_tiles);
         const StoredRows &gate_up = gate_ups.front(), &up = ups.front(), &down = downs.front();
-        const bool apart = gate_up.scale_row_bytes != 0; // MXFP8, STQ or TCQ
-        if (split && (apart || up.scale_row_bytes != 0)) {
+        const bool gu_stq = is_stq(gate_up.format);
+        const bool dn_stq = is_stq(down.format);
+        const bool gu_apart = gate_up.scale_row_bytes != 0; // MXFP8, STQ or TCQ
+        const bool dn_apart = down.scale_row_bytes != 0;
+        const bool mixed_stq_gguf =
+            (gu_stq && is_gguf(down.format)) || (is_gguf(gate_up.format) && dn_stq);
+        if (split && (gu_apart || up.scale_row_bytes != 0)) {
             throw artifact::ArtifactError(
                 gate_up_reference.name +
                 ": MXFP8, STQ and TCQ experts keep gate and up rows in one bank");
         }
-        if (apart != (down.scale_row_bytes != 0) || is_stq(gate_up.format) != is_stq(down.format) ||
-            is_tcq(gate_up.format) != is_tcq(down.format)) {
+        if (!mixed_stq_gguf &&
+            (gu_apart != dn_apart || gu_stq != dn_stq ||
+             is_tcq(gate_up.format) != is_tcq(down.format))) {
             throw artifact::ArtifactError(
                 gate_up_reference.name +
-                ": a layer's expert banks are both MXFP8, both STQ, both TCQ or none of them");
+                ": a layer's expert banks are both MXFP8, both STQ, both TCQ, GGUF/STQ mixed or none of them");
         }
-        if (is_stq(gate_up.format) &&
-            (gate_up_rows % kTrellisTileRows != 0 || down_rows % kTrellisTileRows != 0)) {
+        if ((gu_stq && gate_up_rows % kTrellisTileRows != 0) ||
+            (dn_stq && down_rows % kTrellisTileRows != 0)) {
             throw artifact::ArtifactError(gate_up_reference.name +
                                           ": an STQ expert is whole 16-row trellis tiles");
         }
@@ -206,10 +212,8 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
             experts.push_back({rows(gate_ups[e], gate_up_rows)});
             if (split) { experts.back().push_back(rows(ups[e], shape.width)); }
             experts.back().push_back(rows(downs[e], down_rows));
-            if (apart) {
-                experts.back().push_back(scales(gate_ups[e], gate_up_rows));
-                experts.back().push_back(scales(downs[e], down_rows));
-            }
+            if (gu_apart) { experts.back().push_back(scales(gate_ups[e], gate_up_rows)); }
+            if (dn_apart) { experts.back().push_back(scales(downs[e], down_rows)); }
         }
         banks_.push_back({gate_up.format,
                           up.format,
@@ -230,19 +234,26 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
                            const artifact::MaterializedArtifact& backing) && {
     for (std::size_t layer = 0; layer < banks_.size(); ++layer) {
         ExpertBanks& bank = banks_[layer];
-        // Scales that lie apart from their codes.
-        const bool apart = bank.gate_up_type == QType::MXFP8 || own_format(bank.gate_up_type);
+        // Scales that lie apart from their codes (independently per projection).
+        const bool gu_apart = bank.gate_up_type == QType::MXFP8 || own_format(bank.gate_up_type);
+        const bool dn_apart = bank.down_type == QType::MXFP8 || own_format(bank.down_type);
         for (const ExpertPieces& expert : pieces_[layer]) {
             auto& blobs = bank.delivery.experts.emplace_back();
-            for (const auto& piece : expert) {
-                blobs.push_back(stored_expert_blob(reader, backing, piece, apart ? 0 : kRowTail));
+            for (std::size_t bi = 0; bi < expert.size(); ++bi) {
+                const bool needs_tail = (bi == 0 && !gu_apart) ||
+                                        (bi == 1 && !bank.split && !dn_apart) ||
+                                        (bank.split && bi <= 2 && !gu_apart && !dn_apart);
+                blobs.push_back(
+                    stored_expert_blob(reader, backing, expert[bi], needs_tail ? kRowTail : 0));
             }
         }
-        // The executors' expert tables: gate rows, up rows, the [gate; up] parent (split banks: the
-        // gate rows again) and down rows, or for scales apart the [gate; up] scales, down scales,
-        // [gate; up] codes and down codes.
-        if (apart) {
+        // The executors' expert tables: [0]=gu_scales/gate, [1]=dn_scales/up, [2]=gu, [3]=dn.
+        if (gu_apart && dn_apart) {
             bank.delivery.aliases = {{2, 0}, {3, 0}, {0, 0}, {1, 0}};
+        } else if (gu_apart && !dn_apart) {
+            bank.delivery.aliases = {{2, 0}, {1, 0}, {0, 0}, {1, 0}};
+        } else if (!gu_apart && dn_apart) {
+            bank.delivery.aliases = {{0, 0}, {2, 0}, {0, 0}, {1, 0}};
         } else if (bank.split) {
             bank.delivery.aliases = {{0, 0}, {1, 0}, {0, 0}, {2, 0}};
         } else {
