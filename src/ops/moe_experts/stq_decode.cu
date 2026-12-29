@@ -970,7 +970,7 @@ stq_decode_down_streaming_kernel(DownCall c, StqStreamSync sync) {
     const int all = c.pairs + (c.shared != nullptr ? c.tokens : 0);
     if (thread == 0) {
         s_seq   = *sync.d_sequence;
-        aborted = 0;
+        aborted = (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_layer_abort) == s_seq) ? 1 : 0;
     }
     for (int i = thread; i < slots * 4; i += kDownWarps * 32) {
         raw[i] = __ldcg(reinterpret_cast<const uint4*>(c.records) + i);
@@ -1118,7 +1118,7 @@ stq_decode_down_streaming_kernel(DownCall c, StqStreamSync sync) {
     };
 
     // 1. Cached experts first (overlapped behind missing down transfers!).
-    run_batch.template operator()<false>(cached_slots, n_cached);
+    if (!aborted) { run_batch.template operator()<false>(cached_slots, n_cached); }
 
     // 2. Missing experts dynamically in arrival order (RAM -> SN850 -> BG6), with __ldcs!
     while (remaining_missing > 0 && !aborted) {
@@ -1150,59 +1150,64 @@ stq_decode_down_streaming_kernel(DownCall c, StqStreamSync sync) {
         if (n_ready > 0) { run_batch.template operator()<true>(ready_slots, n_ready); }
     }
     __syncthreads();
-    for (int i = thread; i < all * kTile; i += kDownWarps * 32) {
-        const int pair = i / kTile, row = i % kTile, slot = slot_of[pair];
-        if (slot < 0) { continue; }
-        const Matrix& m  = records[slot].down;
-        const float norm = __bfloat162float(m.norms[band * kTile + row]);
-        const float scaled =
-            __fmul_rn(__fmul_rn(float(total[pair][row]), c.input.scales[pair]), norm);
-        const float value = __fmul_rn(scaled, m.factor);
-        if (c.products_bf16 != nullptr) {
-            if (pair < c.pairs) {
-                c.products_bf16[std::int64_t(pair) * c.rows + band * kTile + row] =
-                    __float2bfloat16_rn(value);
-            }
-        } else if (pair < c.pairs) {
-            atomicAdd(&sums[pair / c.top][row],
-                      static_cast<unsigned long long>(fixed_product(value, c.weights[pair])));
-        } else {
-            shared_rows[pair - c.pairs][row] = value;
-        }
-    }
-    if (c.products_bf16 == nullptr) {
-        if (c.products != nullptr && thread < c.tokens * kTile) {
-            const int token = thread / kTile, row = thread % kTile, n = *c.product_count;
-            unsigned long long sum = 0;
-            for (int i = 0; i < n; ++i) {
-                const int pair = c.product_pairs[i];
-                if (pair / c.top != token) { continue; }
-                sum += static_cast<unsigned long long>(fixed_product(
-                    c.products[std::int64_t(i) * c.rows + band * kTile + row], c.weights[pair]));
-            }
-            atomicAdd(&sums[token][row], sum);
-        }
-        __syncthreads();
-        if (thread < c.tokens * kTile) {
-            const int token = thread / kTile, row = thread % kTile;
-            const auto at                = std::int64_t(token) * c.rows + band * kTile + row;
-            const unsigned long long sum = sums[token][row];
-            if (c.y == nullptr) {
-                c.fixed[at] = sum;
-            } else {
-                float value = static_cast<float>(static_cast<double>(static_cast<long long>(sum)) *
-                                                 (1.0 / 4294967296.0));
-                if (c.shared != nullptr) {
-                    value = fmaf(c.shared[token], shared_rows[token][row], value);
+    if (!aborted) {
+        for (int i = thread; i < all * kTile; i += kDownWarps * 32) {
+            const int pair = i / kTile, row = i % kTile, slot = slot_of[pair];
+            if (slot < 0) { continue; }
+            const Matrix& m  = records[slot].down;
+            const float norm = __bfloat162float(m.norms[band * kTile + row]);
+            const float scaled =
+                __fmul_rn(__fmul_rn(float(total[pair][row]), c.input.scales[pair]), norm);
+            const float value = __fmul_rn(scaled, m.factor);
+            if (c.products_bf16 != nullptr) {
+                if (pair < c.pairs) {
+                    c.products_bf16[std::int64_t(pair) * c.rows + band * kTile + row] =
+                        __float2bfloat16_rn(value);
                 }
-                c.y[at] = value;
+            } else if (pair < c.pairs) {
+                atomicAdd(&sums[pair / c.top][row],
+                          static_cast<unsigned long long>(fixed_product(value, c.weights[pair])));
+            } else {
+                shared_rows[pair - c.pairs][row] = value;
+            }
+        }
+        if (c.products_bf16 == nullptr) {
+            if (c.products != nullptr && thread < c.tokens * kTile) {
+                const int token = thread / kTile, row = thread % kTile, n = *c.product_count;
+                unsigned long long sum = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int pair = c.product_pairs[i];
+                    if (pair / c.top != token) { continue; }
+                    sum += static_cast<unsigned long long>(fixed_product(
+                        c.products[std::int64_t(i) * c.rows + band * kTile + row], c.weights[pair]));
+                }
+                atomicAdd(&sums[token][row], sum);
+            }
+            __syncthreads();
+            if (thread < c.tokens * kTile) {
+                const int token = thread / kTile, row = thread % kTile;
+                const auto at                = std::int64_t(token) * c.rows + band * kTile + row;
+                const unsigned long long sum = sums[token][row];
+                if (c.y == nullptr) {
+                    c.fixed[at] = sum;
+                } else {
+                    float value =
+                        static_cast<float>(static_cast<double>(static_cast<long long>(sum)) *
+                                           (1.0 / 4294967296.0));
+                    if (c.shared != nullptr) {
+                        value = fmaf(c.shared[token], shared_rows[token][row], value);
+                    }
+                    c.y[at] = value;
+                }
             }
         }
     }
     __syncthreads();
     if (thread == 0 && sync.retire != nullptr) {
         __threadfence();
-        if (atomicAdd(&sync.ctrl->d_dn_done_tiles, 1u) + 1u == gridDim.x) {
+        if (ninfer::streaming::atomic_add_acq_rel_gpu_u32(&sync.ctrl->d_dn_done_tiles, 1u) + 1u ==
+            gridDim.x) {
+            __threadfence_system();
             ninfer::streaming::st_release_sys_u32(&sync.retire->h_retired_epoch[sync.layer_idx],
                                                   s_seq);
         }
@@ -1340,7 +1345,9 @@ __global__ void stq_decode_populate_records_kernel(Bank down, const std::int32_t
         const int capped     = min(n, kStqDecodeTokens);
         records[slot].n      = capped;
         records[slot].expert = (streaming && is_miss && capped > 0) ? e : -1;
-        if (capped > 0) { records[slot].down = down.of(e); }
+        if (capped > 0 && down.tiles != nullptr && down.tiles[e] != nullptr) {
+            records[slot].down = down.of(e);
+        }
     }
 }
 

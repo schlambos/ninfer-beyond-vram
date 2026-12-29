@@ -57,6 +57,15 @@ __device__ __forceinline__ void hy4_decode_q4_k(const std::uint8_t* b, int u, Sl
     for (int i = 0; i < 8; ++i) { s.w[i] = int((v[i] >> shift) & 0x0F0F0F0Fu); }
 }
 
+template <bool Stream>
+__device__ __forceinline__ std::uint32_t hy4_u32_a2(const std::uint8_t* p) {
+    if constexpr (Stream) {
+        const auto* h = reinterpret_cast<const std::uint16_t*>(p);
+        return std::uint32_t(__ldcs(h)) | (std::uint32_t(__ldcs(h + 1)) << 16);
+    }
+    return u32_a2(p);
+}
+
 // Q6_K decode with optional evict-first streaming loads, matching Decoder<Q6_K> bit-for-bit.
 template <bool Stream>
 __device__ __forceinline__ void hy4_decode_q6_k(const std::uint8_t* b, int u, Slice& s) {
@@ -70,8 +79,8 @@ __device__ __forceinline__ void hy4_decode_q6_k(const std::uint8_t* b, int u, Sl
     const std::uint8_t* qh = b + 128 + 32 * h;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const std::uint32_t vl = u32_a2(ql + 4 * i);
-        const std::uint32_t vh = u32_a2(qh + 4 * i);
+        const std::uint32_t vl = hy4_u32_a2<Stream>(ql + 4 * i);
+        const std::uint32_t vh = hy4_u32_a2<Stream>(qh + 4 * i);
         const std::uint32_t v  = ((vl >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
                                 (((vh >> (2 * q)) << 4) & 0x30303030u);
         s.w[i] = int(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
@@ -663,7 +672,10 @@ __launch_bounds__(128, 4) __global__ void hy4_moe_down_streaming_kernel(Hy4Strea
             __syncthreads();
             if (tid == 0 && p.retire != nullptr) {
                 __threadfence();
-                if (atomicAdd(&p.ctrl->d_dn_done_tiles, 1u) + 1u == total_tiles) {
+                if (ninfer::streaming::atomic_add_acq_rel_gpu_u32(&p.ctrl->d_dn_done_tiles, 1u) +
+                        1u ==
+                    total_tiles) {
+                    __threadfence_system();
                     ninfer::streaming::st_release_sys_u32(&p.retire->h_retired_epoch[p.layer_idx],
                                                           s_seq);
                 }

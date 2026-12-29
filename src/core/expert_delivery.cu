@@ -1604,9 +1604,12 @@ struct ExpertDelivery::Impl {
     }
 
     // One copy per changed table, from a pinned copy no earlier upload still reads.
-    void upload_tables() {
-        for (auto& layer : layers) {
-            if (!layer.dirty) { continue; }
+    // When `skip_layer` is set (post-learn in streaming mode), defer that layer's table upload
+    // until after the active streaming consumer retires so DMA never races GPU reads of tables[li].
+    void upload_tables(std::size_t skip_layer = std::numeric_limits<std::size_t>::max()) {
+        for (std::size_t idx = 0; idx < layers.size(); ++idx) {
+            auto& layer = layers[idx];
+            if (!layer.dirty || idx == skip_layer) { continue; }
             const int u = layer.next_upload;
             layer.next_upload = 1 - u;
             CUDA_CHECK(ninfer::wait_for_event(layer.uploaded[u]));
@@ -3376,9 +3379,10 @@ struct ExpertDelivery::Impl {
         }
         if (call_stream) {
             // Tables for `li` were already uploaded and d_tables_ready stamped inside
-            // flush_pieces_streaming; upload any dirty tables from learn()/round() evictions.
+            // flush_pieces_streaming; upload other layers dirtied by learn()/round() while
+            // deferring `li` itself until after prev_stream_seq retires (avoids concurrent DMA/GPU race).
             upload_ranges();
-            upload_tables();
+            upload_tables(li);
             prev_stream_li  = li;
             prev_stream_seq = call_stream_seq;
         } else {

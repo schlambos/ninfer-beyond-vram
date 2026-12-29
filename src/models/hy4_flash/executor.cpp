@@ -452,7 +452,7 @@ struct Executor::Impl {
     Region d_shared_f32;        // [max_t][H] F32
     // Dedicated tiny narrow-decode activation buffers (T <= 8, < 80 KiB total) so shared-expert
     // overlap (before_await) using d_mat_act never aliases routed-expert inputs.
-    DeviceBuffer d_moe_x_q8, d_moe_stq_x;
+    DeviceBuffer d_moe_x_q8, d_moe_stq_x, d_moe_guard_scale;
     bool use_stream_experts = true;
     bool use_fused_gguf_moe = true;
     // Expert parallelism: the exchange, rank 0's packed input of a call and its filtered ids, and
@@ -1164,8 +1164,9 @@ struct Executor::Impl {
         if (!output_head.is_bf16 && !output_head.is_stq) {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
         }
-        d_moe_x_q8 = alloc(gguf::vector_activation_bytes(int(cfg.expert_latent_size),
-                                                         ops::detail::kStqDecodeTokens));
+        d_moe_x_q8        = alloc(gguf::vector_activation_bytes(int(cfg.expert_latent_size),
+                                                                ops::detail::kStqDecodeTokens));
+        d_moe_guard_scale = alloc(std::size_t(max_t) * sizeof(float));
         {
             std::size_t stq_dec_in = 0;
             for (const PreparedLayer& pl : layers) {
@@ -3277,8 +3278,8 @@ struct Executor::Impl {
             float* exp_guard = nullptr;
             if (need_guard) {
                 kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,
-                                       static_cast<float*>(d_guard_scale.p), stream);
-                exp_guard = static_cast<float*>(d_guard_scale.p);
+                                       static_cast<float*>(d_moe_guard_scale.p), stream);
+                exp_guard = static_cast<float*>(d_moe_guard_scale.p);
             }
 
             // Zero fixed-point sums

@@ -76,6 +76,22 @@ __device__ __forceinline__ std::uint32_t ld_relaxed_gpu_u32(const std::uint32_t*
 #endif
 }
 
+// Device-side GPU-scope acq_rel atomic add for strict cross-CTA tile completion ordering.
+__device__ __forceinline__ std::uint32_t atomic_add_acq_rel_gpu_u32(std::uint32_t* addr,
+                                                                    std::uint32_t inc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    std::uint32_t old;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(addr), "r"(inc)
+                 : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(addr, inc);
+#endif
+}
+
 // Device-side single posted 4B system-scope release store (GPU -> mapped pinned host retirement).
 __device__ __forceinline__ void st_release_sys_u32(volatile std::uint32_t* addr,
                                                    std::uint32_t val) {
@@ -119,6 +135,7 @@ inline bool probe_stream_mem_ops_supported(int device_ordinal) noexcept {
     CUdevice dev = 0;
     if (cuDeviceGet(&dev, device_ordinal) != CUDA_SUCCESS) { return false; }
     int v = 0;
+    (void)v;
 #ifdef CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS
     if (cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, dev) ==
             CUDA_SUCCESS &&
