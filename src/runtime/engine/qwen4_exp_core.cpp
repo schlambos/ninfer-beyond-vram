@@ -2838,8 +2838,11 @@ struct Qwen4ExpCore::Impl {
             !filled) {
             return even_prompt_step(stops, r.prefilled, step, executor.whole_layer_tokens());
         }
-        const std::uint32_t remaining = until > r.prefilled ? until - r.prefilled : 0U;
-        return {remaining > step ? balanced_prompt_tail_step(remaining, step, false, 128U) : remaining};
+        const PromptStep planned = ninfer::prompt_step(stops, r.prefilled, step);
+        if (planned.cut || planned.tokens < step) { return planned; }
+        const auto next = std::upper_bound(stops.kept.begin(), stops.kept.end(), r.prefilled);
+        const auto until = next == stops.kept.end() ? stops.until : std::min(stops.until, *next);
+        return {balanced_prompt_tail_step(until - r.prefilled, step, false, 128U)};
     }
 
     // Publishes a committed preview with the logprob records it released, which a streaming
