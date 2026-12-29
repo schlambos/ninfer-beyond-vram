@@ -1,4 +1,5 @@
 #include "models/hy4_flash/executor.h"
+#include "models/hy4_flash/dfly21.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/decode_graph.h"
@@ -233,6 +234,7 @@ struct PreparedLayer {
     int swa_idx    = -1;
     int engram_idx = -1;
     int moe_idx    = -1;
+    int dfly_idx   = -1; // index into dfly21 target_index_layers (0..4), or -1
 
     PreparedIhc hc_attn, hc_ffn;
     const float* input_norm          = nullptr;
@@ -584,6 +586,17 @@ struct Executor::Impl {
     };
 
     std::unique_ptr<Drafter> drafter;
+    // Standalone GGUF DFly2.1 drafter (NINFER_HY4_DFLY_MODEL) plugged into Executor::draft().
+    std::unique_ptr<Dfly21Drafter> dfly21;
+    std::vector<int> dfly_sparse_idx;
+    DeviceBuffer d_dfly_h_cand;             // [kMaxLogitRows][H] FP32
+    DeviceBuffer d_dfly_seq_h;              // [sequences][H] FP32
+    std::vector<DeviceBuffer> d_dfly_call_vis_pos;   // [5][kMaxDecodeGraphT * topk] I32
+    std::vector<DeviceBuffer> d_dfly_call_vis_count; // [5][kMaxDecodeGraphT] I32
+    std::vector<DeviceBuffer> d_dfly_seq_vis_pos;    // [5][sequences * topk] I32
+    std::vector<DeviceBuffer> d_dfly_seq_vis_count;  // [5][sequences] I32
+    std::vector<std::uint32_t> dfly_state_pos;
+    int dfly_call_rows = 0;
 
     std::uint64_t kv_bytes_total        = 0; // physically backed now
     std::uint64_t kv_virtual_bytes      = 0; // fixed allocations plus whole context-sized planes
@@ -1007,6 +1020,50 @@ struct Executor::Impl {
         }
 
         if (options.dfly2) { bind_drafter(alloc); }
+        if (!options.dfly2 && !options.dfly_model_path.empty()) {
+            const std::uint64_t before = workspace_bytes_total;
+            dfly21 = std::make_unique<Dfly21Drafter>(options.dfly_model_path, stream);
+            const auto& dhp = dfly21->hparams();
+            dfly_sparse_idx.reserve(dhp.target_kv_layers.size());
+            for (std::size_t dl = 0; dl < dhp.target_kv_layers.size(); ++dl) {
+                const int il = dhp.target_kv_layers[dl];
+                if (il < 0 || std::size_t(il) >= layers.size() || layers[il].is_swa) {
+                    throw std::runtime_error("dfly21: invalid target_kv_layer " + std::to_string(il));
+                }
+                dfly_sparse_idx.push_back(layers[il].sparse_idx);
+            }
+            for (std::size_t dl = 0; dl < dhp.target_index_layers.size(); ++dl) {
+                const int il = dhp.target_index_layers[dl];
+                if (il < 0 || std::size_t(il) >= layers.size() || layers[il].is_swa) {
+                    throw std::runtime_error("dfly21: invalid target_index_layer " + std::to_string(il));
+                }
+                layers[il].dfly_idx = int(dl);
+            }
+            const std::size_t nseq = options.sequences;
+            dfly_call_rows = std::max<int>(int(kMaxLogitRows), int(kMaxDecodeGraphT));
+            d_dfly_h_cand  = alloc(std::size_t(kMaxLogitRows) * H * sizeof(float));
+            d_dfly_seq_h   = alloc(nseq * H * sizeof(float));
+            const std::size_t nl = dhp.target_index_layers.size();
+            d_dfly_call_vis_pos.reserve(nl);
+            d_dfly_call_vis_count.reserve(nl);
+            d_dfly_seq_vis_pos.reserve(nl);
+            d_dfly_seq_vis_count.reserve(nl);
+            for (std::size_t dl = 0; dl < nl; ++dl) {
+                d_dfly_call_vis_pos.push_back(
+                    alloc(std::size_t(dfly_call_rows) * cfg.index_topk * sizeof(std::int32_t)));
+                d_dfly_call_vis_count.push_back(
+                    alloc(std::size_t(dfly_call_rows) * sizeof(std::int32_t)));
+                d_dfly_seq_vis_pos.push_back(
+                    alloc(nseq * cfg.index_topk * sizeof(std::int32_t)));
+                d_dfly_seq_vis_count.push_back(alloc(nseq * sizeof(std::int32_t)));
+            }
+            dfly_state_pos.assign(nseq, UINT32_MAX);
+            drafter_bytes = (std::exchange(workspace_bytes_total, before) - before) +
+                            dfly21->vram_bytes();
+            std::fprintf(stderr,
+                         "hy4_flash: standalone GGUF DFly2.1 ready (max_draft=%u, vram=%.1f MiB)\n",
+                         dfly21->max_draft_tokens(), double(dfly21->vram_bytes()) / 1048576.0);
+        }
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
         const std::size_t act_b = std::max({
@@ -3020,10 +3077,12 @@ struct Executor::Impl {
     // Output iHC collapse + final norm + output head for the last `logit_rows` of the T rows at h.
     void head(const float* h, int T, int logit_rows, int logit_dst_row) {
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
+        float* head_f32 =
+            (dfly21 && logit_rows <= kMaxLogitRows) ? static_cast<float*>(d_dfly_h_cand.p) : nullptr;
         kernels::ihc_head_norm(h + std::int64_t(T - logit_rows) * S * H, hc_head_fn, hc_head_scale,
                                hc_head_base, final_norm, static_cast<float*>(d_hc_scratch.p),
                                logit_rows, S, H, cfg.rms_norm_eps, cfg.hc_eps,
-                               static_cast<__nv_bfloat16*>(d_head_in.p), nullptr, stream);
+                               static_cast<__nv_bfloat16*>(d_head_in.p), head_f32, stream);
         project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), logit_rows,
                      static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
                          std::int64_t(logit_dst_row) * cfg.vocab_size);
@@ -3186,6 +3245,24 @@ struct Executor::Impl {
                                           static_cast<std::int32_t*>(d_vis_count.p), stream);
             if (drafter && drafter->place_of[il] >= 0 && rows.drafted_after > 0) {
                 keep_choices(drafter->place_of[il], T, rows.drafted_after);
+            }
+            if (dfly21 && pl.dfly_idx >= 0 && rows.drafted_after > 0 &&
+                rows.drafted_after <= dfly_call_rows) {
+                const int dl         = pl.dfly_idx;
+                const int cnt        = rows.drafted_after;
+                const std::size_t rb = std::size_t(cfg.index_topk) * sizeof(std::int32_t);
+                check_cuda(cudaMemcpyAsync(d_dfly_call_vis_count[dl].p,
+                                           static_cast<const std::byte*>(d_vis_count.p) +
+                                               std::size_t(T - cnt) * sizeof(std::int32_t),
+                                           std::size_t(cnt) * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "dfly21 save vis_count");
+                check_cuda(cudaMemcpyAsync(d_dfly_call_vis_pos[dl].p,
+                                           static_cast<const std::byte*>(d_vis_pos.p) +
+                                               std::size_t(T - cnt) * rb,
+                                           std::size_t(cnt) * rb,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "dfly21 save vis_pos");
             }
         }
 
@@ -3783,6 +3860,37 @@ struct Executor::Impl {
     // its selection, row `selected` of the call's, and the head's input, row `head_row` of
     // d_head_in; none where that is negative.
     void keep_state(std::uint32_t sequence, int selected, int head_row) {
+        if (dfly21) {
+            if (head_row < 0 || selected < 0 || head_row >= kMaxLogitRows ||
+                selected >= dfly_call_rows) {
+                forget_state(sequence);
+                return;
+            }
+            const std::size_t h_bytes = std::size_t(cfg.hidden_size) * sizeof(float);
+            check_cuda(cudaMemcpyAsync(static_cast<std::byte*>(d_dfly_seq_h.p) + sequence * h_bytes,
+                                       static_cast<const std::byte*>(d_dfly_h_cand.p) +
+                                           std::size_t(head_row) * h_bytes,
+                                       h_bytes, cudaMemcpyDeviceToDevice, stream),
+                       "dfly21 keep h");
+            const std::size_t rb = std::size_t(cfg.index_topk) * sizeof(std::int32_t);
+            for (std::size_t dl = 0; dl < d_dfly_seq_vis_pos.size(); ++dl) {
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<std::byte*>(d_dfly_seq_vis_count[dl].p) +
+                                   sequence * sizeof(std::int32_t),
+                               static_cast<const std::byte*>(d_dfly_call_vis_count[dl].p) +
+                                   std::size_t(selected) * sizeof(std::int32_t),
+                               sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream),
+                           "dfly21 keep vis_count");
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<std::byte*>(d_dfly_seq_vis_pos[dl].p) + sequence * rb,
+                               static_cast<const std::byte*>(d_dfly_call_vis_pos[dl].p) +
+                                   std::size_t(selected) * rb,
+                               rb, cudaMemcpyDeviceToDevice, stream),
+                           "dfly21 keep vis_pos");
+            }
+            dfly_state_pos[sequence] = positions[sequence];
+            return;
+        }
         if (!drafter) { return; }
         if (head_row < 0) {
             forget_state(sequence);
@@ -3803,6 +3911,7 @@ struct Executor::Impl {
 
     void forget_state(std::uint32_t sequence) {
         if (drafter) { drafter->at[sequence] = Drafter::kNowhere; }
+        if (dfly21 && sequence < dfly_state_pos.size()) { dfly_state_pos[sequence] = UINT32_MAX; }
     }
 
     // The sequence's host state back at `at`, whose rings and tails are in place.
@@ -4094,6 +4203,75 @@ struct Executor::Impl {
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                std::uint32_t count, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers) {
+        if (dfly21) {
+            device.activate_rank(0);
+            const std::size_t nl = dfly_sparse_idx.size();
+            std::vector<const __half*> hist(nl);
+            std::vector<const std::int32_t*> vpos(nl);
+            std::vector<const std::int32_t*> vcnt(nl);
+            auto make_ref = [](const LinearMatrix& m) {
+                return Dfly21TargetMatrix{
+                    .is_bf16   = m.is_bf16,
+                    .ggml      = m.ggml,
+                    .data      = m.is_bf16 ? static_cast<const void*>(m.bf16)
+                                           : static_cast<const void*>(m.w.qdata),
+                    .host_data = nullptr,
+                    .rows      = m.rows,
+                    .k         = m.k,
+                    .row_bytes = m.row_bytes,
+                };
+            };
+            const std::size_t lat_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+            for (std::size_t i = 0; i < sequences.size(); ++i) {
+                const std::uint32_t seq = sequences[i];
+                const std::uint32_t pos = positions.at(seq);
+                if (pos < 1 || dfly_state_pos.at(seq) != pos) {
+                    throw std::logic_error("Hy4-Flash: dfly21 has no state to draft from");
+                }
+                const std::size_t seq_kv_off =
+                    std::size_t(seq) * options.max_context * lat_dim;
+                for (std::size_t dl = 0; dl < nl; ++dl) {
+                    const int si = dfly_sparse_idx[dl];
+                    hist[dl]     = static_cast<const __half*>(sparse_caches[si].p) + seq_kv_off;
+                    vpos[dl]     = static_cast<const std::int32_t*>(d_dfly_seq_vis_pos[dl].p) +
+                                   std::size_t(seq) * cfg.index_topk;
+                    vcnt[dl]     = static_cast<const std::int32_t*>(d_dfly_seq_vis_count[dl].p) + seq;
+                }
+                Dfly21DraftRequest req{
+                    .token_embedding = make_ref(token_embedding),
+                    .output_head     = [&] {
+                        auto r = make_ref(output_head);
+                        if (bf16e4_head.valid()) { r.bf16e4 = &bf16e4_head; }
+                        return r;
+                    }(),
+                    .freq_sparse        = static_cast<const float*>(freq_sparse.p),
+                    .hist_caches        = hist,
+                    .vis_pos            = vpos,
+                    .vis_count          = vcnt,
+                    .d_h_prev           = static_cast<const float*>(d_dfly_seq_h.p) +
+                                          std::size_t(seq) * cfg.hidden_size,
+                    .anchor_token       = tokens[i],
+                    .anchor_pos         = std::int32_t(pos),
+                    .max_draft          = std::int32_t(count),
+                    .out_tokens         = drafts.data() + i * count,
+                    .out_conf           = confidence.data() + i * count,
+                    .stream             = stream,
+                    .shared_kvb_scratch = d_dequant.p,
+                    .shared_kvb_bytes   = d_dequant.bytes,
+                    .sampler            = (options.sampled_drafts && i < samplers.size() &&
+                                           samplers[i].temperature > 0.0F)
+                                              ? &samplers[i]
+                                              : nullptr,
+                    .sample_length      = std::int32_t(pos),
+                };
+                const std::int32_t n = dfly21->draft(req);
+                for (std::uint32_t j = std::uint32_t(std::max(0, n)); j < count; ++j) {
+                    drafts[i * count + j]     = tokens[i];
+                    confidence[i * count + j] = 0.0F;
+                }
+            }
+            return;
+        }
         if (!drafter) { throw std::logic_error("Hy4-Flash draft: no draft model"); }
         Drafter& d           = *drafter;
         const std::size_t n = sequences.size(), k = d.cfg.drafts, rows = n * k;
@@ -4557,10 +4735,18 @@ std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.dr
 std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts(); }
 
 std::uint32_t Executor::model_drafts() const noexcept {
+    if (impl_->dfly21) {
+        const std::uint32_t dm = impl_->dfly21->max_draft_tokens();
+        return impl_->options.dfly_max_draft > 0 ? std::min(dm, impl_->options.dfly_max_draft) : dm;
+    }
     return impl_->drafter ? impl_->drafter->cfg.drafts : 0;
 }
 
 bool Executor::can_draft(std::uint32_t sequence) const {
+    if (impl_->dfly21) {
+        const std::uint32_t pos = impl_->positions.at(sequence);
+        return pos >= 1 && impl_->dfly_state_pos.at(sequence) == pos;
+    }
     return impl_->drafter && impl_->drafter->at.at(sequence) == impl_->positions.at(sequence);
 }
 

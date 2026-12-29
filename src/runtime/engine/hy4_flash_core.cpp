@@ -160,9 +160,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         "table artifact or --ngram-hot-profile PATH");
         }
     }
-    if (dfly2 && !models::hy4_flash::has_dfly2(reader)) {
+    std::filesystem::path dfly_gguf_path;
+    if (const char* env = std::getenv("NINFER_HY4_DFLY_MODEL"); env && env[0]) {
+        dfly_gguf_path = env;
+    }
+    const bool use_gguf_dfly = !dfly_gguf_path.empty() && (!dfly2 || !models::hy4_flash::has_dfly2(reader));
+    const bool use_embedded_dfly = dfly2 && !use_gguf_dfly;
+    if (use_embedded_dfly && !models::hy4_flash::has_dfly2(reader)) {
         throw std::invalid_argument("Hy4-Flash: --spec dfly2 needs an artifact converted with the "
-                                    "draft model (--source dfly2=FILE --components text,dfly2,engram)");
+                                    "draft model (--source dfly2=FILE --components text,dfly2,engram) "
+                                    "or NINFER_HY4_DFLY_MODEL=/path/to/dfly21.gguf");
     }
     inspect.complete();
     install_device_route_profile_for(options, device);
@@ -177,13 +184,13 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .engram_table        = table.path,
                                         .host_embedding      = options.embedding_residency ==
                                                                EmbeddingResidency::Host,
-                                        .dfly2               = dfly2};
+                                        .dfly2               = use_embedded_dfly};
     if (options.tensor_parallel && !offload) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes, load.host_embedding, dfly2);
+                options.first_device_reserve_bytes, load.host_embedding, use_embedded_dfly);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
@@ -223,7 +230,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.cuda_graphs = resolve_cuda_graphs(options);
     // A round verifies up to the draft model's block, or fewer drafts with --draft-tokens.
     std::uint32_t drafter_drafts = 0;
-    if (dfly2) {
+    if (use_embedded_dfly) {
         const std::uint32_t block = model->dfly2_config()->drafts;
         drafter_drafts            = speculative.draft_tokens != 0 ? speculative.draft_tokens : block;
         if (drafter_drafts > block) {
@@ -231,9 +238,18 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         std::to_string(block) +
                                         " tokens a round at most (--draft-tokens)");
         }
+    } else if (use_gguf_dfly) {
+        std::uint32_t dmax = 7;
+        if (const char* e = std::getenv("NINFER_HY4_DFLY_DRAFT"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 14) { dmax = std::uint32_t(v); }
+        }
+        drafter_drafts           = speculative.draft_tokens != 0 ? speculative.draft_tokens : dmax;
+        executor.dfly_model_path = dfly_gguf_path;
+        executor.dfly_max_draft  = drafter_drafts;
     }
-    executor.dfly2                     = dfly2;
-    executor.sampled_drafts            = dfly2 && options.gumbel_sampling;
+    executor.dfly2                     = use_embedded_dfly;
+    executor.sampled_drafts            = (use_embedded_dfly || use_gguf_dfly) && options.gumbel_sampling;
     executor.draft_tokens              = drafter_drafts;
     executor.lookup_tokens             = lookups.rows;
     // Several requests share a round of few rows: more route to too many experts.

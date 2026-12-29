@@ -1780,4 +1780,445 @@ void add_base_logits(float* logits, const __nv_bfloat16* base, std::int64_t base
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+
+namespace {
+__global__ void gather_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ table,
+                                          const std::int32_t* __restrict__ tokens, int count,
+                                          int hidden, std::int64_t dst_stride,
+                                          float* __restrict__ dst) {
+    const int t = blockIdx.x;
+    if (t >= count) { return; }
+    const __nv_bfloat16* src = table + std::int64_t(tokens[t]) * hidden;
+    float* row               = dst + std::int64_t(t) * dst_stride;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { row[i] = __bfloat162float(src[i]); }
+}
+
+__global__ void dfly21_split_kv_b_bf16_kernel(const __nv_bfloat16* __restrict__ raw, int heads,
+                                              int qk_nope, int v_dim, int kv_lora,
+                                              __nv_bfloat16* __restrict__ k_b,
+                                              __nv_bfloat16* __restrict__ v_b) {
+    const int h = blockIdx.x;
+    if (h >= heads) { return; }
+    const int head_rows = qk_nope + v_dim;
+    const __nv_bfloat16* src = raw + std::int64_t(h) * head_rows * kv_lora;
+    // Transpose K: [qk_nope][kv_lora] -> [kv_lora][qk_nope]
+    __nv_bfloat16* dst_k = k_b + std::int64_t(h) * kv_lora * qk_nope;
+    const int kn = kv_lora * qk_nope;
+    for (int idx = threadIdx.x; idx < kn; idx += blockDim.x) {
+        const int j = idx / qk_nope;
+        const int k = idx % qk_nope;
+        dst_k[idx]  = src[std::int64_t(k) * kv_lora + j];
+    }
+    // Copy V: [v_dim][kv_lora]
+    __nv_bfloat16* dst_v = v_b + std::int64_t(h) * v_dim * kv_lora;
+    const __nv_bfloat16* src_v = src + std::int64_t(qk_nope) * kv_lora;
+    const int vn = v_dim * kv_lora;
+    for (int idx = threadIdx.x; idx < vn; idx += blockDim.x) {
+        dst_v[idx] = src_v[idx];
+    }
+}
+
+__global__ void dfly21_rmsnorm_concat_f32_kernel(const float* __restrict__ a,
+                                                 const float* __restrict__ wa,
+                                                 const float* __restrict__ b,
+                                                 const float* __restrict__ wb, int d, float eps,
+                                                 float* __restrict__ out_2d) {
+    const int part   = blockIdx.x;
+    const float* src = (part == 0) ? a : b;
+    const float* w   = (part == 0) ? wa : wb;
+    float* dst       = out_2d + std::int64_t(part) * d;
+    float sq         = 0.0F;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        const float v = src[i];
+        sq += v * v;
+    }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(d) + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        dst[i] = src[i] * inv_rms * w[i];
+    }
+}
+
+__global__ void dfly21_mtp_add_gates_kernel(float* __restrict__ h, const float* __restrict__ fused,
+                                            const float* __restrict__ gate0,
+                                            const float* __restrict__ gate1,
+                                            const float* __restrict__ gate2, int K, int d) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) { return; }
+    const float f = fused[i];
+    if (K >= 1 && gate0 != nullptr) { h[i] += gate0[i] * f; }
+    if (K >= 2 && gate1 != nullptr) { h[std::int64_t(d) + i] += gate1[i] * f; }
+    if (K >= 3 && gate2 != nullptr) { h[std::int64_t(2) * d + i] += gate2[i] * f; }
+}
+
+__global__ void dfly21_mla_attention_kernel(Dfly21MlaArgs a) {
+    const int th = blockIdx.x;
+    const int q  = th / a.heads;
+    const int h  = th % a.heads;
+    if (q >= a.K) { return; }
+
+    const int lat_dim = a.kv_lora + a.qk_rope;
+    const int vc      = a.vis_count ? a.vis_count[0] : 0;
+    const bool indexed = (vc > 0 && a.vis_pos != nullptr);
+    const int n_hist  = indexed ? vc : a.anchor_pos;
+    const int n_self  = a.causal ? (a.draft_k_offset + q + 1) : (a.draft_k_offset + a.K);
+
+    const __half* qh = a.q + std::int64_t(th) * lat_dim;
+    const int tid    = threadIdx.x;
+
+    float qv[4];
+    float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    for (int i = 0; i < 4; ++i) {
+        const int c = tid + i * 128;
+        qv[i]       = c < a.kv_lora ? __half2float(qh[c]) : 0.0F;
+    }
+    const float q_rope = tid < a.qk_rope ? __half2float(qh[a.kv_lora + tid]) : 0.0F;
+
+    float m_val = -1e30F;
+    float l_val = 0.0F;
+    __shared__ float smem[8];
+
+    // 1. Target KV history
+    if (a.hist_cache != nullptr) {
+        for (int idx = 0; idx < n_hist; ++idx) {
+            const int kp = indexed ? a.vis_pos[idx] : idx;
+            if (kp < 0 || kp >= a.anchor_pos) { continue; }
+            const __half* row = a.hist_cache + std::int64_t(kp) * lat_dim;
+            float dot         = 0.0F;
+            float vr[4];
+            for (int i = 0; i < 4; ++i) {
+                const int c    = tid + i * 128;
+                const float kv = c < a.kv_lora ? __half2float(row[c]) : 0.0F;
+                vr[i]          = kv;
+                dot += qv[i] * kv;
+            }
+            if (tid < a.qk_rope) { dot += q_rope * __half2float(row[a.kv_lora + tid]); }
+            const float score = block_sum(dot, smem) * a.scale;
+            const float m_new = fmaxf(m_val, score);
+            const float alpha = expf(m_val - m_new);
+            const float w     = expf(score - m_new);
+            l_val             = l_val * alpha + w;
+            for (int i = 0; i < 4; ++i) { acc[i] = acc[i] * alpha + w * vr[i]; }
+            m_val = m_new;
+        }
+    }
+
+    // 2. Current draft block keys (causal 0..q or full 0..K-1)
+    for (int c_idx = 0; c_idx < n_self; ++c_idx) {
+        const __half* row = a.draft_k + std::int64_t(c_idx) * lat_dim;
+        float dot         = 0.0F;
+        float vr[4];
+        for (int i = 0; i < 4; ++i) {
+            const int c    = tid + i * 128;
+            const float kv = c < a.kv_lora ? __half2float(row[c]) : 0.0F;
+            vr[i]          = kv;
+            dot += qv[i] * kv;
+        }
+        if (tid < a.qk_rope) { dot += q_rope * __half2float(row[a.kv_lora + tid]); }
+        const float score = block_sum(dot, smem) * a.scale;
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = expf(m_val - m_new);
+        const float w     = expf(score - m_new);
+        l_val             = l_val * alpha + w;
+        for (int i = 0; i < 4; ++i) { acc[i] = acc[i] * alpha + w * vr[i]; }
+        m_val = m_new;
+    }
+
+    float inv = 0.0F;
+    if (a.sinks != nullptr) {
+        const float sink  = a.sinks[h];
+        const float m_fin = fmaxf(m_val, sink);
+        const float s_old = expf(m_val - m_fin);
+        const float denom = l_val * s_old + expf(sink - m_fin);
+        inv               = s_old / denom;
+    } else {
+        inv = (l_val > 0.0F) ? (1.0F / l_val) : 0.0F;
+    }
+    __nv_bfloat16* o = a.out + std::int64_t(th) * a.kv_lora;
+    for (int i = 0; i < 4; ++i) {
+        const int c = tid + i * 128;
+        if (c < a.kv_lora) { o[c] = __float2bfloat16(acc[i] * inv); }
+    }
+}
+
+__global__ void dfly21_residual_norm_add_kernel(float* __restrict__ h, const float* __restrict__ sub,
+                                                const float* __restrict__ norm_w, int K, int d,
+                                                float eps) {
+    const int t = blockIdx.x;
+    if (t >= K) { return; }
+    float* ht       = h + std::int64_t(t) * d;
+    const float* st = sub + std::int64_t(t) * d;
+    if (norm_w == nullptr) {
+        for (int i = threadIdx.x; i < d; i += blockDim.x) { ht[i] += st[i]; }
+        return;
+    }
+    float sq = 0.0F;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        const float v = st[i];
+        sq += v * v;
+    }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(d) + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        ht[i] += st[i] * inv_rms * norm_w[i];
+    }
+}
+
+__global__ void dfly21_scale_f32_kernel(float* __restrict__ x, int n,
+                                        const float* __restrict__ scale_ptr) {
+    const float s = scale_ptr[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { x[i] *= s; }
+}
+
+__global__ void dfly21_argmax_stage1_kernel(const float* __restrict__ logits, int vocab,
+                                            float* __restrict__ tmp_val,
+                                            std::int32_t* __restrict__ tmp_idx,
+                                            bool want_stats) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float best_v = -3.402823466e+38F;
+    float sec_v  = -3.402823466e+38F;
+    int best_i   = 0;
+    float sum_e  = 0.0F;
+    for (int i = bid * blockDim.x + tid; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            if (want_stats) {
+                sum_e = (best_v > -1e30F) ? (sum_e * __expf(best_v - v) + 1.0F) : 1.0F;
+                sec_v = best_v;
+            }
+            best_v = v;
+            best_i = i;
+        } else if (want_stats) {
+            sum_e += __expf(v - best_v);
+            if (v > sec_v) { sec_v = v; }
+        }
+    }
+    __shared__ float sv[256];
+    __shared__ float sv2[256];
+    __shared__ float ss[256];
+    __shared__ int si[256];
+    sv[tid]  = best_v;
+    sv2[tid] = sec_v;
+    ss[tid]  = sum_e;
+    si[tid]  = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v1 = sv[tid], v2 = sv[tid + s];
+            const int i1 = si[tid], i2 = si[tid + s];
+            const float s1 = sv2[tid], s2 = sv2[tid + s];
+            const float e1 = ss[tid], e2 = ss[tid + s];
+            if (v2 > v1 || (v2 == v1 && i2 < i1)) {
+                if (want_stats) {
+                    ss[tid]  = e2 + ((v1 > -1e30F) ? e1 * __expf(v1 - v2) : 0.0F);
+                    sv2[tid] = fmaxf(v1, s2);
+                }
+                sv[tid] = v2;
+                si[tid] = i2;
+            } else {
+                if (want_stats) {
+                    ss[tid]  = e1 + ((v2 > -1e30F) ? e2 * __expf(v2 - v1) : 0.0F);
+                    sv2[tid] = fmaxf(s1, v2);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        tmp_val[bid] = sv[0];
+        tmp_idx[bid] = si[0];
+        if (want_stats) {
+            tmp_val[64 + bid]  = sv2[0];
+            tmp_val[128 + bid] = ss[0];
+        }
+    }
+}
+
+__global__ void dfly21_argmax_stage2_kernel(const float* __restrict__ tmp_val,
+                                            const std::int32_t* __restrict__ tmp_idx, int n,
+                                            std::int32_t* __restrict__ out_tok,
+                                            float* __restrict__ out_p_top1,
+                                            float* __restrict__ out_margin) {
+    const int tid = threadIdx.x;
+    const bool want_stats = (out_p_top1 != nullptr || out_margin != nullptr);
+    __shared__ float sv[64];
+    __shared__ float sv2[64];
+    __shared__ float ss[64];
+    __shared__ int si[64];
+    sv[tid]  = (tid < n) ? tmp_val[tid] : -3.402823466e+38F;
+    sv2[tid] = (tid < n && want_stats) ? tmp_val[64 + tid] : -3.402823466e+38F;
+    ss[tid]  = (tid < n && want_stats) ? tmp_val[128 + tid] : 0.0F;
+    si[tid]  = (tid < n) ? tmp_idx[tid] : 0;
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v1 = sv[tid], v2 = sv[tid + s];
+            const int i1 = si[tid], i2 = si[tid + s];
+            const float s1 = sv2[tid], s2 = sv2[tid + s];
+            const float e1 = ss[tid], e2 = ss[tid + s];
+            if (v2 > v1 || (v2 == v1 && i2 < i1)) {
+                if (want_stats) {
+                    ss[tid]  = e2 + ((v1 > -1e30F) ? e1 * __expf(v1 - v2) : 0.0F);
+                    sv2[tid] = fmaxf(v1, s2);
+                }
+                sv[tid] = v2;
+                si[tid] = i2;
+            } else {
+                if (want_stats) {
+                    ss[tid]  = e1 + ((v2 > -1e30F) ? e2 * __expf(v2 - v1) : 0.0F);
+                    sv2[tid] = fmaxf(s1, v2);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_tok[0] = si[0];
+        if (out_p_top1 != nullptr) {
+            out_p_top1[0] = (ss[0] > 0.0F) ? (1.0F / ss[0]) : 1.0F;
+        }
+        if (out_margin != nullptr) {
+            out_margin[0] = (sv2[0] > -1e30F) ? (sv[0] - sv2[0]) : 0.0F;
+        }
+    }
+}
+
+__global__ void publish_expert_lookahead_kernel(const std::int32_t* __restrict__ d_ids,
+                                                const float* __restrict__ d_weights,
+                                                int tokens, int top_k, std::uint32_t target_li,
+                                                std::uint32_t kind, std::uint32_t* __restrict__ d_seq,
+                                                ExpertLookaheadRing* __restrict__ ring) {
+    __shared__ std::uint32_t s_seq;
+    if (threadIdx.x == 0) {
+        s_seq = d_seq[0] + 1U;
+        d_seq[0] = s_seq;
+    }
+    __syncthreads();
+    ExpertLookaheadSlot* slot = &ring->slots[s_seq & (kExpertLookaheadRingSize - 1U)];
+    const int n = min(tokens * top_k, int(kExpertLookaheadMaxIds));
+    // Transpose [tokens][top_k] -> rank-major [top_k][tokens] so slot->ids[0..] visits
+    // highest-score top-rank predictions across all tokens first.
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int k  = i / tokens;
+        const int t  = i - k * tokens;
+        const int si = t * top_k + k;
+        slot->ids[i] = d_ids[si];
+        if (d_weights != nullptr) {
+            slot->score_fp16[i] = __half_as_ushort(__float2half_rn(d_weights[si]));
+        }
+    }
+    if (threadIdx.x == 0) {
+        slot->target_li  = target_li;
+        slot->tokens     = std::uint32_t(tokens);
+        slot->top_k      = std::uint32_t(top_k);
+        slot->count      = std::uint32_t(n);
+        slot->kind       = kind;
+        slot->has_scores = (d_weights != nullptr) ? std::uint8_t{1} : std::uint8_t{0};
+        slot->seq        = s_seq;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        // One system fence guarantees all payload + slot->seq writes reach host RAM before
+        // latest_seq advances (host polls latest_seq first, then checks slot->seq).
+        __threadfence_system();
+        ring->latest_seq = s_seq;
+    }
+}
+
+__global__ void dfly21_confidence_head_kernel(const float* __restrict__ h_s,
+                                              const float* __restrict__ lc_low,
+                                              const float* __restrict__ conf_w,
+                                              const float* __restrict__ conf_b, int d, int rank,
+                                              bool with_lc, float* __restrict__ out_prob) {
+    float acc = 0.0F;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) { acc += h_s[i] * conf_w[i]; }
+    if (with_lc && lc_low != nullptr) {
+        for (int i = threadIdx.x; i < rank; i += blockDim.x) { acc += lc_low[i] * conf_w[d + i]; }
+    }
+    __shared__ float smem[8];
+    const float sum = block_sum(acc, smem);
+    if (threadIdx.x == 0) {
+        const float logit = sum + (conf_b ? conf_b[0] : 0.0F);
+        out_prob[0]       = 1.0F / (1.0F + expf(-logit));
+    }
+}
+} // namespace
+
+void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
+                        int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    gather_bf16_to_f32_kernel<<<count, 256, 0, stream>>>(table, tokens, count, hidden, dst_stride,
+                                                         dst);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_split_kv_b_bf16(const __nv_bfloat16* raw, int heads, int qk_nope, int v_dim,
+                            int kv_lora, __nv_bfloat16* k_b, __nv_bfloat16* v_b,
+                            cudaStream_t stream) {
+    dfly21_split_kv_b_bf16_kernel<<<heads, 256, 0, stream>>>(raw, heads, qk_nope, v_dim, kv_lora,
+                                                             k_b, v_b);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_rmsnorm_concat_f32(const float* a, const float* wa, const float* b, const float* wb,
+                               int d, float eps, float* out_2d, cudaStream_t stream) {
+    dfly21_rmsnorm_concat_f32_kernel<<<2, 256, 0, stream>>>(a, wa, b, wb, d, eps, out_2d);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_mtp_add_gates(float* h, const float* fused, const float* gate0, const float* gate1,
+                          const float* gate2, int K, int d, cudaStream_t stream) {
+    dfly21_mtp_add_gates_kernel<<<(d + 255) / 256, 256, 0, stream>>>(h, fused, gate0, gate1, gate2,
+                                                                     K, d);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_mla_attention(const Dfly21MlaArgs& args, cudaStream_t stream) {
+    if (args.K <= 0 || args.heads <= 0) { return; }
+    dfly21_mla_attention_kernel<<<args.K * args.heads, 128, 0, stream>>>(args);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_residual_norm_add(float* h, const float* sub, const float* norm_w, int K, int d,
+                              float eps, cudaStream_t stream) {
+    if (K <= 0) { return; }
+    dfly21_residual_norm_add_kernel<<<K, 256, 0, stream>>>(h, sub, norm_w, K, d, eps);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_scale_f32(float* x, int n, const float* scale_ptr, cudaStream_t stream) {
+    dfly21_scale_f32_kernel<<<1, 128, 0, stream>>>(x, n, scale_ptr);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void dfly21_argmax_f32(const float* logits, int vocab, float* tmp_val, std::int32_t* tmp_idx,
+                       std::int32_t* out_tok, cudaStream_t stream,
+                       float* out_p_top1, float* out_margin) {
+    constexpr int kBlocks = 64;
+    const bool want_stats = (out_p_top1 != nullptr || out_margin != nullptr);
+    dfly21_argmax_stage1_kernel<<<kBlocks, 256, 0, stream>>>(logits, vocab, tmp_val, tmp_idx,
+                                                             want_stats);
+    dfly21_argmax_stage2_kernel<<<1, 64, 0, stream>>>(tmp_val, tmp_idx, kBlocks, out_tok,
+                                                      out_p_top1, out_margin);
+}
+
+void publish_expert_lookahead(const std::int32_t* d_ids, int tokens, int top_k,
+                              std::uint32_t target_li, std::uint32_t kind,
+                              std::uint32_t* d_seq, ExpertLookaheadRing* mapped_ring,
+                              cudaStream_t stream, const float* d_weights) {
+    if (!d_ids || !d_seq || !mapped_ring || tokens <= 0 || top_k <= 0) { return; }
+    publish_expert_lookahead_kernel<<<1, 256, 0, stream>>>(
+        d_ids, d_weights, tokens, top_k, target_li, kind, d_seq, mapped_ring);
+}
+
+void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* conf_w,
+                            const float* conf_b, int d, int rank, bool with_lc, float* out_prob,
+                            cudaStream_t stream) {
+    dfly21_confidence_head_kernel<<<1, 256, 0, stream>>>(h_s, lc_low, conf_w, conf_b, d, rank,
+                                                         with_lc, out_prob);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::models::hy4_flash::kernels

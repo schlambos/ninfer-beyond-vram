@@ -53,6 +53,8 @@ struct ExecutorOptions {
     // Rows of a round that several sequences share, anchors included (0: none is planned).
     std::uint32_t shared_rows   = 0;
     bool dfly2                  = false; // draft() with the model's draft model (Model::dfly2)
+    std::filesystem::path dfly_model_path; // standalone GGUF DFly2.1 (NINFER_HY4_DFLY_MODEL)
+    std::uint32_t dfly_max_draft = 0;
     // --gumbel-sampling: draft() may take samplers, whose keyed draws then choose the drafts.
     bool sampled_drafts         = false;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
