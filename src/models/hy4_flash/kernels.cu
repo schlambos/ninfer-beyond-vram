@@ -1075,6 +1075,23 @@ __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, in
     y[idx] = acc;
 }
 
+__global__ void moe_weighted_rows_add_kernel(const float* __restrict__ rows,
+                                             const std::int32_t* __restrict__ ids,
+                                             const float* __restrict__ weights, int per_token,
+                                             int row_values, unsigned long long* __restrict__ fixed) {
+    const std::int64_t first = std::int64_t(blockIdx.x) * per_token;
+    for (int r = threadIdx.x; r < row_values; r += blockDim.x) {
+        unsigned long long sum = 0;
+        for (int k = 0; k < per_token; ++k) {
+            const std::int64_t p = first + k;
+            if (ids[p] < 0) { continue; }
+            sum += static_cast<unsigned long long>(
+                ops::fixed_product(rows[p * row_values + r], weights[p]));
+        }
+        fixed[std::int64_t(blockIdx.x) * row_values + r] += sum;
+    }
+}
+
 __global__ void add_fixed_kernel(unsigned long long* __restrict__ sums,
                                  const unsigned long long* __restrict__ products,
                                  const std::int32_t* __restrict__ flag, std::int64_t n) {
@@ -1667,6 +1684,15 @@ void moe_combine_replace(float* y, int tokens, int width, const float* rows, con
     const std::int64_t total = std::int64_t(tokens) * width;
     moe_combine_replace_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(
         y, tokens, width, rows, weights, top_k, fixed);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, unsigned long long* fixed,
+                           cudaStream_t stream) {
+    if (tokens <= 0 || per_token <= 0 || row_values <= 0) { return; }
+    moe_weighted_rows_add_kernel<<<tokens, 256, 0, stream>>>(
+        rows, ids, weights, per_token, row_values, fixed);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

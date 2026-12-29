@@ -291,6 +291,12 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,
                          int top_k, const unsigned long long* fixed, cudaStream_t stream);
 
+// Add one masked expert subset's weighted rows into the same 2^-32 fixed-point sums. Integer
+// addition is associative, so compact-bank chunks preserve the whole call's accumulation.
+void moe_weighted_rows_add(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, unsigned long long* fixed,
+                           cudaStream_t stream);
+
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
 

@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -141,14 +142,17 @@ struct Region {
 class RegionPlan {
 public:
     void add(Region& region, std::size_t bytes, int first, int last) {
-        region.bytes = round_up(std::max<std::size_t>(bytes, 256), kAlign);
-        items_.push_back({&region, first, last, 0});
+        const std::size_t sized = round_up(std::max<std::size_t>(bytes, 256), kAlign);
+        region.bytes = sized;
+        items_.push_back({&region, first, last, 0, sized});
     }
 
-    // Gives every region its offset, the largest first, and returns the bytes they need.
+    // Gives every region its offset, the largest first, and returns the bytes they need. Each plan
+    // owns its offsets and sizes, so a decode and a wide plan can share Region objects safely.
     [[nodiscard]] std::size_t pack() {
+        for (Item& item : items_) { item.offset = 0; }
         std::ranges::stable_sort(items_, std::ranges::greater{},
-                                 [](const Item& item) { return item.region->bytes; });
+                                 [](const Item& item) { return item.bytes; });
         std::size_t total = 0;
         for (std::size_t i = 0; i < items_.size(); ++i) {
             Item& item = items_[i];
@@ -157,21 +161,22 @@ public:
                 for (std::size_t j = 0; j < i; ++j) {
                     const Item& other = items_[j];
                     if (other.first <= item.last && item.first <= other.last &&
-                        other.offset < item.offset + item.region->bytes &&
-                        item.offset < other.offset + other.region->bytes) {
-                        item.offset = other.offset + other.region->bytes;
+                        other.offset < item.offset + item.bytes &&
+                        item.offset < other.offset + other.bytes) {
+                        item.offset = other.offset + other.bytes;
                         moved       = true;
                     }
                 }
             }
-            total = std::max(total, item.offset + item.region->bytes);
+            total = std::max(total, item.offset + item.bytes);
         }
         return total;
     }
 
     void bind(void* base) const {
         for (const Item& item : items_) {
-            item.region->p = static_cast<std::byte*>(base) + item.offset;
+            item.region->p     = static_cast<std::byte*>(base) + item.offset;
+            item.region->bytes = item.bytes;
         }
     }
 
@@ -180,6 +185,7 @@ private:
         Region* region;
         int first, last;
         std::size_t offset;
+        std::size_t bytes;
     };
 
     std::vector<Item> items_;
@@ -267,15 +273,17 @@ struct PreparedLayer {
     std::vector<DeviceBuffer> rank_held;
 };
 
-// A sparse layer's context-sized cache of every sequence: owned whole, or the shared KV page pool's
-// granules as far as each sequence's grant reaches.
+// A sparse layer's context-sized cache of every sequence: owned whole, the shared KV page pool's
+// granules as far as each sequence's grant reaches, or an elastic VMM plane backed on demand.
 struct KvPlane {
     DeviceBuffer owned;
     GrowableRegion region;
     void* p = nullptr;
+    std::size_t bytes = 0, row_bytes = 0, position_bytes = 0;
+    std::vector<std::uint32_t> backed;
 
     KvPlane() = default;
-    KvPlane(std::size_t bytes, const KvPagePool* pool) {
+    KvPlane(std::size_t bytes, const KvPagePool* pool) : bytes(bytes) {
         if (pool != nullptr) {
             region = GrowableRegion(bytes, pool->region_options());
             p      = region.data();
@@ -283,6 +291,20 @@ struct KvPlane {
             owned = DeviceBuffer(bytes);
             p     = owned.p;
         }
+    }
+    KvPlane(std::size_t owners, std::size_t row, std::size_t pos_bytes, bool growing,
+            int device_id)
+        : bytes(owners * row), row_bytes(row), position_bytes(pos_bytes), backed(owners, 0) {
+        if (growing) {
+            region = GrowableRegion(bytes, {.device = device_id});
+            p      = region.data();
+        } else {
+            owned = DeviceBuffer(bytes);
+            p     = owned.p;
+        }
+    }
+    [[nodiscard]] std::uint64_t backing_bytes() const noexcept {
+        return region ? region.mapped_bytes() : bytes;
     }
 };
 
@@ -348,6 +370,10 @@ struct Executor::Impl {
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<ExpertDelivery> delivery;
     DeviceBuffer d_cpu_input_buf;
+    // Compact-bank wide calls: filtered routes and one resident mask per alternating bank.
+    DeviceBuffer d_sweep_ids, d_sweep_mask[2];
+    std::unique_ptr<PinnedHostBuffer> h_sweep_mask[2];
+    cudaEvent_t sweep_bank_done[2]{};
     // Prompt spans (forward_span): the most tokens the staging takes for one (0: spans off), the
     // planned span (0: off), and its rows' memory, borrowed from an elastic expert cache for each
     // span or else kept in span_rows.
@@ -363,24 +389,29 @@ struct Executor::Impl {
     DeviceBuffer d_pre, d_post; // [max_t][hc] F32
     DeviceBuffer d_norm_bf16;   // [max_t][H] BF16
     DeviceBuffer d_norm_f32;    // [max_t][H] F32
-    DeviceBuffer d_guard_bf16;  // [max_t][max_k] BF16 (scratch for f16-sum guarded inputs)
+    Region d_guard_bf16;        // [max_t][max_k] BF16 (scratch for f16-sum guarded inputs)
     DeviceBuffer d_guard_scale; // [max_t] F32
     DeviceBuffer d_ones;        // [max_t] F32 filled with 1.0f once for unguarded CPU experts
     DeviceBuffer d_mat_act;     // GGUF vector/matrix activation scratch
     DeviceBuffer d_mat_fixup;   // GGUF MMQ stream-k fixup
     DeviceBuffer d_dequant;     // BF16 dequant scratch (also used for k_b / v_b)
-    // The regions below lie in d_regions, where those that a block never needs at once overlap. A
-    // block leaves nothing in them.
+    // The drafter keeps its existing region. Target phase buffers are non-owning views whose
+    // decode and wide layouts preserve this executor's own overlap intervals.
     DeviceBuffer d_regions;
+    DeviceBuffer d_phase_scratch;
+    GrowableRegion g_phase_scratch;
+    RegionPlan wide_regions, decode_regions;
+    std::size_t dec_phase_bytes = 0, wide_phase_bytes = 0;
+    bool phase_elastic = false, phase_wide_mapped = false;
     // Attention buffers
-    DeviceBuffer d_q_a;         // [max_t][q_lora] F32
-    DeviceBuffer d_q_a_bf16;    // [max_t][q_lora] BF16
+    Region d_q_a;               // [max_t][q_lora] F32
+    Region d_q_a_bf16;          // [max_t][q_lora] BF16
     Region d_q_b;               // [max_t][max_nh * qk_dim] F32
     Region d_q_nope_bf16;       // [max_t][max_nh * qk_nope] BF16
     Region d_q_pe;              // [max_t][max_nh * qk_rope] F32
     Region d_q_abs;             // [max_t][max_nh * kv_lora] F32
     Region d_q_packed;          // [max_t][max_nh * lat_dim] F16
-    DeviceBuffer d_kv_pe;       // [max_t][lat_dim] F32
+    Region d_kv_pe;             // [max_t][lat_dim] F32
     Region d_attn_lat;          // [max_t][max_nh * kv_lora] BF16
     DeviceBuffer d_attn_partial;
     Region d_attn_v;            // [max_t][max_nh * v_dim] F32
@@ -389,13 +420,13 @@ struct Executor::Impl {
     DeviceBuffer d_sub_out;     // [max_t][H] F32
     // Indexer buffers
     Region d_idx_q;             // [max_t][idx_heads * idx_dim] F32
-    DeviceBuffer d_idx_k;       // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_iv;      // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_ig;      // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_w;       // [max_t][idx_heads] F32
+    Region d_idx_k;             // [max_t][idx_dim] F32
+    Region d_idx_iv;            // [max_t][idx_dim] F32
+    Region d_idx_ig;            // [max_t][idx_dim] F32
+    Region d_idx_w;             // [max_t][idx_heads] F32
     Region d_idx_scores;        // [max_t][max_pools] F32
     Region d_vis_pos;           // [max_t][top_k] I32
-    DeviceBuffer d_vis_count;   // [max_t] I32
+    Region d_vis_count;         // [max_t] I32
     // Engram buffers
     Region d_eng_rows; // [max_t][n_cols * head_dim] BF16
     Region d_eng_kv;   // [max_t][(hc+1) * H] F32
@@ -404,18 +435,18 @@ struct Executor::Impl {
     Region d_dense_mid;                // [max_t][intermediate] BF16
     Region d_shared_gate, d_shared_up; // [max_t][shared] F32
     Region d_shared_mid;               // [max_t][shared] BF16
-    DeviceBuffer d_router_lg;   // [max_t][num_experts] F32
-    DeviceBuffer d_exp_ids;     // [max_t][top_k] I32
-    DeviceBuffer d_exp_wt;      // [max_t][top_k] F32
-    DeviceBuffer d_routed_in;   // [max_t][exp_lat] F32
-    DeviceBuffer d_routed_bf16; // [max_t][exp_lat] BF16
-    DeviceBuffer d_moe_route;   // moe_sort_routes workspace
+    Region d_router_lg;         // [max_t][num_experts] F32
+    Region d_exp_ids;           // [max_t][top_k] I32
+    Region d_exp_wt;            // [max_t][top_k] F32
+    Region d_routed_in;         // [max_t][exp_lat] F32
+    Region d_routed_bf16;       // [max_t][exp_lat] BF16
+    Region d_moe_route;         // moe_sort_routes workspace
     Region d_moe_gu_out;        // [max_t * top_k][2 * moe_inter] F32
     Region d_moe_mid_bf16;      // [max_t * top_k][moe_inter] BF16
     Region d_moe_dn_out;        // [max_t * top_k][exp_lat] F32
     Region d_moe_fixed;         // [max_t][exp_lat] U64
-    DeviceBuffer d_moe_lat_f32; // [max_t][exp_lat] F32
-    DeviceBuffer d_moe_lat_bf16;// [max_t][exp_lat] BF16
+    Region d_moe_lat_f32;       // [max_t][exp_lat] F32
+    Region d_moe_lat_bf16;      // [max_t][exp_lat] BF16
     Region d_moe_up_f32;        // [max_t][H] F32
     Region d_shared_f32;        // [max_t][H] F32
     // Expert parallelism: the exchange, rank 0's packed input of a call and its filtered ids, and
@@ -535,7 +566,13 @@ struct Executor::Impl {
 
     std::unique_ptr<Drafter> drafter;
 
-    std::uint64_t kv_bytes_total        = 0;
+    std::uint64_t kv_bytes_total        = 0; // physically backed now
+    std::uint64_t kv_virtual_bytes      = 0; // fixed allocations plus whole context-sized planes
+    std::uint64_t kv_fixed_bytes        = 0;
+    bool growing_kv                     = false;
+    std::uint32_t base_kv_tokens        = 0;
+    std::vector<std::uint32_t> kv_backed_pos;
+    std::uint64_t delivery_keep_free    = 160ULL << 20;
     std::uint64_t workspace_bytes_total = 0;
     std::uint64_t drafter_bytes         = 0;
 
@@ -751,50 +788,129 @@ struct Executor::Impl {
             pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes, device.rank(0).device,
                                                  options.sequences, 256);
         }
-        sparse_caches.resize(std::size_t(sparse_count));
-        pool_caches.resize(std::size_t(sparse_count));
-        tail_iv.resize(std::size_t(sparse_count));
-        tail_ig.resize(std::size_t(sparse_count));
-        if (options.checkpoints) {
-            cp_tail_iv.resize(std::size_t(sparse_count));
-            cp_tail_ig.resize(std::size_t(sparse_count));
-        }
-        for (int i = 0; i < sparse_count; ++i) {
-            const std::size_t kv_b   = S * std::size_t(options.max_context) * lat_dim * sizeof(__half);
-            const std::size_t pool_b = S * std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
-            const std::size_t tail_b = S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
-            sparse_caches[i]         = KvPlane(kv_b, pages.get());
-            pool_caches[i]           = KvPlane(pool_b, pages.get());
-            tail_iv[i]               = DeviceBuffer(tail_b);
-            tail_ig[i]               = DeviceBuffer(tail_b);
-            kv_bytes_total += (pages ? 0 : kv_b + pool_b) + 2 * tail_b;
+        const int device_id = device.rank(0).device;
+        const bool force_static_kv = [] {
+            const char* statik = std::getenv("NINFER_HY4_STATIC_KV");
+            const char* legacy = std::getenv("NINFER_HY4_ELASTIC_KV");
+            return (statik && statik[0] == '1') || (legacy && legacy[0] == '0');
+        }();
+        // Champion default: back only the short-context floor and grow on demand. The STQ
+        // page-pool path remains a compatibility alternative when explicitly configured.
+        growing_kv = !force_static_kv && !pages && !model.expert_banks().empty() &&
+                     !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
+        base_kv_tokens = std::min<std::uint32_t>(options.max_context, 1820U);
+        if (!growing_kv) {
+            sparse_caches.resize(std::size_t(sparse_count));
+            pool_caches.resize(std::size_t(sparse_count));
+            tail_iv.resize(std::size_t(sparse_count));
+            tail_ig.resize(std::size_t(sparse_count));
             if (options.checkpoints) {
-                cp_tail_iv[i] = DeviceBuffer(tail_b);
-                cp_tail_ig[i] = DeviceBuffer(tail_b);
-                kv_bytes_total += 2 * tail_b;
+                cp_tail_iv.resize(std::size_t(sparse_count));
+                cp_tail_ig.resize(std::size_t(sparse_count));
             }
-        }
-
-        branch_tails = DeviceBuffer(2 * std::size_t(sparse_count) * std::size_t(tail_ring) *
-                                    cfg.index_dim * sizeof(float));
-        kv_bytes_total += branch_tails.bytes;
-
-        if (pages) {
-            // Each sequence's latent row and pool row of every sparse layer.
-            const std::size_t row_b  = std::size_t(lat_dim) * sizeof(__half);
-            const std::size_t pool_b = std::size_t(cfg.index_dim) * sizeof(__half);
             for (int i = 0; i < sparse_count; ++i) {
-                for (std::uint32_t o = 0; o < options.sequences; ++o) {
-                    pages->add(o, sparse_caches[i].region,
-                               std::size_t(o) * options.max_context * row_b, 1, 0, row_b,
-                               options.max_context);
-                    pages->add_compressed(o, pool_caches[i].region,
-                                          std::size_t(o) * std::size_t(max_pools) * pool_b, pool_b,
-                                          cfg.index_kpool, std::size_t(max_pools) * pool_b);
+                const std::size_t kv_b =
+                    S * std::size_t(options.max_context) * lat_dim * sizeof(__half);
+                const std::size_t pool_b =
+                    S * std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
+                const std::size_t tail_b =
+                    S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
+                sparse_caches[i] = KvPlane(kv_b, pages.get());
+                pool_caches[i]   = KvPlane(pool_b, pages.get());
+                tail_iv[i]       = DeviceBuffer(tail_b);
+                tail_ig[i]       = DeviceBuffer(tail_b);
+                kv_bytes_total += (pages ? 0 : kv_b + pool_b) + 2 * tail_b;
+                if (options.checkpoints) {
+                    cp_tail_iv[i] = DeviceBuffer(tail_b);
+                    cp_tail_ig[i] = DeviceBuffer(tail_b);
+                    kv_bytes_total += 2 * tail_b;
                 }
             }
-            pages->require_sequence("Hy4-Flash");
-            kv_bytes_total += std::uint64_t(pages->pages()) * pages->page_bytes();
+
+            branch_tails = DeviceBuffer(2 * std::size_t(sparse_count) * std::size_t(tail_ring) *
+                                        cfg.index_dim * sizeof(float));
+            kv_bytes_total += branch_tails.bytes;
+
+            if (pages) {
+                // Each sequence's latent row and pool row of every sparse layer.
+                const std::size_t row_b  = std::size_t(lat_dim) * sizeof(__half);
+                const std::size_t pool_b = std::size_t(cfg.index_dim) * sizeof(__half);
+                for (int i = 0; i < sparse_count; ++i) {
+                    for (std::uint32_t o = 0; o < options.sequences; ++o) {
+                        pages->add(o, sparse_caches[i].region,
+                                   std::size_t(o) * options.max_context * row_b, 1, 0, row_b,
+                                   options.max_context);
+                        pages->add_compressed(
+                            o, pool_caches[i].region,
+                            std::size_t(o) * std::size_t(max_pools) * pool_b, pool_b,
+                            cfg.index_kpool, std::size_t(max_pools) * pool_b);
+                    }
+                }
+                pages->require_sequence("Hy4-Flash");
+                kv_bytes_total += std::uint64_t(pages->pages()) * pages->page_bytes();
+            }
+            kv_virtual_bytes = kv_bytes_total;
+        } else {
+            // Fixed virtual addresses keep captured graphs and draft KV taps valid while short
+            // requests back only the floor and lend the rest to ExpertDelivery.
+            kv_fixed_bytes   = kv_bytes_total;
+            kv_virtual_bytes = kv_fixed_bytes;
+            sparse_caches.resize(std::size_t(sparse_count));
+            pool_caches.resize(std::size_t(sparse_count));
+            tail_iv.resize(std::size_t(sparse_count));
+            tail_ig.resize(std::size_t(sparse_count));
+            kv_backed_pos.assign(S, base_kv_tokens);
+            if (options.checkpoints) {
+                cp_tail_iv.resize(std::size_t(sparse_count));
+                cp_tail_ig.resize(std::size_t(sparse_count));
+            }
+            for (int i = 0; i < sparse_count; ++i) {
+                const std::size_t kv_b =
+                    S * std::size_t(options.max_context) * lat_dim * sizeof(__half);
+                const std::size_t pool_b =
+                    S * std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
+                const std::size_t tail_b =
+                    S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
+                const std::size_t kv_row_b =
+                    std::size_t(options.max_context) * lat_dim * sizeof(__half);
+                const std::size_t pool_row_b =
+                    std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
+                sparse_caches[i] = KvPlane(S, kv_row_b, std::size_t(lat_dim) * sizeof(__half),
+                                           true, device_id);
+                pool_caches[i]   = KvPlane(S, pool_row_b, std::size_t(cfg.index_dim) * sizeof(__half),
+                                           true, device_id);
+                const std::uint32_t bp = std::min<std::uint32_t>(
+                    std::uint32_t(max_pools), (base_kv_tokens + cfg.index_kpool - 1) /
+                                                   cfg.index_kpool);
+                for (std::size_t s = 0; s < S; ++s) {
+                    if (!sparse_caches[i].region.map(
+                            s * kv_row_b, std::size_t(base_kv_tokens) *
+                                              sparse_caches[i].position_bytes,
+                            stream) ||
+                        !pool_caches[i].region.map(
+                            s * pool_row_b, std::size_t(bp) * pool_caches[i].position_bytes,
+                            stream)) {
+                        throw InsufficientMemory("Hy4-Flash: cannot back base elastic KV floor");
+                    }
+                    sparse_caches[i].backed[s] = base_kv_tokens;
+                    pool_caches[i].backed[s]   = bp;
+                }
+                tail_iv[i] = DeviceBuffer(tail_b);
+                tail_ig[i] = DeviceBuffer(tail_b);
+                kv_fixed_bytes += 2 * tail_b;
+                kv_virtual_bytes += kv_b + pool_b + 2 * tail_b;
+                if (options.checkpoints) {
+                    cp_tail_iv[i] = DeviceBuffer(tail_b);
+                    cp_tail_ig[i] = DeviceBuffer(tail_b);
+                    kv_fixed_bytes += 2 * tail_b;
+                    kv_virtual_bytes += 2 * tail_b;
+                }
+            }
+            branch_tails = DeviceBuffer(2 * std::size_t(sparse_count) * std::size_t(tail_ring) *
+                                        cfg.index_dim * sizeof(float));
+            kv_fixed_bytes += branch_tails.bytes;
+            kv_virtual_bytes += branch_tails.bytes;
+            recount_kv_bytes();
         }
         positions.assign(S, 0);
         rewind_floors.assign(S, 0);
@@ -863,7 +979,6 @@ struct Executor::Impl {
         if (options.dfly2) { bind_drafter(alloc); }
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
-        d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
         const std::size_t act_b = std::max({
             gguf::matrix_activation_bytes(gguf::matrix_padded_k(max_k), max_t),
             gguf::moe_matrix_activation_bytes(
@@ -877,89 +992,162 @@ struct Executor::Impl {
         const std::size_t max_head_w =
             std::size_t(max_nh) * std::max<std::size_t>(std::size_t(kv_l) * qk_n, std::size_t(v_dim) * kv_l) * 2;
         d_dequant = alloc(std::max<std::size_t>(max_head_w, std::size_t(16) << 20));
-
-        d_q_a          = alloc(std::size_t(max_t) * cfg.q_lora_rank * 4);
-        d_q_a_bf16     = alloc(std::size_t(max_t) * cfg.q_lora_rank * 2);
-        // Steps of a block: 0-1 its Engram rows, 10-19 the attention, 20-22 a dense MLP, 30-38 the
-        // routed and shared experts.
-        RegionPlan regions;
-
-        // Attention
-        regions.add(d_q_b, std::size_t(max_t) * max_nh * qk_dim * 4, 11, 12);
-        regions.add(d_q_nope_bf16, std::size_t(max_t) * max_nh * qk_n * 2, 12, 13);
-        regions.add(d_q_pe, std::size_t(max_t) * max_nh * qk_r * 4, 12, 14);
-        regions.add(d_q_abs, std::size_t(max_t) * max_nh * kv_l * 4, 13, 14);
-        regions.add(d_q_packed, std::size_t(max_t) * max_nh * lat_dim * 2, 14, 16);
-        d_kv_pe        = alloc(std::size_t(max_t) * lat_dim * 4);
-        regions.add(d_attn_lat, std::size_t(max_t) * max_nh * kv_l * 2, 16, 17);
         d_attn_partial = alloc(4 * std::max(kernels::mla_attention_workspace_floats(
                                                 kSplitTokens, int(cfg.swa_num_attention_heads),
                                                 kv_l, attention_splits(true)),
                                             kernels::mla_attention_workspace_floats(
                                                 kSplitTokens, int(cfg.num_attention_heads), kv_l,
                                                 attention_splits(false))));
-        // A prompt's indexer scores and attention run in the memory of the values the attention is
-        // projected to afterwards.
-        regions.add(
-            d_attn_v,
-            std::max(
-                {std::size_t(max_t) * max_nh * v_dim * 4,
-                 kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
-                                                     int(cfg.sliding_window)),
-                 kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
-                                                     std::max(int(cfg.index_topk), dense_below())),
-                 kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}),
-            15, 18);
-        regions.add(d_attn_gate, std::size_t(max_t) * max_nh * v_dim * 4, 10, 18);
-        regions.add(d_attn_gated, std::size_t(max_t) * max_nh * v_dim * 2, 18, 19);
-        d_sub_out      = alloc(std::size_t(max_t) * H * 4);
+        d_sub_out = alloc(std::size_t(max_t) * H * 4);
 
-        regions.add(d_idx_q, std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4, 15, 15);
-        d_idx_k      = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_iv     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_ig     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_w      = alloc(std::size_t(max_t) * cfg.index_heads * 4);
-        regions.add(d_idx_scores, std::size_t(max_t) * std::max(max_pools, 1) * 4, 15, 15);
-        regions.add(d_vis_pos, std::size_t(max_t) * cfg.index_topk * 4, 15, 16);
-        d_vis_count  = alloc(std::size_t(max_t) * 4);
+        const int decode_t     = kMaxDecodeGraphT;
+        const int decode_pairs = decode_t * int(cfg.top_k_experts);
+        auto add_phase = [&](Region& region, std::size_t wide, std::size_t decode, int first, int last) {
+            wide_regions.add(region, wide, first, last);
+            decode_regions.add(region, decode, first, last);
+        };
+        // Buffers that were independent allocations stay live for the whole block. This is
+        // deliberately conservative: it introduces no new alias into the selective schedule.
+        auto add_always = [&](Region& region, std::size_t wide, std::size_t decode) {
+            add_phase(region, wide, decode, 0, 38);
+        };
+        add_always(d_guard_bf16, std::size_t(max_t) * max_k * 2,
+                   std::size_t(decode_t) * max_k * 2);
+        add_always(d_q_a, std::size_t(max_t) * cfg.q_lora_rank * 4,
+                   std::size_t(decode_t) * cfg.q_lora_rank * 4);
+        add_always(d_q_a_bf16, std::size_t(max_t) * cfg.q_lora_rank * 2,
+                   std::size_t(decode_t) * cfg.q_lora_rank * 2);
+
+        // Attention, with the selective executor's original intervals.
+        add_phase(d_q_b, std::size_t(max_t) * max_nh * qk_dim * 4,
+                  std::size_t(decode_t) * max_nh * qk_dim * 4, 11, 12);
+        add_phase(d_q_nope_bf16, std::size_t(max_t) * max_nh * qk_n * 2,
+                  std::size_t(decode_t) * max_nh * qk_n * 2, 12, 13);
+        add_phase(d_q_pe, std::size_t(max_t) * max_nh * qk_r * 4,
+                  std::size_t(decode_t) * max_nh * qk_r * 4, 12, 14);
+        add_phase(d_q_abs, std::size_t(max_t) * max_nh * kv_l * 4,
+                  std::size_t(decode_t) * max_nh * kv_l * 4, 13, 14);
+        add_phase(d_q_packed, std::size_t(max_t) * max_nh * lat_dim * 2,
+                  std::size_t(decode_t) * max_nh * lat_dim * 2, 14, 16);
+        add_always(d_kv_pe, std::size_t(max_t) * lat_dim * 4,
+                   std::size_t(decode_t) * lat_dim * 4);
+        add_phase(d_attn_lat, std::size_t(max_t) * max_nh * kv_l * 2,
+                  std::size_t(decode_t) * max_nh * kv_l * 2, 16, 17);
+        add_phase(
+            d_attn_v,
+            std::max({std::size_t(max_t) * max_nh * v_dim * 4,
+                      kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
+                                                          int(cfg.sliding_window)),
+                      kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
+                                                          std::max(int(cfg.index_topk), dense_below())),
+                      kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}),
+            std::max({std::size_t(decode_t) * max_nh * v_dim * 4,
+                      kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
+                                                          int(cfg.sliding_window)),
+                      kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
+                                                          std::max(int(cfg.index_topk), dense_below())),
+                      kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}),
+            15, 18);
+        add_phase(d_attn_gate, std::size_t(max_t) * max_nh * v_dim * 4,
+                  std::size_t(decode_t) * max_nh * v_dim * 4, 10, 18);
+        add_phase(d_attn_gated, std::size_t(max_t) * max_nh * v_dim * 2,
+                  std::size_t(decode_t) * max_nh * v_dim * 2, 18, 19);
+
+        add_phase(d_idx_q, std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4,
+                  std::size_t(decode_t) * cfg.index_heads * cfg.index_dim * 4, 15, 15);
+        add_always(d_idx_k, std::size_t(max_t) * cfg.index_dim * 4,
+                   std::size_t(decode_t) * cfg.index_dim * 4);
+        add_always(d_idx_iv, std::size_t(max_t) * cfg.index_dim * 4,
+                   std::size_t(decode_t) * cfg.index_dim * 4);
+        add_always(d_idx_ig, std::size_t(max_t) * cfg.index_dim * 4,
+                   std::size_t(decode_t) * cfg.index_dim * 4);
+        add_always(d_idx_w, std::size_t(max_t) * cfg.index_heads * 4,
+                   std::size_t(decode_t) * cfg.index_heads * 4);
+        add_phase(d_idx_scores, std::size_t(max_t) * std::max(max_pools, 1) * 4,
+                  std::size_t(decode_t) * std::max(max_pools, 1) * 4, 15, 15);
+        add_phase(d_vis_pos, std::size_t(max_t) * cfg.index_topk * 4,
+                  std::size_t(decode_t) * cfg.index_topk * 4, 15, 16);
+        add_always(d_vis_count, std::size_t(max_t) * 4, std::size_t(decode_t) * 4);
 
         if (cfg.engram.enabled()) {
-            regions.add(d_eng_rows,
-                        std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2, 0, 1);
-            regions.add(d_eng_kv,
-                        std::size_t(max_t) *
-                            std::max(std::size_t(cfg.hc_mult + 1) * H,
-                                     std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
-                            4,
-                        0, 1);
+            add_phase(d_eng_rows,
+                      std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2,
+                      std::size_t(decode_t) * cfg.engram.columns() * cfg.engram.head_dim * 2, 0, 1);
+            add_phase(d_eng_kv,
+                      std::size_t(max_t) *
+                          std::max(std::size_t(cfg.hc_mult + 1) * H,
+                                   std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
+                          4,
+                      std::size_t(decode_t) *
+                          std::max(std::size_t(cfg.hc_mult + 1) * H,
+                                   std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
+                          4,
+                      0, 1);
         }
 
         const std::size_t dense = cfg.intermediate_size, shared = cfg.shared_intermediate();
-        regions.add(d_dense_gate, max_t * dense * 4, 20, 21);
-        regions.add(d_dense_up, max_t * dense * 4, 20, 21);
-        regions.add(d_dense_mid, max_t * dense * 2, 21, 22);
-        regions.add(d_shared_gate, max_t * shared * 4, 30, 36);
-        regions.add(d_shared_up, max_t * shared * 4, 30, 36);
-        regions.add(d_shared_mid, max_t * shared * 2, 36, 37);
-        d_router_lg    = alloc(std::size_t(max_t) * cfg.num_experts * 4);
-        d_exp_ids      = alloc(std::size_t(max_pairs) * 4);
-        d_exp_wt       = alloc(std::size_t(max_pairs) * 4);
-        d_routed_in    = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
-        d_routed_bf16  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
-        d_moe_route    = alloc(gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
-        regions.add(d_moe_gu_out, std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4, 31, 34);
-        regions.add(d_moe_mid_bf16, std::size_t(max_pairs) * cfg.moe_intermediate * 2, 31, 34);
-        regions.add(d_moe_dn_out, std::size_t(max_pairs) * cfg.expert_latent_size * 4, 31, 34);
-        regions.add(d_moe_fixed, std::size_t(max_t) * cfg.expert_latent_size * 8, 31, 34);
-        d_moe_lat_f32  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
-        d_moe_lat_bf16 = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
-        regions.add(d_moe_up_f32, std::size_t(max_t) * H * 4, 35, 38);
-        regions.add(d_shared_f32, std::size_t(max_t) * H * 4, 37, 38);
+        add_phase(d_dense_gate, max_t * dense * 4, decode_t * dense * 4, 20, 21);
+        add_phase(d_dense_up, max_t * dense * 4, decode_t * dense * 4, 20, 21);
+        add_phase(d_dense_mid, max_t * dense * 2, decode_t * dense * 2, 21, 22);
+        add_phase(d_shared_gate, max_t * shared * 4, decode_t * shared * 4, 30, 36);
+        add_phase(d_shared_up, max_t * shared * 4, decode_t * shared * 4, 30, 36);
+        add_phase(d_shared_mid, max_t * shared * 2, decode_t * shared * 2, 36, 37);
+        add_always(d_router_lg, std::size_t(max_t) * cfg.num_experts * 4,
+                   std::size_t(decode_t) * cfg.num_experts * 4);
+        add_always(d_exp_ids, std::size_t(max_pairs) * 4, std::size_t(decode_pairs) * 4);
+        add_always(d_exp_wt, std::size_t(max_pairs) * 4, std::size_t(decode_pairs) * 4);
+        add_always(d_routed_in, std::size_t(max_t) * cfg.expert_latent_size * 4,
+                   std::size_t(decode_t) * cfg.expert_latent_size * 4);
+        add_always(d_routed_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2,
+                   std::size_t(decode_t) * cfg.expert_latent_size * 2);
+        add_always(d_moe_route, gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs),
+                   gguf::moe_routing_bytes(int(cfg.num_experts), decode_pairs));
+        add_phase(d_moe_gu_out, std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4,
+                  std::size_t(decode_pairs) * 2 * cfg.moe_intermediate * 4, 31, 34);
+        add_phase(d_moe_mid_bf16, std::size_t(max_pairs) * cfg.moe_intermediate * 2,
+                  std::size_t(decode_pairs) * cfg.moe_intermediate * 2, 31, 34);
+        add_phase(d_moe_dn_out, std::size_t(max_pairs) * cfg.expert_latent_size * 4,
+                  std::size_t(decode_pairs) * cfg.expert_latent_size * 4, 31, 34);
+        add_phase(d_moe_fixed, std::size_t(max_t) * cfg.expert_latent_size * 8,
+                  std::size_t(decode_t) * cfg.expert_latent_size * 8, 31, 34);
+        add_always(d_moe_lat_f32, std::size_t(max_t) * cfg.expert_latent_size * 4,
+                   std::size_t(decode_t) * cfg.expert_latent_size * 4);
+        add_always(d_moe_lat_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2,
+                   std::size_t(decode_t) * cfg.expert_latent_size * 2);
+        add_phase(d_moe_up_f32, std::size_t(max_t) * H * 4, std::size_t(decode_t) * H * 4, 35, 38);
+        add_phase(d_shared_f32, std::size_t(max_t) * H * 4, std::size_t(decode_t) * H * 4, 37, 38);
 
-        // A draft pass runs between the target's calls, in the same memory.
-        d_regions = alloc(std::max(regions.pack(), drafter ? draft_rows(nullptr, drafter->sequences).bytes
-                                                           : std::size_t(0)));
-        regions.bind(d_regions.p);
+        // A draft pass has its own region; target phase views are packed independently below.
+        d_regions = alloc(drafter ? draft_rows(nullptr, drafter->sequences).bytes : std::size_t(0));
+        const std::size_t wide_peak = wide_regions.pack();
+        const std::size_t dec_peak  = decode_regions.pack();
+        const bool want_elastic_phase = [] {
+            const char* e = std::getenv("NINFER_HY4_ELASTIC_WORKSPACE");
+            return !(e && e[0] == '0');
+        }();
+        const std::size_t gran = vmm::granularity(device.rank(0).device);
+        if (want_elastic_phase && growing_kv && offload && gran > 0 &&
+            wide_peak > dec_peak + (8ULL << 20)) {
+            dec_phase_bytes  = round_up(dec_peak, gran);
+            wide_phase_bytes = round_up(wide_peak, gran);
+            g_phase_scratch  = GrowableRegion(wide_phase_bytes, {.device = device.rank(0).device});
+            if (g_phase_scratch.map(0, dec_phase_bytes)) {
+                phase_elastic         = true;
+                phase_wide_mapped     = false;
+                workspace_bytes_total += dec_phase_bytes;
+                decode_regions.bind(g_phase_scratch.data());
+                std::fprintf(stderr,
+                             "hy4_flash: elastic wide workspace enabled (decode=%.1f MiB, wide=%.1f MiB, lent=%.1f MiB)\n",
+                             double(dec_phase_bytes) / 1048576.0, double(wide_phase_bytes) / 1048576.0,
+                             double(wide_phase_bytes - dec_phase_bytes) / 1048576.0);
+            } else {
+                g_phase_scratch = {};
+            }
+        }
+        if (!phase_elastic) {
+            d_phase_scratch = alloc(wide_peak);
+            wide_regions.bind(d_phase_scratch.p);
+        }
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
         d_logits_bf16 = alloc(std::size_t(kMaxLogitRows) * cfg.vocab_size * 2);
@@ -1006,6 +1194,17 @@ struct Executor::Impl {
                 throw;
             }
         }
+        if (delivery && delivery->mini_bank_slots() > 0) {
+            d_sweep_ids = alloc(std::size_t(max_pairs) * 4);
+            for (std::size_t k = 0; k < 2; ++k) {
+                d_sweep_mask[k] = alloc(std::size_t(cfg.num_experts) * 4);
+                h_sweep_mask[k] =
+                    std::make_unique<PinnedHostBuffer>(std::size_t(cfg.num_experts) * 4);
+                std::memset(h_sweep_mask[k]->data(), 0, std::size_t(cfg.num_experts) * 4);
+                check_cuda(cudaEventCreateWithFlags(&sweep_bank_done[k], cudaEventDisableTiming),
+                           "sweep event");
+            }
+        }
         // Last, when the host experts have their memory. Disk experts keep the page cache.
         if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
             (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
@@ -1016,6 +1215,7 @@ struct Executor::Impl {
         // A graph of rank 0's stream also has work on the peers' devices, which their services
         // must outlive.
         if (!expert_peers.empty()) { (void)ninfer::wait_for_stream(stream); }
+        for (auto event : sweep_bank_done) { if (event) { cudaEventDestroy(event); } }
         release_expert_peers();
     }
 
@@ -1173,12 +1373,35 @@ struct Executor::Impl {
             input = DeviceBuffer(round_up(cpu->input_bytes(), kAlign));
             if (r == 0) { workspace_bytes_total += input.bytes; }
         };
+        // Compact banks are a single-rank scheduling path. Keep the target's 64-slot default,
+        // but retain the prior disabled default for divided-rank users and tests.
+        std::uint32_t mini_bank = ranks == 1 ? 64 : 0;
+        if (const char* env = std::getenv("NINFER_HY4_MINI_BANK"); env && env[0]) {
+            const long value = std::strtol(env, nullptr, 10);
+            if (value != 0 && (value < 32 || value > 256)) {
+                throw std::invalid_argument("NINFER_HY4_MINI_BANK takes 0 or 32..256 slots");
+            }
+            mini_bank = std::uint32_t(value);
+        }
+        if (mini_bank != 0 && ranks != 1) {
+            throw std::invalid_argument("NINFER_HY4_MINI_BANK requires one device");
+        }
         ExpertDeliveryOptions common;
         common.pair_capacity   = std::uint32_t(max_t) * cfg.top_k_experts;
         common.top_k           = cfg.top_k_experts;
+        common.bank_slots      = mini_bank;
+        common.decode_scratch_bank = mini_bank != 0;
+        if (const char* env = std::getenv("NINFER_DECODE_SCRATCH"); env && env[0]) {
+            common.decode_scratch_bank = env[0] != '0';
+        }
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
-        common.keep_free_bytes = kKeepFree;
+        common.keep_free_bytes = 160ULL << 20;
+        if (const char* env = std::getenv("NINFER_HY4_KEEP_FREE_MIB"); env && env[0]) {
+            const unsigned long long mib = std::strtoull(env, nullptr, 10);
+            if (mib >= 64 && mib <= 4096) { common.keep_free_bytes = std::uint64_t(mib) << 20; }
+        }
+        delivery_keep_free = common.keep_free_bytes;
         common.device_waits    = options.cuda_graphs;
         for (std::size_t r = 1; r < ranks; ++r) {
             RankBinding bind(device, r);
@@ -1194,7 +1417,7 @@ struct Executor::Impl {
         const auto [first, last] = expert_range(0);
         auto sources             = delivery_sources(first, last);
         // A prompt span borrows its rows from the automatic cache.
-        common.elastic = span_capacity != 0 && !options.expert_cache_bytes &&
+        common.elastic = (growing_kv || span_capacity != 0) && !options.expert_cache_bytes &&
                          vmm::granularity(device.rank(0).device) != 0;
         give_cpu(0, common.cpu, cpu_experts, d_cpu_input_buf);
         common.residents = expert_residents(model.storage_stats().device_bytes(0));
@@ -1207,6 +1430,97 @@ struct Executor::Impl {
         delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                     std::move(sources), common);
     }
+
+    std::uint64_t free_device_bytes(const char* what) {
+        std::size_t free_b = 0, total_b = 0;
+        check_cuda(cudaMemGetInfo(&free_b, &total_b), what);
+        return free_b;
+    }
+
+    std::uint64_t lend_from_cache(std::uint64_t bytes) {
+        if (!delivery || !growing_kv || bytes == 0) { return 0; }
+        return delivery->shrink_cache(bytes);
+    }
+
+    void give_back_cache() {
+        if (delivery && growing_kv) { (void)delivery->grow_cache(); }
+    }
+
+    // Map the wide phase's extra scratch, borrowing any shortfall from the elastic expert cache.
+    // The virtual addresses stay fixed for captured graphs; the decode layout is restored on exit.
+    void ensure_wide_phase_scratch(bool want_wide) {
+        if (!phase_elastic || want_wide == phase_wide_mapped) { return; }
+        check_cuda(ninfer::wait_for_stream(stream), "wide phase scratch sync");
+        if (want_wide) {
+            const std::uint64_t need = wide_phase_bytes - dec_phase_bytes;
+            bool ok = false;
+            for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+                if (delivery) {
+                    const std::uint64_t free_b = free_device_bytes("wide phase meminfo");
+                    if (free_b < need + delivery_keep_free) {
+                        (void)lend_from_cache(need + delivery_keep_free - free_b);
+                    }
+                }
+                ok = g_phase_scratch.map(dec_phase_bytes, need);
+                if (!delivery) { break; }
+            }
+            if (!ok) {
+                try { give_back_cache(); } catch (...) {}
+                throw std::runtime_error("hy4_flash: failed to map elastic wide workspace");
+            }
+            phase_wide_mapped = true;
+            wide_regions.bind(g_phase_scratch.data());
+        } else {
+            g_phase_scratch.unmap(dec_phase_bytes, wide_phase_bytes - dec_phase_bytes);
+            phase_wide_mapped = false;
+            decode_regions.bind(g_phase_scratch.data());
+            if (delivery) { (void)delivery->grow_cache(); }
+        }
+    }
+
+    struct WideScratchGuard {
+        Impl& impl;
+        bool owns = false;
+        WideScratchGuard(Impl& i, bool need) : impl(i) {
+            if (need && i.phase_elastic && !i.phase_wide_mapped) {
+                impl.ensure_wide_phase_scratch(true);
+                owns = true;
+            }
+        }
+        WideScratchGuard(const WideScratchGuard&) = delete;
+        WideScratchGuard& operator=(const WideScratchGuard&) = delete;
+        void release() {
+            if (owns) {
+                owns = false;
+                impl.ensure_wide_phase_scratch(false);
+            }
+        }
+        ~WideScratchGuard() {
+            if (owns) {
+                try { impl.ensure_wide_phase_scratch(false); } catch (...) {}
+            }
+        }
+    };
+
+    // End a compact-bank sweep on every exit, including an exception in a target kernel.
+    struct SweepScope {
+        Impl& impl;
+        bool open;
+        SweepScope(Impl& i, bool active) : impl(i), open(active) {}
+        SweepScope(const SweepScope&) = delete;
+        SweepScope& operator=(const SweepScope&) = delete;
+        void finish() {
+            if (open) {
+                open = false;
+                impl.delivery->sweep_finish(impl.stream);
+            }
+        }
+        ~SweepScope() {
+            if (open) {
+                try { impl.delivery->sweep_finish(impl.stream); } catch (...) {}
+            }
+        }
+    };
 
     // The experts that rank `r`'s delivery serves.
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(std::size_t r) const {
@@ -1284,6 +1598,108 @@ struct Executor::Impl {
             }
         }
         return 0;
+    }
+
+    void recount_kv_bytes() noexcept {
+        std::uint64_t physical = kv_fixed_bytes, virtual_bytes = kv_fixed_bytes;
+        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+            physical += sparse_caches[i].backing_bytes() + pool_caches[i].backing_bytes();
+            virtual_bytes += sparse_caches[i].bytes + pool_caches[i].bytes;
+        }
+        kv_bytes_total   = physical;
+        kv_virtual_bytes = virtual_bytes;
+    }
+
+    // Backs one sequence's sparse planes through end_pos, shrinking the elastic expert cache before
+    // mapping more KV. The plane addresses never move, so captured graphs remain valid.
+    void ensure_kv_backed(std::uint32_t sequence, std::uint32_t end_pos) {
+        if (!growing_kv || end_pos <= kv_backed_pos.at(sequence)) { return; }
+        const std::uint32_t target = std::min<std::uint32_t>(
+            options.max_context, std::uint32_t(round_up(end_pos, 256)));
+        const std::uint32_t target_pools = std::min<std::uint32_t>(
+            std::uint32_t(max_pools), (target + cfg.index_kpool - 1) / cfg.index_kpool);
+        auto unmapped_need = [&]() -> std::size_t {
+            std::size_t need = 0;
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                need += sparse_caches[i].region.unmapped_bytes(
+                    std::size_t(sequence) * sparse_caches[i].row_bytes,
+                    std::size_t(target) * sparse_caches[i].position_bytes);
+                need += pool_caches[i].region.unmapped_bytes(
+                    std::size_t(sequence) * pool_caches[i].row_bytes,
+                    std::size_t(target_pools) * pool_caches[i].position_bytes);
+            }
+            return need;
+        };
+        auto apply_map = [&]() -> bool {
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                if (!sparse_caches[i].region.map(
+                        std::size_t(sequence) * sparse_caches[i].row_bytes,
+                        std::size_t(target) * sparse_caches[i].position_bytes, stream)) {
+                    return false;
+                }
+                sparse_caches[i].backed[sequence] =
+                    std::max(sparse_caches[i].backed[sequence], target);
+                if (!pool_caches[i].region.map(
+                        std::size_t(sequence) * pool_caches[i].row_bytes,
+                        std::size_t(target_pools) * pool_caches[i].position_bytes, stream)) {
+                    return false;
+                }
+                pool_caches[i].backed[sequence] =
+                    std::max(pool_caches[i].backed[sequence], target_pools);
+            }
+            return true;
+        };
+        const std::size_t need = unmapped_need();
+        if (need == 0) {
+            kv_backed_pos[sequence] = target;
+            return;
+        }
+        const std::uint64_t reserve = std::max<std::uint64_t>(delivery_keep_free, 300ULL << 20);
+        std::size_t free_b = 0, total_b = 0;
+        check_cuda(cudaMemGetInfo(&free_b, &total_b), "elastic kv mem info");
+        if (delivery && free_b < need + reserve) {
+            (void)delivery->shrink_cache(need + reserve - free_b);
+        }
+        while (!apply_map()) {
+            if (!delivery || delivery->shrink_cache(std::max<std::size_t>(need, 64ULL << 20)) == 0) {
+                recount_kv_bytes();
+                throw InsufficientMemory(
+                    "Hy4-Flash: insufficient device memory to grow elastic KV to " +
+                    std::to_string(target) + " tokens");
+            }
+        }
+        kv_backed_pos[sequence] = target;
+        recount_kv_bytes();
+    }
+
+    // Returns one reset sequence's granules above the short-context floor to the expert cache.
+    void release_kv(std::uint32_t sequence) {
+        if (!growing_kv || kv_backed_pos.at(sequence) <= base_kv_tokens) { return; }
+        check_cuda(ninfer::wait_for_stream(stream), "elastic kv release sync");
+        const std::uint32_t base_pools = std::min<std::uint32_t>(
+            std::uint32_t(max_pools), (base_kv_tokens + cfg.index_kpool - 1) / cfg.index_kpool);
+        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+            const std::size_t row_off = std::size_t(sequence) * sparse_caches[i].row_bytes;
+            const std::size_t keep_b =
+                std::size_t(base_kv_tokens) * sparse_caches[i].position_bytes;
+            if (sparse_caches[i].row_bytes > keep_b) {
+                sparse_caches[i].region.unmap(row_off + keep_b,
+                                              sparse_caches[i].row_bytes - keep_b);
+            }
+            sparse_caches[i].backed[sequence] = base_kv_tokens;
+
+            const std::size_t prow_off = std::size_t(sequence) * pool_caches[i].row_bytes;
+            const std::size_t pkeep_b =
+                std::size_t(base_pools) * pool_caches[i].position_bytes;
+            if (pool_caches[i].row_bytes > pkeep_b) {
+                pool_caches[i].region.unmap(prow_off + pkeep_b,
+                                            pool_caches[i].row_bytes - pkeep_b);
+            }
+            pool_caches[i].backed[sequence] = base_pools;
+        }
+        kv_backed_pos[sequence] = base_kv_tokens;
+        recount_kv_bytes();
+        if (delivery) { (void)delivery->grow_cache(); }
     }
 
     // Refuses a start that leaves the first device less than its CUDA graphs and the kernels loaded
@@ -1515,6 +1931,7 @@ struct Executor::Impl {
         std::size_t rank                 = 0;
         ExpertDelivery* delivery         = nullptr;
         const ExpertDelivery::Call* call = nullptr;
+        bool accumulate                  = false; // add a compact-bank subset into fixed_sums
     };
 
     // run_experts_gpu of a layer whose banks are STQ rows, with the rank's tables of their input
@@ -1628,8 +2045,13 @@ struct Executor::Impl {
             multiply_gate_up(missing);
             multiply_down(missing);
         }
-        gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
-                                fixed_sums, st);
+        if (from.accumulate) {
+            kernels::moe_weighted_rows_add(static_cast<const float*>(dn_buf.p), ids, weights, T, K,
+                                           lat, fixed_sums, st);
+        } else {
+            gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+                                    fixed_sums, st);
+        }
     }
 
     // Run routed experts on one GPU (ids [T * top_k] into the source's tables, -1 for a pair that
@@ -1738,8 +2160,13 @@ struct Executor::Impl {
         }
         // Matrix and BF16 products write disjoint rows for the two sets. Weigh all routed pairs once.
         if (use_mat_dn || bf16_dn) {
-            gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
-                                    fixed_sums, st);
+            if (from.accumulate) {
+                kernels::moe_weighted_rows_add(static_cast<const float*>(dn_buf.p), ids, weights, T,
+                                               K, lat, fixed_sums, st);
+            } else {
+                gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+                                        fixed_sums, st);
+            }
         }
     }
 
@@ -1785,6 +2212,92 @@ struct Executor::Impl {
         }
         if (call.products != nullptr) {
             kernels::add_fixed(fixed_sums, call.products, call.cpu, std::int64_t(T) * lat, st);
+        }
+    }
+
+    // Runs a wide call through compact banks. Each subset filters the same routes and adds its
+    // fixed-point products into the call's sums; no STQ kernel or routing arithmetic changes.
+    void run_delivered_mini_bank(const PreparedLayer& pl, const std::int32_t* ids,
+                                 const float* weights, const __nv_bfloat16* x_bf16,
+                                 const float* x_guard, int T, const ExpertScratch& scratch,
+                                 unsigned long long* fixed_sums, cudaStream_t st) {
+        const int E       = int(cfg.num_experts);
+        const int K       = int(cfg.top_k_experts);
+        const int lat     = int(cfg.expert_latent_size);
+        const int pairs   = T * K;
+        const auto block  = std::size_t(pl.moe_idx);
+        const bool stq    = pl.exp.stq_experts();
+        const ops::StqExpertInput stq_x =
+            stq ? stq_input(pl, 0, x_bf16, T, lat, scratch.act, st) : ops::StqExpertInput{};
+
+        auto h_ids = std::vector<std::int32_t>(static_cast<std::size_t>(pairs));
+        check_cuda(cudaMemcpyAsync(h_ids.data(), ids, std::size_t(pairs) * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, st),
+                   "sweep ids D2H");
+        check_cuda(ninfer::wait_for_stream(st), "sweep ids sync");
+        std::vector<std::int32_t> resident_mask;
+        std::vector<std::vector<std::int32_t>> chunks;
+        delivery->sweep_plan_layer(block, h_ids.data(), h_ids.size(), resident_mask, chunks);
+
+        const auto run_subset = [&](const void* const* tables, const std::int32_t* mask) {
+            auto* filtered = static_cast<std::int32_t*>(d_sweep_ids.p);
+            gguf::moe_keep_experts(ids, pairs, mask, filtered, st);
+            ExpertSource source{};
+            source.tables     = tables;
+            source.count      = E;
+            source.rank       = 0;
+            source.delivery   = delivery.get();
+            source.accumulate = true;
+            if (stq) {
+                run_stq_experts(pl, source, filtered, weights, stq_x, T, true, scratch,
+                                fixed_sums, st);
+            } else {
+                run_experts_gpu(pl, source, filtered, weights, x_bf16, x_guard, T, true, scratch,
+                                fixed_sums, st);
+            }
+        };
+
+        bool any_resident = false;
+        for (const auto v : resident_mask) {
+            if (v) { any_resident = true; break; }
+        }
+        if (any_resident) {
+            std::memcpy(h_sweep_mask[0]->data(), resident_mask.data(), std::size_t(E) * 4);
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[0].p, h_sweep_mask[0]->data(),
+                                       std::size_t(E) * 4, cudaMemcpyHostToDevice, st),
+                       "sweep resident mask H2D");
+            run_subset(delivery->tables(block), static_cast<const std::int32_t*>(d_sweep_mask[0].p));
+            check_cuda(cudaEventRecord(sweep_bank_done[0], st), "sweep resident done");
+        }
+        if (chunks.empty()) { return; }
+
+        const bool admit_host = T <= 256;
+        cudaEvent_t ready[2]{nullptr, nullptr};
+        const void* const* tables[2]{nullptr, nullptr};
+        bool done_recorded[2]{any_resident, false};
+        tables[0] = delivery->sweep_load_chunk(block, 0, chunks[0], nullptr, ready[0], admit_host);
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+            const int b = int(c & 1U);
+            if (done_recorded[b]) {
+                check_cuda(ninfer::wait_for_event(sweep_bank_done[b]), "sweep wait bank done");
+            }
+            auto* hmask = static_cast<std::int32_t*>(h_sweep_mask[b]->data());
+            std::memset(hmask, 0, std::size_t(E) * 4);
+            for (const auto e : chunks[c]) { hmask[std::size_t(e)] = 1; }
+            check_cuda(cudaStreamWaitEvent(st, ready[b], 0), "sweep wait bank ready");
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[b].p, hmask, std::size_t(E) * 4,
+                                       cudaMemcpyHostToDevice, st),
+                       "sweep chunk mask H2D");
+            run_subset(tables[b], static_cast<const std::int32_t*>(d_sweep_mask[b].p));
+            check_cuda(cudaEventRecord(sweep_bank_done[b], st), "sweep record bank done");
+            done_recorded[b] = true;
+
+            if (c + 1 < chunks.size()) {
+                const int nb = b ^ 1;
+                tables[nb]   = delivery->sweep_load_chunk(
+                    block, nb, chunks[c + 1],
+                    done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb], admit_host);
+            }
         }
     }
 
@@ -1870,8 +2383,14 @@ struct Executor::Impl {
             .engram         = static_cast<const std::uint8_t*>(d_engram_raw.p),
             .engram_tokens  = std::size_t(T),
             .engram_valid   = static_cast<const std::uint8_t*>(d_engram_valid.p)};
+        const bool mini_bank_wide =
+            delivery && delivery->mini_bank_slots() > 0 &&
+            T > (is_prefill ? 8 : kMaxDecodeGraphT);
+        SweepScope sweep_scope(*this, mini_bank_wide);
+        if (mini_bank_wide) { delivery->sweep_prepare(stream, T > 256); }
         embed(static_cast<const std::int32_t*>(d_tokens.p), T, rows.h);
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) { run_block(il, rows); }
+        if (mini_bank_wide) { sweep_scope.finish(); }
         if (logit_rows > 0) { head(rows.h, T, logit_rows, logit_dst_row); }
     }
 
@@ -1883,10 +2402,33 @@ struct Executor::Impl {
         graph_waits = false;
     }
 
+    // Ported from the Q4 champion's non-T2 lazy-capture path. The selective executor captures
+    // after one eager call, so reclaim immediately before that capture rather than changing the
+    // call schedule or silently falling back to eager execution.
+    bool ensure_lazy_graph_room(int T) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
+        const std::size_t before = free_b;
+        if (T > kMaxDecodeGraphT) { return free_b >= (112ULL << 20); }
+        const std::size_t guard = std::min<std::size_t>(std::size_t(delivery_keep_free), 128ULL << 20);
+        const std::size_t margin = 12ULL << 20;
+        if (free_b < guard && delivery && growing_kv) {
+            const std::size_t need = (guard + margin) - free_b;
+            (void)delivery->shrink_cache(need);
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { return false; }
+            std::fprintf(stderr,
+                         "hy4_flash: lazy graph reclaim T=%d free %.1f -> %.1f MiB (asked %.1f MiB)\n",
+                         T, double(before) / 1048576.0, double(free_b) / 1048576.0,
+                         double(need) / 1048576.0);
+        }
+        return free_b >= (80ULL << 20);
+    }
+
     // A decode or verification call of T staged rows, whose logits it keeps. Up to
     // kMaxDecodeGraphT rows run from a graph: first without it, so that every kernel is loaded
     // before the capture, then captured and replayed.
     void run_rows(int T) {
+        WideScratchGuard wsg(*this, T > kMaxDecodeGraphT);
         const auto body = [&] { execute_body(T, 0, true, T, nullptr, false); };
         if (!options.cuda_graphs || T > kMaxDecodeGraphT) {
             settle_graph();
@@ -1902,6 +2444,9 @@ struct Executor::Impl {
         }
         if (!entry.exec.ready()) {
             settle_graph();
+            if (!ensure_lazy_graph_room(T)) {
+                throw InsufficientMemory("Hy4-Flash: insufficient free device memory for CUDA graph capture");
+            }
             entry.def.capture(stream, body);
             entry.exec.instantiate(entry.def);
         }
@@ -2226,6 +2771,9 @@ struct Executor::Impl {
                        "zero moe_fixed");
             auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
             const bool wide  = !vector_call(pl, T, rows.prompt);
+            const bool mini_bank_wide =
+                offload && delivery->mini_bank_slots() > 0 &&
+                T > (rows.prompt ? 8 : kMaxDecodeGraphT);
 
             const ExpertScratch scratch{d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
                                         d_moe_dn_out};
@@ -2276,8 +2824,13 @@ struct Executor::Impl {
                 gguf::add_fixed_parts(fixed_sums, parts.data(), int(parts.size()),
                                       std::int64_t(T) * lat, stream);
             } else if (offload) {
-                run_delivered(pl, 0, ids, wt, latent, exp_guard, scales, T, wide, scratch,
-                              fixed_sums, stream);
+                if (mini_bank_wide) {
+                    run_delivered_mini_bank(pl, ids, wt, latent, exp_guard, T, scratch,
+                                            fixed_sums, stream);
+                } else {
+                    run_delivered(pl, 0, ids, wt, latent, exp_guard, scales, T, wide, scratch,
+                                  fixed_sums, stream);
+                }
             } else {
                 run_experts_gpu(pl,
                                 {.tables = static_cast<const void* const*>(pl.exp_tables.p),
@@ -2364,6 +2917,7 @@ struct Executor::Impl {
     // Before a call that writes `sequence`'s positions below `end`: the pool's pages behind them.
     // Outside capture.
     void back(std::uint32_t sequence, std::uint32_t end) {
+        if (growing_kv) { ensure_kv_backed(sequence, end); }
         if (pages && !pages->reserve(sequence, end, stream)) {
             throw DeviceMemoryExhausted("Hy4-Flash: the KV page pool has no pages left for " +
                                         std::to_string(end) + " positions of sequence " +
@@ -2395,6 +2949,7 @@ struct Executor::Impl {
             logit_rows > std::min(std::uint32_t(last_t), Executor::kMaxLogitRows)) {
             throw std::invalid_argument("Hy4-Flash forward: invalid prompt span");
         }
+        WideScratchGuard wsg(*this, n > kMaxDecodeGraphT);
         device.activate_rank(0);
         settle_graph();
         const std::uint32_t pos0 = positions.at(sequence);
@@ -2450,6 +3005,13 @@ struct Executor::Impl {
         }
         embed(d_tok, n, h);
         const std::int64_t row_floats = std::int64_t(cfg.hc_mult) * cfg.hidden_size;
+        // run_block() uses the same compact banks as execute_body(), so hold one sweep across the
+        // span. The widest chunk selects the same bank policy as an individual execute_body() call.
+        const int widest_chunk = std::min(c, n);
+        const bool mini_bank_wide =
+            delivery && delivery->mini_bank_slots() > 0 && widest_chunk > 8;
+        SweepScope sweep_scope(*this, mini_bank_wide);
+        if (mini_bank_wide) { delivery->sweep_prepare(stream, widest_chunk > 256); }
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
             for (int row = 0; row < n; row += c) {
                 const int t = std::min(c, n - row);
@@ -2471,6 +3033,7 @@ struct Executor::Impl {
                                .engram_valid  = valid + row});
             }
         }
+        if (mini_bank_wide) { sweep_scope.finish(); }
         staged->record(stream);
         if (logit_rows > 0) { head(h, n, int(logit_rows), 0); }
         for (int row = 0; row < n; row += c) {
@@ -2504,6 +3067,7 @@ struct Executor::Impl {
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row) {
         if (tokens.empty()) { return; }
+        WideScratchGuard wsg(*this, int(tokens.size()) > kMaxDecodeGraphT);
         if (tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
             logit_dst_row == 0) {
             forward_span(sequence, tokens, logit_rows);
@@ -2847,6 +3411,7 @@ struct Executor::Impl {
     void draft_pass(int n, bool sampled) {
         Drafter& d        = *drafter;
         const int drafts  = int(d.cfg.drafts), R = n * drafts, H = int(cfg.hidden_size);
+        WideScratchGuard wsg(*this, R > kMaxDecodeGraphT);
         const int rank    = int(d.cfg.correction_rank), vocab = int(cfg.vocab_size);
         const float eps   = d.cfg.rms_norm_eps;
         const DraftRows b = draft_rows(d_regions.p, n);
@@ -3115,7 +3680,7 @@ ExecutorMemory Executor::memory() const noexcept {
 ExecutorMemory Executor::rank_memory(std::size_t rank) const noexcept {
     ExecutorMemory m;
     if (rank == 0) {
-        m.kv_bytes              = impl_->kv_bytes_total;
+        m.kv_bytes              = impl_->kv_virtual_bytes;
         m.kv_backed_bytes       = impl_->kv_bytes_total;
         m.workspace_bytes       = impl_->workspace_bytes_total;
         m.drafter_bytes         = impl_->drafter_bytes;
@@ -3150,7 +3715,10 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->histories.at(sequence)     = {};
     impl_->ledgers.at(sequence).start(0, {});
     impl_->forget_state(sequence);
-    if (!keep_pages) { impl_->trim_pages(sequence, 0); }
+    if (!keep_pages) {
+        impl_->trim_pages(sequence, 0);
+        if (impl_->growing_kv) { impl_->release_kv(sequence); }
+    }
 }
 
 bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
@@ -3204,7 +3772,7 @@ void Executor::warm_up() {
         RankBinding bind(impl_->device, rank);
         std::size_t free_bytes = 0, total_bytes = 0;
         check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory after the warm-up");
-        from.set_keep_free_bytes(std::min<std::uint64_t>(Impl::kKeepFree, free_bytes));
+        from.set_keep_free_bytes(std::min<std::uint64_t>(impl_->delivery_keep_free, free_bytes));
     });
     impl_->startup_stats = {};
     impl_->startup_stats = expert_stats();

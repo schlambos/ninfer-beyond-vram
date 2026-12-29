@@ -82,8 +82,8 @@ struct PromptPiece {
 };
 
 struct ExecutorMemory {
-    std::uint64_t kv_bytes              = 0;
-    std::uint64_t kv_backed_bytes       = 0; // what the device backs of them: all
+    std::uint64_t kv_bytes              = 0; // fixed allocations plus whole context-sized planes
+    std::uint64_t kv_backed_bytes       = 0; // physical device memory backed now
     std::uint64_t workspace_bytes       = 0;
     std::uint64_t drafter_bytes         = 0; // the draft model's buffers, beside the workspace
     std::uint64_t engram_resident_bytes = 0;

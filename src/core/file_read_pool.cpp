@@ -98,8 +98,11 @@ private:
 #endif
 };
 
-FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus)
-    : pool_(kThreads, "file reads", kBatches, kExtra, std::move(cpus)) {
+FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus,
+                           bool whole_reads, std::atomic<std::uint64_t>* drive_inflight,
+                           std::size_t mirror_base)
+    : whole_reads_(whole_reads), drive_inflight_(drive_inflight), mirror_base_(mirror_base),
+      pool_(kThreads, "file reads", kBatches, kExtra, std::move(cpus)) {
     for (const auto& path : paths) { files_.push_back(std::make_unique<File>(path)); }
 }
 
@@ -134,12 +137,19 @@ void FileReadPool::begin(std::span<const FileRead> reads) {
             throw std::invalid_argument("file read pool: invalid file or offset");
         }
         std::uint32_t count = 0;
-        for (std::size_t at = 0; at < whole; ++count) {
-            // Parts end on a page of the file, so no two threads read the same one.
-            const std::size_t room  = most - std::size_t((read.offset + at) % kPage);
-            const std::size_t bytes = std::min(room, whole - at);
-            batch.parts.push_back({i, at, bytes});
-            at += bytes;
+        if (whole_reads_ && whole != 0) {
+            // Full-mirror LPT assigns the original blob as one unit. Do not reintroduce the
+            // 512 KiB subchunking that the selected transport measured and rejected.
+            batch.parts.push_back({i, 0, whole});
+            count = 1;
+        } else {
+            for (std::size_t at = 0; at < whole; ++count) {
+                // Parts end on a page of the file, so no two threads read the same one.
+                const std::size_t room  = most - std::size_t((read.offset + at) % kPage);
+                const std::size_t bytes = std::min(room, whole - at);
+                batch.parts.push_back({i, at, bytes});
+                at += bytes;
+            }
         }
         batch.left[i].store(count, std::memory_order_relaxed);
         if (read.source == nullptr) {
@@ -147,8 +157,37 @@ void FileReadPool::begin(std::span<const FileRead> reads) {
             batch.file_parts += count;
         }
     }
-    pool_.start(batch.parts.size(), [this, &batch](std::size_t p) { run(batch, p); });
+    if (drive_inflight_) {
+        batch.inflight.assign(reads.size(), 0);
+        for (std::size_t i = 0; i < reads.size(); ++i) {
+            const auto& read = reads[i];
+            if (read.source != nullptr || read.destination.empty()) { continue; }
+            const std::size_t drive = mirror_base_ != 0 && read.file >= mirror_base_ ? 1U : 0U;
+            batch.inflight[i] = 1;
+            drive_inflight_[drive].fetch_add(read.destination.size(), std::memory_order_relaxed);
+        }
+    } else {
+        batch.inflight.clear();
+    }
+    try {
+        pool_.start(batch.parts.size(), [this, &batch](std::size_t p) { run(batch, p); });
+    } catch (...) {
+        release_inflight(batch);
+        throw;
+    }
     ++under_way_;
+}
+
+void FileReadPool::complete_inflight(Batch& batch, std::size_t i) noexcept {
+    if (!drive_inflight_ || i >= batch.inflight.size() || !batch.inflight[i]) { return; }
+    const auto& read = batch.reads[i];
+    const std::size_t drive = mirror_base_ != 0 && read.file >= mirror_base_ ? 1U : 0U;
+    drive_inflight_[drive].fetch_sub(read.destination.size(), std::memory_order_relaxed);
+    batch.inflight[i] = 0;
+}
+
+void FileReadPool::release_inflight(Batch& batch) noexcept {
+    for (std::size_t i = 0; i < batch.inflight.size(); ++i) { complete_inflight(batch, i); }
 }
 
 void FileReadPool::run(Batch& batch, std::size_t p) {
@@ -182,8 +221,17 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
     const auto leave = [&] {
         oldest_ = (oldest_ + 1) % kBatches;
         --under_way_;
-        if (batch.parts.empty()) { return; } // the pool holds no batch without parts
-        pool_.finish();
+        if (batch.parts.empty()) {
+            release_inflight(batch);
+            return; // the pool holds no batch without parts
+        }
+        try {
+            pool_.finish();
+        } catch (...) {
+            release_inflight(batch);
+            throw;
+        }
+        release_inflight(batch);
         // Batches begun at the other width or cut short say nothing.
         if (batch.wide == wide_ && !batch.failed.load(std::memory_order_relaxed)) {
             note(batch.bytes, batch.file_parts, batch.busy_ns.load(std::memory_order_relaxed));
@@ -196,6 +244,7 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
                 batch.left[i].wait(left, std::memory_order_acquire);
             }
             if (batch.failed.load(std::memory_order_relaxed)) { break; }
+            complete_inflight(batch, i);
             if (!batch.reads[i].destination.empty()) { landed(i); }
         }
     } catch (...) {

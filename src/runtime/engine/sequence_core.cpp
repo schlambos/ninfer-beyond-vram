@@ -22,6 +22,7 @@
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
+#include "models/hy4_flash/dfly21_controller.h"
 #include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -62,6 +63,8 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -302,6 +305,13 @@ struct SequenceCore<Instance>::Request {
     // the round under way.
     runtime::DraftYield draft_yield, lookup_yield;
     float predicted_drafts = 0.0F;
+    // Hy4's cost-aware verification controller: per-request survival, calibration and the last
+    // round's draft probabilities. Other families leave these unused.
+    models::hy4_flash::T5SourceSurvival t5_dfly;
+    models::hy4_flash::T5RequestCal t5_cal;
+    float t5_last_probs[models::hy4_flash::kT5MaxDrafts]{};
+    int t5_last_probs_n = 0;
+    bool t5_last_greedy = true;
     // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
     std::uint32_t copy_width = 0;
 };
@@ -389,6 +399,13 @@ struct SequenceCore<Instance>::Impl {
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
     // its first draft's survival, and lost 1-3% on other prompts.
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
+    // Hy4's T5 verification-width controller (opt-in with NINFER_HY4_T5_WIDTH=1). It changes only
+    // how many already proposed drafts are verified; target verification and commit are unchanged.
+    std::optional<models::hy4_flash::T5WidthController> t5_width;
+    bool use_t5_width = false;
+    models::hy4_flash::T5DemandCounters t5_demand_before;
+    std::uint32_t t5_last_rows = 1;
+    int t5_drafts_made         = 0;
     // The drafts each request verifies in a round of several, where shared_rows allows them.
     runtime::SharedRoundPlanner shared_plan;
     mutable std::mutex stats_mutex;
@@ -492,6 +509,37 @@ struct SequenceCore<Instance>::Impl {
             mtp_controller->reset(model_drafts);
             if constexpr (requires { i.costly_drafts; }) {
                 mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
+            }
+        }
+        if constexpr (std::is_same_v<Instance, Hy4FlashInstance>) {
+            const char* enabled = std::getenv("NINFER_HY4_T5_WIDTH");
+            use_t5_width        = enabled && enabled[0] == '1';
+            if (use_t5_width) {
+                auto cfg = models::hy4_flash::t5_controller_config_from_env();
+                // STQ's artifact-derived fallback is 2.106 MB, not the Q4 champion's 4.28 MB.
+                // Compute the actual mean from every stored blob so host, disk, and mixed-width
+                // experts all contribute; measured per-tier byte counters supersede this prior.
+                cfg.analytical_expert_mb = 2.106;
+                std::uint64_t experts = 0, bytes = 0;
+                for (const auto& bank : i.model->expert_banks()) {
+                    for (const auto& expert : bank.delivery.experts) {
+                        ++experts;
+                        for (const auto& blob : expert) { bytes += blob.bytes; }
+                    }
+                }
+                if (experts != 0 && bytes != 0) {
+                    cfg.analytical_expert_mb =
+                        std::clamp(double(bytes) / double(experts) / 1e6, 0.5, 32.0);
+                }
+                cfg.analytical_moe_layers =
+                    std::clamp<int>(int(i.model->expert_banks().size()), 1, 256);
+                std::fprintf(stderr,
+                             "Hy4 T5 expert prior: experts=%llu bytes=%llu average_mb=%.6f "
+                             "moe_layers=%d\n",
+                             static_cast<unsigned long long>(experts),
+                             static_cast<unsigned long long>(bytes),
+                             cfg.analytical_expert_mb, cfg.analytical_moe_layers);
+                t5_width.emplace(cfg);
             }
         }
         if (shared_rows != 0) { shared_plan.limit(shared_rows); }
@@ -2984,9 +3032,9 @@ struct SequenceCore<Instance>::Impl {
                 }
                 probability = joint_floor ? probability * p : p;
                 if (length != steps) { continue; }
-                if (floors_confidence) {
+                if (floors_confidence && !use_t5_width) {
                     if (p < draft_floor) { length = i; }
-                } else if (draft_floor > 0 && probability <= draft_floor) {
+                } else if (!floors_confidence && draft_floor > 0 && probability <= draft_floor) {
                     length = i + 1;
                 }
                 // The target never draws an id outside the vocabulary it samples from.
@@ -3160,6 +3208,15 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         const auto start = Clock::now();
+        const bool t5_active = use_t5_width && decoding == 1;
+        if (t5_active) {
+            const auto es = instance.executor->expert_stats();
+            t5_demand_before = {es.ram_miss_count, es.file_miss_count,
+                                es.ram_miss_bytes, es.file_miss_bytes, true};
+            t5_width->begin_round(models::hy4_flash::T5FallbackRule{});
+            t5_last_rows    = 1;
+            t5_drafts_made  = 0;
+        }
         // A plan that spends the rows of a round of several requests also says how many drafts to ask
         // the drafter for. With --adaptive-mtp the drafter proposes the width the controller expects
         // to commit the most tokens a unit of round time, 1..steps.
@@ -3218,7 +3275,25 @@ struct SequenceCore<Instance>::Impl {
             plan_shared_round(speculative, proposals, drafting, drafted, window, confidence);
         }
         for (std::size_t j = 0; j < drafting.size(); ++j) {
-            const auto& r = *drafting[j];
+            auto& r = *drafting[j];
+            if (t5_active && !planned && !tree) {
+                const int made = std::min<int>(int(drafted[j].size()),
+                                               models::hy4_flash::kT5MaxDrafts);
+                const float* probs =
+                    confidence.empty() ? nullptr : confidence.data() + std::ptrdiff_t(j * window);
+                float hist[models::hy4_flash::kT5HistSlots];
+                r.t5_dfly.hist(hist);
+                const bool greedy = sample_row(r).params->temperature == 0;
+                const int take = t5_width->choose(probs, made, hist, draft_seconds * 1e3,
+                                                  nullptr, greedy, &r.t5_cal);
+                r.t5_last_probs_n = made;
+                if (probs != nullptr && made > 0) {
+                    std::copy_n(probs, made, r.t5_last_probs);
+                }
+                r.t5_last_greedy = greedy;
+                t5_drafts_made    = made;
+                drafted[j].resize(std::size_t(take));
+            }
             // A lone request whose first draft the drafter does not trust decodes plainly.
             if (drafted[j].empty() && !planned && !tree) {
                 batch.push_back(drafting[j]);
@@ -3272,9 +3347,22 @@ struct SequenceCore<Instance>::Impl {
         }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) {
+            if (t5_active && speculative.size() == 1) {
+                t5_last_rows = std::uint32_t(proposals.front().size() + 1);
+            }
             speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
         }
         const double step_seconds = seconds(start, Clock::now());
+        if (t5_active && alone.empty() && deferred.empty()) {
+            const auto es = instance.executor->expert_stats();
+            const models::hy4_flash::T5DemandCounters after{
+                es.ram_miss_count, es.file_miss_count,
+                es.ram_miss_bytes, es.file_miss_bytes, true};
+            const double verify_ms = std::max(0.0, step_seconds - draft_seconds) * 1e3;
+            t5_width->observe(int(t5_last_rows), verify_ms, draft_seconds * 1e3,
+                              t5_drafts_made,
+                              models::hy4_flash::t5_demand_delta(t5_demand_before, after));
+        }
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
         if (planned && !speculative.empty() && alone.empty() && batch.empty() && deferred.empty()) {
@@ -3739,6 +3827,16 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (use_t5_width && model_prefix[j] != 0) {
+                const int accepted = std::max(0, std::min<std::int32_t>(
+                    drafts_n, std::int32_t(model_prefix[j])));
+                r.t5_dfly.observe(int(model_prefix[j]), accepted);
+                if (b == 1 && r.t5_last_probs_n > 0) {
+                    t5_width->observe_acceptance(r.t5_last_probs, int(model_prefix[j]), accepted,
+                                                 r.t5_last_greedy, &r.t5_cal);
+                    r.t5_last_probs_n = 0;
+                }
+            }
             if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
                 if (model_prefix[j] == 0) {
                     r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));

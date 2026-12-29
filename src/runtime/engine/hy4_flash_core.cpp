@@ -296,6 +296,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     device.synchronize();
     program.complete();
     {
+        const auto planned = instance->executor->memory();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+            "Hy4-Flash: pre-warm chunk %u, KV %.0f MiB (backed %.0f MiB), workspace %.0f MiB, "
+            "expert cache %.0f MiB, banks %.0f MiB, free %.0f MiB",
+            executor.prefill_chunk, double(planned.kv_bytes) / 1048576.0,
+            double(planned.kv_backed_bytes) / 1048576.0, double(planned.workspace_bytes) / 1048576.0,
+            double(planned.experts.cache_bytes) / 1048576.0,
+            double(planned.experts.bank_bytes) / 1048576.0, double(free_bytes()) / 1048576.0);
+    }
+    {
         StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
         instance->executor->warm_up();
         warm.complete();
@@ -312,7 +322,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens%s, F16 MLA+indexer KV "
         "%.0f MiB, workspace %.0f MiB, Engram %s%s",
         executor.sequences, executor.prefill_chunk, spans.c_str(),
-        double(instance->executor->memory().kv_bytes) / 1048576.0,
+        double(instance->executor->memory().kv_backed_bytes) / 1048576.0,
         double(instance->executor->memory().workspace_bytes) / 1048576.0,
         instance->executor->engram_description().c_str(),
         load.host_embedding ? ", token table in mapped host memory" : "");
