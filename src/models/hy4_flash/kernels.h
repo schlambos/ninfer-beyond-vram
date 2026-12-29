@@ -282,6 +282,12 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream, bool split = false);
 
+// Fused clamped SwiGLU + planar Q8_1 quantization (ported from rectified kernels.cu; eliminates
+// d_moe_mid_bf16 write/read and quantize_vector_activation launch on STQ->GGUF & GGUF fallback).
+void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                         const float* scale, int per_token, void* q8_out, bool transposed,
+                         cudaStream_t stream);
+
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
                            const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,

@@ -35,6 +35,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -449,6 +450,11 @@ struct Executor::Impl {
     Region d_moe_lat_bf16;      // [max_t][exp_lat] BF16
     Region d_moe_up_f32;        // [max_t][H] F32
     Region d_shared_f32;        // [max_t][H] F32
+    // Dedicated tiny narrow-decode activation buffers (T <= 8, < 80 KiB total) so shared-expert
+    // overlap (before_await) using d_mat_act never aliases routed-expert inputs.
+    DeviceBuffer d_moe_x_q8, d_moe_stq_x;
+    bool use_stream_experts = true;
+    bool use_fused_gguf_moe = true;
     // Expert parallelism: the exchange, rank 0's packed input of a call and its filtered ids, and
     // every other rank's scratch.
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
@@ -712,9 +718,13 @@ struct Executor::Impl {
                 pl.shared_gate = bind_linear(model, mw.shared_gate);
                 pl.shared_up   = bind_linear(model, mw.shared_up);
                 pl.shared_down = bind_linear(model, mw.shared_down);
-                if (mw.gate_up_basis && mw.down_basis) {
+                if (mw.gate_up_basis) {
                     for (std::size_t r = 0; r < device.size(); ++r) {
                         pl.gate_up_basis.push_back(model.input_basis(*mw.gate_up_basis, r));
+                    }
+                }
+                if (mw.down_basis) {
+                    for (std::size_t r = 0; r < device.size(); ++r) {
                         pl.down_basis.push_back(model.input_basis(*mw.down_basis, r));
                     }
                 }
@@ -1089,9 +1099,9 @@ struct Executor::Impl {
         add_phase(d_dense_gate, max_t * dense * 4, decode_t * dense * 4, 20, 21);
         add_phase(d_dense_up, max_t * dense * 4, decode_t * dense * 4, 20, 21);
         add_phase(d_dense_mid, max_t * dense * 2, decode_t * dense * 2, 21, 22);
-        add_phase(d_shared_gate, max_t * shared * 4, decode_t * shared * 4, 30, 36);
-        add_phase(d_shared_up, max_t * shared * 4, decode_t * shared * 4, 30, 36);
-        add_phase(d_shared_mid, max_t * shared * 2, decode_t * shared * 2, 36, 37);
+        add_phase(d_shared_gate, max_t * shared * 4, decode_t * shared * 4, 30, 38);
+        add_phase(d_shared_up, max_t * shared * 4, decode_t * shared * 4, 30, 38);
+        add_phase(d_shared_mid, max_t * shared * 2, decode_t * shared * 2, 30, 38);
         add_always(d_router_lg, std::size_t(max_t) * cfg.num_experts * 4,
                    std::size_t(decode_t) * cfg.num_experts * 4);
         add_always(d_exp_ids, std::size_t(max_pairs) * 4, std::size_t(decode_pairs) * 4);
@@ -1115,7 +1125,7 @@ struct Executor::Impl {
         add_always(d_moe_lat_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2,
                    std::size_t(decode_t) * cfg.expert_latent_size * 2);
         add_phase(d_moe_up_f32, std::size_t(max_t) * H * 4, std::size_t(decode_t) * H * 4, 35, 38);
-        add_phase(d_shared_f32, std::size_t(max_t) * H * 4, std::size_t(decode_t) * H * 4, 37, 38);
+        add_phase(d_shared_f32, std::size_t(max_t) * H * 4, std::size_t(decode_t) * H * 4, 30, 38);
 
         // A draft pass has its own region; target phase views are packed independently below.
         d_regions = alloc(drafter ? draft_rows(nullptr, drafter->sequences).bytes : std::size_t(0));
@@ -1153,6 +1163,29 @@ struct Executor::Impl {
         d_logits_bf16 = alloc(std::size_t(kMaxLogitRows) * cfg.vocab_size * 2);
         if (!output_head.is_bf16 && !output_head.is_stq) {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
+        }
+        d_moe_x_q8 = alloc(gguf::vector_activation_bytes(int(cfg.expert_latent_size),
+                                                         ops::detail::kStqDecodeTokens));
+        {
+            std::size_t stq_dec_in = 0;
+            for (const PreparedLayer& pl : layers) {
+                if (pl.exp.gu_is_stq() && !pl.gate_up_basis.empty()) {
+                    stq_dec_in = std::max(
+                        stq_dec_in, ops::stq_expert_input_bytes(ops::detail::kStqDecodeTokens,
+                                                                int(cfg.expert_latent_size),
+                                                                pl.gate_up_basis[0]));
+                }
+            }
+            if (stq_dec_in > 0) { d_moe_stq_x = alloc(stq_dec_in); }
+        }
+        {
+            const char* e_st = std::getenv("NINFER_HY4_STREAM_EXPERTS");
+            use_stream_experts = !(e_st && e_st[0] == '0');
+            const char* e_fg = std::getenv("NINFER_HY4_FUSED_GGUF_MOE");
+            use_fused_gguf_moe = !(e_fg && e_fg[0] == '0');
+            std::fprintf(stderr,
+                         "hy4_flash: ampere-native decode (stream_experts=%d, fused_gguf_moe=%d)\n",
+                         int(use_stream_experts), int(use_fused_gguf_moe));
         }
         h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()) * 3 *
                                                     sizeof(std::int32_t));
@@ -1235,14 +1268,19 @@ struct Executor::Impl {
     Impl& operator=(const Impl&) = delete;
 
     // The widths of the STQ experts [first, last) of a block, on the current device.
+    // Supports pure STQ and native per-projection mixed (STQ gate_up + GGUF down or vice versa).
     static void keep_stq_widths(PreparedLayer& pl, std::uint32_t first, std::uint32_t last) {
-        if (!pl.exp.stq_experts()) { return; }
-        if (pl.exp.split || pl.gate_up_basis.empty()) {
+        if (!pl.exp.any_stq()) { return; }
+        if (pl.exp.gu_is_stq() && (pl.exp.split || pl.gate_up_basis.empty())) {
             throw std::invalid_argument(
-                "Hy4-Flash STQ experts need joined gate and up rows and the RPBH tables "
-                "of both banks' inputs");
+                "Hy4-Flash STQ gate_up experts need joined gate+up rows and gate_up RPBH tables");
+        }
+        if (pl.exp.dn_is_stq() && pl.down_basis.empty()) {
+            throw std::invalid_argument(
+                "Hy4-Flash STQ down experts need down RPBH tables");
         }
         const auto of = [&](const std::vector<QType>& formats) {
+            if (formats.empty()) { return ops::StqExpertWidths{}; }
             return ops::StqExpertWidths(std::span(formats).subspan(first, last - first));
         };
         pl.stq_widths.push_back({of(pl.exp.stq_gate_up), of(pl.exp.stq_down)});
@@ -1906,10 +1944,16 @@ struct Executor::Impl {
         const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
         std::size_t bytes = 0;
         for (const PreparedLayer& pl : layers) {
-            if (!pl.exp.stq_experts()) { continue; }
-            bytes = std::max(bytes, ops::stq_expert_input_bytes(max_t, lat, pl.gate_up_basis[0]) +
-                                        ops::stq_expert_input_bytes(max_t * int(cfg.top_k_experts),
-                                                                    width, pl.down_basis[0]));
+            if (!pl.exp.any_stq()) { continue; }
+            std::size_t need = 0;
+            if (pl.exp.gu_is_stq()) {
+                need += ops::stq_expert_input_bytes(max_t, lat, pl.gate_up_basis[0]);
+            }
+            if (pl.exp.dn_is_stq()) {
+                need += ops::stq_expert_input_bytes(max_t * int(cfg.top_k_experts), width,
+                                                    pl.down_basis[0]);
+            }
+            bytes = std::max(bytes, need);
         }
         return bytes;
     }
@@ -1932,6 +1976,7 @@ struct Executor::Impl {
         ExpertDelivery* delivery         = nullptr;
         const ExpertDelivery::Call* call = nullptr;
         bool accumulate                  = false; // add a compact-bank subset into fixed_sums
+        std::function<void()> before_await;       // runs after cached experts, overlapping delivery
     };
 
     // run_experts_gpu of a layer whose banks are STQ rows, with the rank's tables of their input
@@ -1984,13 +2029,35 @@ struct Executor::Impl {
                 dec.width  = width;
                 dec.top    = K;
                 dec.stq    = gu_buf.p;
+                const bool streaming = split != nullptr && split->stream_ctrl != nullptr;
                 if (split == nullptr) {
                     ops::detail::stq_decode_up(dec, ids, banks, false, false, st, true, input.codes,
                                                input.scales, /*norm_offsets=*/false);
+                } else if (streaming) {
+                    ops::detail::stq_decode_up(dec, split->cached_ids, banks, false, false, st,
+                                               true, input.codes, input.scales,
+                                               /*norm_offsets=*/false);
+                    if (from.before_await) { from.before_await(); }
+                    ops::detail::StqStreamSync sync{split->stream_ctrl, split->stream_retire,
+                                                    split->stream_seq, split->missing_experts,
+                                                    int(split->stream_layer)};
+                    ops::detail::stq_decode_up_streaming(dec, split->missing_ids, banks, sync, st,
+                                                         true, input.codes, input.scales,
+                                                         /*norm_offsets=*/false);
+                    ops::detail::StqDecodeSum sum;
+                    sum.ids          = split->cached_ids;
+                    sum.missing_ids  = split->missing_ids;
+                    sum.weights      = weights;
+                    sum.fixed        = fixed_sums;
+                    sum.swiglu_limit = cfg.swiglu_limit;
+                    sum.gated        = true;
+                    ops::detail::stq_decode_down_streaming(dec, banks, sum, sync, st);
+                    return;
                 } else {
                     ops::detail::stq_decode_up(dec, split->cached_ids, banks, false, false, st,
                                                true, input.codes, input.scales,
                                                /*norm_offsets=*/false);
+                    if (from.before_await) { from.before_await(); }
                     from.delivery->await(st);
                     ops::detail::stq_decode_up(dec, split->missing_ids, banks, false, true, st,
                                                true, input.codes, input.scales,
@@ -2057,6 +2124,226 @@ struct Executor::Impl {
     // Run routed experts on one GPU (ids [T * top_k] into the source's tables, -1 for a pair that
     // is not its own, weights [T * top_k]) accumulating weighted latent outputs into `fixed_sums`
     // [T][exp_lat] (2^-32 fixed-point).
+    // Native single-pass mixed-format routed expert execution:
+    //   (a) (STQ gate_up, GGUF down) — zero dual-pass merge! Narrow T<=8 uses STQ streaming up +
+    //       fused clamped_swiglu_q8_1 + Ampere batched Q4_K/Q6_K down streaming!
+    //   (b) (GGUF gate_up, STQ down) — native GGUF up + clamped_swiglu + STQ down.
+    void run_mixed_experts(const PreparedLayer& pl, const ExpertSource& from,
+                           const std::int32_t* ids, const float* weights,
+                           const __nv_bfloat16* x_bf16, const float* x_guard,
+                           const ops::StqExpertInput* pre_stq_x, int T, bool is_wide,
+                           const ExpertScratch& scratch, unsigned long long* fixed_sums,
+                           cudaStream_t st) {
+        const auto& [route_buf, act_buf, gu_buf, mid_buf, dn_buf] = scratch;
+        const std::size_t rank            = from.rank;
+        const void* const* tables         = from.tables;
+        const ExpertDelivery::Call* split = from.call;
+        const int E                       = from.count;
+        const int K                       = int(cfg.top_k_experts);
+        const int lat                     = int(cfg.expert_latent_size);
+        const int width                   = int(cfg.moe_intermediate);
+        const int pairs                   = T * K;
+        const int max_a                   = std::min(pairs, E);
+        auto* gate_up                     = static_cast<float*>(gu_buf.p);
+        const auto& widths                = pl.stq_widths[rank];
+
+        if (pl.exp.gu_is_stq() && !pl.exp.dn_is_stq()) {
+            const RpbhInput& up_basis = pl.gate_up_basis[rank];
+            const ops::StqExpertInput input =
+                pre_stq_x != nullptr ? *pre_stq_x : stq_input(pl, rank, x_bf16, T, lat, act_buf, st);
+            const bool dn_stream_type = (pl.exp.down_type == gguf::GgmlType::Q4_K ||
+                                         pl.exp.down_type == gguf::GgmlType::Q6_K);
+            const bool fast_narrow = !is_wide && T > 0 && T <= ops::detail::kStqDecodeTokens &&
+                                     K <= ops::detail::kStqDecodeTop && widths.gate_up.own_code() &&
+                                     !pl.exp.split && dn_stream_type && (lat % 32 == 0) &&
+                                     (width % 32 == 0) && split != nullptr;
+            if (fast_narrow) {
+                ops::StqMoeWeights stq_w;
+                stq_w.gate_up       = &widths.gate_up;
+                stq_w.down          = nullptr;
+                stq_w.gate_up_norms = tables;
+                stq_w.input         = up_basis;
+                ops::GgufMoeWeights banks;
+                banks.gate.experts = tables + 2 * E;
+                banks.down.experts = nullptr;
+                banks.top          = K;
+                banks.stq          = &stq_w;
+                ops::GgufMoeDecode dec;
+                dec.tokens = T;
+                dec.hidden = lat;
+                dec.width  = width;
+                dec.top    = K;
+                const bool streaming = split->stream_ctrl != nullptr;
+                ops::detail::stq_decode_up(dec, split->cached_ids, banks, false, false, st, true,
+                                           input.codes, input.scales, /*norm_offsets=*/false,
+                                           gate_up);
+                if (from.before_await) { from.before_await(); }
+                if (streaming) {
+                    ops::detail::StqStreamSync sync{split->stream_ctrl, split->stream_retire,
+                                                    split->stream_seq, split->missing_experts,
+                                                    int(split->stream_layer)};
+                    ops::detail::stq_decode_up_streaming(dec, split->missing_ids, banks, sync, st,
+                                                         true, input.codes, input.scales,
+                                                         /*norm_offsets=*/false, gate_up);
+                } else {
+                    from.delivery->await(st);
+                    ops::detail::stq_decode_up(dec, split->missing_ids, banks, false, true, st, true,
+                                               input.codes, input.scales, /*norm_offsets=*/false,
+                                               gate_up);
+                }
+                // Fused clamped SwiGLU -> planar Q8_1 (eliminates mid_bf16 round-trip!).
+                kernels::clamped_swiglu_q8_1(gate_up, 2 * width, pairs, width, cfg.swiglu_limit,
+                                             nullptr, K, act_buf.p, /*transposed=*/false, st);
+                gguf::Hy4StreamDownLaunch dn_c;
+                dn_c.type        = pl.exp.down_type;
+                dn_c.dn_tables   = tables + 3 * E;
+                dn_c.row_bytes   = pl.exp.down_row_bytes;
+                dn_c.lat         = lat;
+                dn_c.width       = width;
+                dn_c.top_k       = K;
+                dn_c.tokens      = T;
+                dn_c.ids         = split->cached_ids;
+                dn_c.expert_list = split->cached_experts;
+                dn_c.weights     = weights;
+                dn_c.mid_q8      = act_buf.p;
+                dn_c.fixed_sums  = fixed_sums;
+                gguf::hy4_moe_down_streaming(dn_c, st);
+
+                gguf::Hy4StreamDownLaunch dn_m = dn_c;
+                dn_m.ids         = split->missing_ids;
+                dn_m.expert_list = split->missing_experts;
+                if (streaming) {
+                    dn_m.ctrl       = split->stream_ctrl;
+                    dn_m.retire     = split->stream_retire;
+                    dn_m.d_sequence = split->stream_seq;
+                    dn_m.layer_idx  = int(split->stream_layer);
+                }
+                gguf::hy4_moe_down_streaming(dn_m, st);
+                return;
+            }
+            // General (wide / prefill / resident / non-Q4K/Q6K down) native (STQ gate_up, GGUF down).
+            const ops::StqExpertBank gate_up_bank{tables + 2 * E, tables, &widths.gate_up};
+            const auto route = [&](const std::int32_t* active_ids) {
+                return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
+            };
+            const auto run_gu = [&](const gguf::MoeRouting& routing) {
+                ops::stq_expert_rows(gate_up_bank, 2 * width, lat, up_basis, routing, max_a, pairs,
+                                     input, K, gate_up, ops::StqRowsOut::Fp32, st);
+            };
+            if (split == nullptr) {
+                run_gu(route(ids));
+            } else {
+                run_gu(route(split->cached_ids));
+                if (from.before_await) { from.before_await(); }
+                from.delivery->await(st);
+                run_gu(route(split->missing_ids));
+            }
+            const auto all_routing = route(ids);
+            gguf::MoeTable t_dn{tables + 3 * E, pl.exp.down_row_bytes, lat, width,
+                                true,           options.nvfp4_a4};
+            const bool bf16_dn = pl.exp.down_format == QType::BF16;
+            const bool use_mat_dn =
+                !bf16_dn && is_wide &&
+                gguf::moe_matrix_supported(pl.exp.down_type, lat, width, true, options.nvfp4_a4);
+            if (use_mat_dn) {
+                const auto plan =
+                    gguf::moe_matrix_activation(pl.exp.down_type, width, options.nvfp4_a4);
+                kernels::clamped_swiglu_matrix(gate_up, pairs, width, cfg.swiglu_limit, nullptr, K,
+                                               plan, all_routing, act_buf.p, st, false);
+                gguf::moe_matrix_product(pl.exp.down_type, t_dn, all_routing, max_a, pairs, true,
+                                         act_buf.p, static_cast<float*>(dn_buf.p), st);
+            } else if (bf16_dn) {
+                kernels::clamped_swiglu(gate_up, 2 * width, pairs, width, cfg.swiglu_limit, nullptr,
+                                        K, static_cast<__nv_bfloat16*>(mid_buf.p), width, st, false);
+                ops::bf16_expert_rows(tables + 3 * E, lat, width, all_routing.bounds,
+                                      all_routing.sorted, all_routing.active,
+                                      all_routing.active_count, max_a, pairs,
+                                      static_cast<const __nv_bfloat16*>(mid_buf.p), 1,
+                                      static_cast<float*>(dn_buf.p), st);
+            } else {
+                const bool tr = gguf::vector_activation_transposed(pl.exp.down_type, pairs);
+                kernels::clamped_swiglu_q8_1(gate_up, 2 * width, pairs, width, cfg.swiglu_limit,
+                                             nullptr, K, act_buf.p, tr, st);
+                gguf::MoeOutput mo;
+                mo.weighted     = fixed_sums;
+                mo.weights      = weights;
+                const int chunk = gguf::moe_columns(T);
+                gguf::moe_vector_product(pl.exp.down_type, t_dn, all_routing, max_a, 1, K,
+                                         act_buf.p, pairs, mo, chunk, st);
+                return;
+            }
+            if (from.accumulate) {
+                kernels::moe_weighted_rows_add(static_cast<const float*>(dn_buf.p), ids, weights, T,
+                                               K, lat, fixed_sums, st);
+            } else {
+                gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+                                        fixed_sums, st);
+            }
+            return;
+        }
+
+        // Case (b): (GGUF gate_up, STQ down)
+        const RpbhInput& down_basis = pl.down_basis[rank];
+        const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
+        const auto route = [&](const std::int32_t* active_ids) {
+            return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
+        };
+        const auto run_gu = [&](const gguf::MoeRouting& routing) {
+            const void* quantized = nullptr;
+            for (const auto& bank : pl.exp.gate_up_products(width, pairs)) {
+                const void* const* experts = tables + std::ptrdiff_t(bank.table) * E;
+                float* rows                = gate_up + bank.offset;
+                const gguf::MoeTable table{experts, bank.row_bytes, bank.rows,
+                                           lat,     true,           options.nvfp4_a4};
+                if (bank.format == QType::BF16) {
+                    ops::bf16_expert_rows(experts, bank.rows, lat, routing.bounds, routing.sorted,
+                                          routing.active, routing.active_count, max_a, pairs, x_bf16,
+                                          K, rows, st);
+                } else if (is_wide && gguf::moe_matrix_supported(bank.type, bank.rows, lat, true,
+                                                                 options.nvfp4_a4)) {
+                    const auto plan = gguf::moe_matrix_activation(bank.type, lat, options.nvfp4_a4);
+                    gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p,
+                                                         st);
+                    gguf::moe_matrix_product(bank.type, table, routing, max_a, pairs, true, act_buf.p,
+                                             rows, st);
+                    quantized = nullptr;
+                } else {
+                    const bool tr = gguf::vector_activation_transposed(bank.type, T);
+                    if (quantized == nullptr || tr) {
+                        gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st, tr);
+                    }
+                    quantized = tr ? nullptr : act_buf.p;
+                    gguf::MoeOutput mo;
+                    mo.f32 = rows;
+                    gguf::moe_vector_product(bank.type, table, routing, max_a, K, K, act_buf.p, T, mo,
+                                             gguf::moe_columns(T), st);
+                }
+            }
+        };
+        if (split == nullptr) {
+            run_gu(route(ids));
+        } else {
+            run_gu(route(split->cached_ids));
+            if (from.before_await) { from.before_await(); }
+            from.delivery->await(st);
+            run_gu(route(split->missing_ids));
+        }
+        kernels::clamped_swiglu(gate_up, pl.exp.gate_up_stride(width), pairs, width, cfg.swiglu_limit,
+                                x_guard, K, static_cast<__nv_bfloat16*>(mid_buf.p), width, st,
+                                pl.exp.split);
+        const auto rotated = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(mid_buf.p),
+                                                   pairs, width, down_basis, act_buf.p, st);
+        ops::stq_expert_rows(down_bank, lat, width, down_basis, route(ids), max_a, pairs, rotated, 1,
+                             dn_buf.p, ops::StqRowsOut::Fp32, st);
+        if (from.accumulate) {
+            kernels::moe_weighted_rows_add(static_cast<const float*>(dn_buf.p), ids, weights, T, K,
+                                           lat, fixed_sums, st);
+        } else {
+            gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+                                    fixed_sums, st);
+        }
+    }
+
     void run_experts_gpu(const PreparedLayer& pl, const ExpertSource& from, const std::int32_t* ids,
                          const float* weights, const __nv_bfloat16* x_bf16, const float* x_guard,
                          int T, bool is_wide, const ExpertScratch& scratch,
@@ -2066,6 +2353,11 @@ struct Executor::Impl {
             const auto input =
                 stq_input(pl, from.rank, x_bf16, T, int(cfg.expert_latent_size), act_buf, st);
             run_stq_experts(pl, from, ids, weights, input, T, is_wide, scratch, fixed_sums, st);
+            return;
+        }
+        if (pl.exp.mixed_stq()) {
+            run_mixed_experts(pl, from, ids, weights, x_bf16, x_guard, nullptr, T, is_wide, scratch,
+                              fixed_sums, st);
             return;
         }
         const void* const* tables         = from.tables;
@@ -2084,6 +2376,77 @@ struct Executor::Impl {
         const bool use_mat_dn =
             !bf16_dn && is_wide &&
             gguf::moe_matrix_supported(pl.exp.down_type, lat, width, true, options.nvfp4_a4);
+
+        // Ampere sm_86 fused Q4_K gate_up + clamped_swiglu_q8_1 + multi-col batched Q4_K/Q6_K down
+        // (eliminates d_moe_gu_out FP32 round-trip, halves x_q8 loads, fixes Q6_K T=3..8 reload bug,
+        // and runs VRAM-signaled work-stealing streaming when split->stream_ctrl != nullptr).
+        if (use_fused_gguf_moe && split != nullptr && from.rank == 0 && !is_wide && T > 0 &&
+            T <= ops::detail::kStqDecodeTokens && K <= ops::detail::kStqDecodeTop &&
+            !pl.exp.split && pl.exp.gate_up_type == gguf::GgmlType::Q4_K &&
+            (pl.exp.down_type == gguf::GgmlType::Q4_K ||
+             pl.exp.down_type == gguf::GgmlType::Q6_K) &&
+            (lat % 32 == 0) && (width % 32 == 0) && d_moe_x_q8.p != nullptr) {
+            const bool streaming = split->stream_ctrl != nullptr;
+            // Quantize x_bf16 ONCE into dedicated d_moe_x_q8 (disjoint from d_mat_act!).
+            gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, d_moe_x_q8.p, st,
+                                             /*transposed=*/false);
+            // 1. Cached experts: fused Q4_K gate_up+clamped_swiglu_q8_1 -> batched down.
+            gguf::Hy4StreamGuLaunch gu_c;
+            gu_c.gu_tables    = tables + 2 * E;
+            gu_c.row_bytes    = pl.exp.gate_up_row_bytes;
+            gu_c.width        = width;
+            gu_c.lat          = lat;
+            gu_c.top_k        = K;
+            gu_c.tokens       = T;
+            gu_c.swiglu_limit = cfg.swiglu_limit;
+            gu_c.ids          = split->cached_ids;
+            gu_c.expert_list  = split->cached_experts;
+            gu_c.x_q8         = d_moe_x_q8.p;
+            gu_c.x_guard      = x_guard;
+            gu_c.out_q8       = act_buf.p;
+            gguf::hy4_moe_gu_clamped_q8(gu_c, st);
+
+            gguf::Hy4StreamDownLaunch dn_c;
+            dn_c.type        = pl.exp.down_type;
+            dn_c.dn_tables   = tables + 3 * E;
+            dn_c.row_bytes   = pl.exp.down_row_bytes;
+            dn_c.lat         = lat;
+            dn_c.width       = width;
+            dn_c.top_k       = K;
+            dn_c.tokens      = T;
+            dn_c.ids         = split->cached_ids;
+            dn_c.expert_list = split->cached_experts;
+            dn_c.weights     = weights;
+            dn_c.mid_q8      = act_buf.p;
+            dn_c.fixed_sums  = fixed_sums;
+            gguf::hy4_moe_down_streaming(dn_c, st);
+
+            // 2. Shared expert overlap behind missing-expert delivery!
+            if (from.before_await) { from.before_await(); }
+            if (!streaming) { from.delivery->await(st); }
+
+            // 3. Missing experts: streaming VRAM work-stealing (or non-streaming after await).
+            gguf::Hy4StreamGuLaunch gu_m = gu_c;
+            gu_m.ids         = split->missing_ids;
+            gu_m.expert_list = split->missing_experts;
+            if (streaming) {
+                gu_m.ctrl       = split->stream_ctrl;
+                gu_m.d_sequence = split->stream_seq;
+            }
+            gguf::hy4_moe_gu_clamped_q8(gu_m, st);
+
+            gguf::Hy4StreamDownLaunch dn_m = dn_c;
+            dn_m.ids         = split->missing_ids;
+            dn_m.expert_list = split->missing_experts;
+            if (streaming) {
+                dn_m.ctrl       = split->stream_ctrl;
+                dn_m.retire     = split->stream_retire;
+                dn_m.d_sequence = split->stream_seq;
+                dn_m.layer_idx  = int(split->stream_layer);
+            }
+            gguf::hy4_moe_down_streaming(dn_m, st);
+            return;
+        }
 
         const auto project = [&](const std::int32_t* active_ids) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
@@ -2153,6 +2516,7 @@ struct Executor::Impl {
         };
         if (split) {
             project(split->cached_ids);
+            if (from.before_await) { from.before_await(); }
             from.delivery->await(st);
             project(split->missing_ids);
         } else {
@@ -2176,18 +2540,27 @@ struct Executor::Impl {
     void run_delivered(const PreparedLayer& pl, std::size_t rank, const std::int32_t* ids,
                        const float* weights, const __nv_bfloat16* x_bf16, const float* x_guard,
                        const float* scales, int T, bool is_wide, const ExpertScratch& scratch,
-                       unsigned long long* fixed_sums, cudaStream_t st) {
+                       unsigned long long* fixed_sums, cudaStream_t st,
+                       std::function<void()> before_await = {}) {
         ExpertDelivery& from   = rank == 0 ? *delivery : *expert_peers[rank].delivery;
         const CpuExperts* cpu  = rank == 0 ? cpu_experts.get() : expert_peers[rank].cpu.get();
         void* const cpu_buffer = rank == 0 ? d_cpu_input_buf.p : expert_peers[rank].cpu_input.p;
         const auto block       = std::size_t(pl.moe_idx);
         const int lat          = int(cfg.expert_latent_size);
+        const int width        = int(cfg.moe_intermediate);
+        const int K            = int(cfg.top_k_experts);
         const bool stq         = pl.exp.stq_experts();
+        const bool gu_stq      = pl.exp.gu_is_stq();
+        const bool mixed       = pl.exp.mixed_stq();
+        const Region stq_region =
+            (rank == 0 && T <= ops::detail::kStqDecodeTokens && d_moe_stq_x.p != nullptr)
+                ? Region(d_moe_stq_x)
+                : scratch.act;
         const ops::StqExpertInput stq_x =
-            stq ? stq_input(pl, rank, x_bf16, T, lat, scratch.act, st) : ops::StqExpertInput{};
+            gu_stq ? stq_input(pl, rank, x_bf16, T, lat, stq_region, st) : ops::StqExpertInput{};
         std::vector<ExpertDelivery::Input> cpu_in;
-        if (cpu != nullptr && !pl.exp.bf16_experts() && !is_wide && T <= CpuExperts::kMaxTokens &&
-            cpu->supports(block)) {
+        if (cpu != nullptr && !pl.exp.bf16_experts() && !mixed && !is_wide &&
+            T <= CpuExperts::kMaxTokens && cpu->supports(block)) {
             if (stq) {
                 cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
                 cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
@@ -2200,12 +2573,59 @@ struct Executor::Impl {
             cpu_in.push_back({weights, cpu->weight_bytes(T)});
             if (!stq) { cpu_in.push_back({scales, CpuExperts::scale_bytes(T)}); }
         }
-        const auto call =
-            from.begin(block, ids, std::uint32_t(T * int(cfg.top_k_experts)), st, cpu_in);
         const auto [first, last] = expert_range(rank);
-        const ExpertSource source{from.tables(block), int(last - first), rank, &from, &call};
+        const int E              = int(last - first);
+        // Exact 1:1 check: begin_streaming() is invoked ONLY when the downstream branch is
+        // guaranteed to launch a streaming consumer that posts h_retired_epoch[block] = seq.
+        bool can_stream = false;
+        if (use_stream_experts && rank == 0 && from.streaming_ready() && !is_wide && T > 0 &&
+            T <= ops::detail::kStqDecodeTokens && K <= ops::detail::kStqDecodeTop &&
+            cpu_in.empty()) {
+            if (stq) {
+                const auto& w = pl.stq_widths[rank];
+                if (!pl.exp.split && w.gate_up.own_code() && w.down.own_code() &&
+                    scratch.gate_up.bytes >= ops::detail::stq_decode_state_bytes(lat, width, T, K)) {
+                    ops::StqMoeWeights stq_w;
+                    stq_w.gate_up       = &w.gate_up;
+                    stq_w.down          = &w.down;
+                    stq_w.gate_up_norms = from.tables(block);
+                    stq_w.down_norms    = from.tables(block) + E;
+                    stq_w.input         = pl.gate_up_basis[rank];
+                    stq_w.middle        = pl.down_basis[rank];
+                    ops::GgufMoeWeights banks;
+                    banks.gate.experts = from.tables(block) + 2 * E;
+                    banks.down.experts = from.tables(block) + 3 * E;
+                    banks.top          = K;
+                    banks.stq          = &stq_w;
+                    can_stream         = ops::detail::stq_decode_supported(banks, width, T);
+                }
+            } else if (mixed) {
+                const auto& w = pl.stq_widths[rank];
+                can_stream =
+                    gu_stq && !pl.exp.dn_is_stq() && !pl.exp.split && w.gate_up.own_code() &&
+                    (pl.exp.down_type == gguf::GgmlType::Q4_K ||
+                     pl.exp.down_type == gguf::GgmlType::Q6_K) &&
+                    (lat % 32 == 0) && (width % 32 == 0);
+            } else {
+                can_stream =
+                    use_fused_gguf_moe && !pl.exp.split &&
+                    pl.exp.gate_up_type == gguf::GgmlType::Q4_K &&
+                    (pl.exp.down_type == gguf::GgmlType::Q4_K ||
+                     pl.exp.down_type == gguf::GgmlType::Q6_K) &&
+                    (lat % 32 == 0) && (width % 32 == 0) && d_moe_x_q8.p != nullptr;
+            }
+        }
+        const auto call =
+            can_stream
+                ? from.begin_streaming(block, ids, std::uint32_t(T * K), st, cpu_in)
+                : from.begin(block, ids, std::uint32_t(T * K), st, cpu_in);
+        ExpertSource source{from.tables(block), E, rank, &from, &call, false,
+                            std::move(before_await)};
         if (stq) {
             run_stq_experts(pl, source, ids, weights, stq_x, T, is_wide, scratch, fixed_sums, st);
+        } else if (mixed) {
+            run_mixed_experts(pl, source, ids, weights, x_bf16, x_guard,
+                              gu_stq ? &stq_x : nullptr, T, is_wide, scratch, fixed_sums, st);
         } else {
             run_experts_gpu(pl, source, ids, weights, x_bf16, x_guard, T, is_wide, scratch,
                             fixed_sums, st);
@@ -2227,8 +2647,10 @@ struct Executor::Impl {
         const int pairs   = T * K;
         const auto block  = std::size_t(pl.moe_idx);
         const bool stq    = pl.exp.stq_experts();
+        const bool gu_stq = pl.exp.gu_is_stq();
+        const bool mixed  = pl.exp.mixed_stq();
         const ops::StqExpertInput stq_x =
-            stq ? stq_input(pl, 0, x_bf16, T, lat, scratch.act, st) : ops::StqExpertInput{};
+            gu_stq ? stq_input(pl, 0, x_bf16, T, lat, scratch.act, st) : ops::StqExpertInput{};
 
         auto h_ids = std::vector<std::int32_t>(static_cast<std::size_t>(pairs));
         check_cuda(cudaMemcpyAsync(h_ids.data(), ids, std::size_t(pairs) * sizeof(std::int32_t),
@@ -2251,6 +2673,9 @@ struct Executor::Impl {
             if (stq) {
                 run_stq_experts(pl, source, filtered, weights, stq_x, T, true, scratch,
                                 fixed_sums, st);
+            } else if (mixed) {
+                run_mixed_experts(pl, source, filtered, weights, x_bf16, x_guard,
+                                  gu_stq ? &stq_x : nullptr, T, true, scratch, fixed_sums, st);
             } else {
                 run_experts_gpu(pl, source, filtered, weights, x_bf16, x_guard, T, true, scratch,
                                 fixed_sums, st);
@@ -2823,19 +3248,39 @@ struct Executor::Impl {
                 }
                 gguf::add_fixed_parts(fixed_sums, parts.data(), int(parts.size()),
                                       std::int64_t(T) * lat, stream);
-            } else if (offload) {
-                if (mini_bank_wide) {
-                    run_delivered_mini_bank(pl, ids, wt, latent, exp_guard, T, scratch,
-                                            fixed_sums, stream);
-                } else {
-                    run_delivered(pl, 0, ids, wt, latent, exp_guard, scales, T, wide, scratch,
-                                  fixed_sums, stream);
-                }
             } else {
-                run_experts_gpu(pl,
-                                {.tables = static_cast<const void* const*>(pl.exp_tables.p),
-                                 .count  = int(cfg.num_experts)},
-                                ids, wt, latent, exp_guard, T, wide, scratch, fixed_sums, stream);
+                bool shared_ran = false;
+                const auto run_shared_expert = [&] {
+                    if (shared_ran) { return; }
+                    shared_ran = true;
+                    if (!shared_first) { project_shared({gate, up}, cur_bf16, T); }
+                    kernels::swiglu(static_cast<const float*>(d_shared_gate.p),
+                                    static_cast<const float*>(d_shared_up.p), T,
+                                    int(cfg.shared_intermediate()),
+                                    static_cast<__nv_bfloat16*>(d_shared_mid.p), stream);
+                    project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_shared_mid.p),
+                                T, static_cast<float*>(d_shared_f32.p));
+                };
+                if (offload) {
+                    if (mini_bank_wide) {
+                        run_delivered_mini_bank(pl, ids, wt, latent, exp_guard, T, scratch,
+                                                fixed_sums, stream);
+                    } else {
+                        std::function<void()> overlap;
+                        if (!wide && T <= ops::detail::kStqDecodeTokens) {
+                            overlap = run_shared_expert;
+                        }
+                        run_delivered(pl, 0, ids, wt, latent, exp_guard, scales, T, wide, scratch,
+                                      fixed_sums, stream, std::move(overlap));
+                    }
+                } else {
+                    run_experts_gpu(pl,
+                                    {.tables = static_cast<const void* const*>(pl.exp_tables.p),
+                                     .count  = int(cfg.num_experts)},
+                                    ids, wt, latent, exp_guard, T, wide, scratch, fixed_sums,
+                                    stream);
+                }
+                if (!shared_ran) { run_shared_expert(); }
             }
 
             // Convert fixed sums -> FP32 -> BF16 -> routed_up
@@ -2847,14 +3292,16 @@ struct Executor::Impl {
             project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
                         static_cast<float*>(d_moe_up_f32.p));
 
-            // Shared expert (unclamped SwiGLU)
-            if (!shared_first) { project_shared({gate, up}, cur_bf16, T); }
-            kernels::swiglu(static_cast<const float*>(d_shared_gate.p),
-                            static_cast<const float*>(d_shared_up.p), T,
-                            int(cfg.shared_intermediate()),
-                            static_cast<__nv_bfloat16*>(d_shared_mid.p), stream);
-            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_shared_mid.p), T,
-                        static_cast<float*>(d_shared_f32.p));
+            // Shared expert (unclamped SwiGLU — runs here for multi-GPU; single-GPU already ran above)
+            if (device.size() > 1) {
+                if (!shared_first) { project_shared({gate, up}, cur_bf16, T); }
+                kernels::swiglu(static_cast<const float*>(d_shared_gate.p),
+                                static_cast<const float*>(d_shared_up.p), T,
+                                int(cfg.shared_intermediate()),
+                                static_cast<__nv_bfloat16*>(d_shared_mid.p), stream);
+                project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_shared_mid.p), T,
+                            static_cast<float*>(d_shared_f32.p));
+            }
 
             kernels::add_f32(static_cast<float*>(d_moe_up_f32.p),
                              static_cast<const float*>(d_shared_f32.p), std::int64_t(T) * H,

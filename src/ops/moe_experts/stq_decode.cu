@@ -4,6 +4,7 @@
 #include "ops/moe_experts/stq_decode.h"
 
 #include "core/device_launch.h"
+#include "core/device_poll.cuh"
 #include "core/pdl_arch.cuh"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -129,7 +130,7 @@ struct alignas(16) Record {
     Matrix down;
     int n = 0;
     int pairs[kStqDecodeTokens];
-    int padding = 0;
+    int expert = -1; // -1: cached/shared (already in VRAM); >=0: missing expert id for streaming
 };
 
 static_assert(sizeof(Record) == 64);
@@ -172,7 +173,7 @@ inline constexpr bool kUpAhead = kC == 1;
 
 // INT8 Tensor Core mma.sync.m16n8k32 up-projection for 2..8 pairs sharing one expert (bit-exact
 // with up_rows, 1.5x-2.9x faster on sm_86).
-template <int kBits>
+template <int kBits, bool kStream = false>
 __device__ __forceinline__ void
 up_rows_mma(const Matrix& m, int band, int k, const Input& input, const int* inputs,
             const int* pairs, int n, float* out, int out_rows, int first_row,
@@ -184,7 +185,8 @@ up_rows_mma(const Matrix& m, int band, int k, const Input& input, const int* inp
     const int whole = tiles / kEach;
     const Window<kBits> window(lane);
     const auto* own = m.tiles + std::int64_t(band) * tiles * kWords;
-    TileCursor<kBits, Window<kBits>> from(window, own + std::int64_t(warp) * kEach * kWords);
+    TileCursor<kBits, Window<kBits>, kStream> from(window,
+                                                   own + std::int64_t(warp) * kEach * kWords);
     const int my_col = min(lane / 4, n - 1);
     const std::uint32_t* x_row = input.codes + std::int64_t(inputs[my_col]) * (k / 4);
     int mma_sums[4]            = {0, 0, 0, 0};
@@ -262,7 +264,7 @@ struct Group {
 
 // kB bands of sixteen rows of one matrix for the columns inputs[0 .. n) of x: out[at[j]][r]. Eight
 // warps share the tiles.
-template <int kBits, int kC, int kB>
+template <int kBits, int kC, int kB, bool kStream = false>
 __device__ __forceinline__ void
 up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs, const int* pairs,
         int n, float* out, int out_rows, int first_row, int (&partial)[kUpWarps][8][kTile]) {
@@ -278,7 +280,7 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
     for (int first = 0; first < n; first += kC) {
         const int some = min(kC, n - first);
         // Where the warp's next group is.
-        TileCursor<kBits, Window<kBits>> from[kB];
+        TileCursor<kBits, Window<kBits>, kStream> from[kB];
         const std::uint32_t* at[kC];
 #pragma unroll
         for (int b = 0; b < kB; ++b) {
@@ -426,12 +428,15 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
     }
     __syncthreads();
     if constexpr (kC != 1) { n = count; }
-    if (blockIdx.x == 0 && threadIdx.x < 32 && (n > 0 || !c.missing)) {
+    if (c.records != nullptr && blockIdx.x == 0 && threadIdx.x < 32 && (n > 0 || !c.missing)) {
         Record& record = c.records[slot];
         if (lane < n) { record.pairs[lane] = pairs[lane]; }
         if (lane == 0) {
-            record.n = n;
-            if (n > 0) { record.down = shared ? c.shared[2] : c.down.of(e); }
+            record.n      = n;
+            record.expert = -1;
+            if (n > 0 && (shared || c.down.tiles != nullptr)) {
+                record.down = shared ? c.shared[2] : c.down.of(e);
+            }
         }
     }
     if (n == 0) { return; }
@@ -443,25 +448,157 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
     const int first_row = band * kTile;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define NINFER_STQ_UP(kBits)                                                                       \
-    if (kC == 1 || n == 1) {                                                                       \
-        up_rows<kBits, 1, kB>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows, first_row,  \
-                              partial);                                                            \
-    } else if constexpr (kC != 1) {                                                                \
-        up_rows_mma<kBits>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows, first_row,     \
-                           partial);                                                               \
+    if (c.missing) {                                                                               \
+        if (kC == 1 || n == 1) {                                                                   \
+            up_rows<kBits, 1, kB, true>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows,   \
+                                        first_row, partial);                                       \
+        } else if constexpr (kC != 1) {                                                            \
+            up_rows_mma<kBits, true>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows,      \
+                                     first_row, partial);                                          \
+        }                                                                                          \
+    } else {                                                                                       \
+        if (kC == 1 || n == 1) {                                                                   \
+            up_rows<kBits, 1, kB, false>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows,  \
+                                         first_row, partial);                                      \
+        } else if constexpr (kC != 1) {                                                            \
+            up_rows_mma<kBits, false>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows,     \
+                                      first_row, partial);                                         \
+        }                                                                                          \
     }
 #else
 #define NINFER_STQ_UP(kBits)                                                                       \
     if (kC == 1 || n == 1) {                                                                       \
-        up_rows<kBits, 1, kB>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows, first_row,  \
-                              partial);                                                            \
+        up_rows<kBits, 1, kB, false>(m, own, c.k, input, inputs, pairs, 1, c.out, c.out_rows,      \
+                                     first_row, partial);                                          \
     } else if constexpr (kC != 1) {                                                                \
-        up_rows<kBits, kC, 1>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows, first_row,  \
-                              partial);                                                            \
+        up_rows<kBits, kC, 1, false>(m, own, c.k, input, inputs, pairs, n, c.out, c.out_rows,      \
+                                     first_row, partial);                                          \
     }
 #endif
     NINFER_STQ_SWITCH(m.bits, NINFER_STQ_UP)
 #undef NINFER_STQ_UP
+}
+
+// Persistent 82-CTA GPU-driven VRAM-signaled STQ gate_up streaming kernel.
+// Polls d_tables_ready & d_gu_ready[e] == seq in local GPU VRAM, work-stealing (e, band) tiles
+// with __ldcs streaming weight loads (kStream = true) to protect 6 MiB L2 on sm_86.
+template <int kC>
+__global__ void __launch_bounds__(kUpWarps * 32, 3)
+stq_decode_up_streaming_kernel(UpCall c, StqStreamSync sync) {
+    ninfer::pdl::arch_enter();
+    __shared__ int partial[kUpWarps][8][kTile];
+    __shared__ int pairs[kStqDecodeTokens], inputs[kStqDecodeTokens], count;
+    __shared__ std::uint32_t s_seq;
+    __shared__ int s_e, s_band, s_done;
+    const int tid = int(threadIdx.x), lane = tid & 31;
+    const int M = sync.missing_experts[0];
+    if (M <= 0) { return; }
+    const int num_bands = c.out_rows / kTile;
+
+    if (tid == 0) {
+        const std::uint32_t seq = *sync.d_sequence;
+        s_seq                   = seq;
+        s_done                  = 0;
+        while (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_tables_ready) != seq) {
+            if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_layer_abort) == seq) {
+                s_done = 1;
+                break;
+            }
+            ninfer::core::device_poll_pause(10);
+        }
+        if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_layer_abort) == seq) { s_done = 1; }
+    }
+    __syncthreads();
+    if (s_done) { return; }
+
+    for (;;) {
+        if (tid == 0) {
+            const std::uint32_t seq = s_seq;
+            int chosen_e = -1, chosen_b = -1, unfinished = 0;
+            const int start = int(blockIdx.x) % M;
+            for (int step = 0; step < M; ++step) {
+                const int e = sync.missing_experts[1 + ((start + step) % M)];
+                const std::uint32_t cur =
+                    ninfer::streaming::ld_relaxed_gpu_u32(&sync.ctrl->d_gu_tile_cursor[e]);
+                if (cur >= unsigned(num_bands)) { continue; }
+                unfinished = 1;
+                if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_gu_ready[e]) == seq) {
+                    const std::uint32_t b = atomicAdd(&sync.ctrl->d_gu_tile_cursor[e], 1u);
+                    if (b < unsigned(num_bands)) {
+                        chosen_e = e;
+                        chosen_b = int(b);
+                        break;
+                    }
+                }
+            }
+            if (chosen_e < 0 && unfinished) {
+                if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_layer_abort) == seq) {
+                    unfinished = 0;
+                } else {
+                    ninfer::core::device_poll_pause(10);
+                }
+            }
+            s_e    = chosen_e;
+            s_band = chosen_b;
+            s_done = (chosen_e < 0 && !unfinished) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_done) { return; }
+        if (s_e < 0) { continue; }
+
+        const int e = s_e, band = s_band;
+        if (tid < 32) {
+            int n = 0;
+            for (int base = 0; base < c.pairs; base += 32) {
+                const int q          = base + lane;
+                const bool mine      = q < c.pairs && c.ids[q] == e;
+                const unsigned found = __ballot_sync(0xFFFFFFFFU, mine);
+                const int at         = n + __popc(found & ((1U << lane) - 1U));
+                if (mine && at < kStqDecodeTokens) {
+                    pairs[at]  = q;
+                    inputs[at] = q / c.top;
+                }
+                n += __popc(found);
+            }
+            if (lane == 0) { count = min(n, kStqDecodeTokens); }
+        }
+        __syncthreads();
+        const int n = count;
+        if (n <= 0) { continue; }
+        if (c.records != nullptr && band == 0 && tid < 32) {
+            Record& record = c.records[pairs[0]];
+            if (lane < n) { record.pairs[lane] = pairs[lane]; }
+            if (lane == 0) {
+                record.n      = n;
+                record.expert = e;
+                if (c.down.tiles != nullptr) { record.down = c.down.of(e); }
+            }
+        }
+        const Matrix m      = c.gate_up.of(e);
+        const int first_row = band * kTile;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define NINFER_STQ_UPS(kBits)                                                                      \
+    if (kC == 1 || n == 1) {                                                                       \
+        up_rows<kBits, 1, 1, true>(m, band, c.k, c.input, inputs, pairs, 1, c.out, c.out_rows,     \
+                                   first_row, partial);                                            \
+    } else if constexpr (kC != 1) {                                                                \
+        up_rows_mma<kBits, true>(m, band, c.k, c.input, inputs, pairs, n, c.out, c.out_rows,       \
+                                 first_row, partial);                                              \
+    }
+#else
+#define NINFER_STQ_UPS(kBits)                                                                      \
+    if (kC == 1 || n == 1) {                                                                       \
+        up_rows<kBits, 1, 1, true>(m, band, c.k, c.input, inputs, pairs, 1, c.out, c.out_rows,     \
+                                   first_row, partial);                                            \
+    } else if constexpr (kC != 1) {                                                                \
+        up_rows<kBits, kC, 1, true>(m, band, c.k, c.input, inputs, pairs, n, c.out, c.out_rows,    \
+                                    first_row, partial);                                           \
+    }
+#endif
+        NINFER_STQ_SWITCH(m.bits, NINFER_STQ_UPS)
+#undef NINFER_STQ_UPS
+        __syncthreads();
+    }
 }
 
 // A basis (RpbhInput) without an activation codebook over the middles.
@@ -811,6 +948,267 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
     }
 }
 
+// GPU-driven VRAM-signaled STQ down streaming kernel (100% bit-exact with stq_decode_down_kernel).
+// Processes all cached experts (record.expert < 0) first, then polls d_dn_ready[record.expert]
+// in arrival order (using __ldcs streaming loads), and posts single 4B retirement on last band.
+template <int kTokens>
+__global__ void __launch_bounds__(kDownWarps * 32)
+stq_decode_down_streaming_kernel(DownCall c, StqStreamSync sync) {
+    ninfer::pdl::arch_enter();
+    constexpr int kSlots = kTokens * kStqDecodeTop + 1, kPairs = kTokens * (kStqDecodeTop + 1);
+    __shared__ __align__(16) uint4 raw[kSlots * 4];
+    __shared__ int total[kPairs][kTile];
+    __shared__ unsigned long long sums[kTokens][kTile];
+    __shared__ float shared_rows[kTokens][kTile];
+    __shared__ short cached_slots[kSlots], missing_slots[kSlots], ready_slots[kSlots], slot_of[kPairs];
+    __shared__ unsigned char missing_done[kSlots];
+    __shared__ int n_cached, n_missing, n_ready, remaining_missing, aborted;
+    __shared__ std::uint32_t s_seq;
+    const auto* records = reinterpret_cast<const Record*>(raw);
+    const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
+    const int band = int(blockIdx.x), slots = c.pairs + (c.shared != nullptr ? 1 : 0);
+    const int all = c.pairs + (c.shared != nullptr ? c.tokens : 0);
+    if (thread == 0) {
+        s_seq   = *sync.d_sequence;
+        aborted = 0;
+    }
+    for (int i = thread; i < slots * 4; i += kDownWarps * 32) {
+        raw[i] = __ldcg(reinterpret_cast<const uint4*>(c.records) + i);
+    }
+    for (int i = thread; i < all * kTile; i += kDownWarps * 32) { total[i / kTile][i % kTile] = 0; }
+    if (thread < all) { slot_of[thread] = -1; }
+    if (thread < slots) { missing_done[thread] = 0; }
+    if (thread < c.tokens * kTile) { sums[thread / kTile][thread % kTile] = 0; }
+    __syncthreads();
+    if (thread == 0) {
+        int nc = 0, nm = 0;
+        for (int s = 0; s < slots; ++s) {
+            if (records[s].n <= 0) { continue; }
+            if (records[s].expert < 0) { cached_slots[nc++] = short(s); }
+            else { missing_slots[nm++] = short(s); }
+        }
+        n_cached          = nc;
+        n_missing         = nm;
+        remaining_missing = nm;
+    } else if (thread - 32 >= 0 && thread - 32 < slots) {
+        const int slot = thread - 32;
+        for (int j = 0; j < records[slot].n; ++j) { slot_of[records[slot].pairs[j]] = short(slot); }
+    }
+    __syncthreads();
+
+    const int tiles = c.k / kTile, last = tiles - 1, groups = (tiles + kGroup - 1) / kGroup;
+    const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
+    const auto inputs_of       = [&](int pair, int group, uint2(&x)[kGroup]) {
+        const std::uint32_t* at = c.input.codes + std::int64_t(pair) * (c.k / 4) + column / 2 +
+                                  std::int64_t(group) * kGroup * 4;
+        const int end = last - group * kGroup;
+#pragma unroll
+        for (int i = 0; i < kGroup; ++i) {
+            x[i] = i <= end ? make_uint2(at[4 * i], at[4 * i + 2]) : make_uint2(0, 0);
+        }
+    };
+
+    auto run_batch = [&]<bool kStream>(const short* active, int count) {
+        const int items = count * groups;
+        if (items <= 0) { return; }
+        const auto load = [&](int item, uint2(&words)[kGroup], uint2(&x)[kGroup]) {
+            const Record& r = records[active[item / groups]];
+            const int group = item % groups;
+#define NINFER_STQ_WORDS_S(kBits)                                                                  \
+    {                                                                                              \
+        constexpr int kWords = orbit::format(kBits).tile_words();                                  \
+        const Window<kBits> window(lane);                                                          \
+        const TileCursor<kBits, Window<kBits>, kStream> from(                                      \
+            window, r.down.tiles + (std::int64_t(band) * tiles + group * kGroup) * kWords);        \
+        if (group < tiles / kGroup) {                                                              \
+            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
+                words[i] = from.words(window, i);                                                  \
+            }                                                                                      \
+        } else {                                                                                   \
+            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
+                words[i] = from.words_at(window, min(i, last - group * kGroup) * kWords);          \
+            }                                                                                      \
+        }                                                                                          \
+    }
+            NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_WORDS_S)
+#undef NINFER_STQ_WORDS_S
+            inputs_of(r.pairs[0], group, x);
+        };
+        uint2 words[kGroup], next_words[kGroup], x[kGroup], next_x[kGroup];
+        if (warp < items) { load(warp, next_words, next_x); }
+        for (int item = warp; item < items; item += kDownWarps) {
+#pragma unroll
+            for (int i = 0; i < kGroup; ++i) {
+                words[i] = next_words[i];
+                x[i]     = next_x[i];
+            }
+            if (item + kDownWarps < items) { load(item + kDownWarps, next_words, next_x); }
+            const Record& r = records[active[item / groups]];
+            uint2 codes[kGroup];
+#define NINFER_STQ_CODES_S(kBits)                                                                  \
+    {                                                                                              \
+        const Window<kBits> window(lane);                                                          \
+        _Pragma("unroll") for (int i = 0; i < kGroup; ++i) { codes[i] = window.codes(words[i]); }  \
+    }
+            NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_CODES_S)
+#undef NINFER_STQ_CODES_S
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (r.n >= 2) {
+                const int group   = item % groups;
+                const int pair_in = r.pairs[min(lane / 4, r.n - 1)];
+                const int tile    = group * kGroup + column;
+                uint4 v           = make_uint4(0, 0, 0, 0);
+                if (tile <= last) {
+                    const std::uint32_t* at =
+                        c.input.codes + std::int64_t(pair_in) * (c.k / 4) + std::int64_t(tile) * 4;
+                    v = (reinterpret_cast<std::uintptr_t>(at) % 16 == 0)
+                            ? *reinterpret_cast<const uint4*>(at)
+                            : make_uint4(at[0], at[1], at[2], at[3]);
+                }
+                std::uint32_t w[4] = {__byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                                      __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632)};
+                const auto sw = [&](std::uint32_t& a, std::uint32_t& b, std::uint32_t& cc,
+                                    std::uint32_t& d, int bit) {
+                    if (column & bit) {
+                        std::uint32_t t = a; a = b; b = t;
+                        t = cc; cc = d; d = t;
+                    }
+                    b = __shfl_xor_sync(0xFFFFFFFFU, b, bit);
+                    d = __shfl_xor_sync(0xFFFFFFFFU, d, bit);
+                    if (column & bit) {
+                        std::uint32_t t = a; a = b; b = t;
+                        t = cc; cc = d; d = t;
+                    }
+                };
+                sw(w[0], w[2], w[1], w[3], 2);
+                sw(w[0], w[1], w[2], w[3], 1);
+                int mma_sums[4] = {0, 0, 0, 0};
+                orbit::cuda::multiply_tiles(mma_sums, codes[0], codes[1], w[0], w[1]);
+                orbit::cuda::multiply_tiles(mma_sums, codes[2], codes[3], w[2], w[3]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int j = column * 2 + (i & 1);
+                    if (j < r.n) {
+                        atomicAdd(&total[r.pairs[j]][lane / 4 + (i >> 1) * 8], mma_sums[i]);
+                    }
+                }
+            } else
+#endif
+            {
+                for (int j = 0; j < r.n; ++j) {
+                    if (j > 0) { inputs_of(r.pairs[j], item % groups, x); }
+                    int low = 0, high = 0;
+#pragma unroll
+                    for (int i = 0; i < kGroup; ++i) {
+                        const int four = int(__byte_perm(x[i].x, x[i].y, halves));
+                        low            = orbit::cuda::dot4(four, int(codes[i].x), low);
+                        high           = orbit::cuda::dot4(four, int(codes[i].y), high);
+                    }
+                    low += __shfl_xor_sync(0xFFFFFFFFU, low, 1);
+                    low += __shfl_xor_sync(0xFFFFFFFFU, low, 2);
+                    high += __shfl_xor_sync(0xFFFFFFFFU, high, 1);
+                    high += __shfl_xor_sync(0xFFFFFFFFU, high, 2);
+                    if (column == 0) {
+                        atomicAdd(&total[r.pairs[j]][lane / 4], low);
+                        atomicAdd(&total[r.pairs[j]][lane / 4 + 8], high);
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Cached experts first (overlapped behind missing down transfers!).
+    run_batch.template operator()<false>(cached_slots, n_cached);
+
+    // 2. Missing experts dynamically in arrival order (RAM -> SN850 -> BG6), with __ldcs!
+    while (remaining_missing > 0 && !aborted) {
+        __syncthreads();
+        if (thread == 0) {
+            const std::uint32_t seq = s_seq;
+            int nr                  = 0;
+            for (int i = 0; i < n_missing; ++i) {
+                if (missing_done[i]) { continue; }
+                const int s = missing_slots[i];
+                const int e = records[s].expert;
+                if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_dn_ready[e]) == seq) {
+                    missing_done[i]   = 1;
+                    ready_slots[nr++] = short(s);
+                }
+            }
+            if (nr == 0) {
+                if (ninfer::streaming::ld_acquire_gpu_u32(&sync.ctrl->d_layer_abort) == seq) {
+                    aborted = 1;
+                } else {
+                    ninfer::core::device_poll_pause(10);
+                }
+            } else {
+                remaining_missing -= nr;
+            }
+            n_ready = nr;
+        }
+        __syncthreads();
+        if (n_ready > 0) { run_batch.template operator()<true>(ready_slots, n_ready); }
+    }
+    __syncthreads();
+    for (int i = thread; i < all * kTile; i += kDownWarps * 32) {
+        const int pair = i / kTile, row = i % kTile, slot = slot_of[pair];
+        if (slot < 0) { continue; }
+        const Matrix& m  = records[slot].down;
+        const float norm = __bfloat162float(m.norms[band * kTile + row]);
+        const float scaled =
+            __fmul_rn(__fmul_rn(float(total[pair][row]), c.input.scales[pair]), norm);
+        const float value = __fmul_rn(scaled, m.factor);
+        if (c.products_bf16 != nullptr) {
+            if (pair < c.pairs) {
+                c.products_bf16[std::int64_t(pair) * c.rows + band * kTile + row] =
+                    __float2bfloat16_rn(value);
+            }
+        } else if (pair < c.pairs) {
+            atomicAdd(&sums[pair / c.top][row],
+                      static_cast<unsigned long long>(fixed_product(value, c.weights[pair])));
+        } else {
+            shared_rows[pair - c.pairs][row] = value;
+        }
+    }
+    if (c.products_bf16 == nullptr) {
+        if (c.products != nullptr && thread < c.tokens * kTile) {
+            const int token = thread / kTile, row = thread % kTile, n = *c.product_count;
+            unsigned long long sum = 0;
+            for (int i = 0; i < n; ++i) {
+                const int pair = c.product_pairs[i];
+                if (pair / c.top != token) { continue; }
+                sum += static_cast<unsigned long long>(fixed_product(
+                    c.products[std::int64_t(i) * c.rows + band * kTile + row], c.weights[pair]));
+            }
+            atomicAdd(&sums[token][row], sum);
+        }
+        __syncthreads();
+        if (thread < c.tokens * kTile) {
+            const int token = thread / kTile, row = thread % kTile;
+            const auto at                = std::int64_t(token) * c.rows + band * kTile + row;
+            const unsigned long long sum = sums[token][row];
+            if (c.y == nullptr) {
+                c.fixed[at] = sum;
+            } else {
+                float value = static_cast<float>(static_cast<double>(static_cast<long long>(sum)) *
+                                                 (1.0 / 4294967296.0));
+                if (c.shared != nullptr) {
+                    value = fmaf(c.shared[token], shared_rows[token][row], value);
+                }
+                c.y[at] = value;
+            }
+        }
+    }
+    __syncthreads();
+    if (thread == 0 && sync.retire != nullptr) {
+        __threadfence();
+        if (atomicAdd(&sync.ctrl->d_dn_done_tiles, 1u) + 1u == gridDim.x) {
+            ninfer::streaming::st_release_sys_u32(&sync.retire->h_retired_epoch[sync.layer_idx],
+                                                  s_seq);
+        }
+    }
+}
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("STQ decode form: ") + message); }
 }
@@ -965,17 +1363,20 @@ void stq_decode_open(GgufMoeDecode& state, const Tensor& m, const GgufMoeWeights
 
 void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const GgufMoeWeights& banks,
                    bool shared, bool missing, cudaStream_t stream, bool gated,
-                   const std::int8_t* pre_codes, const float* pre_scales, bool norm_offsets) {
+                   const std::int8_t* pre_codes, const float* pre_scales, bool norm_offsets,
+                   float* out_override) {
     const StqMoeWeights& stq = *banks.stq;
-    const State s            = state_of(state);
+    const State s            = out_override == nullptr ? state_of(state) : State{};
     UpCall c;
     c.gate_up =
         bank_of(banks.gate, stq.gate_up_norms, *stq.gate_up, state.hidden, stq.input, norm_offsets);
-    c.down =
-        bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle, norm_offsets);
-    c.ids      = ids;
-    c.input    = {reinterpret_cast<const std::uint32_t*>(pre_codes ? pre_codes : s.codes),
-                  pre_scales ? pre_scales : s.scales};
+    if (stq.down != nullptr && banks.down.experts != nullptr) {
+        c.down =
+            bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle, norm_offsets);
+    }
+    c.ids   = ids;
+    c.input = {reinterpret_cast<const std::uint32_t*>(pre_codes ? pre_codes : s.codes),
+               pre_scales ? pre_scales : s.scales};
     if (shared) {
         c.shared[0] = matrix_of(*stq.shared_gate);
         c.shared[1] = matrix_of(*stq.shared_up);
@@ -985,8 +1386,8 @@ void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const Gg
                 ? c.input
                 : Input{reinterpret_cast<const std::uint32_t*>(s.shared_codes), s.shared_scales};
     }
-    c.out      = s.plane;
-    c.records  = s.records;
+    c.out      = out_override != nullptr ? out_override : s.plane;
+    c.records  = out_override != nullptr ? nullptr : s.records;
     c.rows     = state.width;
     c.out_rows = (gated ? 2 : 1) * state.width;
     c.k        = state.hidden;
@@ -998,6 +1399,38 @@ void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const Gg
     pdl::launch_arch(blocks, kUpWarps * 32, 0, stream,
                      state.tokens == 1 ? stq_decode_up_kernel<1> : stq_decode_up_kernel<kColumns>,
                      c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void stq_decode_up_streaming(const GgufMoeDecode& state, const std::int32_t* ids,
+                             const GgufMoeWeights& banks, const StqStreamSync& sync,
+                             cudaStream_t stream, bool gated, const std::int8_t* pre_codes,
+                             const float* pre_scales, bool norm_offsets, float* out_override) {
+    const StqMoeWeights& stq = *banks.stq;
+    const State s            = out_override == nullptr ? state_of(state) : State{};
+    UpCall c;
+    c.gate_up =
+        bank_of(banks.gate, stq.gate_up_norms, *stq.gate_up, state.hidden, stq.input, norm_offsets);
+    if (stq.down != nullptr && banks.down.experts != nullptr) {
+        c.down =
+            bank_of(banks.down, stq.down_norms, *stq.down, state.width, stq.middle, norm_offsets);
+    }
+    c.ids      = ids;
+    c.input    = {reinterpret_cast<const std::uint32_t*>(pre_codes ? pre_codes : s.codes),
+                  pre_scales ? pre_scales : s.scales};
+    c.out      = out_override != nullptr ? out_override : s.plane;
+    c.records  = out_override != nullptr ? nullptr : s.records;
+    c.rows     = state.width;
+    c.out_rows = (gated ? 2 : 1) * state.width;
+    c.k        = state.hidden;
+    c.top      = state.top;
+    c.pairs    = state.tokens * state.top;
+    c.missing  = true;
+    // 82 persistent CTAs (1 per RTX 3090 SM; avoids sm_86 block-scheduling starvation on slow BG6).
+    pdl::launch_arch(dim3(82), kUpWarps * 32, 0, stream,
+                     state.tokens == 1 ? stq_decode_up_streaming_kernel<1>
+                                       : stq_decode_up_streaming_kernel<kColumns>,
+                     c, sync);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1047,6 +1480,57 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
                      state.tokens == 1 ? stq_decode_down_kernel<1>
                                        : stq_decode_down_kernel<kStqDecodeTokens>,
                      down);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void stq_decode_down_streaming(const GgufMoeDecode& state, const GgufMoeWeights& banks,
+                               const StqDecodeSum& sum, const StqStreamSync& sync,
+                               cudaStream_t stream) {
+    const StqMoeWeights& stq = *banks.stq;
+    const State s            = state_of(state);
+    const int outs =
+        int(sum.y != nullptr) + int(sum.fixed != nullptr) + int(sum.products_bf16 != nullptr);
+    require(outs == 1 && (sum.shared == nullptr || sum.y != nullptr) &&
+                (sum.products_bf16 != nullptr || sum.weights != nullptr) && sum.ids != nullptr,
+            "invalid sum");
+    const std::int32_t pairs = state.tokens * state.top;
+    MiddleCall middle;
+    middle.plane        = s.plane;
+    middle.ids          = sum.ids;
+    middle.missing_ids  = sum.missing_ids;
+    middle.codes        = reinterpret_cast<std::uint32_t*>(s.middle_codes);
+    middle.scales       = s.middle_scales;
+    middle.basis        = basis_of(stq.middle);
+    if (sum.shared != nullptr) { middle.shared_basis = basis_of(stq.shared_down->rpbh); }
+    middle.width        = state.width;
+    middle.pairs        = pairs;
+    middle.swiglu_limit = sum.swiglu_limit;
+    middle.gated        = sum.gated;
+    const auto threads  = unsigned(orbit::cuda::register_threads(state.width, 1));
+    pdl::launch_arch(dim3(unsigned(pairs + (sum.shared != nullptr ? state.tokens : 0))), threads,
+                     (std::size_t(threads) * 8 + 1) * sizeof(float), stream,
+                     stq_decode_middle_kernel, middle);
+    CUDA_CHECK(cudaGetLastError());
+    DownCall down;
+    down.records       = s.records;
+    down.input         = {reinterpret_cast<const std::uint32_t*>(s.middle_codes), s.middle_scales};
+    down.weights       = sum.weights;
+    down.shared        = sum.shared;
+    down.products      = sum.products;
+    down.product_pairs = sum.product_pairs;
+    down.product_count = sum.product_count;
+    down.y             = sum.y;
+    down.fixed         = sum.fixed;
+    down.products_bf16 = static_cast<__nv_bfloat16*>(sum.products_bf16);
+    down.rows          = state.hidden;
+    down.k             = state.width;
+    down.top           = state.top;
+    down.pairs         = pairs;
+    down.tokens        = state.tokens;
+    pdl::launch_arch(dim3(unsigned(state.hidden / kTile)), kDownWarps * 32, 0, stream,
+                     state.tokens == 1 ? stq_decode_down_streaming_kernel<1>
+                                       : stq_decode_down_streaming_kernel<kStqDecodeTokens>,
+                     down, sync);
     CUDA_CHECK(cudaGetLastError());
 }
 

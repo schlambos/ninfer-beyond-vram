@@ -38,15 +38,20 @@ struct ExpertBankFormats {
     std::vector<QType> stq_gate_up, stq_down;
     std::vector<StqExperts> stq_banks; // by device: STQ banks' widths and input bases
 
-    // Throws for a format that is neither blocks nor BF16, nor STQ in both banks.
+    // Supports pure GGUF, pure BF16, pure STQ, and native per-projection mixed STQ + GGUF.
     void set_formats(QType gate_up_bank, QType up_bank, QType down_bank) {
         gate_up_format = gate_up_bank;
         up_format      = up_bank;
         down_format    = down_bank;
-        if (is_stq(gate_up_bank) && is_stq(up_bank) && is_stq(down_bank)) { return; }
-        if (gate_up_bank != QType::BF16) { gate_up_type = ops::detail::gguf_type(gate_up_bank); }
-        if (up_bank != QType::BF16) { up_type = ops::detail::gguf_type(up_bank); }
-        if (down_bank != QType::BF16) { down_type = ops::detail::gguf_type(down_bank); }
+        if (gate_up_bank != QType::BF16 && !is_stq(gate_up_bank)) {
+            gate_up_type = ops::detail::gguf_type(gate_up_bank);
+        }
+        if (up_bank != QType::BF16 && !is_stq(up_bank)) {
+            up_type = ops::detail::gguf_type(up_bank);
+        }
+        if (down_bank != QType::BF16 && !is_stq(down_bank)) {
+            down_type = ops::detail::gguf_type(down_bank);
+        }
     }
 
     void set_formats(QType gate_up_bank, QType down_bank) {
@@ -89,12 +94,18 @@ struct ExpertBankFormats {
                down_format == QType::BF16;
     }
 
+    // Per-projection STQ queries for native mixed-format (e.g. STQ gate_up + Q4/Q6 down) layers.
+    [[nodiscard]] bool gu_is_stq() const { return is_stq(gate_up_format); }
+    [[nodiscard]] bool dn_is_stq() const { return is_stq(down_format); }
+    [[nodiscard]] bool any_stq() const { return gu_is_stq() || dn_is_stq(); }
+    [[nodiscard]] bool mixed_stq() const { return gu_is_stq() != dn_is_stq(); }
+
     // A bank in BF16 or STQ: the block's calls keep BF16 activations and FP32 product rows.
-    [[nodiscard]] bool row_experts() const { return bf16_experts() || stq_experts(); }
+    [[nodiscard]] bool row_experts() const { return bf16_experts() || any_stq(); }
 
     // Both banks in STQ: the pointer table then holds the [gate; up] norms, the down norms, the
     // [gate; up] tiles and the down tiles.
-    [[nodiscard]] bool stq_experts() const { return is_stq(gate_up_format); }
+    [[nodiscard]] bool stq_experts() const { return gu_is_stq() && dn_is_stq(); }
 
     // Adds the next device's side of STQ banks, whose formats are set (stq_expert_table, or
     // set_banks of a delivery), on that device, which serves the experts [first, last).

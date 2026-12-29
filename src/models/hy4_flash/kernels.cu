@@ -7,6 +7,7 @@
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/q8_1_value.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/stq/orbit_hadamard.cuh"
 
@@ -1637,6 +1638,22 @@ void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void clamped_swiglu_q8_1_kernel(const float* __restrict__ x, std::int64_t x_stride,
+                                           int rows, int width, float limit,
+                                           const float* __restrict__ scale, int per_token,
+                                           std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                           bool transposed) {
+    const int r = int(blockIdx.y);
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (r >= rows || i >= width) { return; }
+    const float sc = scale != nullptr ? scale[r / per_token] : 1.0F;
+    const float* p = x + std::int64_t(r) * x_stride;
+    const float g  = fminf(p[i] * sc, limit);
+    const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
+    const float v  = __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
+    ops::gguf::quantize_q8_1_value<true>(v, i, r, qs, ds, width, transposed);
+}
+
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream, bool split) {
@@ -1644,6 +1661,17 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
         x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, rows, width, limit, scale, per_token, out, out_stride);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void clamped_swiglu_q8_1(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                         const float* scale, int per_token, void* q8_out, bool transposed,
+                         cudaStream_t stream) {
+    if (rows <= 0 || width <= 0) { return; }
+    const auto sink = ops::gguf::make_q8_sink(q8_out, width, rows, transposed);
+    dim3 grid((width + 255) / 256, rows);
+    clamped_swiglu_q8_1_kernel<<<grid, 256, 0, stream>>>(
+        x, x_stride, rows, width, limit, scale, per_token, sink.qs, sink.ds, transposed);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
