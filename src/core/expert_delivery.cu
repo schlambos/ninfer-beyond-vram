@@ -13,6 +13,7 @@
 #include "core/expert_transport.h"
 #include "core/file_read_error.h"
 #include "core/file_read_pool.h"
+#include "core/file_read_queue.h"
 #include "core/host_expert_cache.h"
 #include "core/graph_branch.h"
 #include "core/growable_region.h"
@@ -547,6 +548,10 @@ struct ExpertDelivery::Impl {
     std::vector<FileRead>* share_reads = nullptr;
     double share_read_us = -1;
     std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
+    // Persistent async Linux io_uring O_DIRECT queue (ported from rectified/qlayer2)
+    // delivering per-subchunk CQEs straight into cudaMemcpyAsync + cuStreamWriteValue32.
+    std::unique_ptr<FileReadQueue> direct_queue;
+    std::uint64_t cold_subchunk_bytes = 512ULL << 10;
     std::size_t artifact_files = 0; // with a drive mirror, the artifact's file count
     bool mirror_is_full = false;
     std::uint32_t full_mirror_split_max_n = 8U;
@@ -886,6 +891,46 @@ struct ExpertDelivery::Impl {
             } else {
                 staging = std::make_unique<PinnedHostBuffer>(kStagingParts * part_bytes);
                 allocation.pinned_bytes += staging->size();
+                // Open persistent async io_uring O_DIRECT queue (default ON on Linux unless
+                // NINFER_UNIFIED_ASYNC_IO=0 or NINFER_DIRECT_QD=0).
+                bool want_uring = !held;
+                if (const char* e = std::getenv("NINFER_UNIFIED_ASYNC_IO"); e && e[0] == '0') {
+                    want_uring = false;
+                }
+                std::size_t qd = 256;
+                if (const char* e = std::getenv("NINFER_DIRECT_QD"); e && e[0]) {
+                    qd = std::strtoull(e, nullptr, 10);
+                    if (qd == 0) { want_uring = false; }
+                }
+                if (const char* e = std::getenv("NINFER_COLD_SUBCHUNK_KIB"); e && e[0]) {
+                    cold_subchunk_bytes = std::strtoull(e, nullptr, 10) << 10;
+                }
+                if (want_uring && qd > 0) {
+                    try {
+                        direct_queue = FileReadQueue::open(all, /*direct=*/true, qd);
+                        if (direct_queue) {
+                            bool reg_ok = false;
+                            if (const char* fb = std::getenv("NINFER_IO_FIXED_BUFS");
+                                fb && fb[0] == '1') {
+                                std::pair<void*, std::size_t> reg{staging->data(), staging->size()};
+                                reg_ok = direct_queue->register_buffers({&reg, 1});
+                            }
+                            std::fprintf(
+                                stderr,
+                                "expert delivery: persistent async io_uring ready (backend=%s, "
+                                "qd=%zu, async=%d, fixed=%d, subchunk=%llu KiB)\n",
+                                direct_queue->backend(), qd, int(direct_queue->async_supported()),
+                                int(reg_ok),
+                                static_cast<unsigned long long>(cold_subchunk_bytes >> 10));
+                        }
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr,
+                                     "expert delivery: io_uring O_DIRECT unavailable (%s), using "
+                                     "FileReadPool\n",
+                                     ex.what());
+                        direct_queue.reset();
+                    }
+                }
             }
             parts.resize(direct ? 2 : kStagingParts);
         }
@@ -2014,6 +2059,158 @@ struct ExpertDelivery::Impl {
             transfer(stream, p->target, p->pinned, p->bytes, cudaMemcpyHostToDevice);
             stream_note_copied(stream, p->stream_expert, p->stream_proj, p->bytes);
             delta.copied_bytes += p->bytes;
+        }
+        // Fast path: persistent async Linux io_uring O_DIRECT + 512 KiB sub-h2d -> per-CQE
+        // cuStreamWriteValue32! Zero QD=0 drain between gate_up (prio 0) and down (prio 1),
+        // overlapped with RAM down H2D transfers.
+        if (direct_queue && direct_queue->async_supported() && !direct && share_reads == nullptr &&
+            (!cold_gu.empty() || !cold_dn.empty())) {
+            struct UringJob {
+                std::byte* dst            = nullptr;
+                const std::uint8_t* src   = nullptr;
+                std::size_t bytes         = 0;
+                std::int32_t stream_expert = -1;
+                std::uint8_t stream_proj   = 0;
+                std::uint8_t drive         = 0;
+            };
+            const std::uint64_t total_staging = staging->size();
+            const std::uint64_t subchunk =
+                cold_subchunk_bytes >= 4096 ? (cold_subchunk_bytes & ~4095ULL) : 0ULL;
+            auto* stage_base = static_cast<std::uint8_t*>(staging->data());
+
+            // Pre-plan drive assignment once for all cold pieces (LPT / SN850 small-batch bias).
+            auto build_ops = [&](const std::vector<const Piece*>& bucket, std::uint32_t prio,
+                                 std::uint64_t& cursor, std::vector<UringJob>& jobs,
+                                 std::vector<FileReadQueue::AsyncReadOp>& ops) -> bool {
+                if (bucket.empty()) { return true; }
+                std::vector<FileRead> logical_reads;
+                std::vector<std::size_t> read_piece_idx;
+                std::vector<std::uint64_t> read_dst_off;
+                for (std::size_t pi = 0; pi < bucket.size(); ++pi) {
+                    const Piece* p = bucket[pi];
+                    std::uint64_t dst_off = 0;
+                    for (const auto& ext : p->extents) {
+                        std::uint64_t within = 0;
+                        while (within < ext.bytes) {
+                            const std::uint64_t chunk =
+                                (subchunk > 0 && ext.memory == nullptr)
+                                    ? std::min<std::uint64_t>(ext.bytes - within, subchunk)
+                                    : (ext.bytes - within);
+                            const std::uint64_t aligned_cur = (cursor + 4095ULL) & ~4095ULL;
+                            const std::uint64_t cover =
+                                (((ext.offset + within) & 4095ULL) + chunk + 4095ULL) & ~4095ULL;
+                            if (aligned_cur + cover > total_staging) { return false; }
+                            std::uint8_t* buf = stage_base + aligned_cur;
+                            logical_reads.push_back(tagged_read(
+                                ext, ext.offset + within, {buf, std::size_t(chunk)},
+                                p->transport_group,
+                                ext.memory ? reinterpret_cast<const std::uint8_t*>(ext.memory + within)
+                                           : nullptr));
+                            read_piece_idx.push_back(pi);
+                            read_dst_off.push_back(dst_off);
+                            cursor = aligned_cur + cover;
+                            dst_off += chunk;
+                            within += chunk;
+                        }
+                    }
+                }
+                const auto routed = on_drives(logical_reads);
+                for (std::size_t i = 0; i < routed.size(); ++i) {
+                    const auto& r  = routed[i];
+                    const Piece* p = bucket[read_piece_idx[i]];
+                    const std::uint64_t bytes = r.destination.size();
+                    if (r.source != nullptr) {
+                        std::memcpy(r.destination.data(), r.source, bytes);
+                        transfer(stream, p->target + read_dst_off[i], r.destination.data(), bytes,
+                                 cudaMemcpyHostToDevice);
+                        stream_note_copied(stream, p->stream_expert, p->stream_proj, bytes);
+                        delta.copied_bytes += bytes;
+                        continue;
+                    }
+                    const std::uint8_t drv =
+                        (artifact_files != 0 && r.file >= artifact_files) ? 1 : 0;
+                    const std::uint64_t lead  = r.offset & 4095ULL;
+                    const std::uint64_t cover = (lead + bytes + 4095ULL) & ~4095ULL;
+                    const std::size_t tag     = jobs.size();
+                    UringJob job;
+                    job.dst           = p->target + read_dst_off[i];
+                    job.src           = r.destination.data() + lead;
+                    job.bytes         = std::size_t(bytes);
+                    job.stream_expert = p->stream_expert;
+                    job.stream_proj   = p->stream_proj;
+                    job.drive         = drv;
+                    jobs.push_back(job);
+
+                    FileReadQueue::AsyncReadOp op;
+                    op.read.file        = r.file;
+                    op.read.offset      = r.offset;
+                    op.read.destination = {r.destination.data(), std::size_t(bytes)};
+                    op.read.direct_buf  = r.destination.data();
+                    op.read.direct_cap  = std::size_t(cover);
+                    op.read.priority    = prio;
+                    op.group            = 0;
+                    op.user_tag         = std::uint64_t(tag);
+                    ops.push_back(op);
+                    delta.read_bytes += bytes;
+                    delta.copied_bytes += bytes;
+                }
+                return true;
+            };
+
+            // Wait for any previous staging H2D copies before reusing staging buffer from offset 0.
+            for (auto& part : parts) { CUDA_CHECK(ninfer::wait_for_event(part.copied)); }
+            std::uint64_t staging_cur = 0;
+            std::vector<UringJob> jobs;
+            std::vector<FileReadQueue::AsyncReadOp> gu_ops, dn_ops;
+            const bool fits =
+                build_ops(cold_gu, 0, staging_cur, jobs, gu_ops) &&
+                build_ops(cold_dn, 1, staging_cur, jobs, dn_ops);
+            if (fits) {
+                int first_err = 0;
+                const auto on_done = [&](std::uint64_t tag, const QueuedReadResult& res) {
+                    const auto& job = jobs[std::size_t(tag)];
+                    drive_inflight_bytes[job.drive].fetch_sub(job.bytes, std::memory_order_relaxed);
+                    if (res.error != 0 || res.fate != QueuedReadFate::Completed) {
+                        if (first_err == 0) { first_err = res.error != 0 ? res.error : EIO; }
+                        return;
+                    }
+                    transfer(stream, job.dst, job.src, job.bytes, cudaMemcpyHostToDevice);
+                    stream_note_copied(stream, job.stream_expert, job.stream_proj, job.bytes);
+                };
+                auto submit_all = [&](const std::vector<FileReadQueue::AsyncReadOp>& ops) {
+                    std::size_t off = 0;
+                    while (off < ops.size()) {
+                        const std::size_t accepted =
+                            direct_queue->submit_async({ops.data() + off, ops.size() - off}, on_done);
+                        for (std::size_t k = 0; k < accepted; ++k) {
+                            const auto& job = jobs[std::size_t(ops[off + k].user_tag)];
+                            drive_inflight_bytes[job.drive].fetch_add(job.bytes,
+                                                                      std::memory_order_relaxed);
+                        }
+                        off += accepted;
+                        if (off < ops.size()) { direct_queue->poll_async(on_done); }
+                    }
+                };
+                // Submit cold gate_up to NVMe FIRST (non-blocking)!
+                submit_all(gu_ops);
+                // Overlap RAM down H2D while NVMe seeks!
+                for (const Piece* p : ram_dn) {
+                    transfer(stream, p->target, p->pinned, p->bytes, cudaMemcpyHostToDevice);
+                    stream_note_copied(stream, p->stream_expert, p->stream_proj, p->bytes);
+                    delta.copied_bytes += p->bytes;
+                }
+                // Submit cold down right behind cold gate_up (zero QD=0 drain!) and reap all CQEs.
+                submit_all(dn_ops);
+                direct_queue->wait_async_group(0, on_done);
+                record(parts[0].copied, stream);
+                pieces.clear();
+                if (first_err != 0) {
+                    throw FileReadError("expert delivery: io_uring O_DIRECT read failed (errno=" +
+                                        std::to_string(first_err) + ")");
+                }
+                return;
+            }
+            // If a huge batch exceeded staging, reset counters & fall through to multi-part staging.
         }
         // Step 4: Submit Tier-2 cold gate_up reads asynchronously (before RAM down!).
         if (!cold_gu.empty()) {

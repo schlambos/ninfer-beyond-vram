@@ -403,6 +403,7 @@ struct T5ControllerConfig {
     // enabled by default in serving via t5_controller_config_from_env() (NINFER_DFLY_T5_ANALYTICAL=1).
     bool use_analytical_cost     = false;
     bool analytical_bw_adapt     = false;
+    bool link_cost               = false;
     double analytical_base_ms    = 15.0;
     double analytical_row_ms     = 0.70;
     double analytical_ram_ms     = 0.14;
@@ -491,6 +492,15 @@ inline T5ControllerConfig t5_controller_config_from_env() {
     cfg.analytical_prior_file = double(parse_float("NINFER_DFLY_T5_PRIOR_FILE", 55.0F, 0.0F, 2000.0F));
     cfg.analytical_draft_base = double(parse_float("NINFER_DFLY_T5_DRAFT_BASE_MS", 1.20F, 0.0F, 20.0F));
     cfg.analytical_draft_step = double(parse_float("NINFER_DFLY_T5_DRAFT_STEP_MS", 0.10F, 0.0F, 5.0F));
+    cfg.link_cost             = parse_bool("NINFER_HY4_LINK_COST", false);
+    if (cfg.link_cost) {
+        cfg.analytical_base_ms    = double(parse_float("NINFER_DFLY_T5_BASE_MS", 24.333F, 1.0F, 200.0F));
+        cfg.analytical_row_ms     = double(parse_float("NINFER_DFLY_T5_ROW_MS", 4.593F, 0.0F, 50.0F));
+        cfg.analytical_gamma_ram  = double(parse_float("NINFER_DFLY_T5_GAMMA_RAM", 0.830F, 0.50F, 0.95F));
+        cfg.analytical_gamma_cold = double(parse_float("NINFER_DFLY_T5_GAMMA_COLD", 0.787F, 0.50F, 0.98F));
+        cfg.analytical_bw_base    = double(parse_float("NINFER_DFLY_T5_BW_BASE", 3.8F, 0.5F, 50.0F));
+        cfg.analytical_bw_min     = double(parse_float("NINFER_DFLY_T5_BW_MIN", 3.5F, 0.5F, 50.0F));
+    }
     return cfg;
 }
 
@@ -548,9 +558,13 @@ public:
                 const double ram_ms = cfg_.analytical_ram_ms * ram_mb_per_miss /
                                       std::max(0.01, cfg_.analytical_expert_mb);
                 const double file_ms = file_mb_per_miss / std::max(0.1, bw);
-                const double c = cfg_.analytical_base_ms +
+                const double copy   = (r_mb + f_mb) / 25.73;
+                const double disk   = f_miss * file_ms;
+                const double hidden = obs_overlap_n_ >= 4.0 ? overlap : 0.899;
+                const double c      = cfg_.analytical_base_ms +
                                  cfg_.analytical_row_ms * double(rows - 1) +
-                                 (r_miss * ram_ms + f_miss * file_ms) * (1.0 - overlap);
+                                 (cfg_.link_cost ? (copy + disk - hidden * std::min(copy, disk))
+                                                 : (r_miss * ram_ms + disk) * (1.0 - overlap));
                 cost_rows_[rows] = (c > 0.0 && std::isfinite(c)) ? c : cfg_.analytical_base_ms;
             }
             for (int rows = 2; rows <= kT5MaxRows; ++rows) {
@@ -835,7 +849,7 @@ public:
             const double file_mb = d.file_bytes / 1e6;
             const double ram_ms = cfg_.analytical_ram_ms * ram_mb /
                                   std::max(0.01, cfg_.analytical_expert_mb);
-            if (cfg_.analytical_bw_adapt && d.valid && d.file_misses >= 25.0 &&
+            if (!cfg_.link_cost && cfg_.analytical_bw_adapt && d.valid && d.file_misses >= 25.0 &&
                 std::isfinite(verify_ms) && verify_ms > 20.0 && verify_ms < 5000.0) {
                 const double non_ssd_ms = cfg_.analytical_base_ms +
                                           cfg_.analytical_row_ms * double(std::max(0, rows - 1)) +
@@ -870,10 +884,15 @@ public:
                                     std::max(0.5, cfg_.analytical_bw_min),
                                     std::max(0.5, cfg_.analytical_bw_max));
                 }
-                const double transfer_ms = ram_ms + file_mb / std::max(0.1, bw);
-                if (transfer_ms >= 1.0) {
+                const double disk        = file_mb / std::max(0.1, bw);
+                const double copy        = (ram_mb + file_mb) / 25.73;
+                const double transfer_ms = (cfg_.link_cost ? copy : ram_ms) + disk;
+                const double possible    = cfg_.link_cost ? std::min(copy, disk) : transfer_ms;
+                if (possible >= 1.0) {
                     const double exposed_ms = std::max(0.0, verify_ms - compute_ms);
-                    const double measured = std::clamp(1.0 - exposed_ms / transfer_ms, 0.0, 1.0);
+                    const double measured =
+                        std::clamp((transfer_ms - exposed_ms) / possible, 0.0, 1.0);
+                    if (cfg_.link_cost && obs_overlap_n_ == 0.0) { obs_overlap_ = 0.899; }
                     obs_overlap_ += 0.05 * (measured - obs_overlap_);
                     obs_overlap_n_ = std::min(obs_overlap_n_ + 1.0, 1e6);
                 }
