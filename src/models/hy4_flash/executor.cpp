@@ -83,6 +83,18 @@ struct LinearMatrix {
 
 LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
     LinearMatrix m;
+    if (is_requant_weight_id(id)) {
+        const auto& rq = model.requant_matrix(id);
+        m.w.qtype      = rq.qtype;
+        m.w.n          = rq.rows;
+        m.w.k          = rq.cols;
+        m.w.qdata      = rq.device_ptr;
+        m.rows         = rq.rows;
+        m.k            = rq.cols;
+        m.ggml         = ops::detail::gguf_type(rq.qtype);
+        m.row_bytes    = rq.row_bytes;
+        return m;
+    }
     const auto& bw = model.weight(id);
     m.w = has_use ? ops::prepare_linear_weight(model.input(id)).weight : native_weight(bw.view);
     m.rows = m.w.n;
@@ -319,6 +331,7 @@ struct Executor::Impl {
     cudaStream_t stream = nullptr;
 
     LinearMatrix token_embedding, output_head;
+    Bf16E4Head bf16e4_head;
     const float* final_norm    = nullptr;
     const float* hc_head_fn    = nullptr;
     const float* hc_head_base  = nullptr;
@@ -619,7 +632,14 @@ struct Executor::Impl {
         token_embedding =
             bind_rows(model, model.weights().token_embedding, model.weights().token_basis);
         if (token_embedding.is_stq) { ops::detail::require_orbit_table(token_embedding.w); }
-        output_head     = bind_linear(model, model.weights().output_head, true);
+        if (model.bf16e4_head_source().valid()) {
+            bf16e4_head         = Bf16E4Head::pack_from_source(model.bf16e4_head_source(), stream);
+            output_head.is_bf16 = true;
+            output_head.rows    = bf16e4_head.rows();
+            output_head.k       = bf16e4_head.cols();
+        } else {
+            output_head = bind_linear(model, model.weights().output_head, true);
+        }
         final_norm      = fp32_ptr(model, model.weights().final_norm, cfg.hidden_size);
         hc_head_fn      = fp32_ptr(model, model.weights().hc_head_fn,
                                    std::int64_t(cfg.hc_mult) * cfg.hc_mult * cfg.hidden_size);
@@ -1891,6 +1911,20 @@ struct Executor::Impl {
     }
 
     void project_bf16(const LinearMatrix& m, const __nv_bfloat16* x, int T, __nv_bfloat16* out) {
+        if (m.is_bf16 && m.bf16 == nullptr && bf16e4_head.valid()) {
+            if (T <= 32) {
+                bf16e4_head.gemv_bf16(x, T, out, stream);
+                return;
+            }
+            const int tile_rows = std::max(1, int(d_dequant.bytes / (std::size_t(m.k) * 2)));
+            auto* tmp_w         = static_cast<__nv_bfloat16*>(d_dequant.p);
+            for (int r0 = 0; r0 < m.rows; r0 += tile_rows) {
+                const int rc = std::min(tile_rows, m.rows - r0);
+                bf16e4_head.unpack_rows(r0, rc, tmp_w, stream);
+                kernels::gemm_bf16_bf16(rc, T, m.k, tmp_w, x, out + r0, stream, m.rows);
+            }
+            return;
+        }
         if (m.is_bf16) {
             kernels::gemm_bf16_bf16(m.rows, T, m.k, m.bf16, x, out, stream);
             return;

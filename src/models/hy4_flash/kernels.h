@@ -30,7 +30,7 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream);
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
-                    __nv_bfloat16* out, cudaStream_t stream);
+                    __nv_bfloat16* out, cudaStream_t stream, int ldc = 0);
 
 // BF16 strided batched GEMM with FP32 output (row-major):
 // out[h][t][n] = sum_k a[t][h][k] * b[h][n][k]

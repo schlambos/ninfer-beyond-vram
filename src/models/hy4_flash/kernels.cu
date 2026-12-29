@@ -1243,13 +1243,13 @@ void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloa
 }
 
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
-                    __nv_bfloat16* out, cudaStream_t stream) {
+                    __nv_bfloat16* out, cudaStream_t stream, int ldc) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
     const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
-                     CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_16BF, m,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                     CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_16BF,
+                     ldc > 0 ? ldc : m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmEx (bf16->bf16) failed");
     }
 }
