@@ -83,6 +83,8 @@ target_include_directories(ninfer_ggml_quants PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}"
   "${NINFER_GGML_QUANTS_ROOT}/include"
   "${NINFER_GGML_QUANTS_ROOT}/src")
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/hy4_moe_streaming.cu" PROPERTIES
+  INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src;${PROJECT_SOURCE_DIR}/include")
 ninfer_cuda_non_rdc_archive(ninfer_ggml_quants)
 ninfer_cuda_fp8_units(ninfer_ggml_quants "/(ggml_bridge|ggml_mmq_nvfp4)\\.cu$")
 # The formats with unrolled static-K kernels (kVecStaticK in ggml_bridge_vec.cuh).
