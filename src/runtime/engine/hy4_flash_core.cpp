@@ -74,8 +74,18 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
-    const runtime::LookupWidths lookups =
+    const bool lookup_disabled = [] {
+        const char* e = std::getenv("NINFER_LOOKUP_DISABLE");
+        return e && e[0] &&
+               (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                std::strcmp(e, "on") == 0);
+    }();
+    runtime::LookupWidths lookups =
         runtime::lookup_widths(speculative, 7, Hy4FlashInstance::kCopyDrafts, "Hy4-Flash");
+    if (lookup_disabled) {
+        lookups.copies = 0;
+        lookups.rows   = 0;
+    }
     if (!dfly2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash: --draft-tokens sizes the rounds of --spec dfly2; a "
                                     "context lookup's take --lookup-draft-tokens");
