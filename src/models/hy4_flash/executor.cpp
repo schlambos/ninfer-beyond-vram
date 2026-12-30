@@ -628,6 +628,10 @@ struct Executor::Impl {
         if (options.sequences == 0 || options.sequences > ops::kMaximumDecodeRows) {
             throw std::invalid_argument("Hy4-Flash sequences must be in 1..64");
         }
+        if (const char* env = std::getenv("NINFER_HY4_PREFILL_CHUNK"); env && env[0]) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 64 && v <= 4096) { options.prefill_chunk = std::uint32_t(v); }
+        }
         if (options.max_context == 0 || options.prefill_chunk == 0) {
             throw std::invalid_argument("Hy4-Flash max_context and prefill_chunk must be positive");
         }

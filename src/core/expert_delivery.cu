@@ -630,6 +630,12 @@ struct ExpertDelivery::Impl {
     std::uint8_t  la_drive_rr           = 0;
     cudaStream_t  active_stream_h2d     = nullptr;
     std::vector<int> serve_joined_la_slots;
+    struct D2DCopy {
+        std::byte*       dst   = nullptr;
+        const std::byte* src   = nullptr;
+        std::uint64_t    bytes = 0;
+    };
+    std::vector<D2DCopy> serve_d2d_copies;
 
     // Generalized qlayer2 calibrated lookahead floor (ported from qlayer2 score.inc/layer.inc,
     // extended so STQ and mixed Q4/STQ expert sizes map to the small-expert class rather than 0).
@@ -2795,6 +2801,19 @@ struct ExpertDelivery::Impl {
     }
 
     void flush_pieces(ExpertDeliveryStats& delta, cudaStream_t stream) {
+        if (!serve_d2d_copies.empty()) {
+            if (serve_wait_la_bank >= 0 && serve_wait_la_bank < 2) {
+                auto& bank = gpu_pref[serve_wait_la_bank];
+                if (bank.event_recorded && bank.ready_ev != nullptr) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, bank.ready_ev, 0));
+                }
+                serve_wait_la_bank = -1;
+            }
+            for (const auto& d2d : serve_d2d_copies) {
+                transfer(stream, d2d.dst, d2d.src, d2d.bytes, cudaMemcpyDeviceToDevice);
+            }
+            serve_d2d_copies.clear();
+        }
         bool all_cold_disk = true;
         bool has_cold      = false;
         for (const auto& piece : pieces) {
@@ -3039,7 +3058,14 @@ struct ExpertDelivery::Impl {
             bank.retired_seq = call_stream_seq;
             serve_wait_la_bank = -1;
         }
-        upload_ranges();
+        if (!serve_d2d_copies.empty()) {
+            // Free 936 GB/s HBM2e D2D promotion from gpu_pref bank into admitted VRAM slots
+            // BEFORE upload_tables() + d_tables_ready / d_gu_ready / d_dn_ready!
+            for (const auto& d2d : serve_d2d_copies) {
+                transfer(stream, d2d.dst, d2d.src, d2d.bytes, cudaMemcpyDeviceToDevice);
+            }
+            serve_d2d_copies.clear();
+        }
         upload_tables();
         auto* ctrl = stream_ctrl_ptr(li);
         streaming::enqueue_vram_ready(stream, &ctrl->d_tables_ready, call_stream_seq,
@@ -3802,7 +3828,7 @@ struct ExpertDelivery::Impl {
             la_nvme_k_post1  = parse_u("NINFER_LA_NVME_POST1", 3U, 0U, 12U);
             la_nvme_k_pre2   = parse_u("NINFER_LA_NVME_PRE2", 3U, 0U, 12U);
             la_nvme_k_pre3   = parse_u("NINFER_LA_NVME_PRE3", 2U, 0U, 12U);
-            la_nvme_max_inf  = parse_u("NINFER_LA_NVME_MAX_INF", 8U, 1U, 24U);
+            la_nvme_max_inf  = parse_u("NINFER_LA_NVME_MAX_INF", 10U, 1U, 24U);
             la_nvme_min_w    = parse_f("NINFER_LA_NVME_MIN_W", 0.18F, 0.0F, 10.0F);
             la_nvme_min_w_l2 = parse_f("NINFER_LA_NVME_MIN_W_L2", 0.25F, 0.0F, 10.0F);
             la_nvme_min_w_l3 = parse_f("NINFER_LA_NVME_MIN_W_L3", 0.32F, 0.0F, 10.0F);
@@ -4293,12 +4319,14 @@ struct ExpertDelivery::Impl {
             free.pop_back();
             return s;
         }
-        if (decode_scratch_mode && !call_wide) {
+        if (decode_scratch_mode && !call_wide && vram_2hit_lru) {
             if (!is_host_hit && pairs < 2U) { return -1; }
         }
         const auto* other = lent < 0 ? nullptr : &lent_slots[std::size_t(lent)];
         if (other != nullptr && other->layer < 0) { return -1; }
-        const auto victim = tier->admission_victim(li, e, call_routed);
+        const auto victim = (decode_scratch_mode && !call_wide && !vram_2hit_lru)
+                                ? tier->admission_victim(li, e, float(pairs), call_routed)
+                                : tier->admission_victim(li, e, call_routed);
         if (victim.expert < 0 ||
             (other != nullptr && tier->score(std::size_t(other->layer), other->expert) <=
                                      tier->score(victim.layer, victim.expert))) {
@@ -4308,11 +4336,6 @@ struct ExpertDelivery::Impl {
                 return s;
             }
             return -1;
-        }
-        if (decode_scratch_mode && !call_wide && !vram_2hit_lru) {
-            const float cand_s = tier->score(li, e) + float(pairs);
-            const float vic_s  = tier->score(victim.layer, victim.expert);
-            if (cand_s < admit_gain_ratio * vic_s + admit_min_gain) { return -1; }
         }
         const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
         if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
@@ -4994,8 +5017,32 @@ struct ExpertDelivery::Impl {
             const bool has_free_vram = epool.free.size() > demote_reserve_for(epool);
             if (has_gpu_pref_cur && e < 512 && gpu_pref_slot_of[e] >= 0) {
                 ++la_gpu_hits;
-                const auto pslot = std::size_t(gpu_pref_slot_of[e]);
-                std::byte* pbase = static_cast<std::byte*>(banks[0].p) + pslot * slot_bytes;
+                const auto pslot  = std::size_t(gpu_pref_slot_of[e]);
+                std::byte* pbase  = static_cast<std::byte*>(banks[0].p) + pslot * slot_bytes;
+                const auto& blobs = layer.source.experts[std::size_t(e)];
+                if (!wide && s < 0) {
+                    const std::uint32_t epairs = needed[e] & kCountMask;
+                    const auto slot = admit_slot(li, e, l, delta, /*is_host_hit=*/true, epairs);
+                    if (slot >= 0) {
+                        occupy(slot, li, e, false);
+                        for (std::size_t b = 0; b < blobs.size(); ++b) {
+                            serve_d2d_copies.push_back(
+                                {slot_blob(slot, b), pbase + slot_offset[b], blobs[b].bytes});
+                            slot_written(slot, b, blobs[b].bytes);
+                            if (blobs[b].zero_tail != 0) {
+                                zeroes.push_back(
+                                    {slot_blob(slot, b) + blobs[b].bytes, blobs[b].zero_tail});
+                            }
+                        }
+                        if (host_exclusive && host_cache && host_cache->contains(li, e)) {
+                            pending_vram_releases.emplace_back(li, e);
+                        }
+                        ++delta.admissions;
+                        tier->admitted(layers[li].pool[std::size_t(e)], 1);
+                        point_slot(li, e, slot);
+                        continue;
+                    }
+                }
                 point(li, e, [&](std::size_t b) { return pbase + slot_offset[b]; });
                 scratch_used.push_back({li, e});
                 ++delta.lent_admissions;
@@ -5328,6 +5375,7 @@ struct ExpertDelivery::Impl {
             }
         }
         serve_joined_la_slots.clear();
+        serve_d2d_copies.clear();
     }
 
     void fail(const CudaHostHandshake::Request* request) {
