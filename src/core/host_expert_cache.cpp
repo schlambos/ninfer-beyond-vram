@@ -771,18 +771,45 @@ bool HostExpertCache::contains_concurrent(std::size_t layer, std::int32_t expert
 
 void HostExpertCache::seed_scores(const std::vector<std::vector<std::uint64_t>>& counts) noexcept {
     // Scale profile counts to a steady-state sum per layer matching decay (e.g. ~16 / (1 - decay)).
+    const float prior_scale = parse_env_float("NINFER_HOST_PRIOR_SCALE", 0.25F, 0.0F, 4.0F);
+    if (!expert_pool_.empty()) {
+        const std::size_t nl = std::min(counts.size(), num_layers_);
+        for (std::size_t li = 0; li < nl; ++li) {
+            double sum = 0.0;
+            for (const auto c : counts[li]) { sum += double(c); }
+            const std::size_t ne = std::min(counts[li].size(), max_experts_);
+            for (std::size_t e = 0; e < ne; ++e) {
+                const std::size_t pi = pool_index(li, std::int32_t(e));
+                if (pi >= pools_.size()) { continue; }
+                auto& p = *pools_[pi];
+                if (p.scores.empty()) { continue; }
+                const float steady = 16.0F / std::max(1e-4F, 1.0F - p.score_decay);
+                const double scale = sum > 0.0 ? (double(steady) * double(prior_scale) / sum) : 0.0;
+                const auto key = static_cast<std::size_t>(p.make_key(li, std::int32_t(e)));
+                if (key < p.scores.size()) {
+                    p.scores[key] = float(double(counts[li][e]) * scale);
+                }
+            }
+        }
+        for (auto& p : pools_) {
+            p->cold_buf.clear();
+            p->cold_cursor = 0;
+        }
+        return;
+    }
     for (std::size_t li = 0; li < counts.size() && li < layer_pool_.size(); ++li) {
         auto& p = *pools_[layer_pool_[li]];
         if (p.scores.empty()) { continue; }
         double sum = 0.0;
         for (const auto c : counts[li]) { sum += double(c); }
         const float steady = 16.0F / std::max(1e-4F, 1.0F - p.score_decay);
-        const float prior_scale = parse_env_float("NINFER_HOST_PRIOR_SCALE", 0.25F, 0.0F, 4.0F);
         const double scale = sum > 0.0 ? (double(steady) * double(prior_scale) / sum) : 0.0;
         const std::size_t ne = std::min(counts[li].size(), p.max_experts);
         for (std::size_t e = 0; e < ne; ++e) {
             const auto key = static_cast<std::size_t>(p.make_key(li, std::int32_t(e)));
-            p.scores[key] = float(double(counts[li][e]) * scale);
+            if (key < p.scores.size()) {
+                p.scores[key] = float(double(counts[li][e]) * scale);
+            }
         }
         p.cold_buf.clear();
         p.cold_cursor = 0;
@@ -804,6 +831,7 @@ void HostExpertCache::on_route(std::size_t layer, std::int32_t expert, float wei
     auto& p = *pools_[pi];
     if (static_cast<std::size_t>(expert) >= p.max_experts) { return; }
     const auto key = static_cast<std::size_t>(p.make_key(layer, expert));
+    if (key >= p.scores.size() || key >= p.last_seen.size()) { return; }
     p.scores[key] += weight;
     p.last_seen[key] = p.pass_clock;
 }

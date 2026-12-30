@@ -132,7 +132,7 @@ EngineOptions with_family_embedding(EngineOptions options) {
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
                       ((mistral5 || hy4 || xing41) && options.expert_residency != ExpertResidency::Device) ||
-                      (hy4 && options.tensor_parallel) ||
+                      ((hy4 || xing41) && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;
@@ -1607,6 +1607,7 @@ public:
         muse.reset();
         deepseek.reset();
         hy4.reset();
+        xing41.reset();
         inkling.reset();
         return settled();
     }
@@ -1983,6 +1984,7 @@ public:
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
                : hy4      ? hy4->frontend
+               : xing41   ? xing41->frontend
                : inkling  ? inkling->frontend
                : flash    ? flash->frontend
                           : active->frontend;
@@ -1995,6 +1997,7 @@ public:
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
                : hy4      ? hy4->capacity
+               : xing41   ? xing41->capacity
                : inkling  ? inkling->capacity
                : flash    ? flash->capacity
                           : active->capacity;
@@ -2573,7 +2576,7 @@ bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
     if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
-        impl_->deepseek || impl_->hy4 || impl_->inkling) {
+        impl_->deepseek || impl_->hy4 || impl_->xing41 || impl_->inkling) {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
@@ -2583,7 +2586,7 @@ bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
         impl_->flint || impl_->mistral5 || impl_->muse || impl_->deepseek || impl_->hy4 ||
-        impl_->inkling) {
+        impl_->xing41 || impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -2592,7 +2595,7 @@ bool Engine::read_endpoints_need_drafting() const {
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
     if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
-        impl_->deepseek || impl_->hy4 || impl_->inkling) {
+        impl_->deepseek || impl_->hy4 || impl_->xing41 || impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return impl_->active->program->prefill_batch_capacity();
@@ -2633,7 +2636,7 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
     if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
-        impl_->deepseek || impl_->hy4 || impl_->inkling) {
+        impl_->deepseek || impl_->hy4 || impl_->xing41 || impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;
         return prompt_tokens >= impl_->capacity() ? 0U : impl_->capacity() - prompt_tokens + 1U;
