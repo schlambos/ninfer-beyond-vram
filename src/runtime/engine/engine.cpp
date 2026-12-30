@@ -131,7 +131,7 @@ EngineOptions with_family_embedding(EngineOptions options) {
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash and Xing4.1-Flash");
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
-                      ((mistral5 || hy4) && options.expert_residency != ExpertResidency::Device) ||
+                      ((mistral5 || hy4 || xing41) && options.expert_residency != ExpertResidency::Device) ||
                       (hy4 && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
