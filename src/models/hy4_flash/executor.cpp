@@ -638,8 +638,16 @@ struct Executor::Impl {
         max_t     = static_cast<int>(std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.sequences));
         if (model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {
-            span_capacity = std::uint32_t(std::min<std::uint64_t>(
-                options.max_context, std::uint64_t(kSpanChunks) * options.prefill_chunk));
+            std::uint64_t target_span = std::uint64_t(kSpanChunks) * options.prefill_chunk;
+            if (const char* env = std::getenv("NINFER_HY4_SWEEP_MAX"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= long(2 * options.prefill_chunk) && v <= long(options.max_context)) {
+                    target_span = std::max(target_span, std::uint64_t(v));
+                }
+            }
+            target_span = std::min<std::uint64_t>(options.max_context, target_span);
+            target_span = (target_span / options.prefill_chunk) * options.prefill_chunk;
+            span_capacity = std::uint32_t(target_span);
             if (span_capacity <= options.prefill_chunk) { span_capacity = 0; }
         }
         lat_dim   = static_cast<int>(cfg.kv_latent_dim());
@@ -1792,7 +1800,9 @@ struct Executor::Impl {
         if (free <= fixed) { return 0; }
         const PromptSpanMemory memory =
             span_memory(elastic, options.expert_cache_bytes, free - fixed, all_expert_bytes(banks));
-        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+        const std::uint32_t max_chunks =
+            std::max<std::uint32_t>(kSpanChunks, span_capacity / options.prefill_chunk);
+        for (std::uint32_t chunks = max_chunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(span_capacity, chunks * options.prefill_chunk);
             if (tokens <= options.prefill_chunk) { continue; }
             if (span_pays(memory, span_layout(tokens).bytes,
