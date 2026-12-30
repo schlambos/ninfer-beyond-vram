@@ -402,6 +402,9 @@ struct ExpertDelivery::Impl {
         std::uintptr_t transport_group = 0;
         std::int32_t stream_expert     = -1;
         std::uint8_t stream_proj       = 0;
+        std::int32_t host_slot         = -1;
+        std::uint8_t host_blob         = 0;
+        std::uint32_t host_prefix      = 0;
     };
 
     RankContext rank;
@@ -840,11 +843,278 @@ struct ExpertDelivery::Impl {
         }
         la_last_seq = latest;
     }
+    // Wave 2 policy flags (ported from rectified/qlayer2)
+    bool  host_prefill_bypass = false;
+    bool  rounds_ram_only     = false;
+    bool  demote_low_prio     = true;
+    bool  demote_defer        = true;
+    bool  vram_2hit_lru       = false;
+    float admit_gain_ratio    = 1.25F;
+    float admit_min_gain      = 1.0F;
+
+    // GPU Lookahead ring in top slots of banks[0] (2 double-buffered banks, 0 extra VRAM)
+    struct GpuPrefEntry {
+        std::int32_t  exp   = -1;
+        std::uint32_t pslot = 0;
+    };
+    struct GpuPrefBank {
+        std::int32_t  target_li      = -1;
+        bool          has_post       = false;
+        bool          event_recorded = false;
+        std::uint32_t retired_seq    = 0;
+        cudaEvent_t   ready_ev       = nullptr;
+        std::vector<GpuPrefEntry> entries;
+        std::vector<std::int32_t> host_pins;
+    };
+    bool          la_gpu_stream_en  = true;
+    std::uint32_t la_gpu_k          = 6;
+    std::uint32_t la_gpu_cap        = 4;
+    float         la_gpu_min_w      = 0.0F;
+    std::uint32_t gpu_pref_per_bank = 0;
+    std::uint32_t gpu_pref_base     = 0;
+    cudaStream_t  la_copies         = nullptr;
+    GpuPrefBank   gpu_pref[2];
+    int           serve_wait_la_bank = -1;
+    std::uint32_t last_gpu_la_seq    = 0;
+    std::atomic<std::int32_t> serve_cur_li{-1};
+    std::uint64_t la_gpu_issued      = 0;
+    std::uint64_t la_gpu_hits        = 0;
+    std::uint64_t la_gpu_filtered    = 0;
+
+    // Asynchronous streaming copies completion event + HostTier unpins (zero host sync on call_stream)
+    cudaEvent_t   stream_copies_done          = nullptr;
+    bool          stream_copies_done_recorded = false;
+    std::vector<std::int32_t> pending_stream_host_unpins;
+
+    // Deferred D2H demotes (launched on low-priority demote_stream in post(), off demand critical path)
+    struct DeferredDemoteCopy {
+        std::size_t      pending_idx = 0;
+        std::uint8_t*    dst_host    = nullptr;
+        const std::byte* src_dev     = nullptr;
+        std::size_t      bytes       = 0;
+    };
+    std::vector<DeferredDemoteCopy> deferred_demote_copies;
+
     std::size_t demote_reserve  = 6;
     cudaStream_t demote_stream  = nullptr;
     std::vector<PendingDemote> pending_demotes;
     std::vector<std::pair<std::size_t, std::int32_t>> pending_vram_releases;
     std::uint64_t host_demotes  = 0;
+
+    static float decode_fp16_weight(std::uint16_t h) noexcept {
+        const std::uint32_t s = (std::uint32_t(h & 0x8000U) << 16);
+        const std::uint32_t exp = (h >> 10) & 0x1FU;
+        const std::uint32_t man = h & 0x3FFU;
+        std::uint32_t fbits = 0;
+        if (exp == 0) {
+            if (man != 0) {
+                int e_shift = -14;
+                std::uint32_t m = man;
+                while ((m & 0x400U) == 0) { m <<= 1; --e_shift; }
+                m &= 0x3FFU;
+                fbits = s | (std::uint32_t(e_shift + 127) << 23) | (m << 13);
+            } else {
+                fbits = s;
+            }
+        } else if (exp == 31) {
+            fbits = s | 0x7F800000U | (man << 13);
+        } else {
+            fbits = s | ((exp + 112U) << 23) | (man << 13);
+        }
+        float w = 0.0F;
+        std::memcpy(&w, &fbits, sizeof(w));
+        return w;
+    }
+
+    void wait_and_clear_gpu_pref(bool wait_stream) {
+        if (wait_stream && la_copies) {
+            (void)ninfer::wait_for_stream(la_copies);
+        }
+        for (int bi = 0; bi < 2; ++bi) {
+            auto& bank = gpu_pref[bi];
+            if (bank.event_recorded && bank.ready_ev != nullptr) {
+                (void)ninfer::wait_for_event(bank.ready_ev);
+                bank.event_recorded = false;
+            }
+            if (host_cache) {
+                for (const std::int32_t hs : bank.host_pins) { host_cache->unpin_pref(hs); }
+            }
+            bank.host_pins.clear();
+            bank.entries.clear();
+            bank.target_li   = -1;
+            bank.has_post    = false;
+            bank.retired_seq = 0;
+        }
+        serve_wait_la_bank = -1;
+    }
+
+    void poll_gpu_lookahead() {
+        if (!la_enabled || !la_ring_host || la_gpu_k == 0 || gpu_pref_per_bank == 0 ||
+            !decode_scratch_mode || call_wide || !host_cache || banks.empty()) {
+            return;
+        }
+        const std::uint32_t lat =
+            __atomic_load_n(&la_ring_host->latest_seq, __ATOMIC_ACQUIRE);
+        if (lat == 0 || lat == last_gpu_la_seq) { return; }
+        if (lat - last_gpu_la_seq > 8U) { last_gpu_la_seq = lat - 4U; }
+
+        while (last_gpu_la_seq != lat) {
+            const std::uint32_t cur_s = last_gpu_la_seq + 1U;
+            const auto& sl = la_ring_host->slots[cur_s & (kExpertLookaheadRingSize - 1U)];
+            if (__atomic_load_n(&sl.seq, __ATOMIC_ACQUIRE) != cur_s) {
+                last_gpu_la_seq = cur_s;
+                continue;
+            }
+            const std::uint32_t tli  = sl.target_li;
+            const std::uint32_t cnt  = std::min<std::uint32_t>(sl.count, kExpertLookaheadMaxIds);
+            const std::uint32_t toks = sl.tokens;
+            const std::uint32_t kind = sl.kind;
+            const bool local_has_scores = (sl.has_scores != 0);
+            std::int32_t local_ids[kExpertLookaheadMaxIds];
+            std::uint16_t local_scores[kExpertLookaheadMaxIds];
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+                local_ids[i]    = sl.ids[i];
+                local_scores[i] = local_has_scores ? sl.score_fp16[i] : 0U;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (__atomic_load_n(&sl.seq, __ATOMIC_ACQUIRE) != cur_s || tli >= layers.size()) {
+                last_gpu_la_seq = cur_s;
+                continue;
+            }
+            if (kind != kLookaheadPostL1 && kind != kLookaheadPreL1) {
+                last_gpu_la_seq = cur_s;
+                continue;
+            }
+            const std::int32_t cur_li = serve_cur_li.load(std::memory_order_acquire);
+            if (cur_li >= 0 && int(tli) <= cur_li && (cur_li - int(tli)) < 20) {
+                last_gpu_la_seq = cur_s;
+                continue;
+            }
+            const bool wrap_l0 = (tli == 0U && cur_li >= 0 && cur_li + 1 >= int(layers.size()));
+            if (kind == kLookaheadPreL1 && cur_li >= 0 && int(tli) != cur_li + 1 && !wrap_l0) {
+                last_gpu_la_seq = cur_s;
+                continue;
+            }
+
+            const std::size_t bi = tli & 1U;
+            auto& bank = gpu_pref[bi];
+            const bool is_post = (kind == kLookaheadPostL1);
+            if (bank.target_li == std::int32_t(tli)) {
+                if (!is_post || bank.has_post) {
+                    last_gpu_la_seq = cur_s;
+                    continue;
+                }
+            } else {
+                if (bank.retired_seq != 0 && stream_retire_host != nullptr &&
+                    bank.target_li >= 0 && std::size_t(bank.target_li) < layers.size()) {
+                    const volatile std::uint32_t* ep =
+                        &stream_retire_host->h_retired_epoch[std::size_t(bank.target_li)];
+                    if (*ep < bank.retired_seq) {
+                        return;
+                    }
+                    bank.retired_seq = 0;
+                }
+                if (bank.event_recorded && bank.ready_ev != nullptr) {
+                    if (cudaEventQuery(bank.ready_ev) == cudaErrorNotReady) { return; }
+                    bank.event_recorded = false;
+                }
+                for (const std::int32_t hs : bank.host_pins) { host_cache->unpin_pref(hs); }
+                bank.host_pins.clear();
+                bank.entries.clear();
+                bank.target_li = std::int32_t(tli);
+                bank.has_post  = false;
+            }
+            last_gpu_la_seq = cur_s;
+            if (is_post) { bank.has_post = true; }
+
+            const auto& layer = layers[tli];
+            const std::uint32_t base_pslot = gpu_pref_base + std::uint32_t(bi * gpu_pref_per_bank);
+            std::uint32_t scaled_k = (toks <= 1U) ? std::min<std::uint32_t>(la_gpu_k, 4U)
+                                   : (toks >= 4U) ? std::min<std::uint32_t>(la_gpu_k + 1U, 16U)
+                                                  : la_gpu_k;
+            if (la_gpu_cap > 0U) { scaled_k = std::min<std::uint32_t>(scaled_k, la_gpu_cap); }
+            scaled_k = std::min<std::uint32_t>(scaled_k, gpu_pref_per_bank);
+            const std::uint32_t target_k = is_post ? scaled_k : std::min<std::uint32_t>(4U, scaled_k);
+            const std::uint32_t rcut = is_post ? 14U : 6U;
+            const std::uint32_t scan_n =
+                std::min<std::uint32_t>(cnt, std::max<std::uint32_t>(1U, toks) * rcut);
+            std::uint8_t seen[512]{};
+            for (const auto& ex_e : bank.entries) {
+                if (ex_e.exp >= 0 && ex_e.exp < 512) { seen[ex_e.exp] = 1; }
+            }
+            std::uint32_t queued_now = 0;
+            const bool use_gpu_min_w = local_has_scores && (calibrated_la || la_gpu_min_w > 0.0F);
+            cudaStream_t ls = la_copies ? la_copies : copies;
+            for (std::uint32_t i = 0; i < scan_n && bank.entries.size() < target_k; ++i) {
+                const int e = local_ids[i];
+                if (e < 0 || e >= int(layer.source.experts.size()) || e >= 512 || seen[e]) {
+                    continue;
+                }
+                seen[e] = 1;
+                if (use_gpu_min_w) {
+                    const float w = decode_fp16_weight(local_scores[i]);
+                    const float fl = std::max(la_gpu_min_w,
+                                              issue_floor(true, tli, toks, bank.entries.size()));
+                    if (w < fl) { ++la_gpu_filtered; continue; }
+                }
+                if (layer.slot_of[std::size_t(e)] >= 0 || layer.lent_of[std::size_t(e)] >= 0) {
+                    continue;
+                }
+                const auto& blobs = layer.source.experts[std::size_t(e)];
+                if (blobs.empty() || blobs[0].pinned != nullptr) { continue; }
+                const std::int32_t hslot = host_cache->lookup(tli, e, /*count_stats=*/false);
+                if (hslot < 0) { continue; }
+                host_cache->pin_pref(hslot);
+                bank.host_pins.push_back(hslot);
+                const std::uint32_t pslot = base_pslot + std::uint32_t(bank.entries.size());
+                std::byte* pbase =
+                    static_cast<std::byte*>(banks[0].p) + std::size_t(pslot) * slot_bytes;
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    const std::byte* hp = host_cache->blob_data(hslot, b);
+                    transfer(ls, pbase + slot_offset[b], hp, std::size_t(blobs[b].bytes),
+                             cudaMemcpyHostToDevice);
+                    if (slot_size[b] > blobs[b].bytes) {
+                        zero(ls, pbase + slot_offset[b] + blobs[b].bytes,
+                             slot_size[b] - blobs[b].bytes);
+                    }
+                }
+                bank.entries.push_back({e, pslot});
+                ++queued_now;
+                ++la_gpu_issued;
+            }
+            if (queued_now > 0 && bank.ready_ev != nullptr) {
+                record(bank.ready_ev, ls);
+                bank.event_recorded = true;
+            }
+        }
+    }
+
+    void flush_deferred_demotes() {
+        if (deferred_demote_copies.empty()) { return; }
+        if (!demote_stream) {
+            deferred_demote_copies.clear();
+            return;
+        }
+        std::size_t cur_idx = std::numeric_limits<std::size_t>::max();
+        for (const auto& dc : deferred_demote_copies) {
+            if (cur_idx != std::numeric_limits<std::size_t>::max() && dc.pending_idx != cur_idx) {
+                if (cur_idx < pending_demotes.size() && pending_demotes[cur_idx].done == nullptr) {
+                    const cudaEvent_t ev = take_event();
+                    record(ev, demote_stream);
+                    pending_demotes[cur_idx].done = ev;
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dc.dst_host, dc.src_dev, dc.bytes,
+                                       cudaMemcpyDeviceToHost, demote_stream));
+            cur_idx = dc.pending_idx;
+        }
+        if (cur_idx < pending_demotes.size() && pending_demotes[cur_idx].done == nullptr) {
+            const cudaEvent_t ev = take_event();
+            record(ev, demote_stream);
+            pending_demotes[cur_idx].done = ev;
+        }
+        deferred_demote_copies.clear();
+    }
     std::uint64_t round_window = 0;
     std::atomic<bool> stopping{false};
     std::atomic<std::uint32_t> finished{0}; // the last request whose service, post work included, ended
@@ -1493,6 +1763,7 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaEventCreateWithFlags(&round_staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreate(&copies_begun));
             CUDA_CHECK(cudaEventCreate(&copies_done));
+        CUDA_CHECK(cudaEventCreateWithFlags(&stream_copies_done, cudaEventDisableTiming));
             if (mini_bank_cap > 0) {
                 std::uint64_t max_tbl_bytes = 0;
                 for (const auto& layer : layers) {
@@ -1556,12 +1827,35 @@ struct ExpertDelivery::Impl {
         for (auto event : sweep_bank_ready) { if (event) { cudaEventDestroy(event); } }
         if (sweep_compute_ev) { cudaEventDestroy(sweep_compute_ev); }
         drain_lookahead_nvme();
+        wait_and_clear_gpu_pref(true);
+        if (stream_copies_done_recorded && stream_copies_done) {
+            (void)ninfer::wait_for_event(stream_copies_done);
+            stream_copies_done_recorded = false;
+        }
+        if (host_cache) {
+            for (const std::int32_t hs : pending_stream_host_unpins) { host_cache->unpin_pref(hs); }
+            pending_stream_host_unpins.clear();
+        }
         if (la_enabled) {
             std::fprintf(stderr,
-                         "expert delivery: lookahead summary: issued=%llu committed=%llu filtered=%llu\n",
+                         "expert delivery: lookahead summary: nvme_issued=%llu nvme_committed=%llu "
+                         "nvme_filtered=%llu gpu_issued=%llu gpu_hits=%llu gpu_filtered=%llu\n",
                          static_cast<unsigned long long>(la_nvme_issued),
                          static_cast<unsigned long long>(la_nvme_committed),
-                         static_cast<unsigned long long>(la_nvme_filtered));
+                         static_cast<unsigned long long>(la_nvme_filtered),
+                         static_cast<unsigned long long>(la_gpu_issued),
+                         static_cast<unsigned long long>(la_gpu_hits),
+                         static_cast<unsigned long long>(la_gpu_filtered));
+        }
+        for (int bi = 0; bi < 2; ++bi) {
+            if (gpu_pref[bi].ready_ev) {
+                cudaEventDestroy(gpu_pref[bi].ready_ev);
+                gpu_pref[bi].ready_ev = nullptr;
+            }
+        }
+        if (stream_copies_done) {
+            cudaEventDestroy(stream_copies_done);
+            stream_copies_done = nullptr;
         }
         if (la_ring_host) {
             cudaFreeHost(la_ring_host);
@@ -1569,6 +1863,7 @@ struct ExpertDelivery::Impl {
             la_ring_dev  = nullptr;
         }
         if (host_cache) {
+            flush_deferred_demotes();
             poll_demotes(true);
             const auto hs = host_cache->stats();
             const std::uint64_t tot = hs.hits + hs.misses;
@@ -1584,7 +1879,7 @@ struct ExpertDelivery::Impl {
                          static_cast<unsigned long long>(hs.slots_total),
                          double(hs.pinned_bytes) / double(1ULL << 30));
         }
-        for (auto stream : {copies, rounds, ahead_copies, demote_stream}) {
+        for (auto stream : {copies, rounds, ahead_copies, demote_stream, la_copies}) {
             if (stream) { cudaStreamDestroy(stream); }
         }
     }
@@ -2154,6 +2449,70 @@ struct ExpertDelivery::Impl {
                 stream_note_copied(stream, copy.stream_expert, copy.stream_proj, copy.bytes);
             }
             record(part.copied, stream);
+        } else if (direct_queue && direct_queue->async_supported() && share == nullptr) {
+            const auto routed = on_drives(batch_reads);
+            std::vector<FileReadQueue::AsyncReadOp> ops;
+            ops.reserve(routed.size());
+            std::vector<std::uint8_t> op_drive(routed.size(), 0);
+            int first_err = 0;
+            for (std::size_t i = 0; i < routed.size(); ++i) {
+                const auto& r = routed[i];
+                const auto& c = batch_copies[i];
+                if (r.source != nullptr) {
+                    std::memcpy(r.destination.data(), r.source, r.destination.size());
+                    transfer(stream, c.target, c.source, c.bytes, cudaMemcpyHostToDevice);
+                    stream_note_copied(stream, c.stream_expert, c.stream_proj, c.bytes);
+                    continue;
+                }
+                const std::uint8_t drv =
+                    (artifact_files != 0 && r.file >= artifact_files) ? 1 : 0;
+                op_drive[i] = drv;
+                const std::uint64_t lead  = r.offset & 4095ULL;
+                const std::uint64_t cover = (lead + r.destination.size() + 4095ULL) & ~4095ULL;
+                FileReadQueue::AsyncReadOp op{};
+                op.read.file        = r.file;
+                op.read.offset      = r.offset;
+                op.read.destination = r.destination;
+                op.read.direct_buf  = r.destination.data();
+                op.read.direct_cap  = std::size_t(cover);
+                op.read.priority    = 0;
+                op.group         = 0;
+                op.user_tag      = std::uint64_t(i);
+                ops.push_back(op);
+            }
+            const auto on_done = [&](std::uint64_t tag, const QueuedReadResult& res) {
+                if ((tag & kLaTagBit) != 0) {
+                    handle_la_cqe(tag, res);
+                    return;
+                }
+                const std::size_t idx = std::size_t(tag);
+                const auto& c = batch_copies[idx];
+                drive_inflight_bytes[op_drive[idx]].fetch_sub(c.bytes, std::memory_order_relaxed);
+                if (res.error != 0 || res.fate != QueuedReadFate::Completed) {
+                    if (first_err == 0) { first_err = res.error != 0 ? res.error : EIO; }
+                    return;
+                }
+                transfer(stream, c.target, c.source, c.bytes, cudaMemcpyHostToDevice);
+                stream_note_copied(stream, c.stream_expert, c.stream_proj, c.bytes);
+            };
+            std::size_t off = 0;
+            while (off < ops.size()) {
+                const std::size_t acc =
+                    direct_queue->submit_async({ops.data() + off, ops.size() - off}, on_done);
+                for (std::size_t k = 0; k < acc; ++k) {
+                    const std::size_t idx = std::size_t(ops[off + k].user_tag);
+                    drive_inflight_bytes[op_drive[idx]].fetch_add(
+                        batch_copies[idx].bytes, std::memory_order_relaxed);
+                }
+                off += acc;
+                if (off < ops.size()) { direct_queue->poll_async(on_done); }
+            }
+            if (!ops.empty()) { direct_queue->wait_async_group(0, on_done); }
+            record(part.copied, stream);
+            if (first_err != 0) {
+                throw FileReadError("expert delivery: io_uring O_DIRECT batch read failed (errno=" +
+                                    std::to_string(first_err) + ")");
+            }
         } else {
             if (reading == 0) {
                 reads_since = std::chrono::steady_clock::now();
@@ -2235,25 +2594,63 @@ struct ExpertDelivery::Impl {
             stage_direct(piece, delta, stream);
             return;
         }
+        const bool uring_direct =
+            direct_queue && direct_queue->async_supported() && share_reads == nullptr;
+        const std::uint64_t subchunk =
+            (uring_direct && cold_subchunk_bytes >= 4096) ? (cold_subchunk_bytes & ~4095ULL) : 0ULL;
         std::uint64_t destination = 0;
         for (const auto& extent : piece.extents) {
             std::uint64_t within = 0;
             while (within < extent.bytes) {
-                if (staging_cursor == part_bytes) { submit_reads(stream); }
-                auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
-                               filling * part_bytes + staging_cursor;
-                const auto bytes = std::min(extent.bytes - within, part_bytes - staging_cursor);
-                batch_reads.push_back(tagged_read(
-                    extent, extent.offset + within, {buffer, std::size_t(bytes)},
-                    piece.transport_group,
-                    extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
-                                  : nullptr));
-                batch_copies.push_back({piece.target + destination, buffer, std::size_t(bytes),
-                                        piece.stream_expert, piece.stream_proj});
-                staging_cursor += bytes;
-                destination += bytes;
-                within += bytes;
-                delta.read_bytes += bytes;
+                if (uring_direct) {
+                    const std::uint64_t aligned_cur = (staging_cursor + 4095ULL) & ~4095ULL;
+                    const std::uint64_t lead        = (extent.offset + within) & 4095ULL;
+                    if (aligned_cur + lead + 4096ULL > part_bytes) {
+                        submit_reads(stream);
+                    }
+                    const std::uint64_t cur = (staging_cursor + 4095ULL) & ~4095ULL;
+                    const std::uint64_t avail_aligned = (part_bytes - cur) & ~4095ULL;
+                    const std::uint64_t max_bytes =
+                        avail_aligned > lead ? (avail_aligned - lead) : 4096ULL;
+                    std::uint64_t bytes = std::min(extent.bytes - within, max_bytes);
+                    if (subchunk > 0 && extent.memory == nullptr) {
+                        const std::uint64_t sc =
+                            (lead > 0 && subchunk > lead) ? (subchunk - lead) : subchunk;
+                        bytes = std::min(bytes, sc);
+                    }
+                    const std::uint64_t cover = (lead + bytes + 4095ULL) & ~4095ULL;
+                    auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
+                                   filling * part_bytes + cur;
+                    auto r = tagged_read(
+                        extent, extent.offset + within, {buffer, std::size_t(bytes)},
+                        piece.transport_group,
+                        extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
+                                      : nullptr);
+                    batch_reads.push_back(r);
+                    batch_copies.push_back({piece.target + destination, buffer + lead,
+                                            std::size_t(bytes), piece.stream_expert,
+                                            piece.stream_proj});
+                    staging_cursor = cur + cover;
+                    destination += bytes;
+                    within += bytes;
+                    delta.read_bytes += bytes;
+                } else {
+                    if (staging_cursor == part_bytes) { submit_reads(stream); }
+                    auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
+                                   filling * part_bytes + staging_cursor;
+                    const auto bytes = std::min(extent.bytes - within, part_bytes - staging_cursor);
+                    batch_reads.push_back(tagged_read(
+                        extent, extent.offset + within, {buffer, std::size_t(bytes)},
+                        piece.transport_group,
+                        extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
+                                      : nullptr));
+                    batch_copies.push_back({piece.target + destination, buffer, std::size_t(bytes),
+                                            piece.stream_expert, piece.stream_proj});
+                    staging_cursor += bytes;
+                    destination += bytes;
+                    within += bytes;
+                    delta.read_bytes += bytes;
+                }
             }
         }
     }
@@ -2301,6 +2698,14 @@ struct ExpertDelivery::Impl {
         zeroes.clear();
         // Step 2: Upload tables & stamp d_tables_ready + any already-resident missing experts.
         upload_ranges();
+        if (serve_wait_la_bank >= 0 && serve_wait_la_bank < 2) {
+            auto& bank = gpu_pref[serve_wait_la_bank];
+            if (bank.event_recorded && bank.ready_ev != nullptr) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, bank.ready_ev, 0));
+            }
+            bank.retired_seq = call_stream_seq;
+            serve_wait_la_bank = -1;
+        }
         upload_tables();
         auto* ctrl = stream_ctrl_ptr(li);
         streaming::enqueue_vram_ready(stream, &ctrl->d_tables_ready, call_stream_seq,
@@ -2345,22 +2750,33 @@ struct ExpertDelivery::Impl {
         // Fast path: persistent async Linux io_uring O_DIRECT + 512 KiB sub-h2d -> per-CQE
         // cuStreamWriteValue32! Zero QD=0 drain between gate_up (prio 0) and down (prio 1),
         // overlapped with RAM down H2D transfers.
+        auto abort_piece_host_slots = [&]() {
+            if (!host_cache) { return; }
+            std::unordered_map<std::int32_t, bool> aborted;
+            for (auto& p : pieces) {
+                if (p.host_slot >= 0 && !aborted[p.host_slot]) {
+                    host_cache->stage_abort(p.host_slot);
+                    aborted[p.host_slot] = true;
+                }
+                p.host_slot = -1;
+            }
+        };
         if (direct_queue && direct_queue->async_supported() && !direct && share_reads == nullptr &&
             (!cold_gu.empty() || !cold_dn.empty())) {
             struct UringJob {
-                std::byte* dst            = nullptr;
-                const std::uint8_t* src   = nullptr;
-                std::size_t bytes         = 0;
-                std::int32_t stream_expert = -1;
-                std::uint8_t stream_proj   = 0;
-                std::uint8_t drive         = 0;
+                std::byte*          dst           = nullptr;
+                const std::uint8_t* src           = nullptr;
+                std::size_t         bytes         = 0;
+                std::int32_t        stream_expert = -1;
+                std::uint8_t        stream_proj   = 0;
+                std::uint8_t        drive         = 0;
+                std::int32_t        host_slot     = -1;
             };
             const std::uint64_t total_staging = staging->size();
             const std::uint64_t subchunk =
                 cold_subchunk_bytes >= 4096 ? (cold_subchunk_bytes & ~4095ULL) : 0ULL;
             auto* stage_base = static_cast<std::uint8_t*>(staging->data());
 
-            // Pre-plan drive assignment once for all cold pieces (LPT / SN850 small-batch bias).
             struct MemCopyJob {
                 std::uint8_t*       stage;
                 const std::uint8_t* src;
@@ -2370,30 +2786,45 @@ struct ExpertDelivery::Impl {
                 std::uint8_t        stream_proj;
             };
             std::vector<MemCopyJob> mem_jobs;
+            std::unordered_map<std::int32_t, int>  host_rem;
+            std::unordered_map<std::int32_t, bool> host_err;
             std::uint64_t staged_read_bytes   = 0;
             std::uint64_t staged_copied_bytes = 0;
-            auto build_ops = [&](const std::vector<const Piece*>& bucket, std::uint32_t prio,
-                                 std::uint64_t& cursor, std::vector<UringJob>& jobs,
-                                 std::vector<FileReadQueue::AsyncReadOp>& ops) -> bool {
-                if (bucket.empty()) { return true; }
+            const auto build_ops = [&](const std::vector<const Piece*>& bucket, int prio,
+                                       std::uint64_t& cursor, std::vector<UringJob>& jobs,
+                                       std::vector<FileReadQueue::AsyncReadOp>& ops) -> bool {
                 std::vector<FileRead> logical_reads;
                 std::vector<std::size_t> read_piece_idx;
                 std::vector<std::uint64_t> read_dst_off;
                 for (std::size_t pi = 0; pi < bucket.size(); ++pi) {
                     const Piece* p = bucket[pi];
                     std::uint64_t dst_off = 0;
+                    const bool to_host = (host_cache != nullptr && p->host_slot >= 0);
+                    std::uint8_t* hbase =
+                        to_host ? host_cache->stage_buf(p->host_slot, p->host_blob) : nullptr;
                     for (const auto& ext : p->extents) {
                         std::uint64_t within = 0;
                         while (within < ext.bytes) {
-                            const std::uint64_t chunk =
-                                (subchunk > 0 && ext.memory == nullptr)
-                                    ? std::min<std::uint64_t>(ext.bytes - within, subchunk)
-                                    : (ext.bytes - within);
-                            const std::uint64_t aligned_cur = (cursor + 4095ULL) & ~4095ULL;
-                            const std::uint64_t cover =
-                                (((ext.offset + within) & 4095ULL) + chunk + 4095ULL) & ~4095ULL;
-                            if (aligned_cur + cover > total_staging) { return false; }
-                            std::uint8_t* buf = stage_base + aligned_cur;
+                            const std::uint64_t lead = (ext.offset + within) & 4095ULL;
+                            std::uint64_t chunk = ext.bytes - within;
+                            if (subchunk > 0 && ext.memory == nullptr) {
+                                const std::uint64_t sc =
+                                    (to_host && lead > 0 && subchunk > lead) ? (subchunk - lead)
+                                                                             : subchunk;
+                                chunk = std::min<std::uint64_t>(chunk, sc);
+                            }
+                            const std::uint64_t cover = (lead + chunk + 4095ULL) & ~4095ULL;
+                            std::uint8_t* buf = nullptr;
+                            if (to_host) {
+                                const std::uint64_t buf_off =
+                                    (within == 0) ? 0ULL : (std::uint64_t(p->host_prefix) + within);
+                                buf = hbase + buf_off;
+                            } else {
+                                const std::uint64_t aligned_cur = (cursor + 4095ULL) & ~4095ULL;
+                                if (aligned_cur + cover > total_staging) { return false; }
+                                buf = stage_base + aligned_cur;
+                                cursor = aligned_cur + cover;
+                            }
                             logical_reads.push_back(tagged_read(
                                 ext, ext.offset + within, {buf, std::size_t(chunk)},
                                 p->transport_group,
@@ -2401,7 +2832,6 @@ struct ExpertDelivery::Impl {
                                            : nullptr));
                             read_piece_idx.push_back(pi);
                             read_dst_off.push_back(dst_off);
-                            cursor = aligned_cur + cover;
                             dst_off += chunk;
                             within += chunk;
                         }
@@ -2431,7 +2861,9 @@ struct ExpertDelivery::Impl {
                     job.stream_expert = p->stream_expert;
                     job.stream_proj   = p->stream_proj;
                     job.drive         = drv;
+                    job.host_slot     = p->host_slot;
                     jobs.push_back(job);
+                    if (p->host_slot >= 0) { ++host_rem[p->host_slot]; }
 
                     FileReadQueue::AsyncReadOp op;
                     op.read.file        = r.file;
@@ -2449,7 +2881,6 @@ struct ExpertDelivery::Impl {
                 return true;
             };
 
-            // Wait for any previous staging H2D copies before reusing staging buffer from offset 0.
             for (auto& part : parts) { CUDA_CHECK(ninfer::wait_for_event(part.copied)); }
             std::uint64_t staging_cur = 0;
             std::vector<UringJob> jobs;
@@ -2475,10 +2906,27 @@ struct ExpertDelivery::Impl {
                     drive_inflight_bytes[job.drive].fetch_sub(job.bytes, std::memory_order_relaxed);
                     if (res.error != 0 || res.fate != QueuedReadFate::Completed) {
                         if (first_err == 0) { first_err = res.error != 0 ? res.error : EIO; }
-                        return;
+                        if (job.host_slot >= 0) { host_err[job.host_slot] = true; }
+                    } else {
+                        transfer(stream, job.dst, job.src, job.bytes, cudaMemcpyHostToDevice);
+                        stream_note_copied(stream, job.stream_expert, job.stream_proj, job.bytes);
                     }
-                    transfer(stream, job.dst, job.src, job.bytes, cudaMemcpyHostToDevice);
-                    stream_note_copied(stream, job.stream_expert, job.stream_proj, job.bytes);
+                    if (job.host_slot >= 0) {
+                        auto it = host_rem.find(job.host_slot);
+                        if (it != host_rem.end() && it->second > 0 && --(it->second) == 0) {
+                            if (host_cache) {
+                                if (!host_err[job.host_slot]) {
+                                    const std::int32_t committed =
+                                        host_cache->stage_commit_pinned(job.host_slot, false);
+                                    if (committed >= 0) {
+                                        pending_stream_host_unpins.push_back(committed);
+                                    }
+                                } else {
+                                    host_cache->stage_abort(job.host_slot);
+                                }
+                            }
+                        }
+                    }
                 };
                 auto submit_all = [&](const std::vector<FileReadQueue::AsyncReadOp>& ops) {
                     std::size_t off = 0;
@@ -2494,17 +2942,17 @@ struct ExpertDelivery::Impl {
                         if (off < ops.size()) { direct_queue->poll_async(on_done); }
                     }
                 };
-                // Submit cold gate_up to NVMe FIRST (non-blocking)!
                 submit_all(gu_ops);
-                // Overlap RAM down H2D while NVMe seeks!
                 for (const Piece* p : ram_dn) {
                     transfer(stream, p->target, p->pinned, p->bytes, cudaMemcpyHostToDevice);
                     stream_note_copied(stream, p->stream_expert, p->stream_proj, p->bytes);
                     delta.copied_bytes += p->bytes;
                 }
-                // Submit cold down right behind cold gate_up (zero QD=0 drain!) and reap all CQEs.
                 submit_all(dn_ops);
                 direct_queue->wait_async_group(0, on_done);
+                for (auto& [hs, rem] : host_rem) {
+                    if (rem > 0 && host_cache) { host_cache->stage_abort(hs); }
+                }
                 record(parts[0].copied, stream);
                 pieces.clear();
                 if (first_err != 0) {
@@ -2513,10 +2961,11 @@ struct ExpertDelivery::Impl {
                 }
                 return;
             }
-            // If a huge batch exceeded staging, drain async lookahead & fall through to multi-part staging.
+            abort_piece_host_slots();
             drain_lookahead_nvme();
-        } else if (la_inflight > 0) {
-            drain_lookahead_nvme();
+        } else {
+            abort_piece_host_slots();
+            if (la_inflight > 0) { drain_lookahead_nvme(); }
         }
         // Step 4: Submit Tier-2 cold gate_up reads asynchronously (before RAM down!).
         if (!cold_gu.empty()) {
@@ -2826,6 +3275,29 @@ struct ExpertDelivery::Impl {
             const long v = std::strtol(dr, nullptr, 10);
             if (v >= 0 && v <= 64) { demote_reserve = std::size_t(v); }
         }
+        if (const char* e = std::getenv("NINFER_HOST_PREFILL_BYPASS"); e && e[0]) {
+            host_prefill_bypass = (e[0] != '0');
+        }
+        if (const char* e = std::getenv("NINFER_ROUNDS_RAM_ONLY"); e && e[0]) {
+            rounds_ram_only = (e[0] != '0');
+        } else {
+            rounds_ram_only = true;
+        }
+        if (const char* e = std::getenv("NINFER_DEMOTE_LOW_PRIO"); e && e[0]) {
+            demote_low_prio = (e[0] != '0');
+        }
+        if (const char* e = std::getenv("NINFER_DEMOTE_DEFER"); e && e[0]) {
+            demote_defer = (e[0] != '0');
+        }
+        if (const char* vp = std::getenv("NINFER_VRAM_POLICY"); vp && vp[0]) {
+            vram_2hit_lru = (std::strcmp(vp, "2hit_lru") == 0 || std::strcmp(vp, "lru") == 0);
+        }
+        if (const char* e = std::getenv("NINFER_VRAM_ADMIT_GAIN_RATIO"); e && e[0]) {
+            admit_gain_ratio = std::max(1.0F, std::strtof(e, nullptr));
+        }
+        if (const char* e = std::getenv("NINFER_VRAM_ADMIT_MIN_GAIN"); e && e[0]) {
+            admit_min_gain = std::max(0.0F, std::strtof(e, nullptr));
+        }
         const std::size_t n_pools = pools.size();
         std::vector<std::vector<std::uint64_t>> pool_blobs(n_pools);
         std::vector<std::uint64_t> pool_unpinned(n_pools, 0);
@@ -2869,7 +3341,15 @@ struct ExpertDelivery::Impl {
                 CUDA_CHECK(cudaStreamCreateWithPriority(&demote_stream, cudaStreamNonBlocking,
                                                         least_prio));
             } else {
+            int least_prio = 0, greatest_prio = 0;
+            if (demote_low_prio &&
+                cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess &&
+                least_prio != greatest_prio) {
+                CUDA_CHECK(cudaStreamCreateWithPriority(&demote_stream, cudaStreamNonBlocking,
+                                                        least_prio));
+            } else {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&demote_stream, cudaStreamNonBlocking));
+            }
             }
         }
         const auto hs = host_cache->stats();
@@ -2906,6 +3386,12 @@ struct ExpertDelivery::Impl {
             la_nvme_min_w    = parse_f("NINFER_LA_NVME_MIN_W", 0.18F, 0.0F, 10.0F);
             la_nvme_min_w_l2 = parse_f("NINFER_LA_NVME_MIN_W_L2", 0.25F, 0.0F, 10.0F);
             la_nvme_min_w_l3 = parse_f("NINFER_LA_NVME_MIN_W_L3", 0.32F, 0.0F, 10.0F);
+            la_gpu_k         = parse_u("NINFER_LA_GPU_K", 6U, 0U, 16U);
+            la_gpu_cap       = parse_u("NINFER_LA_GPU_CAP", 4U, 0U, 16U);
+            la_gpu_min_w     = parse_f("NINFER_LA_GPU_MIN_W", 0.0F, 0.0F, 10.0F);
+            if (const char* gs = std::getenv("NINFER_LA_GPU_STREAM"); gs && gs[0] == '0') {
+                la_gpu_stream_en = false;
+            }
             if (const char* cal = std::getenv("NINFER_HY4_CALIBRATED_LA")) {
                 calibrated_la = (cal[0] != '0' && cal[0] != '\0');
                 layer_la      = (cal[0] == '2');
@@ -2926,14 +3412,38 @@ struct ExpertDelivery::Impl {
                 d_la_seq    = DeviceBuffer(sizeof(std::uint32_t));
                 CUDA_CHECK(cudaMemset(d_la_seq.p, 0, sizeof(std::uint32_t)));
                 la_inflight_map.assign(layers.size() * la_max_experts, -1);
+                if (decode_scratch_mode && la_gpu_k > 0 && mini_bank_cap >= 32U) {
+                    gpu_pref_per_bank = std::min<std::uint32_t>(8U, mini_bank_cap / 4U);
+                    gpu_pref_base     = mini_bank_cap - 2U * gpu_pref_per_bank;
+                    for (int bi = 0; bi < 2; ++bi) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&gpu_pref[bi].ready_ev,
+                                                            cudaEventDisableTiming));
+                    }
+                    if (la_gpu_stream_en) {
+                        int least_prio = 0, greatest_prio = 0;
+                        if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) ==
+                                cudaSuccess &&
+                            least_prio != greatest_prio) {
+                            CUDA_CHECK(cudaStreamCreateWithPriority(
+                                &la_copies, cudaStreamNonBlocking, least_prio));
+                        } else {
+                            CUDA_CHECK(cudaStreamCreateWithFlags(&la_copies, cudaStreamNonBlocking));
+                        }
+                    }
+                }
                 la_enabled = true;
                 std::fprintf(stderr,
-                             "expert delivery: Group-1 NVMe lookahead enabled "
-                             "(k=%u/%u/%u/%u min_w=%.2f/%.2f/%.2f max_inf=%u calibrated=%d layer=%d)\n",
+                             "expert delivery: lookahead enabled (nvme_k=%u/%u/%u/%u min_w=%.2f/%.2f/%.2f "
+                             "max_inf=%u gpu_ring=2x%u base=%u/%u gpu_k=%u cap=%u min_w=%.2f "
+                             "stream=%s calibrated=%d layer=%d prefill_bypass=%d rounds_ram=%d "
+                             "demote_defer=%d low_prio=%d)\n",
                              la_nvme_k_pre1, la_nvme_k_post1, la_nvme_k_pre2, la_nvme_k_pre3,
                              double(la_nvme_min_w), double(la_nvme_min_w_l2),
-                             double(la_nvme_min_w_l3), la_nvme_max_inf, calibrated_la ? 1 : 0,
-                             layer_la ? 1 : 0);
+                             double(la_nvme_min_w_l3), la_nvme_max_inf, gpu_pref_per_bank,
+                             gpu_pref_base, mini_bank_cap, la_gpu_k, la_gpu_cap,
+                             double(la_gpu_min_w), la_copies ? "dedicated-low" : "shared",
+                             calibrated_la ? 1 : 0, layer_la ? 1 : 0, host_prefill_bypass ? 1 : 0,
+                             rounds_ram_only ? 1 : 0, demote_defer ? 1 : 0, demote_low_prio ? 1 : 0);
             }
         }
     }
@@ -3042,21 +3552,46 @@ struct ExpertDelivery::Impl {
     void release_host_round_state(bool wait_demotes) {
         if (!host_cache) { return; }
         host_cache->release_round_pins();
+        for (const std::int32_t hs : pending_stream_host_unpins) {
+            host_cache->unpin_pref(hs);
+        }
+        pending_stream_host_unpins.clear();
         for (const auto& [li, e] : pending_vram_releases) {
             host_cache->release_to_vram(li, e);
         }
         pending_vram_releases.clear();
+        if (wait_demotes) { flush_deferred_demotes(); }
         poll_demotes(wait_demotes);
     }
 
     bool add_expert_pieces(std::size_t li, std::int32_t e,
                            const std::function<std::byte*(std::size_t)>& target_of,
-                           bool will_reside_in_vram) {
+                           bool will_reside_in_vram, bool admit_host = false) {
         const auto& blobs = layers[li].source.experts[std::size_t(e)];
         std::int32_t hslot = -1;
         if (host_cache && !blobs.empty() && blobs[0].pinned == nullptr) {
             hslot = host_cache->lookup(li, e, /*count_stats=*/true);
             if (hslot >= 0) { host_cache->pin_for_rounds(hslot); }
+        }
+        std::int32_t stage_slot = -1;
+        std::array<std::uint32_t, HostExpertCache::kMaxBlobs> stage_pfx{};
+        if (hslot < 0 && admit_host && call_stream && host_cache &&
+            direct_queue && direct_queue->async_supported() && !direct &&
+            (!will_reside_in_vram || !host_exclusive) && !blobs.empty() &&
+            blobs.size() <= HostExpertCache::kMaxBlobs && blobs[0].pinned == nullptr) {
+            bool ok_stage = true;
+            for (std::size_t b = 0; b < blobs.size(); ++b) {
+                if (blobs[b].extents.size() != 1 || blobs[b].extents[0].memory != nullptr) {
+                    ok_stage = false;
+                    break;
+                }
+                stage_pfx[b] = std::uint32_t(blobs[b].extents[0].offset & 4095ULL);
+            }
+            if (ok_stage) {
+                stage_slot = host_cache->stage_begin(
+                    li, e, std::span<const std::uint32_t>(stage_pfx.data(), blobs.size()),
+                    /*bypass_gate=*/false);
+            }
         }
         const auto& is_down = layers[li].blob_is_down;
         for (std::size_t b = 0; b < blobs.size(); ++b) {
@@ -3073,6 +3608,11 @@ struct ExpertDelivery::Impl {
                 add_piece(target_of(b), tmp, reinterpret_cast<std::uintptr_t>(&blobs[b]));
             } else {
                 add_piece(target_of(b), blobs[b]);
+                if (stage_slot >= 0 && !pieces.empty()) {
+                    pieces.back().host_slot   = stage_slot;
+                    pieces.back().host_blob   = std::uint8_t(b);
+                    pieces.back().host_prefix = stage_pfx[b];
+                }
             }
         }
         stream_tag_expert = -1;
@@ -3098,14 +3638,24 @@ struct ExpertDelivery::Impl {
                 const std::int32_t hs = host_cache->stage_begin(
                     ev_li, ev_e, std::span<const std::uint32_t>(zeros.data(), ev_blobs.size()), true);
                 if (hs >= 0) {
-                    for (std::size_t b = 0; b < ev_blobs.size(); ++b) {
-                        CUDA_CHECK(cudaMemcpyAsync(host_cache->stage_buf(hs, b), slot_blob(s, b),
-                                                   std::size_t(ev_blobs[b].bytes),
-                                                   cudaMemcpyDeviceToHost, demote_stream));
+                    if (demote_defer) {
+                        const std::size_t pidx = pending_demotes.size();
+                        pending_demotes.push_back({s, hs, ev_li, ev_e, nullptr});
+                        for (std::size_t b = 0; b < ev_blobs.size(); ++b) {
+                            deferred_demote_copies.push_back(
+                                {pidx, host_cache->stage_buf(hs, b), slot_blob(s, b),
+                                 std::size_t(ev_blobs[b].bytes)});
+                        }
+                    } else {
+                        for (std::size_t b = 0; b < ev_blobs.size(); ++b) {
+                            CUDA_CHECK(cudaMemcpyAsync(host_cache->stage_buf(hs, b), slot_blob(s, b),
+                                                       std::size_t(ev_blobs[b].bytes),
+                                                       cudaMemcpyDeviceToHost, demote_stream));
+                        }
+                        const cudaEvent_t ev = take_event();
+                        record(ev, demote_stream);
+                        pending_demotes.push_back({s, hs, ev_li, ev_e, ev});
                     }
-                    const cudaEvent_t ev = take_event();
-                    record(ev, demote_stream);
-                    pending_demotes.push_back({s, hs, ev_li, ev_e, ev});
                     ++host_demotes;
                     const auto s_new = free.back();
                     free.pop_back();
@@ -3132,7 +3682,8 @@ struct ExpertDelivery::Impl {
     // expert the call does not route. -1: none, or the lent slot `lent` (next_lent) is free or
     // holds a colder expert.
     std::int32_t admit_slot(std::size_t li, std::int32_t e, std::int32_t lent,
-                            ExpertDeliveryStats& delta) {
+                            ExpertDeliveryStats& delta, bool is_host_hit = false,
+                            std::uint32_t pairs = 1U) {
         poll_demotes(false);
         auto& pool = pool_of(li, e);
         auto& free = pool.free;
@@ -3141,6 +3692,9 @@ struct ExpertDelivery::Impl {
             const auto s = free.back();
             free.pop_back();
             return s;
+        }
+        if (decode_scratch_mode && !call_wide) {
+            if (!is_host_hit && pairs < 2U) { return -1; }
         }
         const auto* other = lent < 0 ? nullptr : &lent_slots[std::size_t(lent)];
         if (other != nullptr && other->layer < 0) { return -1; }
@@ -3154,6 +3708,11 @@ struct ExpertDelivery::Impl {
                 return s;
             }
             return -1;
+        }
+        if (decode_scratch_mode && !call_wide && !vram_2hit_lru) {
+            const float cand_s = tier->score(li, e) + float(pairs);
+            const float vic_s  = tier->score(victim.layer, victim.expert);
+            if (cand_s < admit_gain_ratio * vic_s + admit_min_gain) { return -1; }
         }
         const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
         if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
@@ -3233,6 +3792,9 @@ struct ExpertDelivery::Impl {
         for (const auto& swap : swaps) {
             auto& layer = layers[swap.layer];
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
+            if (rounds_ram_only && host_cache && !host_cache->contains(swap.layer, swap.in)) {
+                continue;
+            }
             std::int32_t s = -1;
             if (swap.out < 0) {
                 auto& pool = pool_of(swap.layer, swap.in);
@@ -3699,7 +4261,14 @@ struct ExpertDelivery::Impl {
             }
             prev_stream_seq = 0;
         }
-        call_layer      = li;
+        if (stream_copies_done_recorded && stream_copies_done != nullptr) {
+            CUDA_CHECK(ninfer::wait_for_event(stream_copies_done));
+            stream_copies_done_recorded = false;
+            release_host_round_state(false);
+        }
+        serve_cur_li.store(std::int32_t(li), std::memory_order_release);
+        serve_wait_la_bank = -1;
+        call_layer         = li;
         call_replayed   = (request.flags & kReplayed) != 0;
         call_stream     = stream_enabled && !call_replayed && (request.flags & kStreamCall) != 0;
         call_stream_seq = request.sequence;
@@ -3777,6 +4346,23 @@ struct ExpertDelivery::Impl {
         const bool lent = !wide && any_lent();
         if (decode_scratch_mode && !wide) { clear_scratch(); }
         std::uint32_t scratch_cur = 0;
+        std::int32_t gpu_pref_slot_of[512];
+        bool has_gpu_pref_cur = false;
+        if (la_enabled && decode_scratch_mode && !wide && gpu_pref_per_bank > 0) {
+            const auto& bank = gpu_pref[li & 1U];
+            if (bank.target_li == std::int32_t(li) && !bank.entries.empty()) {
+                std::fill_n(gpu_pref_slot_of, 512, -1);
+                for (const auto& ge : bank.entries) {
+                    if (ge.exp >= 0 && ge.exp < 512) {
+                        gpu_pref_slot_of[ge.exp] = std::int32_t(ge.pslot);
+                    }
+                }
+                has_gpu_pref_cur   = true;
+                serve_wait_la_bank = int(li & 1U);
+            }
+        }
+        const std::uint32_t scratch_lim =
+            (la_enabled && gpu_pref_per_bank > 0) ? gpu_pref_base : mini_bank_cap;
         std::vector<std::int32_t> lent_taken;
         const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
@@ -3805,13 +4391,26 @@ struct ExpertDelivery::Impl {
             std::int32_t l = -1;
             const auto& epool = pool_of(li, e);
             const bool has_free_vram = epool.free.size() > demote_reserve_for(epool);
+            if (has_gpu_pref_cur && e < 512 && gpu_pref_slot_of[e] >= 0) {
+                ++la_gpu_hits;
+                const auto pslot = std::size_t(gpu_pref_slot_of[e]);
+                std::byte* pbase = static_cast<std::byte*>(banks[0].p) + pslot * slot_bytes;
+                point(li, e, [&](std::size_t b) { return pbase + slot_offset[b]; });
+                scratch_used.push_back({li, e});
+                ++delta.lent_admissions;
+                continue;
+            }
             if (s < 0 && (!wide || (call_replayed && has_free_vram &&
                                     layer.cached < cache_share(li)))) {
                 if (lent && !has_free_vram) { l = next_lent(li, lent_taken); }
-                const auto slot = admit_slot(li, e, l, delta);
+                const bool is_host_hit = host_cache && host_cache->contains(li, e);
+                const std::uint32_t epairs = needed[e] & kCountMask;
+                const auto slot = admit_slot(li, e, l, delta, is_host_hit, epairs);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
-                    add_expert_pieces(li, e, [&](std::size_t b) { return slot_blob(slot, b); }, true);
+                    add_expert_pieces(li, e, [&](std::size_t b) { return slot_blob(slot, b); },
+                                      /*will_reside_in_vram=*/true,
+                                      /*admit_host=*/!host_exclusive && !(host_prefill_bypass && wide));
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
                         slot_written(slot, b, layer.source.experts[std::size_t(e)][b].bytes);
                     }
@@ -3821,11 +4420,13 @@ struct ExpertDelivery::Impl {
                     continue;
                 }
             }
-            if (decode_scratch_mode && !wide && scratch_cur < mini_bank_cap) {
+            if (decode_scratch_mode && !wide && scratch_cur < scratch_lim) {
                 std::byte* scratch_base =
                     static_cast<std::byte*>(banks[0].p) + std::size_t(scratch_cur++) * slot_bytes;
                 add_expert_pieces(li, e,
-                                  [&](std::size_t b) { return scratch_base + slot_offset[b]; }, true);
+                                  [&](std::size_t b) { return scratch_base + slot_offset[b]; },
+                                  /*will_reside_in_vram=*/false,
+                                  /*admit_host=*/!(host_prefill_bypass && wide));
                 point(li, e, [&](std::size_t b) { return scratch_base + slot_offset[b]; });
                 scratch_used.push_back({li, e});
                 ++delta.lent_admissions;
@@ -3949,8 +4550,13 @@ struct ExpertDelivery::Impl {
             upload_ranges();
             upload_tables();
         }
-        handshake->phase("serving: waiting for the call's copies");
-        finish(copies);
+        if (call_stream && !timed && stream_copies_done != nullptr) {
+            record(stream_copies_done, copies);
+            stream_copies_done_recorded = true;
+        } else {
+            handshake->phase("serving: waiting for the call's copies");
+            finish(copies);
+        }
         if (timed) {
             float milliseconds = 0;
             CUDA_CHECK(cudaEventElapsedTime(&milliseconds, copies_begun, copies_done));
@@ -3975,7 +4581,11 @@ struct ExpertDelivery::Impl {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         if (!call_wide) {
-            if (la_enabled) { poll_lookahead_nvme(); }
+            flush_deferred_demotes();
+            if (la_enabled) {
+                poll_gpu_lookahead();
+                poll_lookahead_nvme();
+            }
             if (queued.empty()) { return; }
             issue_rounds(delta);
             delta.service_seconds = std::chrono::duration<double>(
@@ -4133,6 +4743,9 @@ struct ExpertDelivery::Impl {
         }
         ninfer::wait_for_stream(copies);
         ninfer::wait_for_stream(ahead_copies);
+        stream_copies_done_recorded = false;
+        flush_deferred_demotes();
+        release_host_round_state(false);
     }
 
     void run() {
@@ -4147,7 +4760,10 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
-                if (la_enabled) { poll_lookahead_nvme(); }
+                if (la_enabled) {
+                    poll_gpu_lookahead();
+                    poll_lookahead_nvme();
+                }
                 if (now < active_until) { std::this_thread::yield(); }
                 else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
                 continue;
@@ -4207,9 +4823,13 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
-        for (auto stream : {copies, rounds, ahead_copies}) {
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (auto stream : {copies, rounds, ahead_copies, la_copies}) {
+            if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
+        stream_copies_done_recorded = false;
+        flush_deferred_demotes();
+        release_host_round_state(true);
+        wait_and_clear_gpu_pref(true);
         drain_lookahead_nvme();
     }
 
@@ -4661,7 +5281,11 @@ void ExpertDelivery::invalidate() {
     p.previous_wide  = false;
     p.last_narrow = -1;
     p.all_resident    = false;
+    p.wait_and_clear_gpu_pref(true);
     p.drain_lookahead_nvme();
+    p.stream_copies_done_recorded = false;
+    p.flush_deferred_demotes();
+    p.release_host_round_state(true);
     p.prev_stream_seq = 0;
     if (p.stream_enabled) {
         p.stream_ctrl_buf.fill();
@@ -4967,6 +5591,7 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
     p.release_host_round_state(true);
     p.poll_demotes(true);
     p.land(false);
+    p.wait_and_clear_gpu_pref(true);
     if (p.decode_scratch_mode) { p.clear_scratch(); }
     bool any_reclaimed = false;
     for (std::size_t k = 0; k < p.bank_lent.size(); ++k) {
@@ -5173,7 +5798,9 @@ const void* const* ExpertDelivery::sweep_load_chunk(
             }
         }
         p.add_expert_pieces(
-            li, e, [&](std::size_t b) { return slot_base + p.slot_offset[b]; }, admit_host);
+            li, e, [&](std::size_t b) { return slot_base + p.slot_offset[b]; },
+            /*will_reside_in_vram=*/false,
+            /*admit_host=*/admit_host && !p.host_prefill_bypass);
     }
 
     p.flush_pieces(delta, p.copies);

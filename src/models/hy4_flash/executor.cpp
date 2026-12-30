@@ -1016,34 +1016,6 @@ struct Executor::Impl {
         d_slots       = alloc(std::size_t(max_t) * 4);
         d_h           = alloc(std::size_t(max_t) * cfg.hc_mult * H * 4);
         d_hc_scratch  = alloc(kernels::ihc_mix_scratch_floats(max_t, int(cfg.hc_mult)) * 4);
-        if (delivery && delivery->lookahead_enabled()) {
-            const std::size_t la_t = std::size_t(kMaxDecodeGraphT);
-            d_la_h    = alloc(la_t * cfg.hc_mult * H * 4);
-            d_la_scr  = alloc(kernels::ihc_mix_scratch_floats(kMaxDecodeGraphT, int(cfg.hc_mult)) * 4);
-            d_la_pre  = alloc(la_t * cfg.hc_mult * 4);
-            d_la_post = alloc(la_t * cfg.hc_mult * 4);
-            d_la_nf   = alloc(la_t * H * 4);
-            d_la_nb   = alloc(la_t * H * 2);
-            d_la_rlg  = alloc(la_t * cfg.num_experts * 4);
-            d_la_ids  = alloc(la_t * 24 * 4);
-            d_la_wt   = alloc(la_t * 24 * 4);
-            if (const char* e = std::getenv("NINFER_HY4_LA_STREAM")) { la_stream_en = (e[0] != '0'); }
-            if (const char* e = std::getenv("NINFER_HY4_LA_L0")) { la_l0_en = (e[0] != '0'); }
-            if (la_stream_en) {
-                int least_prio = 0, greatest_prio = 0;
-                if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess &&
-                    least_prio != greatest_prio) {
-                    check_cuda(cudaStreamCreateWithPriority(&la_stream, cudaStreamNonBlocking,
-                                                            least_prio),
-                               "create la_stream");
-                } else {
-                    check_cuda(cudaStreamCreateWithFlags(&la_stream, cudaStreamNonBlocking),
-                               "create la_stream");
-                }
-                check_cuda(cudaEventCreateWithFlags(&la_fork, cudaEventDisableTiming), "la_fork");
-                check_cuda(cudaEventCreateWithFlags(&la_done, cudaEventDisableTiming), "la_done");
-            }
-        }
         d_pre         = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
         d_post        = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
         d_norm_bf16   = alloc(std::size_t(max_t) * H * 2);
@@ -1585,6 +1557,40 @@ struct Executor::Impl {
         }
         delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                     std::move(sources), common);
+        if (delivery && delivery->lookahead_enabled()) {
+            auto alloc = [&](std::size_t bytes) {
+                const std::size_t b = round_up(bytes, kAlign);
+                workspace_bytes_total += b;
+                return DeviceBuffer(b);
+            };
+            const std::size_t la_t = std::size_t(kMaxDecodeGraphT);
+            const std::size_t la_H = cfg.hidden_size;
+            d_la_h    = alloc(la_t * cfg.hc_mult * la_H * 4);
+            d_la_scr  = alloc(kernels::ihc_mix_scratch_floats(kMaxDecodeGraphT, int(cfg.hc_mult)) * 4);
+            d_la_pre  = alloc(la_t * cfg.hc_mult * 4);
+            d_la_post = alloc(la_t * cfg.hc_mult * 4);
+            d_la_nf   = alloc(la_t * la_H * 4);
+            d_la_nb   = alloc(la_t * la_H * 2);
+            d_la_rlg  = alloc(la_t * cfg.num_experts * 4);
+            d_la_ids  = alloc(la_t * 24 * 4);
+            d_la_wt   = alloc(la_t * 24 * 4);
+            if (const char* e = std::getenv("NINFER_HY4_LA_STREAM")) { la_stream_en = (e[0] != '0'); }
+            if (const char* e = std::getenv("NINFER_HY4_LA_L0")) { la_l0_en = (e[0] != '0'); }
+            if (la_stream_en) {
+                int least_prio = 0, greatest_prio = 0;
+                if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess &&
+                    least_prio != greatest_prio) {
+                    check_cuda(cudaStreamCreateWithPriority(&la_stream, cudaStreamNonBlocking,
+                                                            least_prio),
+                               "create la_stream");
+                } else {
+                    check_cuda(cudaStreamCreateWithFlags(&la_stream, cudaStreamNonBlocking),
+                               "create la_stream");
+                }
+                check_cuda(cudaEventCreateWithFlags(&la_fork, cudaEventDisableTiming), "la_fork");
+                check_cuda(cudaEventCreateWithFlags(&la_done, cudaEventDisableTiming), "la_done");
+            }
+        }
     }
 
     std::uint64_t free_device_bytes(const char* what) {
