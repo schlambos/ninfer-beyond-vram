@@ -2752,6 +2752,7 @@ struct ExpertDelivery::Impl {
             bank.retired_seq = call_stream_seq;
             serve_wait_la_bank = -1;
         }
+        upload_ranges();
         upload_tables();
         auto* ctrl = stream_ctrl_ptr(li);
         streaming::enqueue_vram_ready(stream, &ctrl->d_tables_ready, call_stream_seq,
@@ -4556,7 +4557,7 @@ struct ExpertDelivery::Impl {
         // replayed call lists them with the tables.
         const auto learn = [&] {
             if (wide) { return; }
-            if (new_pass && !call_replayed) { round(delta); }
+            if (!call_stream && new_pass && !call_replayed) { round(delta); }
             last_narrow = std::int64_t(li);
             std::lock_guard lock(mutex);
             for (int e = 0; e < experts; ++e) {
@@ -4593,6 +4594,10 @@ struct ExpertDelivery::Impl {
         const auto issue = [&] {
             if (timed) { record(copies_begun, copies); }
             if (call_stream) {
+                // Run round(delta) BEFORE flush_pieces_streaming() so every dirty table
+                // (including evictions in layer li+1!) is uploaded in Step 2 BEFORE
+                // d_tables_ready / d_gu_ready / d_dn_ready release the GPU!
+                if (!wide && new_pass && !call_replayed) { round(delta); }
                 flush_pieces_streaming(li, needed, delta, copies);
             } else {
                 flush_pieces(delta, copies);
@@ -4608,11 +4613,9 @@ struct ExpertDelivery::Impl {
             issue();
         }
         if (call_stream) {
-            // Tables for `li` were already uploaded and d_tables_ready stamped inside
-            // flush_pieces_streaming; upload other layers dirtied by learn()/round() while
-            // deferring `li` itself until after prev_stream_seq retires (avoids concurrent DMA/GPU race).
-            upload_ranges();
-            upload_tables(li);
+            // All dirty tables (including round(delta) evictions) were already uploaded in Step 2
+            // of flush_pieces_streaming BEFORE d_tables_ready / d_dn_ready fired; learn() only
+            // updates host-side tier scores, so zero GPU table writes ever occur after d_dn_ready!
             prev_stream_li  = li;
             prev_stream_seq = call_stream_seq;
         } else {
