@@ -30,6 +30,7 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/hy4_flash_core.h"
+#include "runtime/engine/xing4_1_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
@@ -64,7 +65,8 @@ bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
            runtime::is_mistral5_artifact(path) || runtime::is_muse_glimmer_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
-           runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
+           runtime::is_xing4_1_flash_artifact(path) || runtime::is_inkling2_artifact(path) ||
+           runtime::is_qwen4_exp_artifact(path);
 }
 
 // Those families keep context caches of their own (context_image_store.h), which the checkpoint
@@ -121,11 +123,12 @@ EngineOptions with_family_embedding(EngineOptions options) {
     const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
     const bool muse       = runtime::is_muse_glimmer_artifact(options.artifact_path);
     const bool hy4        = runtime::is_hy4_flash_artifact(options.artifact_path);
+    const bool xing41     = runtime::is_xing4_1_flash_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5 || muse || hy4) { return options; }
+        if (flash_next || mistral5 || muse || hy4 || xing41) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer and Hy4-Flash");
+            "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash and Xing4.1-Flash");
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
                       ((mistral5 || hy4) && options.expert_residency != ExpertResidency::Device) ||
@@ -259,7 +262,8 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_muse_glimmer_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
-                                       runtime::is_hy4_flash_artifact(options.artifact_path))) {
+                                       runtime::is_hy4_flash_artifact(options.artifact_path) ||
+                                       runtime::is_xing4_1_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
     if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5 &&
@@ -1242,13 +1246,15 @@ public:
     using Mistral5Core = runtime::Mistral5Core;
     using MuseGlimmerCore = runtime::MuseGlimmerCore;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
-    using Hy4FlashCore    = runtime::Hy4FlashCore;
-    using Inkling2Core    = runtime::Inkling2Core;
+    using Hy4FlashCore     = runtime::Hy4FlashCore;
+    using Xing4_1FlashCore = runtime::Xing4_1FlashCore;
+    using Inkling2Core     = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Xing4_1FlashCore>,
+                              std::unique_ptr<Inkling2Core>,
                               std::unique_ptr<MuseGlimmerCore>>;
 
     explicit Impl(EngineOptions engine_options)
@@ -1291,6 +1297,7 @@ public:
                (runtime::is_gemma4_artifact(options.artifact_path) ||
                 runtime::is_flint_artifact(options.artifact_path) ||
                 runtime::is_hy4_flash_artifact(options.artifact_path) ||
+                runtime::is_xing4_1_flash_artifact(options.artifact_path) ||
                 runtime::is_inkling2_artifact(options.artifact_path) ||
                 runtime::is_mistral5_artifact(options.artifact_path));
     }
@@ -1404,6 +1411,8 @@ public:
                         ? need(runtime::construct_flint(plan, device))
                     : runtime::is_hy4_flash_artifact(plan.artifact_path)
                         ? need(runtime::construct_hy4_flash(plan, device))
+                    : runtime::is_xing4_1_flash_artifact(plan.artifact_path)
+                        ? need(runtime::construct_xing4_1_flash(plan, device))
                     : runtime::is_inkling2_artifact(plan.artifact_path)
                         ? need(runtime::construct_inkling2(plan, device))
                         : need(runtime::construct_mistral5(plan, device));
@@ -1724,6 +1733,24 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (runtime::is_xing4_1_flash_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Xing4.1-Flash", kMaximumConcurrency);
+            auto constructed    = runtime::construct_xing4_1_flash(options, device);
+            require_whole_chunks(*constructed.instance);
+            xing41              = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = xing41->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(xing41->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Xing4_1FlashCore>(*xing41, device, options);
+            finalize_phase.complete();
+            return;
+        }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
                                         "Gemma 4, Flint, Hy4-Flash, Inkling 2 and Mistral 5");
@@ -1921,6 +1948,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Xing4_1FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
                     if (state == nullptr) { throw std::logic_error("Engine core is unavailable"); }
                     f(*state);
@@ -1992,6 +2020,7 @@ public:
     std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
+    std::unique_ptr<runtime::Xing4_1FlashInstance> xing41;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     // Each device's free memory before a start whose division of the experts may be measured and
     // drawn again (require_whole_chunks); empty for the others.
@@ -2257,6 +2286,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Xing4_1FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
                 return core->score(std::move(prompt.impl_->value), first_target);
             } else {

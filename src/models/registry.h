@@ -19,6 +19,7 @@ enum class Architecture {
     DeepSeekV41,
     Inkling2,
     Hy4Flash,
+    Xing4_1Flash,
     Mistral5,
     MuseGlimmer
 };

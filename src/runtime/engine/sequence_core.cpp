@@ -6,6 +6,7 @@
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/hy4_flash_core.h"
+#include "runtime/engine/xing4_1_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
@@ -4736,6 +4737,7 @@ template class SequenceCore<DeepSeekV41Instance>;
 template class SequenceCore<FlintInstance>;
 template class SequenceCore<Gemma4Instance>;
 template class SequenceCore<Hy4FlashInstance>;
+template class SequenceCore<Xing4_1FlashInstance>;
 template class SequenceCore<Inkling2Instance>;
 template class SequenceCore<Mistral5Instance>;
 template class SequenceCore<MuseGlimmerInstance>;
