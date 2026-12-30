@@ -98,6 +98,7 @@ constexpr std::uint32_t kCpuCall = 1;
 constexpr std::uint32_t kReplayed = 2;
 // Request flag: GPU-driven VRAM-signaled streaming execution (no await() barrier).
 constexpr std::uint32_t kStreamCall = 4;
+constexpr std::uint32_t kStreamCaptured = 8;
 constexpr std::uint32_t kHit     = 1u << 30;
 constexpr std::uint32_t kMiss    = 1u << 31;
 // The split's shared count of an expert whose table entry hits.
@@ -886,14 +887,45 @@ struct ExpertDelivery::Impl {
     bool          stream_copies_done_recorded = false;
     std::vector<std::int32_t> pending_stream_host_unpins;
 
-    // Deferred D2H demotes (launched on low-priority demote_stream in post(), off demand critical path)
-    struct DeferredDemoteCopy {
-        std::size_t      pending_idx = 0;
-        std::uint8_t*    dst_host    = nullptr;
-        const std::byte* src_dev     = nullptr;
-        std::size_t      bytes       = 0;
+    // Worker thread idle-polling pause handshake (guarantees single-thread ownership of
+    // direct_queue, gpu_pref, la_copies, and host_cache during sweep/quiesce/invalidate).
+    std::atomic<int>  worker_pause_req{0};
+    std::atomic<bool> worker_paused{false};
+    bool              sweep_worker_paused = false;
+
+    void pause_worker() noexcept {
+        worker_pause_req.fetch_add(1, std::memory_order_acq_rel);
+        while (service.joinable() && !stopping.load(std::memory_order_acquire) &&
+               !worker_paused.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+
+    void resume_worker() noexcept {
+        worker_pause_req.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    struct WorkerPauseGuard {
+        Impl& p;
+        explicit WorkerPauseGuard(Impl& impl) noexcept : p(impl) { p.pause_worker(); }
+        ~WorkerPauseGuard() { p.resume_worker(); }
+        WorkerPauseGuard(const WorkerPauseGuard&) = delete;
+        WorkerPauseGuard& operator=(const WorkerPauseGuard&) = delete;
     };
-    std::vector<DeferredDemoteCopy> deferred_demote_copies;
+
+    // Deferred D2H demotes (kept completely separate from pending_demotes until launched on
+    // low-priority demote_stream in post() with a valid completion cudaEvent_t).
+    struct DeferredDemote {
+        std::int32_t  vslot = -1;
+        std::int32_t  hslot = -1;
+        std::size_t   li    = 0;
+        std::int32_t  e     = -1;
+        std::uint32_t nb    = 0;
+        std::array<std::uint8_t*, HostExpertCache::kMaxBlobs>    dst_host{};
+        std::array<const std::byte*, HostExpertCache::kMaxBlobs> src_dev{};
+        std::array<std::size_t, HostExpertCache::kMaxBlobs>      bytes{};
+    };
+    std::vector<DeferredDemote> deferred_demotes;
 
     std::size_t demote_reserve  = 6;
     cudaStream_t demote_stream  = nullptr;
@@ -1090,30 +1122,23 @@ struct ExpertDelivery::Impl {
     }
 
     void flush_deferred_demotes() {
-        if (deferred_demote_copies.empty()) { return; }
-        if (!demote_stream) {
-            deferred_demote_copies.clear();
-            return;
-        }
-        std::size_t cur_idx = std::numeric_limits<std::size_t>::max();
-        for (const auto& dc : deferred_demote_copies) {
-            if (cur_idx != std::numeric_limits<std::size_t>::max() && dc.pending_idx != cur_idx) {
-                if (cur_idx < pending_demotes.size() && pending_demotes[cur_idx].done == nullptr) {
-                    const cudaEvent_t ev = take_event();
-                    record(ev, demote_stream);
-                    pending_demotes[cur_idx].done = ev;
-                }
+        if (deferred_demotes.empty()) { return; }
+        auto batch = std::move(deferred_demotes);
+        deferred_demotes.clear();
+        for (const auto& dd : batch) {
+            if (!demote_stream) {
+                if (host_cache && dd.hslot >= 0) { host_cache->stage_abort(dd.hslot); }
+                if (dd.vslot >= 0) { pool_of(dd.li, dd.e).free.push_back(dd.vslot); }
+                continue;
             }
-            CUDA_CHECK(cudaMemcpyAsync(dc.dst_host, dc.src_dev, dc.bytes,
-                                       cudaMemcpyDeviceToHost, demote_stream));
-            cur_idx = dc.pending_idx;
-        }
-        if (cur_idx < pending_demotes.size() && pending_demotes[cur_idx].done == nullptr) {
+            for (std::uint32_t b = 0; b < dd.nb; ++b) {
+                CUDA_CHECK(cudaMemcpyAsync(dd.dst_host[b], dd.src_dev[b], dd.bytes[b],
+                                           cudaMemcpyDeviceToHost, demote_stream));
+            }
             const cudaEvent_t ev = take_event();
             record(ev, demote_stream);
-            pending_demotes[cur_idx].done = ev;
+            pending_demotes.push_back({dd.vslot, dd.hslot, dd.li, dd.e, ev});
         }
-        deferred_demote_copies.clear();
     }
     std::uint64_t round_window = 0;
     std::atomic<bool> stopping{false};
@@ -2604,7 +2629,8 @@ struct ExpertDelivery::Impl {
             while (within < extent.bytes) {
                 if (uring_direct) {
                     const std::uint64_t aligned_cur = (staging_cursor + 4095ULL) & ~4095ULL;
-                    const std::uint64_t lead        = (extent.offset + within) & 4095ULL;
+                    const std::uint64_t lead =
+                        (extent.memory != nullptr) ? 0ULL : ((extent.offset + within) & 4095ULL);
                     if (aligned_cur + lead + 4096ULL > part_bytes) {
                         submit_reads(stream);
                     }
@@ -3530,7 +3556,11 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(ninfer::wait_for_stream(demote_stream));
         }
         for (auto it = pending_demotes.begin(); it != pending_demotes.end();) {
-            if (!wait_all && it->done != nullptr) {
+            if (!wait_all) {
+                if (it->done == nullptr) {
+                    ++it;
+                    continue;
+                }
                 const cudaError_t st = cudaEventQuery(it->done);
                 if (st == cudaErrorNotReady) {
                     ++it;
@@ -3639,13 +3669,18 @@ struct ExpertDelivery::Impl {
                     ev_li, ev_e, std::span<const std::uint32_t>(zeros.data(), ev_blobs.size()), true);
                 if (hs >= 0) {
                     if (demote_defer) {
-                        const std::size_t pidx = pending_demotes.size();
-                        pending_demotes.push_back({s, hs, ev_li, ev_e, nullptr});
+                        DeferredDemote dd{};
+                        dd.vslot = s;
+                        dd.hslot = hs;
+                        dd.li    = ev_li;
+                        dd.e     = ev_e;
+                        dd.nb    = std::uint32_t(ev_blobs.size());
                         for (std::size_t b = 0; b < ev_blobs.size(); ++b) {
-                            deferred_demote_copies.push_back(
-                                {pidx, host_cache->stage_buf(hs, b), slot_blob(s, b),
-                                 std::size_t(ev_blobs[b].bytes)});
+                            dd.dst_host[b] = host_cache->stage_buf(hs, b);
+                            dd.src_dev[b]  = slot_blob(s, b);
+                            dd.bytes[b]    = std::size_t(ev_blobs[b].bytes);
                         }
+                        deferred_demotes.push_back(dd);
                     } else {
                         for (std::size_t b = 0; b < ev_blobs.size(); ++b) {
                             CUDA_CHECK(cudaMemcpyAsync(host_cache->stage_buf(hs, b), slot_blob(s, b),
@@ -4271,6 +4306,7 @@ struct ExpertDelivery::Impl {
         call_layer         = li;
         call_replayed   = (request.flags & kReplayed) != 0;
         call_stream     = stream_enabled && !call_replayed && (request.flags & kStreamCall) != 0;
+        const bool call_stream_captured = call_stream && (request.flags & kStreamCaptured) != 0;
         call_stream_seq = request.sequence;
         if (!call_replayed) {
             side_copies.store(true, std::memory_order_release);
@@ -4550,7 +4586,7 @@ struct ExpertDelivery::Impl {
             upload_ranges();
             upload_tables();
         }
-        if (call_stream && !timed && stream_copies_done != nullptr) {
+        if (call_stream && call_stream_captured && !timed && stream_copies_done != nullptr) {
             record(stream_copies_done, copies);
             stream_copies_done_recorded = true;
         } else {
@@ -4760,6 +4796,14 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
+                if (worker_pause_req.load(std::memory_order_acquire) > 0) {
+                    worker_paused.store(true, std::memory_order_release);
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    continue;
+                }
+                if (worker_paused.load(std::memory_order_relaxed)) {
+                    worker_paused.store(false, std::memory_order_release);
+                }
                 if (la_enabled) {
                     poll_gpu_lookahead();
                     poll_lookahead_nvme();
@@ -4767,6 +4811,9 @@ struct ExpertDelivery::Impl {
                 if (now < active_until) { std::this_thread::yield(); }
                 else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
                 continue;
+            }
+            if (worker_paused.load(std::memory_order_relaxed)) {
+                worker_paused.store(false, std::memory_order_release);
             }
             if (pool && !spinning && now < cpu_until) {
                 pool->spin(true);
@@ -4823,6 +4870,7 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
+        WorkerPauseGuard pause(*this);
         for (auto stream : {copies, rounds, ahead_copies, la_copies}) {
             if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
@@ -5173,7 +5221,15 @@ ExpertDelivery::Call ExpertDelivery::begin_streaming(std::size_t index, const st
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
         p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
-        p.handshake->device(), std::uint32_t(index), (cpu ? kCpuCall : 0) | kStreamCall,
+        p.handshake->device(), std::uint32_t(index),
+        (cpu ? kCpuCall : 0) | kStreamCall |
+            ([&] {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                return (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                        cap_st != cudaStreamCaptureStatusNone)
+                           ? kStreamCaptured
+                           : std::uint32_t(0);
+            }()),
         call.stream_ctrl);
     CUDA_CHECK(cudaGetLastError());
     return call;
@@ -5281,11 +5337,14 @@ void ExpertDelivery::invalidate() {
     p.previous_wide  = false;
     p.last_narrow = -1;
     p.all_resident    = false;
-    p.wait_and_clear_gpu_pref(true);
-    p.drain_lookahead_nvme();
-    p.stream_copies_done_recorded = false;
-    p.flush_deferred_demotes();
-    p.release_host_round_state(true);
+    {
+        Impl::WorkerPauseGuard pause(p);
+        p.wait_and_clear_gpu_pref(true);
+        p.drain_lookahead_nvme();
+        p.stream_copies_done_recorded = false;
+        p.flush_deferred_demotes();
+        p.release_host_round_state(true);
+    }
     p.prev_stream_seq = 0;
     if (p.stream_enabled) {
         p.stream_ctrl_buf.fill();
@@ -5586,6 +5645,10 @@ void ExpertDelivery::sweep_prepare(cudaStream_t compute_stream, bool need_full_b
     auto& p = *impl_;
     if (p.mini_bank_cap == 0) { return; }
     drain();
+    if (!p.sweep_worker_paused) {
+        p.pause_worker();
+        p.sweep_worker_paused = true;
+    }
     DeviceBinding bind(p.rank.device);
     ExpertDeliveryStats delta{};
     p.release_host_round_state(true);
@@ -5840,6 +5903,10 @@ void ExpertDelivery::sweep_finish(cudaStream_t compute_stream) {
     p.active_sweep_cap = p.mini_bank_cap;
     p.quiet_passes     = 2;
     p.last_narrow      = -1;
+    if (p.sweep_worker_paused) {
+        p.sweep_worker_paused = false;
+        p.resume_worker();
+    }
 }
 
 std::string ExpertDelivery::cpu_description() const {
