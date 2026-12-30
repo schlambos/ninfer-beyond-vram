@@ -125,8 +125,9 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
     }
     double total = 0;
     for (const std::uint64_t c : counts) { total += double(c); }
-    const float sum = steady(per_pass);
-    const double scale = sum > 0 && total > 0 ? double(sum) / total : 1.0;
+    const float sum = steady(per_pass) * options_.seed_scale;
+    const double scale =
+        sum > 0 && total > 0 ? double(sum) / total : (options_.seed_scale == 0.0F ? 0.0 : 1.0);
     for (std::size_t e = 0; e < counts.size(); ++e) {
         Entry& entry = entries_[offset_[layer] + e];
         entry.count  = float(double(counts[e]) * scale);

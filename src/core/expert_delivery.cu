@@ -1999,11 +1999,15 @@ struct ExpertDelivery::Impl {
             const std::uint64_t tot = hs.hits + hs.misses;
             std::fprintf(stderr,
                          "expert delivery: HostTier summary (%s, thp=%d): hits=%llu misses=%llu "
-                         "(%.1f%%) demotes=%llu slots=%llu/%llu pinned=%.2f GiB\n",
+                         "(%.1f%%) inserts=%llu evictions=%llu vram_rel=%llu demotes=%llu "
+                         "slots=%llu/%llu pinned=%.2f GiB\n",
                          hs.policy_name, int(hs.using_thp),
                          static_cast<unsigned long long>(hs.hits),
                          static_cast<unsigned long long>(hs.misses),
-                         tot ? (100.0 * double(hs.hits) / double(tot)) : 0.0,
+                         tot ? 100.0 * double(hs.hits) / double(tot) : 0.0,
+                         static_cast<unsigned long long>(hs.inserts),
+                         static_cast<unsigned long long>(hs.evictions),
+                         static_cast<unsigned long long>(hs.vram_releases),
                          static_cast<unsigned long long>(host_demotes),
                          static_cast<unsigned long long>(hs.slots_used),
                          static_cast<unsigned long long>(hs.slots_total),
@@ -4889,6 +4893,7 @@ struct ExpertDelivery::Impl {
             stream_copies_done_recorded = false;
             release_host_round_state(false);
         }
+        if (host_cache) { host_cache->begin_epoch(); }
         serve_cur_li.store(std::int32_t(li), std::memory_order_release);
         serve_wait_la_bank = -1;
         call_layer         = li;
@@ -6110,6 +6115,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         p.release_host_round_state(true);
         p.host_cache->clear();
         p.host_cache->seed_scores(counts);
+        p.host_cache->begin_epoch();
         if (p.host_prewarm) {
             p.prewarm_host_tier(profile);
         }

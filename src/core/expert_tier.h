@@ -44,6 +44,7 @@ struct ExpertTierOptions {
     float min_count     = 2.0F;
     float gain_ratio    = 1.5F;
     float min_gain      = 2.0F;
+    float seed_scale    = 1.0F;
 };
 
 // What a miss costs by where the expert's bytes lie, against one that a copy reads from pinned

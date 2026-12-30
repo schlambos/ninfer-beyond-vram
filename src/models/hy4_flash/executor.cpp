@@ -1526,6 +1526,43 @@ struct Executor::Impl {
         if (const char* env = std::getenv("NINFER_DECODE_SCRATCH"); env && env[0]) {
             common.decode_scratch_bank = env[0] != '0';
         }
+        // Ported from wt-v2/rectified Hy4.1 q4-final champion (executor.cpp:1182-1217).
+        if (common.decode_scratch_bank) {
+            common.tier.every      = 1U;
+            common.tier.swaps      = 0U;
+            common.tier.decay      = 0.95F;
+            common.tier.gain_ratio = 1.20F;
+            common.tier.min_gain   = 1.50F;
+            common.tier.min_count  = 1.0F;
+            common.tier.seed_scale = 0.05F;
+        }
+        {
+            const auto env_u = [](const char* name, std::uint32_t def, std::uint32_t lo,
+                                  std::uint32_t hi) {
+                if (const char* e = std::getenv(name); e && e[0]) {
+                    char* end = nullptr;
+                    const unsigned long v = std::strtoul(e, &end, 10);
+                    if (end != e) {
+                        return std::uint32_t(std::clamp<unsigned long>(v, lo, hi));
+                    }
+                }
+                return def;
+            };
+            const auto env_f = [](const char* name, float def, float lo, float hi) {
+                if (const char* e = std::getenv(name); e && e[0]) {
+                    char* end = nullptr;
+                    const float v = std::strtof(e, &end);
+                    if (end != e && std::isfinite(v)) { return std::clamp(v, lo, hi); }
+                }
+                return def;
+            };
+            common.tier.every      = env_u("NINFER_TIER_EVERY", common.tier.every, 0U, 64U);
+            common.tier.swaps      = env_u("NINFER_TIER_SWAPS", common.tier.swaps, 0U, 512U);
+            common.tier.decay      = env_f("NINFER_TIER_DECAY", common.tier.decay, 0.50F, 0.999F);
+            common.tier.gain_ratio = env_f("NINFER_TIER_GAIN_RATIO", common.tier.gain_ratio, 1.0F, 4.0F);
+            common.tier.min_gain   = env_f("NINFER_TIER_MIN_GAIN", common.tier.min_gain, 0.0F, 16.0F);
+            common.tier.seed_scale = env_f("NINFER_TIER_SEED_SCALE", common.tier.seed_scale, 0.0F, 2.0F);
+        }
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
         common.keep_free_bytes = 160ULL << 20;
