@@ -1,0 +1,806 @@
+{
+ "summary": {
+  "n": 86,
+  "prefix_em": 79,
+  "contains_em": 81,
+  "errors": 0,
+  "by_domain": {
+   "factual": {
+    "n": 44,
+    "prefix": 42,
+    "contains": 41
+   },
+   "code": {
+    "n": 19,
+    "prefix": 18,
+    "contains": 19
+   },
+   "math": {
+    "n": 12,
+    "prefix": 11,
+    "contains": 11
+   },
+   "prose": {
+    "n": 11,
+    "prefix": 8,
+    "contains": 10
+   }
+  }
+ },
+ "items": [
+  {
+   "id": "nfx_001",
+   "domain": "factual",
+   "question": "What is the capital city of Kenya?",
+   "answer": "Nairobi",
+   "output": " Nairobi",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_002",
+   "domain": "factual",
+   "question": "What is the capital city of Peru?",
+   "answer": "Lima",
+   "output": " Lima",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_003",
+   "domain": "factual",
+   "question": "What is the capital city of Iceland?",
+   "answer": "Reykjavik",
+   "output": " Reykjav\u00edk",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "nfx_004",
+   "domain": "factual",
+   "question": "What is the capital city of Portugal?",
+   "answer": "Lisbon",
+   "output": " Lisbon",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_005",
+   "domain": "factual",
+   "question": "What is the capital city of Finland?",
+   "answer": "Helsinki",
+   "output": " Helsinki",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_006",
+   "domain": "factual",
+   "question": "What is the capital city of Vietnam?",
+   "answer": "Hanoi",
+   "output": " The capital city of Vietnam is Hanoi.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_007",
+   "domain": "factual",
+   "question": "What is the capital city of Morocco?",
+   "answer": "Rabat",
+   "output": " The capital city of Morocco is Rabat.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_008",
+   "domain": "factual",
+   "question": "What is the capital city of New Zealand?",
+   "answer": "Wellington",
+   "output": " Wellington",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_009",
+   "domain": "factual",
+   "question": "What is the capital city of Cuba?",
+   "answer": "Havana",
+   "output": " Havana",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_010",
+   "domain": "factual",
+   "question": "What is the capital city of Egypt?",
+   "answer": "Cairo",
+   "output": " Cairo",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_011",
+   "domain": "factual",
+   "question": "Which chemical element has the symbol Sn?",
+   "answer": "Tin",
+   "output": " Tin",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_012",
+   "domain": "factual",
+   "question": "Which chemical element has the symbol K?",
+   "answer": "Potassium",
+   "output": " Potassium",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_013",
+   "domain": "factual",
+   "question": "What is the chemical symbol for iron?",
+   "answer": "Fe",
+   "output": " Fe",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_014",
+   "domain": "factual",
+   "question": "Who wrote the novel '1984'?",
+   "answer": "George Orwell",
+   "output": " George Orwell",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_015",
+   "domain": "factual",
+   "question": "Who wrote the novel 'Pride and Prejudice'?",
+   "answer": "Jane Austen",
+   "output": " Jane Austen",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_016",
+   "domain": "factual",
+   "question": "Who composed the Ninth Symphony?",
+   "answer": "Beethoven",
+   "output": " Ludwig van Beethoven",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_017",
+   "domain": "factual",
+   "question": "What is the smallest planet in the Solar System?",
+   "answer": "Mercury",
+   "output": " Mercury",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_018",
+   "domain": "factual",
+   "question": "Which planet is known as the Red Planet?",
+   "answer": "Mars",
+   "output": " Mars",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_019",
+   "domain": "factual",
+   "question": "What is the tallest mountain in the world?",
+   "answer": "Everest",
+   "output": " Mount Everest",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_020",
+   "domain": "factual",
+   "question": "Which river flows through the Grand Canyon?",
+   "answer": "Colorado",
+   "output": " The Colorado River flows through the Grand Canyon.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_021",
+   "domain": "factual",
+   "question": "In which year did the Titanic sink?",
+   "answer": "1912",
+   "output": " 1912",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_022",
+   "domain": "factual",
+   "question": "In which year did the Apollo 11 moon landing take place?",
+   "answer": "1969",
+   "output": " 1969",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_023",
+   "domain": "factual",
+   "question": "In which year did the Second World War end?",
+   "answer": "1945",
+   "output": " 1945",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_024",
+   "domain": "factual",
+   "question": "What is the SI unit of force?",
+   "answer": "Newton",
+   "output": " The SI unit of force is the newton (N).",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_025",
+   "domain": "factual",
+   "question": "What is the SI unit of frequency?",
+   "answer": "Hertz",
+   "output": " The SI unit of frequency is hertz (Hz).",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_026",
+   "domain": "factual",
+   "question": "What is the SI unit of pressure?",
+   "answer": "Pascal",
+   "output": " The SI unit of pressure is the pascal (Pa).",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_027",
+   "domain": "factual",
+   "question": "Which blood type is known as the universal donor?",
+   "answer": "O negative",
+   "output": " O negative",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_028",
+   "domain": "factual",
+   "question": "How many bones are in the adult human body?",
+   "answer": "206",
+   "output": " 206",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_029",
+   "domain": "factual",
+   "question": "Which organ produces bile?",
+   "answer": "Liver",
+   "output": " The liver produces bile.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_030",
+   "domain": "factual",
+   "question": "What is the largest organ of the human body?",
+   "answer": "Skin",
+   "output": " The skin is the largest organ of the human body.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_031",
+   "domain": "factual",
+   "question": "Who was the first person to walk on the Moon?",
+   "answer": "Neil Armstrong",
+   "output": " Neil Armstrong",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_032",
+   "domain": "factual",
+   "question": "Who proposed the theory of evolution by natural selection?",
+   "answer": "Darwin",
+   "output": " Charles Darwin",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_033",
+   "domain": "factual",
+   "question": "Who discovered penicillin?",
+   "answer": "Fleming",
+   "output": " Alexander Fleming",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_034",
+   "domain": "factual",
+   "question": "What is the speed of sound in air at 20 degrees Celsius, approximately?",
+   "answer": "343 m/s",
+   "output": " 343 meters per second",
+   "prefix": true,
+   "contains": false
+  },
+  {
+   "id": "nfx_035",
+   "domain": "factual",
+   "question": "What is the atomic number of carbon?",
+   "answer": "6",
+   "output": " 6",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_036",
+   "domain": "factual",
+   "question": "Which country has the largest population in the world?",
+   "answer": "India",
+   "output": " China",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "nfx_037",
+   "domain": "factual",
+   "question": "Which continent has the largest area?",
+   "answer": "Asia",
+   "output": " Asia",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_038",
+   "domain": "factual",
+   "question": "What is the currency of Japan?",
+   "answer": "Yen",
+   "output": " The currency of Japan is the Japanese yen.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_039",
+   "domain": "factual",
+   "question": "Who painted the Mona Lisa?",
+   "answer": "Leonardo da Vinci",
+   "output": " Leonardo da Vinci",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_040",
+   "domain": "factual",
+   "question": "What is the smallest country in the world by area?",
+   "answer": "Vatican City",
+   "output": " Vatican City",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_041",
+   "domain": "factual",
+   "question": "Which element is liquid at room temperature besides mercury?",
+   "answer": "Bromine",
+   "output": " Bromine",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_042",
+   "domain": "factual",
+   "question": "What is the chemical formula for water?",
+   "answer": "H2O",
+   "output": " H2O",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_043",
+   "domain": "factual",
+   "question": "What is the hardest natural mineral?",
+   "answer": "Diamond",
+   "output": " Diamond",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfx_044",
+   "domain": "factual",
+   "question": "What is the freezing point of water in Fahrenheit?",
+   "answer": "32",
+   "output": " 32 degrees Fahrenheit",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_001",
+   "domain": "code",
+   "question": "In Python, which built-in function returns the number of items in a container?",
+   "answer": "len",
+   "output": " len()",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_002",
+   "domain": "code",
+   "question": "In Python, which keyword defines a function?",
+   "answer": "def",
+   "output": " The keyword \"def\" is used to define a function in Python.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_003",
+   "domain": "code",
+   "question": "In JavaScript, which method converts a JSON string into an object?",
+   "answer": "JSON.parse",
+   "output": " JSON.parse()",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_004",
+   "domain": "code",
+   "question": "In C, which function allocates memory on the heap?",
+   "answer": "malloc",
+   "output": " The function malloc() allocates memory on the heap in C.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_005",
+   "domain": "code",
+   "question": "In Git, which command shows the working tree status?",
+   "answer": "git status",
+   "output": " The command 'git status' shows the working tree status.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_006",
+   "domain": "code",
+   "question": "In SQL, which clause sorts the result rows?",
+   "answer": "ORDER BY",
+   "output": " The ORDER BY clause sorts the result rows.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_007",
+   "domain": "code",
+   "question": "In Bash, which command prints the current working directory?",
+   "answer": "pwd",
+   "output": " The command is `pwd`.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_008",
+   "domain": "code",
+   "question": "In Docker, which command lists running containers?",
+   "answer": "docker ps",
+   "output": " The command to list running containers in Docker is 'docker ps'.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_009",
+   "domain": "code",
+   "question": "In Kubernetes, which command lists pods?",
+   "answer": "kubectl get pods",
+   "output": " The command to list pods in Kubernetes is \"kubectl get pods\".",
+   "prefix": false,
+   "contains": true
+  },
+  {
+   "id": "nfc_010",
+   "domain": "code",
+   "question": "In Rust, which keyword declares an immutable variable binding?",
+   "answer": "let",
+   "output": " The keyword 'let' declares an immutable variable binding in Rust.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_011",
+   "domain": "code",
+   "question": "In Go, which keyword starts a goroutine?",
+   "answer": "go",
+   "output": " The keyword \"go\" starts a goroutine in Go.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_012",
+   "domain": "code",
+   "question": "In CSS, which property sets the text color?",
+   "answer": "color",
+   "output": " The color property sets the text color in CSS.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_013",
+   "domain": "code",
+   "question": "In Python's json module, which function serializes an object to a JSON string?",
+   "answer": "json.dumps",
+   "output": " The function is json.dumps().",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_014",
+   "domain": "code",
+   "question": "In Linux, which command changes file permissions?",
+   "answer": "chmod",
+   "output": " The chmod command is used to change file permissions in Linux.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_015",
+   "domain": "code",
+   "question": "In Python, which method removes whitespace from both ends of a string?",
+   "answer": "strip",
+   "output": " The strip() method removes whitespace from both ends of a string.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_016",
+   "domain": "code",
+   "question": "In TypeScript, which keyword declares an interface?",
+   "answer": "interface",
+   "output": " The keyword \"interface\" is used to declare an interface in TypeScript.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_017",
+   "domain": "code",
+   "question": "In Vim, which command saves the file and exits?",
+   "answer": ":wq",
+   "output": " :wq",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_018",
+   "domain": "code",
+   "question": "In Python, which built-in function returns an iterator of tuples pairing elements?",
+   "answer": "zip",
+   "output": " zip()",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfc_019",
+   "domain": "code",
+   "question": "In HTTP, which status code means 'Not Found'?",
+   "answer": "404",
+   "output": " 404",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_001",
+   "domain": "math",
+   "question": "What is 17 times 23?",
+   "answer": "391",
+   "output": " 391",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_002",
+   "domain": "math",
+   "question": "What is the square root of 225?",
+   "answer": "15",
+   "output": " 15",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_003",
+   "domain": "math",
+   "question": "What is the sum of the first 50 positive integers?",
+   "answer": "1275",
+   "output": " 1275",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_004",
+   "domain": "math",
+   "question": "What is 2 to the power of 10?",
+   "answer": "1024",
+   "output": " 1024",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_005",
+   "domain": "math",
+   "question": "How many sides does a hexagon have?",
+   "answer": "6",
+   "output": " A hexagon has six sides.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "nfm_006",
+   "domain": "math",
+   "question": "What is the value of pi rounded to two decimal places?",
+   "answer": "3.14",
+   "output": " 3.14",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_007",
+   "domain": "math",
+   "question": "What is the derivative of sin(x) with respect to x?",
+   "answer": "cos",
+   "output": " cos(x)",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_008",
+   "domain": "math",
+   "question": "How many trailing zeros does 100 factorial have?",
+   "answer": "24",
+   "output": " 24",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_009",
+   "domain": "math",
+   "question": "What is the greatest common divisor of 48 and 18?",
+   "answer": "6",
+   "output": " 6",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_010",
+   "domain": "math",
+   "question": "How many degrees do the interior angles of a triangle add up to?",
+   "answer": "180",
+   "output": " 180 degrees",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_011",
+   "domain": "math",
+   "question": "What is 5 factorial?",
+   "answer": "120",
+   "output": " 120",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfm_012",
+   "domain": "math",
+   "question": "What is the least common multiple of 4 and 6?",
+   "answer": "12",
+   "output": " 12",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_001",
+   "domain": "prose",
+   "question": "In one sentence, what is the capital of Germany?",
+   "answer": "Berlin",
+   "output": " The capital of Germany is Berlin.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_002",
+   "domain": "prose",
+   "question": "In one sentence, what is the capital of Spain?",
+   "answer": "Madrid",
+   "output": " The capital of Spain is Madrid.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_003",
+   "domain": "prose",
+   "question": "In one sentence, what does the acronym GPU stand for?",
+   "answer": "Graphics Processing Unit",
+   "output": " GPU stands for Graphics Processing Unit.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_004",
+   "domain": "prose",
+   "question": "In one sentence, what is the boiling point of water in Fahrenheit at sea level?",
+   "answer": "212",
+   "output": " The boiling point of water in Fahrenheit at sea level is 212\u00b0F.",
+   "prefix": false,
+   "contains": true
+  },
+  {
+   "id": "nfp_005",
+   "domain": "prose",
+   "question": "In one sentence, which gas do plants absorb from the atmosphere?",
+   "answer": "carbon dioxide",
+   "output": " Carbon dioxide",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_006",
+   "domain": "prose",
+   "question": "In one sentence, what is the largest island in the world?",
+   "answer": "Greenland",
+   "output": " Greenland is the largest island in the world.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_007",
+   "domain": "prose",
+   "question": "In one sentence, who wrote 'The Odyssey'?",
+   "answer": "Homer",
+   "output": " Homer",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_008",
+   "domain": "prose",
+   "question": "In one sentence, what is the chemical symbol for silver?",
+   "answer": "Ag",
+   "output": " Ag",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_009",
+   "domain": "prose",
+   "question": "In one sentence, which data structure uses FIFO ordering?",
+   "answer": "queue",
+   "output": " A queue uses FIFO ordering.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "nfp_010",
+   "domain": "prose",
+   "question": "In one sentence, how many continents are there?",
+   "answer": "7",
+   "output": " There are seven continents.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "nfp_011",
+   "domain": "prose",
+   "question": "In one sentence, what is the tallest building in the world?",
+   "answer": "Burj Khalifa",
+   "output": " The tallest building in the world is the Burj Khalifa in Dubai, United Arab Emirates, standing at 828 meters (2,717 feet) tall",
+   "prefix": false,
+   "contains": true
+  }
+ ]
+}

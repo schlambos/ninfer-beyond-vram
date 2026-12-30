@@ -1,0 +1,61 @@
+== final /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer t650_cf010 chunk 256 graft off 23:02:33
+engine | Mistral 5, 1 sequences, 256 prompt rows layer by layer in spans of 2048, 1393 MiB state at most, growing with the sequences beside an elastic expert cache, 1706 MiB expert cache
+engine | Mistral 5: missing experts split between copies and 24 threads (by measured speeds)
+capacity | KV 262,144 tokens, fp8, explicit | pages 0/0 | runtime 5.10 GiB | free 566.4 MiB
+{
+ "n": 65,
+ "prefix_em": 56,
+ "contains_em": 54,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 30,
+   "prefix": 26,
+   "contains": 26
+  },
+  "code": {
+   "n": 15,
+   "prefix": 11,
+   "contains": 10
+  },
+  "math": {
+   "n": 10,
+   "prefix": 10,
+   "contains": 10
+  },
+  "prose": {
+   "n": 10,
+   "prefix": 9,
+   "contains": 8
+  }
+ }
+}
+{
+ "n": 86,
+ "prefix_em": 79,
+ "contains_em": 81,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 44,
+   "prefix": 42,
+   "contains": 41
+  },
+  "code": {
+   "n": 19,
+   "prefix": 18,
+   "contains": 19
+  },
+  "math": {
+   "n": 12,
+   "prefix": 11,
+   "contains": 11
+  },
+  "prose": {
+   "n": 11,
+   "prefix": 8,
+   "contains": 10
+  }
+ }
+}
+FINAL_DONE off 23:03:16

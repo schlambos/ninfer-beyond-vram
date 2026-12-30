@@ -1,0 +1,617 @@
+{
+ "summary": {
+  "n": 65,
+  "prefix_em": 58,
+  "contains_em": 56,
+  "errors": 0,
+  "by_domain": {
+   "factual": {
+    "n": 30,
+    "prefix": 28,
+    "contains": 27
+   },
+   "code": {
+    "n": 15,
+    "prefix": 11,
+    "contains": 11
+   },
+   "math": {
+    "n": 10,
+    "prefix": 10,
+    "contains": 10
+   },
+   "prose": {
+    "n": 10,
+    "prefix": 9,
+    "contains": 8
+   }
+  }
+ },
+ "items": [
+  {
+   "id": "fqa_001",
+   "domain": "factual",
+   "question": "What is the capital city of Kazakhstan?",
+   "answer": "Astana",
+   "output": " Astana",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_002",
+   "domain": "factual",
+   "question": "What is the capital city of Burundi?",
+   "answer": "Gitega",
+   "output": " Gitega",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_003",
+   "domain": "factual",
+   "question": "Which chemical element has the symbol W?",
+   "answer": "Tungsten",
+   "output": " Tungsten",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_004",
+   "domain": "factual",
+   "question": "Who wrote the novel 'One Hundred Years of Solitude'?",
+   "answer": "Gabriel Garcia Marquez",
+   "output": " Gabriel Garc\u00eda M\u00e1rquez",
+   "prefix": true,
+   "contains": false
+  },
+  {
+   "id": "fqa_005",
+   "domain": "factual",
+   "question": "What is the tallest mountain in North America?",
+   "answer": "Denali",
+   "output": " Denali",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_006",
+   "domain": "factual",
+   "question": "In which year did the Berlin Wall fall?",
+   "answer": "1989",
+   "output": " 1989",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_007",
+   "domain": "factual",
+   "question": "What is the chemical formula of sulfuric acid?",
+   "answer": "H2SO4",
+   "output": " H2SO4",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_008",
+   "domain": "factual",
+   "question": "Which planet has the largest mass in the Solar System?",
+   "answer": "Jupiter",
+   "output": " Jupiter",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_009",
+   "domain": "factual",
+   "question": "Who developed the shortest-path algorithm named after him in 1956?",
+   "answer": "Dijkstra",
+   "output": " Edsger Dijkstra",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_010",
+   "domain": "factual",
+   "question": "What is the capital city of Australia?",
+   "answer": "Canberra",
+   "output": " Canberra",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_011",
+   "domain": "factual",
+   "question": "Which vitamin is also known as ascorbic acid?",
+   "answer": "Vitamin C",
+   "output": " Vitamin C",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_012",
+   "domain": "factual",
+   "question": "What is the SI unit of electrical resistance?",
+   "answer": "Ohm",
+   "output": " Ohm",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_013",
+   "domain": "factual",
+   "question": "Which astronomer proposed the heliocentric model in 1543?",
+   "answer": "Copernicus",
+   "output": " Nicolaus Copernicus",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_014",
+   "domain": "factual",
+   "question": "What is the capital city of Canada?",
+   "answer": "Ottawa",
+   "output": " Ottawa",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_015",
+   "domain": "factual",
+   "question": "Which river flows through the city of Cairo?",
+   "answer": "Nile",
+   "output": " The Nile River flows through the city of Cairo.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_016",
+   "domain": "factual",
+   "question": "What does the acronym LASER stand for?",
+   "answer": "Light Amplification by Stimulated Emission of Radiation",
+   "output": " Light Amplification by Stimulated Emission of Radiation",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_017",
+   "domain": "factual",
+   "question": "Which country hosted the 2016 Summer Olympics?",
+   "answer": "Brazil",
+   "output": " Brazil",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_018",
+   "domain": "factual",
+   "question": "What is the chemical symbol of gold?",
+   "answer": "Au",
+   "output": " Au",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_019",
+   "domain": "factual",
+   "question": "Who painted 'The Starry Night'?",
+   "answer": "Van Gogh",
+   "output": " Vincent van Gogh",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_020",
+   "domain": "factual",
+   "question": "What is the largest ocean on Earth?",
+   "answer": "Pacific",
+   "output": " The Pacific Ocean is the largest ocean on Earth.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_021",
+   "domain": "factual",
+   "question": "Which mathematical decomposition is named after its inventor and is used for least squares?",
+   "answer": "SVD",
+   "output": " The Cholesky decomposition is named after Andr\u00e9-Louis Cholesky and is used for least squares.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "fqa_022",
+   "domain": "factual",
+   "question": "What is the capital city of Japan?",
+   "answer": "Tokyo",
+   "output": " Tokyo",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_023",
+   "domain": "factual",
+   "question": "Which gas makes up about 78 percent of Earth's atmosphere?",
+   "answer": "Nitrogen",
+   "output": " Nitrogen",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_024",
+   "domain": "factual",
+   "question": "In which city is the headquarters of the United Nations?",
+   "answer": "New York",
+   "output": " New York City",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_025",
+   "domain": "factual",
+   "question": "What is the half-life of carbon-14 in years, approximately?",
+   "answer": "5730",
+   "output": " 5,730 years",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "fqa_026",
+   "domain": "factual",
+   "question": "Which treaty ended the First World War with Germany?",
+   "answer": "Treaty of Versailles",
+   "output": " The Treaty of Versailles",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_027",
+   "domain": "factual",
+   "question": "What is the capital city of Norway?",
+   "answer": "Oslo",
+   "output": " Oslo",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_028",
+   "domain": "factual",
+   "question": "Which organ in the human body produces insulin?",
+   "answer": "Pancreas",
+   "output": " The pancreas",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_029",
+   "domain": "factual",
+   "question": "What is the name of the first artificial satellite?",
+   "answer": "Sputnik",
+   "output": " Sputnik 1",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "fqa_030",
+   "domain": "factual",
+   "question": "Which programming language was designed by Guido van Rossum?",
+   "answer": "Python",
+   "output": " Python",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_001",
+   "domain": "code",
+   "question": "In CadQuery, which Workplane method bevels selected edges by a specified distance?",
+   "answer": "chamfer",
+   "output": " The chamfer method bevels selected edges by a specified distance.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_002",
+   "domain": "code",
+   "question": "In Blender's Python API, which attribute selects the render engine of a scene?",
+   "answer": "scene.render.engine",
+   "output": " The attribute is scene.render.engine.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_003",
+   "domain": "code",
+   "question": "In Blender's Python API, which method links an object into a collection?",
+   "answer": "collection.objects.link",
+   "output": " The method is collection.objects.link(obj).",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_004",
+   "domain": "code",
+   "question": "In C++, which standard library function allocates aligned host memory for SYCL-style device access?",
+   "answer": "malloc_host",
+   "output": " The function is std::aligned_alloc.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "codeqa_005",
+   "domain": "code",
+   "question": "In C++20, which standard library synchronization primitive is named after a reusable barrier?",
+   "answer": "std::barrier",
+   "output": " std::barrier",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_006",
+   "domain": "code",
+   "question": "In Python's asyncio, which function runs a coroutine to completion?",
+   "answer": "asyncio.run",
+   "output": " asyncio.run()",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_007",
+   "domain": "code",
+   "question": "In PyTorch, which function computes the softmax of a tensor?",
+   "answer": "torch.softmax",
+   "output": " The softmax function in PyTorch is torch.softmax().",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_008",
+   "domain": "code",
+   "question": "In numpy, which function returns the indices that would sort an array?",
+   "answer": "argsort",
+   "output": " The function is argsort().",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_009",
+   "domain": "code",
+   "question": "In Git, which command records a snapshot of the staged changes?",
+   "answer": "git commit",
+   "output": " The commit command records a snapshot of the staged changes.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "codeqa_010",
+   "domain": "code",
+   "question": "In SQL, which clause filters grouped rows?",
+   "answer": "HAVING",
+   "output": " The HAVING clause filters grouped rows in SQL.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_011",
+   "domain": "code",
+   "question": "In CUDA, which function launches a kernel on a stream?",
+   "answer": "cudaLaunchKernel",
+   "output": " The function is cudaLaunchKernel.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_012",
+   "domain": "code",
+   "question": "In llama.cpp's ggml, which quantization type stores 32 int8 values and an FP16 scale per block?",
+   "answer": "Q8_0",
+   "output": " Q4_0",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "codeqa_013",
+   "domain": "code",
+   "question": "In Hugging Face tokenizers, which file format stores a tokenizer's vocabulary and merges?",
+   "answer": "tokenizer.json",
+   "output": " The file format is JSON.",
+   "prefix": false,
+   "contains": false
+  },
+  {
+   "id": "codeqa_014",
+   "domain": "code",
+   "question": "In CMake, which command adds a subdirectory to the build?",
+   "answer": "add_subdirectory",
+   "output": " The add_subdirectory command adds a subdirectory to the build.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "codeqa_015",
+   "domain": "code",
+   "question": "In Linux, which system call maps a file into memory?",
+   "answer": "mmap",
+   "output": " The mmap system call maps a file into memory in Linux.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_001",
+   "domain": "math",
+   "question": "What is the derivative of x^3 with respect to x?",
+   "answer": "3x^2",
+   "output": " 3x^2",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_002",
+   "domain": "math",
+   "question": "What is the sum of the first 100 positive integers?",
+   "answer": "5050",
+   "output": " 5050",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_003",
+   "domain": "math",
+   "question": "What is the value of the determinant of the 2x2 identity matrix?",
+   "answer": "1",
+   "output": " 1",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_004",
+   "domain": "math",
+   "question": "How many bits are in a byte?",
+   "answer": "8",
+   "output": " 8",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_005",
+   "domain": "math",
+   "question": "What is 12 factorial?",
+   "answer": "479001600",
+   "output": " 479001600",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_006",
+   "domain": "math",
+   "question": "What is the square root of 144?",
+   "answer": "12",
+   "output": " 12",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_007",
+   "domain": "math",
+   "question": "What is the base-2 logarithm of 1024?",
+   "answer": "10",
+   "output": " 10",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_008",
+   "domain": "math",
+   "question": "What is the smallest prime number?",
+   "answer": "2",
+   "output": " 2",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_009",
+   "domain": "math",
+   "question": "What is the integral of 1/x dx?",
+   "answer": "ln",
+   "output": " ln|x| + C",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "mathqa_010",
+   "domain": "math",
+   "question": "How many degrees are in a right angle?",
+   "answer": "90",
+   "output": " 90 degrees",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_001",
+   "domain": "prose",
+   "question": "In one sentence, what is the capital of France?",
+   "answer": "Paris",
+   "output": " The capital of France is Paris.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_002",
+   "domain": "prose",
+   "question": "In one sentence, what is photosynthesis?",
+   "answer": "the conversion of light energy into chemical energy",
+   "output": " Photosynthesis is the process by which plants use sunlight to convert carbon dioxide and water into glucose and oxygen.",
+   "prefix": true,
+   "contains": false
+  },
+  {
+   "id": "prose_003",
+   "domain": "prose",
+   "question": "In one sentence, what does the acronym CPU stand for?",
+   "answer": "Central Processing Unit",
+   "output": " CPU stands for Central Processing Unit, the brain of a computer that executes instructions and performs calculations.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_004",
+   "domain": "prose",
+   "question": "In one sentence, who wrote the play 'Hamlet'?",
+   "answer": "William Shakespeare",
+   "output": " William Shakespeare",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_005",
+   "domain": "prose",
+   "question": "In one sentence, what is the boiling point of water at sea level in Celsius?",
+   "answer": "100",
+   "output": " 100 degrees Celsius",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_006",
+   "domain": "prose",
+   "question": "In one sentence, what is the largest mammal?",
+   "answer": "blue whale",
+   "output": " The largest mammal is the blue whale.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_007",
+   "domain": "prose",
+   "question": "In one sentence, what is the capital of Italy?",
+   "answer": "Rome",
+   "output": " The capital of Italy is Rome.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_008",
+   "domain": "prose",
+   "question": "In one sentence, what is the chemical symbol for sodium?",
+   "answer": "Na",
+   "output": " Na",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_009",
+   "domain": "prose",
+   "question": "In one sentence, which data structure uses LIFO ordering?",
+   "answer": "stack",
+   "output": " A stack uses LIFO (Last In, First Out) ordering.",
+   "prefix": true,
+   "contains": true
+  },
+  {
+   "id": "prose_010",
+   "domain": "prose",
+   "question": "In one sentence, what is the speed of light in vacuum, approximately?",
+   "answer": "300000 km/s",
+   "output": " The speed of light in vacuum is approximately 299,792,458 meters per second.",
+   "prefix": false,
+   "contains": false
+  }
+ ]
+}

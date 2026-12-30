@@ -1,8 +1,8 @@
 #!/bin/bash
-# Nano Unbound: exactbanks_g (stq-frontier/mix.py)
+# Nano Unbound: dense6 (six-bit dense from the Unbound source) with graft t650_cf010
 export NINFER_NANO_ONE_BANK=1
 BIN=/home/matt/ninfer-lab/build/ninfer-stq-graft-sm89/apps/ninfer-serve
-M=${STQ_MODEL:-/home/matt/nemochonk-opt/stq-frontier/exactbanks.ninfer}
+M=${STQ_MODEL:-/home/matt/nemochonk-opt/stq-frontier/dense6.ninfer}
 O=/home/matt/nemochonk-opt
 export LD_LIBRARY_PATH=/usr/local/cuda-13.4/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 if ss -ltn 2>/dev/null | grep -q ":8080 "; then echo "serve-stq: port 8080 is already in use; refusing to start" >&2; exit 1; fi

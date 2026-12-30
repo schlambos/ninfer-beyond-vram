@@ -162,3 +162,73 @@ with the Preview file in `inputs.sha256` from
 `WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-NInfer-all`
 revision `d9b50f5b650d0769bb54fad9eadba0c5419bdd24`. It is independent
 of the live conversion.
+
+## Quality-first pass, 2026-12-30 (`quality/`)
+
+The live artifact changed; the engine source did not. `nemochonk-opt/serve-stq.sh` now serves
+`nemochonk-opt/stq-frontier/dense6.ninfer`, every text dense tensor and the output head
+re-encoded from the Unbound source at six bits by the existing `mix.py dense6:28` recipe, with
+the graft manifest it already named (`nemochonk-opt/stq-graft/manifests/t650_cf010.json`). The
+flags are unchanged: host experts, one transfer bank, prefill chunk 256, 262,144 context, port
+8080. `deployment.sha256` lists the new launcher and artifact.
+
+### Results, both configurations with the graft, measured the same day
+
+| measurement | five-bit dense (previous live) | six-bit dense (live now) |
+|---|---|---|
+| similarity with the clean reference, corpus | 95.81 % (37,237/38,866) | 96.68 % (37,574/38,866) |
+| similarity, the reference's own answers | 96.02 % (22,506/23,438) | 96.96 % (22,724/23,437) |
+| fresh-text perplexity (15,345 positions) | 5.462482 | 5.457758 |
+| graft holdout perplexity (12,276 positions) | 4.511460 | 4.503187 |
+| the earlier 65 questions, prefix / contains | 58 / 56 | 56 / 54 |
+| 86 fresh questions, prefix / contains | 79 / 81 | 79 / 81 |
+| speed, mean of medians (`bench_quick.py` 2 x 400) | 52.39 tok/s | 49.28 tok/s |
+| expert cache / slots / hit rate | 1,860 MiB / 1,094 / 51.2 % | 1,368 MiB / 940 / 47.3 % |
+
+The three items whose grading differs on the earlier 65 questions: Burundi (five bits with the
+graft answers Gitega, six bits answers Bujumbura, a real regression); the SI unit of resistance
+(both answer ohm, six bits phrases it past the grader's eight-word window); PyTorch softmax (six
+bits answers `torch.nn.functional.softmax`, a different valid function). No item of the 86 fresh
+questions changed grading.
+
+### What limits the comparison
+
+- Logprobs are BF16, so the margin between the first and second choice comes in steps of 1/16 nat.
+  About 2.7 % of positions lie within one step and agree with the reference about half the time,
+  which is roughly 1.3 points of disagreement that no weight change removes.
+- Where the first choice leads by 1.0 nat or more (71.6 % of positions) agreement is 99.98 %; the
+  reference's choice is the test's second choice at 85 % of the differences.
+- Prefill chunk size (256 against 2048 rows), CPU expert arithmetic (every miss on the GPU) and
+  the reference's own launch flags (disk experts, 65,536 context, no device profile) each left the
+  count unchanged. The reference was produced on an RTX 3090 and this host is an RTX 4070 Laptop,
+  which is the part of the engine-path term that cannot be changed here.
+- The decode path does not always choose what the scoring path would: over two 300-token
+  generations the decoder differed from the teacher-forced first choice at 6 to 13 of 299
+  positions, with and without CPU expert products. The similarity figures describe the scoring
+  path.
+
+### The graft on this artifact
+
+`quality/refit.py` re-ran the existing fifteen calibration points on the six-bit artifact by dev
+NLL and selected `t650_cf010` (tau 0.650, alpha 0.244721), the manifest the STQ3 fit had selected;
+the interpolated vertex at the same tau was worse. Holdout controls: off 1.504920, on 1.504785,
+shuffled 1.505295. The dev trace behind the choice (`quality/results/margins_dense6.txt`)
+has 453 / 1,051 / 1,337 / 1,411 / 2,167 rows above tau 0.96 / 0.80 / 0.65 / 0.50 / 0.15 against
+453 / 1,047 / 1,321 / 1,408 / 2,148 in the STQ3 plan. The calibration's alpha scale is
+`alpha_full x m_act = 0.58616` at every tau.
+
+### Rebuild, refit and re-measure
+
+```bash
+cd /home/matt/nemochonk-opt/stq-frontier && ~/ninfer-lab/oqvenv-cu/bin/python -u mix.py dense6:28
+cd /home/matt/nemochonk-opt/quality
+python3 refit.py /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer dense6
+bash final.sh /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer t650_cf010 256 on
+bash deploy_final.sh /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer
+```
+
+`fresh-inputs.sha256` identifies the fresh evaluation material, with the paths it has on the
+host: the 86 questions written for this pass, committed here as `quality/fresh_questions.jsonl`
+(on the host `nemochonk-opt/quality/fresh/fresh_questions.jsonl`), and ten texts from Wikipedia,
+arXiv and CPython fetched by `quality/fetch_fresh.py` (`quality/SOURCES.md` names each source).
+The texts stay outside Git.

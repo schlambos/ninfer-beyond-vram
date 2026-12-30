@@ -1,0 +1,53 @@
+{
+ "artifact": "/home/matt/nemochonk-opt/stq-frontier/dense6.ninfer",
+ "tag": "dense6",
+ "dev": {
+  "t960_cf010": 1.5178528796050366,
+  "t960_cf025": 1.517444978313576,
+  "t960_cf050": 1.519037744968963,
+  "t800_cf010": 1.5179588958134471,
+  "t800_cf025": 1.5180169542389017,
+  "t800_cf050": 1.5178351448984484,
+  "t650_cf010": 1.5174445171692494,
+  "t650_cf025": 1.518333807380776,
+  "t650_cf050": 1.5191639959925527,
+  "t500_cf010": 1.517913651397426,
+  "t500_cf025": 1.5176101131338111,
+  "t500_cf050": 1.5182323537884603,
+  "t150_cf010": 1.5175750729950355,
+  "t150_cf025": 1.517647732106331,
+  "t150_cf050": 1.5220729582608106,
+  "vertex": 1.5179863403202842
+ },
+ "dev_base": 1.5180012846191522,
+ "selected": "t650_cf010",
+ "manifest": {
+  "engram_file": "/home/matt/engram-donor/ds41-l1/model-00047-of-00048.safetensors",
+  "donor_vocab": "/home/matt/engram-donor/ds41-l1-ninfer",
+  "meta_json": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/ds41_engram_meta.json",
+  "token_map": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/ds41_token_map.bin",
+  "kv_bin": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/slot0_kv_f16.bin",
+  "gate_bin": "/home/matt/engram-donor/nxtlvl-v3/basalt_pr3932/slot0_gate_f32.bin",
+  "alpha": [
+   0.244721,
+   0.0
+  ],
+  "tau": [
+   0.65,
+   0.0
+  ],
+  "stream_mask": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "window_tokens": 16,
+  "mode": "true",
+  "ram_mib": 0
+ },
+ "held_out": {
+  "off": 1.5049202754967481,
+  "on": 1.5047853510632923,
+  "shuffled": 1.5052946814505972
+ }
+}

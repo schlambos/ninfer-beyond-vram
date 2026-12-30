@@ -1,0 +1,76 @@
+== base256  19:35:24
+engine | Mistral 5, 1 sequences, 256 prompt rows layer by layer in spans of 2048, 1393 MiB state at most, growing with the sequences beside an elastic expert cache, 2198 MiB expert cache
+engine | Mistral 5: missing experts split between copies and 24 threads (by measured speeds)
+capacity | KV 262,144 tokens, fp8, explicit | pages 0/0 | runtime 5.58 GiB | free 566.4 MiB
+corpus:
+agreement 95.81 % (37238/38866)
+mean NLL ref 1.4129 test 1.4160 over 38866 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  56.71 % (473/834)    2.1 % of positions   22.2 % of differences
+  [0.05,  0.10):  50.87 % (117/230)    0.6 % of positions    6.9 % of differences
+  [0.10,  0.20):  66.13 % (1232/1863)    4.8 % of positions   38.8 % of differences
+  [0.20,  0.50):  86.07 % (2688/3123)    8.0 % of positions   26.7 % of differences
+  [0.50,  1.00):  98.34 % (4913/4996)   12.9 % of positions    5.1 % of differences
+  [1.00, 1000000000.00):  99.98 % (27815/27820)   71.6 % of positions    0.3 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 7 (0.4 %)
+  rank 2: 1388 (85.3 %)
+  rank 3: 194 (11.9 %)
+  rank 4: 33 (2.0 %)
+  rank 5: 6 (0.4 %)
+own answers:
+agreement 96.04 % (22508/23437)
+mean NLL ref 0.4322 test 0.4404 over 23437 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  60.75 % (260/428)    1.8 % of positions   18.1 % of differences
+  [0.05,  0.10):  45.00 % (18/40)    0.2 % of positions    2.4 % of differences
+  [0.10,  0.20):  61.94 % (472/762)    3.3 % of positions   31.2 % of differences
+  [0.20,  0.50):  78.24 % (1104/1411)    6.0 % of positions   33.0 % of differences
+  [0.50,  1.00):  94.61 % (2160/2283)    9.7 % of positions   13.2 % of differences
+  [1.00, 1000000000.00):  99.90 % (18494/18513)   79.0 % of positions    2.0 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 2 (0.2 %)
+  rank 2: 823 (88.6 %)
+  rank 3: 83 (8.9 %)
+  rank 4: 15 (1.6 %)
+  rank 5: 6 (0.6 %)
+== chunk4096 --prefill-chunk 4096 19:44:14
+engine | Mistral 5, 1 sequences, 2048 prompt rows layer by layer in spans of 8192, 1393 MiB state at most, growing with the sequences beside an elastic expert cache, 1920 MiB expert cache
+engine | Mistral 5: missing experts split between copies and 24 threads (by measured speeds)
+capacity | KV 262,144 tokens, fp8, explicit | pages 0/0 | runtime 5.59 GiB | free 564.4 MiB
+corpus:
+agreement 95.81 % (37238/38866)
+mean NLL ref 1.4129 test 1.4160 over 38866 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  56.71 % (473/834)    2.1 % of positions   22.2 % of differences
+  [0.05,  0.10):  50.87 % (117/230)    0.6 % of positions    6.9 % of differences
+  [0.10,  0.20):  66.13 % (1232/1863)    4.8 % of positions   38.8 % of differences
+  [0.20,  0.50):  86.07 % (2688/3123)    8.0 % of positions   26.7 % of differences
+  [0.50,  1.00):  98.34 % (4913/4996)   12.9 % of positions    5.1 % of differences
+  [1.00, 1000000000.00):  99.98 % (27815/27820)   71.6 % of positions    0.3 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 7 (0.4 %)
+  rank 2: 1388 (85.3 %)
+  rank 3: 194 (11.9 %)
+  rank 4: 33 (2.0 %)
+  rank 5: 6 (0.4 %)
+own answers:
+agreement 96.04 % (22508/23437)
+mean NLL ref 0.4322 test 0.4404 over 23437 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  60.75 % (260/428)    1.8 % of positions   18.1 % of differences
+  [0.05,  0.10):  45.00 % (18/40)    0.2 % of positions    2.4 % of differences
+  [0.10,  0.20):  61.94 % (472/762)    3.3 % of positions   31.2 % of differences
+  [0.20,  0.50):  78.24 % (1104/1411)    6.0 % of positions   33.0 % of differences
+  [0.50,  1.00):  94.61 % (2160/2283)    9.7 % of positions   13.2 % of differences
+  [1.00, 1000000000.00):  99.90 % (18494/18513)   79.0 % of positions    2.0 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 2 (0.2 %)
+  rank 2: 823 (88.6 %)
+  rank 3: 83 (8.9 %)
+  rank 4: 15 (1.6 %)
+  rank 5: 6 (0.6 %)
+== chunk2048 --prefill-chunk 2048 19:53:04
+engine | Mistral 5, 1 sequences, 2048 prompt rows layer by layer in spans of 8192, 1393 MiB state at most, growing with the sequences beside an elastic expert cache, 1920 MiB expert cache
+engine | Mistral 5: missing experts split between copies and 24 threads (by measured speeds)
+capacity | KV 262,144 tokens, fp8, explicit | pages 0/0 | runtime 5.59 GiB | free 564.4 MiB

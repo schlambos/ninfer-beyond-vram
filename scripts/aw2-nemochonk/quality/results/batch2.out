@@ -1,0 +1,166 @@
+== live grafted 20:37:30
+{
+ "n": 86,
+ "prefix_em": 79,
+ "contains_em": 81,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 44,
+   "prefix": 42,
+   "contains": 41
+  },
+  "code": {
+   "n": 19,
+   "prefix": 18,
+   "contains": 19
+  },
+  "math": {
+   "n": 12,
+   "prefix": 11,
+   "contains": 11
+  },
+  "prose": {
+   "n": 11,
+   "prefix": 8,
+   "contains": 10
+  }
+ }
+}
+{
+ "n": 65,
+ "prefix_em": 58,
+ "contains_em": 56,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 30,
+   "prefix": 28,
+   "contains": 27
+  },
+  "code": {
+   "n": 15,
+   "prefix": 11,
+   "contains": 11
+  },
+  "math": {
+   "n": 10,
+   "prefix": 10,
+   "contains": 10
+  },
+  "prose": {
+   "n": 10,
+   "prefix": 9,
+   "contains": 8
+  }
+ }
+}
+parsed 10 done-lines for 10 requests
+     code: median   51.90  [50.6, 53.2]
+    story: median   52.65  [51.4, 53.9]
+ thinking: median   51.90  [51.0, 52.8]
+  chinese: median   53.10  [51.9, 54.3]
+   french: median   52.40  [51.3, 53.5]
+MEAN of medians: 52.39 tok/s (min 50.6, max 54.3)
+MTP: 0/10 requests drafted; accepted 0/0 = 0.0%
+experts: 624303/1220240 hit = 51.2%; slots 1094; moved 332.1 GiB; cpu_routes 464614; miss_read 0.00 GiB
+generated 300 tokens; prompt tokens 1070 scored 1370
+decode choice equals scored first choice at 291/299 generated positions
+first differing positions: [36, 85, 91, 146, 215, 227, 275, 288]
+generated 300 tokens; prompt tokens 1241 scored 1541
+decode choice equals scored first choice at 287/299 generated positions
+first differing positions: [15, 56, 59, 69, 75, 85, 119, 133, 183, 215]
+corpus:
+agreement 95.81 % (37237/38866)
+mean NLL ref 1.4129 test 1.4153 over 38866 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  58.57 % (509/869)    2.2 % of positions   22.1 % of differences
+  [0.05,  0.10):  54.09 % (139/257)    0.7 % of positions    7.2 % of differences
+  [0.10,  0.20):  65.38 % (1165/1782)    4.6 % of positions   37.9 % of differences
+  [0.20,  0.50):  86.19 % (2728/3165)    8.1 % of positions   26.8 % of differences
+  [0.50,  1.00):  98.23 % (4892/4980)   12.8 % of positions    5.4 % of differences
+  [1.00, 1000000000.00):  99.97 % (27804/27813)   71.6 % of positions    0.6 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 11 (0.7 %)
+  rank 2: 1396 (85.7 %)
+  rank 3: 178 (10.9 %)
+  rank 4: 33 (2.0 %)
+  rank 5: 11 (0.7 %)
+own answers:
+agreement 96.02 % (22506/23438)
+mean NLL ref 0.4322 test 0.4406 over 23438 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  57.51 % (226/393)    1.7 % of positions   17.9 % of differences
+  [0.05,  0.10):  50.00 % (22/44)    0.2 % of positions    2.4 % of differences
+  [0.10,  0.20):  63.71 % (502/788)    3.4 % of positions   30.7 % of differences
+  [0.20,  0.50):  79.26 % (1116/1408)    6.0 % of positions   31.3 % of differences
+  [0.50,  1.00):  94.16 % (2178/2313)    9.9 % of positions   14.5 % of differences
+  [1.00, 1000000000.00):  99.84 % (18462/18492)   78.9 % of positions    3.2 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 2 (0.2 %)
+  rank 2: 820 (88.0 %)
+  rank 3: 83 (8.9 %)
+  rank 4: 23 (2.5 %)
+  rank 5: 4 (0.4 %)
+== live ungrafted 20:49:49
+{
+ "n": 86,
+ "prefix_em": 79,
+ "contains_em": 81,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 44,
+   "prefix": 42,
+   "contains": 41
+  },
+  "code": {
+   "n": 19,
+   "prefix": 18,
+   "contains": 19
+  },
+  "math": {
+   "n": 12,
+   "prefix": 11,
+   "contains": 11
+  },
+  "prose": {
+   "n": 11,
+   "prefix": 8,
+   "contains": 10
+  }
+ }
+}
+{
+ "n": 65,
+ "prefix_em": 57,
+ "contains_em": 54,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 30,
+   "prefix": 27,
+   "contains": 26
+  },
+  "code": {
+   "n": 15,
+   "prefix": 11,
+   "contains": 10
+  },
+  "math": {
+   "n": 10,
+   "prefix": 10,
+   "contains": 10
+  },
+  "prose": {
+   "n": 10,
+   "prefix": 9,
+   "contains": 8
+  }
+ }
+}
+fresh fresh_live exit 0 overall                            15345        1.697903        5.462482
+fresh fresh_live_off exit 0 overall                            15345        1.698898        5.467917
+ho ho_live exit 0 overall                            12276        1.506621        4.511460
+ho ho_live_off exit 0 overall                            12276        1.507550        4.515654
+BATCH2_DONE 20:58:24

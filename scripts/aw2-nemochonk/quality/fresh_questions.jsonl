@@ -1,0 +1,86 @@
+{"id": "nfx_001", "domain": "factual", "question": "What is the capital city of Kenya?", "answer": "Nairobi"}
+{"id": "nfx_002", "domain": "factual", "question": "What is the capital city of Peru?", "answer": "Lima"}
+{"id": "nfx_003", "domain": "factual", "question": "What is the capital city of Iceland?", "answer": "Reykjavik"}
+{"id": "nfx_004", "domain": "factual", "question": "What is the capital city of Portugal?", "answer": "Lisbon"}
+{"id": "nfx_005", "domain": "factual", "question": "What is the capital city of Finland?", "answer": "Helsinki"}
+{"id": "nfx_006", "domain": "factual", "question": "What is the capital city of Vietnam?", "answer": "Hanoi"}
+{"id": "nfx_007", "domain": "factual", "question": "What is the capital city of Morocco?", "answer": "Rabat"}
+{"id": "nfx_008", "domain": "factual", "question": "What is the capital city of New Zealand?", "answer": "Wellington"}
+{"id": "nfx_009", "domain": "factual", "question": "What is the capital city of Cuba?", "answer": "Havana"}
+{"id": "nfx_010", "domain": "factual", "question": "What is the capital city of Egypt?", "answer": "Cairo"}
+{"id": "nfx_011", "domain": "factual", "question": "Which chemical element has the symbol Sn?", "answer": "Tin"}
+{"id": "nfx_012", "domain": "factual", "question": "Which chemical element has the symbol K?", "answer": "Potassium"}
+{"id": "nfx_013", "domain": "factual", "question": "What is the chemical symbol for iron?", "answer": "Fe"}
+{"id": "nfx_014", "domain": "factual", "question": "Who wrote the novel '1984'?", "answer": "George Orwell"}
+{"id": "nfx_015", "domain": "factual", "question": "Who wrote the novel 'Pride and Prejudice'?", "answer": "Jane Austen"}
+{"id": "nfx_016", "domain": "factual", "question": "Who composed the Ninth Symphony?", "answer": "Beethoven"}
+{"id": "nfx_017", "domain": "factual", "question": "What is the smallest planet in the Solar System?", "answer": "Mercury"}
+{"id": "nfx_018", "domain": "factual", "question": "Which planet is known as the Red Planet?", "answer": "Mars"}
+{"id": "nfx_019", "domain": "factual", "question": "What is the tallest mountain in the world?", "answer": "Everest"}
+{"id": "nfx_020", "domain": "factual", "question": "Which river flows through the Grand Canyon?", "answer": "Colorado"}
+{"id": "nfx_021", "domain": "factual", "question": "In which year did the Titanic sink?", "answer": "1912"}
+{"id": "nfx_022", "domain": "factual", "question": "In which year did the Apollo 11 moon landing take place?", "answer": "1969"}
+{"id": "nfx_023", "domain": "factual", "question": "In which year did the Second World War end?", "answer": "1945"}
+{"id": "nfx_024", "domain": "factual", "question": "What is the SI unit of force?", "answer": "Newton"}
+{"id": "nfx_025", "domain": "factual", "question": "What is the SI unit of frequency?", "answer": "Hertz"}
+{"id": "nfx_026", "domain": "factual", "question": "What is the SI unit of pressure?", "answer": "Pascal"}
+{"id": "nfx_027", "domain": "factual", "question": "Which blood type is known as the universal donor?", "answer": "O negative"}
+{"id": "nfx_028", "domain": "factual", "question": "How many bones are in the adult human body?", "answer": "206"}
+{"id": "nfx_029", "domain": "factual", "question": "Which organ produces bile?", "answer": "Liver"}
+{"id": "nfx_030", "domain": "factual", "question": "What is the largest organ of the human body?", "answer": "Skin"}
+{"id": "nfx_031", "domain": "factual", "question": "Who was the first person to walk on the Moon?", "answer": "Neil Armstrong"}
+{"id": "nfx_032", "domain": "factual", "question": "Who proposed the theory of evolution by natural selection?", "answer": "Darwin"}
+{"id": "nfx_033", "domain": "factual", "question": "Who discovered penicillin?", "answer": "Fleming"}
+{"id": "nfx_034", "domain": "factual", "question": "What is the speed of sound in air at 20 degrees Celsius, approximately?", "answer": "343 m/s"}
+{"id": "nfx_035", "domain": "factual", "question": "What is the atomic number of carbon?", "answer": "6"}
+{"id": "nfx_036", "domain": "factual", "question": "Which country has the largest population in the world?", "answer": "India"}
+{"id": "nfx_037", "domain": "factual", "question": "Which continent has the largest area?", "answer": "Asia"}
+{"id": "nfx_038", "domain": "factual", "question": "What is the currency of Japan?", "answer": "Yen"}
+{"id": "nfx_039", "domain": "factual", "question": "Who painted the Mona Lisa?", "answer": "Leonardo da Vinci"}
+{"id": "nfx_040", "domain": "factual", "question": "What is the smallest country in the world by area?", "answer": "Vatican City"}
+{"id": "nfx_041", "domain": "factual", "question": "Which element is liquid at room temperature besides mercury?", "answer": "Bromine"}
+{"id": "nfx_042", "domain": "factual", "question": "What is the chemical formula for water?", "answer": "H2O"}
+{"id": "nfx_043", "domain": "factual", "question": "What is the hardest natural mineral?", "answer": "Diamond"}
+{"id": "nfx_044", "domain": "factual", "question": "What is the freezing point of water in Fahrenheit?", "answer": "32"}
+{"id": "nfc_001", "domain": "code", "question": "In Python, which built-in function returns the number of items in a container?", "answer": "len"}
+{"id": "nfc_002", "domain": "code", "question": "In Python, which keyword defines a function?", "answer": "def"}
+{"id": "nfc_003", "domain": "code", "question": "In JavaScript, which method converts a JSON string into an object?", "answer": "JSON.parse"}
+{"id": "nfc_004", "domain": "code", "question": "In C, which function allocates memory on the heap?", "answer": "malloc"}
+{"id": "nfc_005", "domain": "code", "question": "In Git, which command shows the working tree status?", "answer": "git status"}
+{"id": "nfc_006", "domain": "code", "question": "In SQL, which clause sorts the result rows?", "answer": "ORDER BY"}
+{"id": "nfc_007", "domain": "code", "question": "In Bash, which command prints the current working directory?", "answer": "pwd"}
+{"id": "nfc_008", "domain": "code", "question": "In Docker, which command lists running containers?", "answer": "docker ps"}
+{"id": "nfc_009", "domain": "code", "question": "In Kubernetes, which command lists pods?", "answer": "kubectl get pods"}
+{"id": "nfc_010", "domain": "code", "question": "In Rust, which keyword declares an immutable variable binding?", "answer": "let"}
+{"id": "nfc_011", "domain": "code", "question": "In Go, which keyword starts a goroutine?", "answer": "go"}
+{"id": "nfc_012", "domain": "code", "question": "In CSS, which property sets the text color?", "answer": "color"}
+{"id": "nfc_013", "domain": "code", "question": "In Python's json module, which function serializes an object to a JSON string?", "answer": "json.dumps"}
+{"id": "nfc_014", "domain": "code", "question": "In Linux, which command changes file permissions?", "answer": "chmod"}
+{"id": "nfc_015", "domain": "code", "question": "In Python, which method removes whitespace from both ends of a string?", "answer": "strip"}
+{"id": "nfc_016", "domain": "code", "question": "In TypeScript, which keyword declares an interface?", "answer": "interface"}
+{"id": "nfc_017", "domain": "code", "question": "In Vim, which command saves the file and exits?", "answer": ":wq"}
+{"id": "nfc_018", "domain": "code", "question": "In Python, which built-in function returns an iterator of tuples pairing elements?", "answer": "zip"}
+{"id": "nfc_019", "domain": "code", "question": "In HTTP, which status code means 'Not Found'?", "answer": "404"}
+{"id": "nfm_001", "domain": "math", "question": "What is 17 times 23?", "answer": "391"}
+{"id": "nfm_002", "domain": "math", "question": "What is the square root of 225?", "answer": "15"}
+{"id": "nfm_003", "domain": "math", "question": "What is the sum of the first 50 positive integers?", "answer": "1275"}
+{"id": "nfm_004", "domain": "math", "question": "What is 2 to the power of 10?", "answer": "1024"}
+{"id": "nfm_005", "domain": "math", "question": "How many sides does a hexagon have?", "answer": "6"}
+{"id": "nfm_006", "domain": "math", "question": "What is the value of pi rounded to two decimal places?", "answer": "3.14"}
+{"id": "nfm_007", "domain": "math", "question": "What is the derivative of sin(x) with respect to x?", "answer": "cos"}
+{"id": "nfm_008", "domain": "math", "question": "How many trailing zeros does 100 factorial have?", "answer": "24"}
+{"id": "nfm_009", "domain": "math", "question": "What is the greatest common divisor of 48 and 18?", "answer": "6"}
+{"id": "nfm_010", "domain": "math", "question": "How many degrees do the interior angles of a triangle add up to?", "answer": "180"}
+{"id": "nfm_011", "domain": "math", "question": "What is 5 factorial?", "answer": "120"}
+{"id": "nfm_012", "domain": "math", "question": "What is the least common multiple of 4 and 6?", "answer": "12"}
+{"id": "nfp_001", "domain": "prose", "question": "In one sentence, what is the capital of Germany?", "answer": "Berlin"}
+{"id": "nfp_002", "domain": "prose", "question": "In one sentence, what is the capital of Spain?", "answer": "Madrid"}
+{"id": "nfp_003", "domain": "prose", "question": "In one sentence, what does the acronym GPU stand for?", "answer": "Graphics Processing Unit"}
+{"id": "nfp_004", "domain": "prose", "question": "In one sentence, what is the boiling point of water in Fahrenheit at sea level?", "answer": "212"}
+{"id": "nfp_005", "domain": "prose", "question": "In one sentence, which gas do plants absorb from the atmosphere?", "answer": "carbon dioxide"}
+{"id": "nfp_006", "domain": "prose", "question": "In one sentence, what is the largest island in the world?", "answer": "Greenland"}
+{"id": "nfp_007", "domain": "prose", "question": "In one sentence, who wrote 'The Odyssey'?", "answer": "Homer"}
+{"id": "nfp_008", "domain": "prose", "question": "In one sentence, what is the chemical symbol for silver?", "answer": "Ag"}
+{"id": "nfp_009", "domain": "prose", "question": "In one sentence, which data structure uses FIFO ordering?", "answer": "queue"}
+{"id": "nfp_010", "domain": "prose", "question": "In one sentence, how many continents are there?", "answer": "7"}
+{"id": "nfp_011", "domain": "prose", "question": "In one sentence, what is the tallest building in the world?", "answer": "Burj Khalifa"}

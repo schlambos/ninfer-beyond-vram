@@ -1,0 +1,58 @@
+== trace_eval live /home/matt/nemochonk-opt/stq-frontier/exactbanks.ninfer 20:58:24
+{
+ "n": 65,
+ "prefix_em": 58,
+ "contains_em": 56,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 30,
+   "prefix": 28,
+   "contains": 27
+  },
+  "code": {
+   "n": 15,
+   "prefix": 11,
+   "contains": 11
+  },
+  "math": {
+   "n": 10,
+   "prefix": 10,
+   "contains": 10
+  },
+  "prose": {
+   "n": 10,
+   "prefix": 9,
+   "contains": 8
+  }
+ }
+}
+{
+ "n": 86,
+ "prefix_em": 79,
+ "contains_em": 81,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 44,
+   "prefix": 42,
+   "contains": 41
+  },
+  "code": {
+   "n": 19,
+   "prefix": 18,
+   "contains": 19
+  },
+  "math": {
+   "n": 12,
+   "prefix": 11,
+   "contains": 11
+  },
+  "prose": {
+   "n": 11,
+   "prefix": 8,
+   "contains": 10
+  }
+ }
+}
+evaluated rows 2257 fires 366 mean active gate 0.322263

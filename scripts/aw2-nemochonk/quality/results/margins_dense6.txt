@@ -1,0 +1,6 @@
+rows 25575
+tau 0.96: n_active   453 (plan   453)  m_act 0.024218 (plan 0.024015)  alpha_full x m_act in the plan 0.58616
+tau 0.80: n_active  1051 (plan  1047)  m_act 0.129757 (plan 0.129118)  alpha_full x m_act in the plan 0.58616
+tau 0.65: n_active  1337 (plan  1321)  m_act 0.238682 (plan 0.239521)  alpha_full x m_act in the plan 0.58616
+tau 0.50: n_active  1411 (plan  1408)  m_act 0.373709 (plan 0.371525)  alpha_full x m_act in the plan 0.58616
+tau 0.15: n_active  2167 (plan  2148)  m_act 0.502345 (plan 0.503100)  alpha_full x m_act in the plan 0.58616

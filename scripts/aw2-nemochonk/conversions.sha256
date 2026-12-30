@@ -1,5 +1,6 @@
 6ec91bb8b4f78a51ee7fcae926f7cce560b8f93f7c7d5e2f25a563a96877e977  nemochonk-opt/stq-frontier/dense6.ninfer
 180b31c8e0193796234a848cf0990fe10c7a4abda177c9d59b7c05a0ed55dc7b  nemochonk-opt/stq-frontier/embed.ninfer
+7bd37d1303580f67a8423e68fdb8f565f57c4db2a2229b110856a0421f3cb926  nemochonk-opt/stq-frontier/exactbanks.ninfer
 61ef0dea7a359d06e09a4e00a657f6a634bb4eb65799fcab137240178c0ed1b2  nemochonk-opt/stq-frontier/half.ninfer
 34725c12dbcc92c587c69597e94ed9d0d5a38c3a7c1f2816fae767ada3599e2d  ninfer-lab/models/stq/Mistral-5-Nano-95B-A7B-Unbound-OrbitQuant-STQ-2.5bit-ninferall-v4.ninfer
 e628db014a058b42be9e6895abb010e622b92cde2f400976956641d2ada1db83  ninfer-lab/models/stq3/Mistral-5-Nano-95B-A7B-Unbound-OrbitQuant-STQ-3bit-ninferall-v4.ninfer

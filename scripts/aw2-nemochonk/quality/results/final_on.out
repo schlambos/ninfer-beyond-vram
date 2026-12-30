@@ -1,0 +1,110 @@
+== final /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer t650_cf010 chunk 256 graft on 22:45:41
+engine | Mistral 5, 1 sequences, 256 prompt rows, 1393 MiB state at most, growing with the sequences beside an elastic expert cache, 1368 MiB expert cache
+engine | Mistral 5: missing experts split between copies and 24 threads (by measured speeds)
+capacity | KV 262,144 tokens, fp8, explicit | pages 0/0 | runtime 4.77 GiB | free 566.4 MiB
+{
+ "n": 65,
+ "prefix_em": 56,
+ "contains_em": 54,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 30,
+   "prefix": 26,
+   "contains": 26
+  },
+  "code": {
+   "n": 15,
+   "prefix": 11,
+   "contains": 10
+  },
+  "math": {
+   "n": 10,
+   "prefix": 10,
+   "contains": 10
+  },
+  "prose": {
+   "n": 10,
+   "prefix": 9,
+   "contains": 8
+  }
+ }
+}
+{
+ "n": 86,
+ "prefix_em": 79,
+ "contains_em": 81,
+ "errors": 0,
+ "by_domain": {
+  "factual": {
+   "n": 44,
+   "prefix": 42,
+   "contains": 41
+  },
+  "code": {
+   "n": 19,
+   "prefix": 18,
+   "contains": 19
+  },
+  "math": {
+   "n": 12,
+   "prefix": 11,
+   "contains": 11
+  },
+  "prose": {
+   "n": 11,
+   "prefix": 8,
+   "contains": 10
+  }
+ }
+}
+parsed 10 done-lines for 10 requests
+     code: median   49.25  [49.5, 49.0]
+    story: median   49.60  [49.6, 49.6]
+ thinking: median   49.60  [50.1, 49.1]
+  chinese: median   48.80  [48.2, 49.4]
+   french: median   49.15  [49.1, 49.2]
+MEAN of medians: 49.28 tok/s (min 48.2, max 50.1)
+MTP: 0/10 requests drafted; accepted 0/0 = 0.0%
+experts: 577148/1220240 hit = 47.3%; slots 940; moved 342.9 GiB; cpu_routes 512070; miss_read 0.00 GiB
+generated 300 tokens; prompt tokens 1070 scored 1370
+decode choice equals scored first choice at 286/299 generated positions
+first differing positions: [30, 54, 104, 197, 218, 228, 254, 256, 262, 273]
+generated 300 tokens; prompt tokens 1241 scored 1541
+decode choice equals scored first choice at 293/299 generated positions
+first differing positions: [13, 153, 169, 207, 224, 239]
+corpus:
+agreement 96.68 % (37574/38866)
+mean NLL ref 1.4129 test 1.4142 over 38866 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  57.50 % (456/793)    2.0 % of positions   26.1 % of differences
+  [0.05,  0.10):  48.39 % (120/248)    0.6 % of positions    9.9 % of differences
+  [0.10,  0.20):  71.56 % (1283/1793)    4.6 % of positions   39.5 % of differences
+  [0.20,  0.50):  91.45 % (2856/3123)    8.0 % of positions   20.7 % of differences
+  [0.50,  1.00):  99.07 % (4990/5037)   13.0 % of positions    3.6 % of differences
+  [1.00, 1000000000.00):  99.99 % (27869/27872)   71.7 % of positions    0.2 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 9 (0.7 %)
+  rank 2: 1124 (87.0 %)
+  rank 3: 133 (10.3 %)
+  rank 4: 23 (1.8 %)
+  rank 5: 3 (0.2 %)
+own answers:
+agreement 96.96 % (22724/23437)
+mean NLL ref 0.4322 test 0.4363 over 23437 tokens
+by test margin (top1 - top2 logprob): agreement, share of positions
+  [0.00,  0.02):  57.55 % (221/384)    1.6 % of positions   22.9 % of differences
+  [0.05,  0.10):  59.38 % (19/32)    0.1 % of positions    1.8 % of differences
+  [0.10,  0.20):  68.05 % (524/770)    3.3 % of positions   34.5 % of differences
+  [0.20,  0.50):  84.40 % (1190/1410)    6.0 % of positions   30.9 % of differences
+  [0.50,  1.00):  97.11 % (2217/2283)    9.7 % of positions    9.3 % of differences
+  [1.00, 1000000000.00):  99.97 % (18553/18558)   79.2 % of positions    0.7 % of differences
+rank of the reference's choice in the test's five most likely, among differences
+  rank >5: 1 (0.1 %)
+  rank 2: 640 (89.8 %)
+  rank 3: 55 (7.7 %)
+  rank 4: 14 (2.0 %)
+  rank 5: 3 (0.4 %)
+fresh fresh_final exit 0 overall                            15345        1.697038        5.457758
+ho ho_final exit 0 overall                            12276        1.504785        4.503187
+FINAL_DONE on 23:02:33

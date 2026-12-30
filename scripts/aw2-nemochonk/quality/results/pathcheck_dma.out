@@ -1,0 +1,7 @@
+== pathcheck_dma /home/matt/nemochonk-opt/stq-frontier/dense6.ninfer t650_cf010 23:03:16
+generated 300 tokens; prompt tokens 1070 scored 1370
+decode choice equals scored first choice at 287/299 generated positions
+first differing positions: [3, 11, 59, 70, 92, 104, 130, 131, 144, 164]
+generated 300 tokens; prompt tokens 1241 scored 1541
+decode choice equals scored first choice at 293/299 generated positions
+first differing positions: [13, 153, 169, 207, 224, 239]
