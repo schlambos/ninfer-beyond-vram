@@ -587,6 +587,7 @@ struct ExpertDelivery::Impl {
         std::int32_t hslot   = -1;
         int          rem     = 0;
         int          nchunks = 0;
+        std::uint8_t nblobs  = 0;
         bool         failed  = false;
         std::array<std::uint8_t, 64>  chunk_drive{};
         std::array<std::uint64_t, 64> chunk_bytes{};
@@ -603,6 +604,8 @@ struct ExpertDelivery::Impl {
         std::array<std::byte*, HostExpertCache::kMaxBlobs>   join_dst{};
         std::array<std::uint8_t, HostExpertCache::kMaxBlobs> join_proj{};
     };
+    std::atomic<std::uint64_t> la_bg_read_bytes{0};
+    std::atomic<std::uint64_t> la_gpu_copied_bytes{0};
     bool          la_enabled        = false;
     bool          calibrated_la     = false;
     bool          layer_la          = false;
@@ -736,6 +739,9 @@ struct ExpertDelivery::Impl {
                         }
                     } else {
                         host_cache->stage_commit(sl.hslot, /*force_main=*/false);
+                        std::uint64_t la_bytes = 0;
+                        for (std::uint8_t b = 0; b < sl.nblobs; ++b) { la_bytes += sl.blob_bytes[b]; }
+                        la_bg_read_bytes.fetch_add(la_bytes, std::memory_order_relaxed);
                     }
                     ++la_nvme_committed;
                 } else {
@@ -748,6 +754,7 @@ struct ExpertDelivery::Impl {
                 sl.hslot   = -1;
                 sl.failed  = false;
                 sl.nchunks = 0;
+                sl.nblobs  = 0;
             } else {
                 sl.hslot = -1;
             }
@@ -917,6 +924,7 @@ struct ExpertDelivery::Impl {
                 sl.hslot   = hslot;
                 sl.rem     = int(ops.size());
                 sl.nchunks = int(ops.size());
+                sl.nblobs  = std::uint8_t(blobs.size());
                 sl.failed  = false;
                 la_inflight_map[key] = std::int16_t(sidx);
                 ++la_inflight;
@@ -1208,6 +1216,7 @@ struct ExpertDelivery::Impl {
                     const std::byte* hp = host_cache->blob_data(hslot, b);
                     transfer(ls, pbase + slot_offset[b], hp, std::size_t(blobs[b].bytes),
                              cudaMemcpyHostToDevice);
+                    la_gpu_copied_bytes.fetch_add(blobs[b].bytes, std::memory_order_relaxed);
                     if (slot_size[b] > blobs[b].bytes) {
                         zero(ls, pbase + slot_offset[b] + blobs[b].bytes,
                              slot_size[b] - blobs[b].bytes);
@@ -2782,7 +2791,7 @@ struct ExpertDelivery::Impl {
                     staging_cursor = cur + cover;
                     destination += bytes;
                     within += bytes;
-                    delta.read_bytes += bytes;
+                    if (extent.memory == nullptr) { delta.read_bytes += bytes; }
                 } else {
                     if (staging_cursor == part_bytes) { submit_reads(stream); }
                     auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
@@ -2798,7 +2807,7 @@ struct ExpertDelivery::Impl {
                     staging_cursor += bytes;
                     destination += bytes;
                     within += bytes;
-                    delta.read_bytes += bytes;
+                    if (extent.memory == nullptr) { delta.read_bytes += bytes; }
                 }
             }
         }
@@ -2815,6 +2824,7 @@ struct ExpertDelivery::Impl {
             }
             for (const auto& d2d : serve_d2d_copies) {
                 transfer(stream, d2d.dst, d2d.src, d2d.bytes, cudaMemcpyDeviceToDevice);
+                delta.promoted_bytes += d2d.bytes;
             }
             serve_d2d_copies.clear();
         }
@@ -3067,6 +3077,7 @@ struct ExpertDelivery::Impl {
             // BEFORE upload_tables() + d_tables_ready / d_gu_ready / d_dn_ready!
             for (const auto& d2d : serve_d2d_copies) {
                 transfer(stream, d2d.dst, d2d.src, d2d.bytes, cudaMemcpyDeviceToDevice);
+                delta.promoted_bytes += d2d.bytes;
             }
             serve_d2d_copies.clear();
         }
@@ -3147,6 +3158,7 @@ struct ExpertDelivery::Impl {
                     any_failed = true;
                 } else {
                     for (std::uint8_t b = 0; b < sl.join_nblobs; ++b) {
+                        delta.read_bytes   += sl.blob_bytes[b];
                         delta.copied_bytes += sl.blob_bytes[b];
                     }
                 }
@@ -3155,6 +3167,7 @@ struct ExpertDelivery::Impl {
                 sl.hslot                 = -1;
                 sl.failed                = false;
                 sl.nchunks               = 0;
+                sl.nblobs                = 0;
                 sl.joined                = false;
                 sl.join_expert           = -1;
                 sl.join_nblobs           = 0;
@@ -3601,7 +3614,7 @@ struct ExpertDelivery::Impl {
                 replay.used += direct ? direct_cover(offset, bytes) : bytes;
                 destination += bytes;
                 within += bytes;
-                delta.read_bytes += bytes;
+                if (direct || extent.memory == nullptr) { delta.read_bytes += bytes; }
             }
         }
     }
@@ -3641,7 +3654,13 @@ struct ExpertDelivery::Impl {
             deferred.push_back(d);
         }
         queued.erase(queued.begin(), queued.begin() + std::ptrdiff_t(issued));
+        const auto r0 = delta.read_bytes;
+        const auto c0 = delta.copied_bytes;
         list_pieces(delta);
+        delta.cache_read_bytes   += delta.read_bytes - r0;
+        delta.round_copied_bytes += delta.copied_bytes - c0;
+        delta.round_issued       += issued;
+        delta.round_admissions   += issued;
     }
 
     // What the call's last list carries besides: the changed tables, read from their mirrors,
@@ -4452,6 +4471,8 @@ struct ExpertDelivery::Impl {
         std::size_t issued = 0;
         std::vector<FileRead> reads;
         std::vector<DirectRead> window_reads;
+        const auto round_r0 = delta.read_bytes;
+        const auto round_c0 = delta.copied_bytes;
         std::vector<StagedCopy> staged_copies;
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
         // Direct reads: the round area follows the window's two parts; `staged` counts covers.
@@ -4520,11 +4541,11 @@ struct ExpertDelivery::Impl {
                             extent, extent.offset,
                             {staging + staged + at, std::size_t(extent.bytes)}, group_of(blob),
                             reinterpret_cast<const std::uint8_t*>(extent.memory)));
+                        if (extent.memory == nullptr) { delta.read_bytes += extent.bytes; }
                         at += extent.bytes;
                     }
                     staged_copies.push_back({target, staging + staged, std::size_t(blob.bytes)});
                     staged += blob.bytes;
-                    delta.read_bytes += blob.bytes;
                 }
                 auto& written = slots[std::size_t(d.slot)].written[b];
                 if (written > blob.bytes) { zero(rounds, target + blob.bytes, written - blob.bytes); }
@@ -4558,6 +4579,10 @@ struct ExpertDelivery::Impl {
         }
         queued.erase(queued.begin(), queued.begin() + std::ptrdiff_t(issued));
         if (issued == 0) { spare_events.push_back(done); }
+        delta.cache_read_bytes   += delta.read_bytes - round_r0;
+        delta.round_copied_bytes += delta.copied_bytes - round_c0;
+        delta.round_issued       += issued;
+        delta.round_admissions   += issued;
     }
 
     // The cache slots a layer takes at most of the experts of wide calls.
@@ -4780,6 +4805,7 @@ struct ExpertDelivery::Impl {
         }
         delta.cpu_experts += cpu.size();
         delta.read_bytes += part.file_bytes;
+        delta.miss_read_bytes += part.file_bytes;
         if (options.cpu.balance) { split.computed(work_done, microseconds + read_us); }
         if (used != 0) { upload(products.p, host_products->data(), used); }
         set_cpu_flag(1, upload);
@@ -4849,8 +4875,11 @@ struct ExpertDelivery::Impl {
             part = cpu_sources(li, cpu);
             leave_to_cpu(li, request.width, needed, listed(filling_list()));
         }
+        const auto read_before   = delta.read_bytes;
         const auto copied_before = delta.copied_bytes;
         list_pieces(delta);
+        delta.miss_read_bytes     += delta.read_bytes - read_before;
+        delta.demand_copied_bytes += delta.copied_bytes - copied_before;
         if (!wide) { list_rounds(delta); }
         list_tables();
         if (options.cpu.balance && !cpu.empty()) {
@@ -5167,8 +5196,10 @@ struct ExpertDelivery::Impl {
             if (new_pass) { round(delta); }
             serve_lists(request, cpu, needed, wide, delta);
             learn();
+            if (delta.misses > 0) { delta.miss_requests = 1; }
             delta.service_seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            delta.serve_seconds = delta.service_seconds;
             add(delta);
             return;
         }
@@ -5176,6 +5207,8 @@ struct ExpertDelivery::Impl {
         const auto copied_before = delta.copied_bytes;
 
         const auto issue = [&] {
+            const auto issue_r0 = delta.read_bytes;
+            const auto issue_c0 = delta.copied_bytes;
             if (timed) { record(copies_begun, copies); }
             if (call_stream) {
                 // Run round(delta) BEFORE flush_pieces_streaming() so every dirty table
@@ -5186,6 +5219,8 @@ struct ExpertDelivery::Impl {
             } else {
                 flush_pieces(delta, copies);
             }
+            delta.miss_read_bytes     += delta.read_bytes - issue_r0;
+            delta.demand_copied_bytes += delta.copied_bytes - issue_c0;
             if (timed) { record(copies_done, copies); }
             learn();
         };
@@ -5224,8 +5259,10 @@ struct ExpertDelivery::Impl {
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
         }
+        if (delta.misses > 0) { delta.miss_requests = 1; }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
+        delta.serve_seconds = delta.service_seconds;
         add(delta);
     }
 
@@ -5248,6 +5285,7 @@ struct ExpertDelivery::Impl {
             issue_rounds(delta);
             delta.service_seconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
+            delta.post_seconds = delta.service_seconds;
             add(delta);
             return;
         }
@@ -5309,8 +5347,11 @@ struct ExpertDelivery::Impl {
         }
         flush_pieces(delta, copies); // tables are unchanged: promoted entries are patched at the next request
         fill_ahead(served, delta);
+        delta.cache_read_bytes   += delta.read_bytes;
+        delta.round_copied_bytes += delta.copied_bytes;
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
+        delta.post_seconds = delta.service_seconds;
         add(delta);
     }
 
@@ -6033,7 +6074,24 @@ std::uint64_t ExpertDelivery::state_backing_bytes() const noexcept {
 }
 ExpertDeliveryStats ExpertDelivery::stats() const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->counters;
+    ExpertDeliveryStats out = impl_->counters;
+    const std::uint64_t la_read = impl_->la_bg_read_bytes.load(std::memory_order_relaxed);
+    const std::uint64_t la_h2d  = impl_->la_gpu_copied_bytes.load(std::memory_order_relaxed);
+    out.read_bytes         += la_read;
+    out.cache_read_bytes   += la_read;
+    out.copied_bytes       += la_h2d;
+    out.round_copied_bytes += la_h2d;
+    if (impl_->host_cache) {
+        const auto hs = impl_->host_cache->stats();
+        out.host_cache_hits         = hs.hits;
+        out.host_cache_misses       = hs.misses;
+        out.host_cache_inserts      = hs.inserts;
+        out.host_cache_evictions    = hs.evictions;
+        out.host_cache_slots_used   = hs.slots_used;
+        out.host_cache_slots_total  = hs.slots_total;
+        out.host_cache_pinned_bytes = hs.pinned_bytes;
+    }
+    return out;
 }
 ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
     std::lock_guard lock(impl_->mutex);
@@ -6421,6 +6479,7 @@ void ExpertDelivery::sweep_plan_layer(
             ++delta.pair_hits;
         }
     }
+    if (delta.misses > 0) { delta.miss_requests = 1; }
     {
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;
@@ -6503,8 +6562,11 @@ const void* const* ExpertDelivery::sweep_load_chunk(
     p.record(p.sweep_bank_ready[std::size_t(k)], p.copies);
     p.sweep_ready_recorded[std::size_t(k)] = 1;
     out_bank_ready = p.sweep_bank_ready[std::size_t(k)];
+    delta.miss_read_bytes     = delta.read_bytes;
+    delta.demand_copied_bytes = delta.copied_bytes;
     delta.service_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    delta.serve_seconds = delta.service_seconds;
     {
         std::lock_guard lock(p.mutex);
         p.counters = p.counters + delta;

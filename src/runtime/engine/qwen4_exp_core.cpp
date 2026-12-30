@@ -1958,7 +1958,8 @@ struct Qwen4ExpCore::Impl {
                                            .miss_read_ns         = cache.miss_read_ns,
                                            .cache_read_bytes     = cache.cache_read_bytes,
                                            .cache_grown_bytes    = cache.cache_grown_bytes,
-                                           .cache_released_bytes = cache.cache_released_bytes};
+                                           .cache_released_bytes = cache.cache_released_bytes,
+                                           .physical_read_bytes  = cache.miss_read_bytes + cache.cache_read_bytes};
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }

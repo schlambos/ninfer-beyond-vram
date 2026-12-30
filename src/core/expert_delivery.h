@@ -186,7 +186,18 @@ struct ExpertDeliveryStats {
     // mixed-width STQ experts instead of pricing every miss as one average-sized expert.
     std::uint64_t ram_miss_count = 0, file_miss_count = 0;
     std::uint64_t ram_miss_bytes = 0, file_miss_bytes = 0;
-    double service_seconds = 0;
+    // Separated demand vs background storage read bytes, H2D GPU delivery bytes, miss requests,
+    // round swaps, timing breakdown, and HostExpertCache counters/gauges.
+    std::uint64_t miss_requests = 0;
+    std::uint64_t miss_read_bytes = 0, cache_read_bytes = 0;
+    std::uint64_t demand_copied_bytes = 0, round_copied_bytes = 0;
+    std::uint64_t round_issued = 0, round_admissions = 0;
+    std::uint64_t host_cache_hits = 0, host_cache_misses = 0;
+    std::uint64_t host_cache_inserts = 0, host_cache_evictions = 0;
+    // Instantaneous HostTier gauges (not subtracted in operator-, summed across ranks in operator+).
+    std::uint64_t host_cache_slots_used = 0, host_cache_slots_total = 0;
+    std::uint64_t host_cache_pinned_bytes = 0;
+    double service_seconds = 0, serve_seconds = 0, post_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
 [[nodiscard]] inline ExpertDeliveryStats operator-(ExpertDeliveryStats now,
@@ -212,7 +223,20 @@ struct ExpertDeliveryStats {
     now.file_miss_count -= start.file_miss_count;
     now.ram_miss_bytes -= start.ram_miss_bytes;
     now.file_miss_bytes -= start.file_miss_bytes;
+    now.miss_requests -= start.miss_requests;
+    now.miss_read_bytes -= start.miss_read_bytes;
+    now.cache_read_bytes -= start.cache_read_bytes;
+    now.demand_copied_bytes -= start.demand_copied_bytes;
+    now.round_copied_bytes -= start.round_copied_bytes;
+    now.round_issued -= start.round_issued;
+    now.round_admissions -= start.round_admissions;
+    now.host_cache_hits -= start.host_cache_hits;
+    now.host_cache_misses -= start.host_cache_misses;
+    now.host_cache_inserts -= start.host_cache_inserts;
+    now.host_cache_evictions -= start.host_cache_evictions;
     now.service_seconds -= start.service_seconds;
+    now.serve_seconds -= start.serve_seconds;
+    now.post_seconds -= start.post_seconds;
     return now;
 }
 // Sum over ranks.
@@ -239,7 +263,23 @@ struct ExpertDeliveryStats {
     a.file_miss_count += b.file_miss_count;
     a.ram_miss_bytes += b.ram_miss_bytes;
     a.file_miss_bytes += b.file_miss_bytes;
+    a.miss_requests += b.miss_requests;
+    a.miss_read_bytes += b.miss_read_bytes;
+    a.cache_read_bytes += b.cache_read_bytes;
+    a.demand_copied_bytes += b.demand_copied_bytes;
+    a.round_copied_bytes += b.round_copied_bytes;
+    a.round_issued += b.round_issued;
+    a.round_admissions += b.round_admissions;
+    a.host_cache_hits += b.host_cache_hits;
+    a.host_cache_misses += b.host_cache_misses;
+    a.host_cache_inserts += b.host_cache_inserts;
+    a.host_cache_evictions += b.host_cache_evictions;
+    a.host_cache_slots_used += b.host_cache_slots_used;
+    a.host_cache_slots_total += b.host_cache_slots_total;
+    a.host_cache_pinned_bytes += b.host_cache_pinned_bytes;
     a.service_seconds += b.service_seconds;
+    a.serve_seconds += b.serve_seconds;
+    a.post_seconds += b.post_seconds;
     return a;
 }
 struct ExpertDeliveryMemory {

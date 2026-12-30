@@ -213,6 +213,23 @@ struct ExpertResidencyStats {
     std::uint64_t serve_ns                = 0;
     std::uint64_t post_ns                 = 0;
     std::uint32_t bg_pending              = 0;
+    // Separated 3-tier delivery accounting: physical storage reads vs GPU H2D delivery vs HostTier cache.
+    std::uint64_t physical_read_bytes     = 0;
+    std::uint64_t promoted_bytes          = 0;
+    std::uint64_t unique_routes           = 0;
+    std::uint64_t unique_hits             = 0;
+    std::uint64_t unique_misses           = 0;
+    std::uint64_t ram_miss_count          = 0;
+    std::uint64_t ram_miss_bytes          = 0;
+    std::uint64_t file_miss_count         = 0;
+    std::uint64_t file_miss_bytes         = 0;
+    std::uint64_t host_cache_hits         = 0;
+    std::uint64_t host_cache_misses       = 0;
+    std::uint64_t host_cache_inserts      = 0;
+    std::uint64_t host_cache_evictions    = 0;
+    std::uint64_t host_cache_slots_used   = 0;
+    std::uint64_t host_cache_slots_total  = 0;
+    std::uint64_t host_cache_pinned_bytes = 0;
 };
 
 } // namespace ninfer
