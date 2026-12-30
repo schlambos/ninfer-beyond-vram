@@ -43,6 +43,7 @@ FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& con
 }
 
 void tail(Bindings& b, WeightId id) {
+    if (is_requant_weight_id(id)) { return; }
     for (const auto& part : b.at(id).reference.binding.parts) {
         if (is_gguf(b.binder.geometry(part.object).format)) {
             b.binder.device_tail(part.object, kRowTail);
@@ -263,13 +264,103 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                           options.host_embedding ? artifact::Residency::Mapped
                                                                  : artifact::Residency::Device);
     weights.token_basis = b.table_basis("text/token_embedding", h);
-    weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
+    const int dq_level          = dense_q6k_level();
+    const HeadQuantMode hq_mode = head_quant_mode();
+    std::vector<RequantSource> requant_sources;
+    auto try_defer_requant = [&](const std::string& name,
+                                 std::initializer_list<std::uint64_t> dims,
+                                 QType dst_qtype) -> std::optional<WeightId> {
+        if (dims.size() != 2) { return std::nullopt; }
+        const auto it      = dims.begin();
+        const auto rows    = *it;
+        const auto cols    = *(it + 1);
+        const auto dst_blk = gguf_block_shape(dst_qtype);
+        if (dst_blk.elements == 0 || (cols % dst_blk.elements) != 0) { return std::nullopt; }
+        const auto ref = binder.parameter(name, dims, artifact::Residency::Values);
+        if (ref.binding.parts.size() != 1) { return std::nullopt; }
+        const auto& part = ref.binding.parts.front();
+        if ((part.begin % cols) != 0) { return std::nullopt; }
+        const auto& geo = reader.geometry(part.object);
+        if (geo.format != QType::GGUF_Q8_0 && geo.format != QType::BF16) { return std::nullopt; }
+        const std::uint64_t src_rb =
+            geo.format == QType::BF16
+                ? cols * 2ULL
+                : (cols / gguf_block_shape(geo.format).elements) *
+                      gguf_block_shape(geo.format).bytes;
+        const std::uint64_t total_b  = rows * src_rb;
+        const std::uint64_t obj_off  = artifact::object_offset(reader.directory().object(part.object));
+        const std::uint64_t byte_off = (part.begin / cols) * src_rb;
+        const auto segs              = reader.segments(obj_off + byte_off, total_b);
+        if (segs.size() != 1 || segs[0].bytes != total_b) { return std::nullopt; }
+        const auto& fe = reader.directory().files.at(segs[0].file_index);
+        RequantSource src;
+        src.name        = name;
+        src.file_path   = fe.path ? options.artifact.parent_path() / *fe.path : options.artifact;
+        src.file_offset = segs[0].file_offset;
+        src.src_bytes   = total_b;
+        src.src_qtype   = geo.format;
+        src.dst_qtype   = dst_qtype;
+        src.rows        = static_cast<std::int32_t>(rows);
+        src.cols        = static_cast<std::int32_t>(cols);
+        const std::size_t idx = requant_sources.size();
+        requant_sources.push_back(std::move(src));
+        return make_requant_weight_id(idx);
+    };
+    auto param_dense = [&](const std::string& name, std::initializer_list<std::uint64_t> dims,
+                           std::vector<std::string> uses, int min_level) -> WeightId {
+        if (dq_level >= min_level) {
+            if (auto rq = try_defer_requant(name, dims, QType::GGUF_Q6_K)) { return *rq; }
+        }
+        return b.parameter(name, dims, std::move(uses));
+    };
+    (void)param_dense;
+    bool use_requant_head = false;
+    if (hq_mode != HeadQuantMode::None) {
+        if (auto rq = try_defer_requant("text/output_head", {config.vocab_size, h},
+                                        head_quant_qtype(hq_mode))) {
+            weights.output_head = *rq;
+            use_requant_head    = true;
+        }
+    }
+    bool use_bf16e4_head = false;
+    std::optional<artifact::ParameterReference> head_ref;
+    Bf16E4HeadSource head_src;
+    if (!use_requant_head) {
+        const char* env = std::getenv("NINFER_NO_BF16E4_HEAD");
+        const bool opt_in = !(env && env[0] == '1');
+        if (offload && opt_in && (h % 256 == 0)) {
+            head_ref = binder.parameter("text/output_head", {config.vocab_size, h},
+                                        artifact::Residency::Values);
+            if (head_ref->binding.parts.size() == 1) {
+                const auto& part = head_ref->binding.parts.front();
+                const auto& geo  = reader.geometry(part.object);
+                if (geo.format == QType::BF16) {
+                    const std::uint64_t total_b  = config.vocab_size * h * 2ULL;
+                    const std::uint64_t obj_off  = artifact::object_offset(reader.directory().object(part.object));
+                    const std::uint64_t byte_off = (part.begin / h) * (h * 2ULL);
+                    const auto segs              = reader.segments(obj_off + byte_off, total_b);
+                    if (segs.size() == 1 && segs[0].bytes == total_b) {
+                        const auto& fe = reader.directory().files.at(segs[0].file_index);
+                        head_src.file_path   = fe.path ? options.artifact.parent_path() / *fe.path : options.artifact;
+                        head_src.file_offset = segs[0].file_offset;
+                        head_src.total_bytes = total_b;
+                        head_src.rows        = static_cast<int>(config.vocab_size);
+                        head_src.cols        = static_cast<int>(h);
+                        use_bf16e4_head      = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!use_requant_head && !use_bf16e4_head) {
+        weights.output_head = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
+    }
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     weights.hc_head_fn      = b.direct("text/hc_head_fn", {hc, hc * h}, QType::FP32);
     weights.hc_head_base    = b.direct("text/hc_head_base", {hc}, QType::FP32);
     weights.hc_head_scale   = b.direct("text/hc_head_scale", {1}, QType::FP32);
-    tail(b, weights.output_head);
+    if (!use_bf16e4_head) { tail(b, weights.output_head); }
 
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p  = "text/layers/" + std::to_string(i) + "/";
@@ -290,7 +381,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
 
         layer.attention.q_a       = b.parameter(a + "q_a", {q_lora, h}, {p + "attn_input"});
         layer.attention.q_a_norm  = b.direct(a + "q_a_norm", {q_lora}, QType::FP32);
-        layer.attention.q_b       = b.parameter(a + "q_b", {nh * qk_dim, q_lora}, {a + "q_a_out"});
+        layer.attention.q_b       = param_dense(a + "q_b", {nh * qk_dim, q_lora}, {a + "q_a_out"}, 2);
         layer.attention.kv_a_mqa  = b.parameter(a + "kv_a_mqa", {kv_lora + qk_rope, h}, {p + "attn_input"});
         layer.attention.kv_a_norm = b.direct(a + "kv_a_norm", {kv_lora}, QType::FP32);
         if (reader.directory().bindings.contains(a + "kv_b")) {
@@ -303,8 +394,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, *layer.attention.k_b);
             tail(b, *layer.attention.v_b);
         }
-        layer.attention.gate      = b.parameter(a + "gate", {nh * v_dim, h}, {p + "attn_input"});
-        layer.attention.output    = b.parameter(a + "output", {h, nh * v_dim}, {a + "gated_out"});
+        layer.attention.gate      = param_dense(a + "gate", {nh * v_dim, h}, {p + "attn_input"}, 1);
+        layer.attention.output    = param_dense(a + "output", {h, nh * v_dim}, {a + "gated_out"}, 1);
         layer.attention.sinks     = b.direct(a + "sinks", {nh}, QType::FP32);
         tail(b, layer.attention.q_a);
         tail(b, layer.attention.q_b);
@@ -364,11 +455,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             if (reader.directory().bindings.contains(m + "router_bias")) {
                 moe.router_bias = b.direct(m + "router_bias", {e}, QType::FP32);
             }
-            moe.routed_down = b.parameter(m + "routed_down", {lat, h}, {m + "input"});
-            moe.routed_up   = b.parameter(m + "routed_up", {h, lat}, {m + "routed_out"});
-            moe.shared_gate = b.parameter(m + "shared_gate", {s, h}, {m + "input"});
-            moe.shared_up   = b.parameter(m + "shared_up", {s, h}, {m + "input"});
-            moe.shared_down = b.parameter(m + "shared_down", {h, s}, {m + "shared_product"});
+            moe.routed_down = param_dense(m + "routed_down", {lat, h}, {m + "input"}, 2);
+            moe.routed_up   = param_dense(m + "routed_up", {h, lat}, {m + "routed_out"}, 2);
+            moe.shared_gate = param_dense(m + "shared_gate", {s, h}, {m + "input"}, 1);
+            moe.shared_up   = param_dense(m + "shared_up", {s, h}, {m + "input"}, 1);
+            moe.shared_down = param_dense(m + "shared_down", {h, s}, {m + "shared_product"}, 1);
             tail(b, moe.routed_down);
             tail(b, moe.routed_up);
             tail(b, moe.shared_gate);
@@ -480,6 +571,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     model->engram_token_map_ = std::move(tok_map);
     model->engram_table_     = std::move(engram_src);
+    if (use_bf16e4_head) { model->bf16e4_head_source_ = std::move(head_src); }
+    if (!requant_sources.empty()) {
+        model->dense_requant_ = DenseRequantPool::pack_all(requant_sources);
+    }
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path

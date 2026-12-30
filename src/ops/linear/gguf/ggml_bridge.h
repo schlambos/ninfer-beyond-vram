@@ -474,4 +474,47 @@ void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, i
 void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
                __nv_bfloat16* out, std::int64_t out_row_stride, cudaStream_t stream);
 
+
+// Ampere sm_86 fused Q4_K gate_up + clamped_swiglu_q8_1 and multi-col batched Q4_K/Q6_K down
+// kernels with optional VRAM-signaled work-stealing streaming (ctrl != nullptr).
+struct Hy4StreamGuLaunch {
+    const void* const* gu_tables    = nullptr;
+    std::int64_t row_bytes          = 0;
+    int width                       = 0;
+    int lat                         = 0;
+    int top_k                       = 0;
+    int tokens                      = 0;
+    float swiglu_limit              = 10.0F;
+    const std::int32_t* ids         = nullptr;
+    const std::int32_t* expert_list = nullptr;
+    const void* x_q8                = nullptr;
+    const float* x_guard            = nullptr;
+    void* out_q8                    = nullptr;
+    float* out_fp32                 = nullptr; // if non-null, write FP32 [pairs][2*width] (for Q4 gu + STQ dn)
+    void* ctrl                      = nullptr; // ninfer::streaming::StreamLayerCtrl* (or nullptr)
+    const std::uint32_t* d_sequence = nullptr;
+};
+
+struct Hy4StreamDownLaunch {
+    GgmlType type                   = GgmlType::Q4_K;
+    const void* const* dn_tables    = nullptr;
+    std::int64_t row_bytes          = 0;
+    int lat                         = 0;
+    int width                       = 0;
+    int top_k                       = 0;
+    int tokens                      = 0;
+    const std::int32_t* ids         = nullptr;
+    const std::int32_t* expert_list = nullptr;
+    const float* weights            = nullptr;
+    const void* mid_q8              = nullptr;
+    unsigned long long* fixed_sums  = nullptr;
+    void* ctrl                      = nullptr; // ninfer::streaming::StreamLayerCtrl* (or nullptr)
+    void* retire                    = nullptr; // ninfer::streaming::StreamHostRetire* (or nullptr)
+    const std::uint32_t* d_sequence = nullptr;
+    int layer_idx                   = 0;
+};
+
+void hy4_moe_gu_clamped_q8(const Hy4StreamGuLaunch& args, cudaStream_t stream);
+void hy4_moe_down_streaming(const Hy4StreamDownLaunch& args, cudaStream_t stream);
+
 } // namespace ninfer::ops::gguf

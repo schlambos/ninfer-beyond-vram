@@ -26,12 +26,19 @@ struct FileRead {
     // Where host memory already holds the bytes (a locked block, MaterializedArtifact::locked_bytes):
     // they are copied from there instead of read from the file.
     const std::uint8_t* source = nullptr;
+    // Identity of the original expert blob for whole-blob transport placement. Zero means that
+    // the caller has no blob grouping and each read is planned independently. This is runtime
+    // metadata only; it does not change the file range or its destination.
+    std::uintptr_t transport_group = 0;
 };
 
 class FileReadPool {
 public:
     // `cpus`: where the threads read; empty: on any (cpu_spin_pool.h: file_pool_place()).
-    explicit FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus = {});
+    explicit FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus = {},
+                          bool whole_reads = false,
+                          std::atomic<std::uint64_t>* drive_inflight = nullptr,
+                          std::size_t mirror_base = 0);
     ~FileReadPool();
     FileReadPool(const FileReadPool&)            = delete;
     FileReadPool& operator=(const FileReadPool&) = delete;
@@ -69,6 +76,8 @@ private:
     struct Batch {
         std::vector<FileRead> reads;
         std::vector<Part> parts;
+        // Set only when drive_inflight is supplied: one byte per read still charged to its drive.
+        std::vector<unsigned char> inflight;
         std::unique_ptr<std::atomic<std::uint32_t>[]> left; // of each read, the parts under way
         std::size_t capacity = 0;
         std::atomic<bool> failed{false}; // the parts not yet begun read nothing
@@ -78,11 +87,16 @@ private:
     };
 
     void run(Batch& batch, std::size_t part);
+    void complete_inflight(Batch& batch, std::size_t read) noexcept;
+    void release_inflight(Batch& batch) noexcept;
 
     std::vector<std::unique_ptr<File>> files_;
     std::array<Batch, kBatches> batches_;
     std::size_t oldest_ = 0, under_way_ = 0;
     bool wide_ = false; // the last batches came from a drive
+    bool whole_reads_ = false; // one OS read part per FileRead (full-mirror LPT only)
+    std::atomic<std::uint64_t>* drive_inflight_ = nullptr;
+    std::size_t mirror_base_ = 0;
     ReadPool pool_;
 };
 

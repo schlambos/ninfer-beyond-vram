@@ -53,6 +53,8 @@ struct ExecutorOptions {
     // Rows of a round that several sequences share, anchors included (0: none is planned).
     std::uint32_t shared_rows   = 0;
     bool dfly2                  = false; // draft() with the model's draft model (Model::dfly2)
+    std::filesystem::path dfly_model_path; // standalone GGUF DFly2.1 (NINFER_HY4_DFLY_MODEL)
+    std::uint32_t dfly_max_draft = 0;
     // --gumbel-sampling: draft() may take samplers, whose keyed draws then choose the drafts.
     bool sampled_drafts         = false;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
@@ -82,8 +84,8 @@ struct PromptPiece {
 };
 
 struct ExecutorMemory {
-    std::uint64_t kv_bytes              = 0;
-    std::uint64_t kv_backed_bytes       = 0; // what the device backs of them: all
+    std::uint64_t kv_bytes              = 0; // fixed allocations plus whole context-sized planes
+    std::uint64_t kv_backed_bytes       = 0; // physical device memory backed now
     std::uint64_t workspace_bytes       = 0;
     std::uint64_t drafter_bytes         = 0; // the draft model's buffers, beside the workspace
     std::uint64_t engram_resident_bytes = 0;

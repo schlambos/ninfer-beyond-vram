@@ -125,7 +125,7 @@ private:
 
 // The words that a lane reads of the tiles of a band, at a place that moves by whole groups of
 // tiles: the loads of a group then differ by constants and their addresses take no instructions.
-template <int kBits, class Window>
+template <int kBits, class Window, bool kStream = false>
 class TileCursor {
 public:
     static constexpr int kWords = orbitquant::stq::format(kBits).tile_words();
@@ -142,12 +142,16 @@ public:
         return words_at(window, ahead * kWords);
     }
 
-    // The same `at` words on.
+    // The same `at` words on. Uses ld.global.cs (__ldcs) when kStream == true to protect L2.
     __device__ __forceinline__ uint2 words_at(const Window& window, int at) const {
-        const uint2 pair = make_uint2(first_[at], second_[at]);
+        const auto rd = [](const std::uint32_t* ptr) -> std::uint32_t {
+            if constexpr (kStream) { return __ldcs(ptr); }
+            return *ptr;
+        };
+        const uint2 pair = make_uint2(rd(first_ + at), rd(second_ + at));
         if constexpr (kBits == 5) {
             return make_uint2(__funnelshift_l(pair.y, pair.x, window.half),
-                              __funnelshift_l(third_[at], pair.y, window.half));
+                              __funnelshift_l(rd(third_ + at), pair.y, window.half));
         }
         return pair;
     }

@@ -74,8 +74,18 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
-    const runtime::LookupWidths lookups =
+    const bool lookup_disabled = [] {
+        const char* e = std::getenv("NINFER_LOOKUP_DISABLE");
+        return e && e[0] &&
+               (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                std::strcmp(e, "on") == 0);
+    }();
+    runtime::LookupWidths lookups =
         runtime::lookup_widths(speculative, 7, Hy4FlashInstance::kCopyDrafts, "Hy4-Flash");
+    if (lookup_disabled) {
+        lookups.copies = 0;
+        lookups.rows   = 0;
+    }
     if (!dfly2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash: --draft-tokens sizes the rounds of --spec dfly2; a "
                                     "context lookup's take --lookup-draft-tokens");
@@ -160,9 +170,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         "table artifact or --ngram-hot-profile PATH");
         }
     }
-    if (dfly2 && !models::hy4_flash::has_dfly2(reader)) {
+    std::filesystem::path dfly_gguf_path;
+    if (const char* env = std::getenv("NINFER_HY4_DFLY_MODEL"); env && env[0]) {
+        dfly_gguf_path = env;
+    }
+    const bool use_gguf_dfly = !dfly_gguf_path.empty() && (!dfly2 || !models::hy4_flash::has_dfly2(reader));
+    const bool use_embedded_dfly = dfly2 && !use_gguf_dfly;
+    if (use_embedded_dfly && !models::hy4_flash::has_dfly2(reader)) {
         throw std::invalid_argument("Hy4-Flash: --spec dfly2 needs an artifact converted with the "
-                                    "draft model (--source dfly2=FILE --components text,dfly2,engram)");
+                                    "draft model (--source dfly2=FILE --components text,dfly2,engram) "
+                                    "or NINFER_HY4_DFLY_MODEL=/path/to/dfly21.gguf");
     }
     inspect.complete();
     install_device_route_profile_for(options, device);
@@ -177,13 +194,13 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .engram_table        = table.path,
                                         .host_embedding      = options.embedding_residency ==
                                                                EmbeddingResidency::Host,
-                                        .dfly2               = dfly2};
+                                        .dfly2               = use_embedded_dfly};
     if (options.tensor_parallel && !offload) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes, load.host_embedding, dfly2);
+                options.first_device_reserve_bytes, load.host_embedding, use_embedded_dfly);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
@@ -223,7 +240,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.cuda_graphs = resolve_cuda_graphs(options);
     // A round verifies up to the draft model's block, or fewer drafts with --draft-tokens.
     std::uint32_t drafter_drafts = 0;
-    if (dfly2) {
+    if (use_embedded_dfly) {
         const std::uint32_t block = model->dfly2_config()->drafts;
         drafter_drafts            = speculative.draft_tokens != 0 ? speculative.draft_tokens : block;
         if (drafter_drafts > block) {
@@ -231,9 +248,18 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         std::to_string(block) +
                                         " tokens a round at most (--draft-tokens)");
         }
+    } else if (use_gguf_dfly) {
+        std::uint32_t dmax = 7;
+        if (const char* e = std::getenv("NINFER_HY4_DFLY_DRAFT"); e && e[0]) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 14) { dmax = std::uint32_t(v); }
+        }
+        drafter_drafts           = speculative.draft_tokens != 0 ? speculative.draft_tokens : dmax;
+        executor.dfly_model_path = dfly_gguf_path;
+        executor.dfly_max_draft  = drafter_drafts;
     }
-    executor.dfly2                     = dfly2;
-    executor.sampled_drafts            = dfly2 && options.gumbel_sampling;
+    executor.dfly2                     = use_embedded_dfly;
+    executor.sampled_drafts            = (use_embedded_dfly || use_gguf_dfly) && options.gumbel_sampling;
     executor.draft_tokens              = drafter_drafts;
     executor.lookup_tokens             = lookups.rows;
     // Several requests share a round of few rows: more route to too many experts.
@@ -296,6 +322,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     device.synchronize();
     program.complete();
     {
+        const auto planned = instance->executor->memory();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+            "Hy4-Flash: pre-warm chunk %u, KV %.0f MiB (backed %.0f MiB), workspace %.0f MiB, "
+            "expert cache %.0f MiB, banks %.0f MiB, free %.0f MiB",
+            executor.prefill_chunk, double(planned.kv_bytes) / 1048576.0,
+            double(planned.kv_backed_bytes) / 1048576.0, double(planned.workspace_bytes) / 1048576.0,
+            double(planned.experts.cache_bytes) / 1048576.0,
+            double(planned.experts.bank_bytes) / 1048576.0, double(free_bytes()) / 1048576.0);
+    }
+    {
         StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
         instance->executor->warm_up();
         warm.complete();
@@ -312,7 +348,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens%s, F16 MLA+indexer KV "
         "%.0f MiB, workspace %.0f MiB, Engram %s%s",
         executor.sequences, executor.prefill_chunk, spans.c_str(),
-        double(instance->executor->memory().kv_bytes) / 1048576.0,
+        double(instance->executor->memory().kv_backed_bytes) / 1048576.0,
         double(instance->executor->memory().workspace_bytes) / 1048576.0,
         instance->executor->engram_description().c_str(),
         load.host_embedding ? ", token table in mapped host memory" : "");

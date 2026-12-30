@@ -1,4 +1,18 @@
 find_package(CUDAToolkit REQUIRED)
+# Guard against CUDA compiler/runtime major-version ABI mismatch (e.g. nvcc 13.3 + system cudart 12.4
+# corrupts cudaDeviceProp::multiProcessorCount).
+string(REGEX MATCH "^[0-9]+" _ninfer_nvcc_major "${CMAKE_CUDA_COMPILER_VERSION}")
+if(NOT CUDAToolkit_VERSION_MAJOR EQUAL _ninfer_nvcc_major)
+  message(FATAL_ERROR
+    "CUDA compiler (${CMAKE_CUDA_COMPILER_VERSION}) and CUDAToolkit (${CUDAToolkit_VERSION}) "
+    "major versions differ; pass -DCUDAToolkit_ROOT matching CMAKE_CUDA_COMPILER")
+endif()
+if(NINFER_STATIC_CUDA_LIBS AND NOT WIN32)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  if(DEFINED CUDA_cudart_static_LIBRARY AND NOT CUDA_cudart_static_LIBRARY MATCHES "cuda-${_ninfer_nvcc_major}")
+    message(WARNING "CUDA_cudart_static_LIBRARY (${CUDA_cudart_static_LIBRARY}) may not match CUDA ${_ninfer_nvcc_major}")
+  endif()
+endif()
 find_package(Threads REQUIRED)
 
 # Windows links the static CUDA runtime so shipped binaries do not depend on a cudart DLL.

@@ -2,7 +2,9 @@
 
 #include "core/expert_disk.h"
 #include "core/expert_route_bias.h"
+#include "core/expert_lookahead.h"
 #include "core/expert_tier.h"
+#include "core/streaming_expert_sync.h"
 
 #include <cuda_runtime.h>
 
@@ -126,10 +128,16 @@ struct ExpertDeliveryOptions {
     // of a wide call (a prompt chunk, a wide verification) arrive while the current one computes;
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
+    // Optional compact bank capacity (0: a whole-layer bank). Above zero, each bank holds this
+    // many slot-sized experts and wide calls sweep their misses through the banks in chunks.
+    std::uint32_t bank_slots = 0;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
     // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
     // slot and no colder expert in one, and the next wide call takes its bank back.
     bool lend_banks = true;
+    // Non-evicting decode scratch bank with an on-demand second mini-bank for wide sweeps.
+    // Adapted from the Q4 champion's decode_scratch_bank; the STQ line retains its own HostTier.
+    bool decode_scratch_bank = false;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
     // can give slots back to memory that grows (shrink_cache) and take them again (grow_cache).
@@ -174,6 +182,10 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // Demand misses by their source tier and their actual stored bytes. The byte counters preserve
+    // mixed-width STQ experts instead of pricing every miss as one average-sized expert.
+    std::uint64_t ram_miss_count = 0, file_miss_count = 0;
+    std::uint64_t ram_miss_bytes = 0, file_miss_bytes = 0;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -196,6 +208,10 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.ram_miss_count -= start.ram_miss_count;
+    now.file_miss_count -= start.file_miss_count;
+    now.ram_miss_bytes -= start.ram_miss_bytes;
+    now.file_miss_bytes -= start.file_miss_bytes;
     now.service_seconds -= start.service_seconds;
     return now;
 }
@@ -219,6 +235,10 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.ram_miss_count += b.ram_miss_count;
+    a.file_miss_count += b.file_miss_count;
+    a.ram_miss_bytes += b.ram_miss_bytes;
+    a.file_miss_bytes += b.file_miss_bytes;
     a.service_seconds += b.service_seconds;
     return a;
 }
@@ -281,6 +301,11 @@ public:
         // valid when *cpu is nonzero.
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
+        // GPU-driven VRAM-signaled streaming controls (populated only by begin_streaming()).
+        streaming::StreamLayerCtrl* stream_ctrl    = nullptr;
+        streaming::StreamHostRetire* stream_retire = nullptr;
+        const std::uint32_t* stream_seq            = nullptr;
+        std::uint32_t stream_layer                 = 0;
     };
     struct Input {
         const void* data = nullptr;
@@ -295,6 +320,17 @@ public:
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
+    // GPU-driven VRAM-signaled streaming variant of begin(): publishes d_tables_ready,
+    // d_gu_ready[e], and d_dn_ready[e] directly from the H2D copy stream via cuStreamWriteValue32
+    // so persistent GPU consumers run ready experts incrementally without await().
+    // Caller MUST launch a streaming consumer that stamps stream_retire->h_retired_epoch[layer].
+    [[nodiscard]] Call begin_streaming(std::size_t layer, const std::int32_t* ids,
+                                       std::uint32_t pairs, cudaStream_t stream,
+                                       std::span<const Input> inputs = {});
+    [[nodiscard]] bool streaming_ready() const noexcept;
+    [[nodiscard]] bool lookahead_enabled() const noexcept;
+    [[nodiscard]] std::uint32_t* lookahead_seq_device() const noexcept;
+    [[nodiscard]] ExpertLookaheadRing* lookahead_ring_device() const noexcept;
     void await(cudaStream_t stream);
     // Before the launch of a graph that captured calls: ends the copies that earlier eager calls
     // left under way, which could wait for the graph while it waits for the service, and stops the
@@ -363,6 +399,19 @@ public:
     [[nodiscard]] std::uint64_t growable_bytes() const;
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
+
+    // Compact banks for wide calls (ExpertDeliveryOptions::bank_slots). The executor brackets a
+    // wide pass with sweep_prepare/sweep_finish, plans each layer's resident and missing experts,
+    // then loads missing chunks into alternating banks. Narrow calls keep the ordinary begin() path.
+    [[nodiscard]] std::uint32_t mini_bank_slots() const noexcept;
+    void sweep_prepare(cudaStream_t compute_stream, bool need_full_banks = true);
+    void sweep_plan_layer(std::size_t layer, const std::int32_t* ids_host, std::size_t num_ids,
+                          std::vector<std::int32_t>& out_resident_mask,
+                          std::vector<std::vector<std::int32_t>>& out_chunks);
+    [[nodiscard]] const void* const* sweep_load_chunk(
+        std::size_t layer, int bank_idx, std::span<const std::int32_t> chunk_experts,
+        cudaEvent_t prev_bank_compute_done, cudaEvent_t& out_bank_ready, bool admit_host);
+    void sweep_finish(cudaStream_t compute_stream);
 
 private:
     struct Impl;

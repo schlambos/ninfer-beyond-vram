@@ -70,6 +70,7 @@ add_library(ninfer_ggml_quants ${_ninfer_ggml_library_type}
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_nvfp4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_ptq1_0.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_host_support.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/hy4_moe_streaming.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q6k_proxy_head.cu")
 if(WIN32)
   # STATIC defaults to this name, but OBJECT defaults to a bare /Fd directory. Keep cache keys equal.

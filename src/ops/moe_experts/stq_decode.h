@@ -13,6 +13,7 @@
 // A block of the down kernel computes 16 rows of y for the whole call.
 
 #include "core/arena.h"
+#include "core/streaming_expert_sync.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -30,6 +31,11 @@ inline constexpr std::int32_t kStqDecodeTop    = 16;
 // without an activation codebook.
 [[nodiscard]] bool stq_decode_supported(const GgufMoeWeights& banks, std::int32_t width,
                                         std::int32_t tokens);
+// Down-only support check for native mixed (GGUF gate_up, STQ down) layers.
+[[nodiscard]] bool stq_decode_down_supported(const GgufMoeWeights& banks, std::int32_t width,
+                                             std::int32_t tokens);
+// Pointer to the FP32 [pairs][2*width] gate_up plane inside state.stq.
+[[nodiscard]] float* stq_decode_plane(const GgufMoeDecode& state);
 // Whether they also take the shared expert of banks.stq.
 [[nodiscard]] bool stq_decode_shared_supported(const GgufMoeWeights& banks, std::int32_t width);
 
@@ -47,7 +53,26 @@ void stq_decode_open_bf16(const GgufMoeDecode& state, const void* x_bf16,
 void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const GgufMoeWeights& banks,
                    bool shared, bool missing, cudaStream_t stream, bool gated = true,
                    const std::int8_t* pre_codes = nullptr, const float* pre_scales = nullptr,
-                   bool norm_offsets = true);
+                   bool norm_offsets = true, float* out_override = nullptr);
+
+struct StqStreamSync {
+    ninfer::streaming::StreamLayerCtrl* ctrl    = nullptr;
+    ninfer::streaming::StreamHostRetire* retire = nullptr;
+    const std::uint32_t* d_sequence             = nullptr;
+    const std::int32_t* missing_experts         = nullptr; // [1 + M]
+    int layer_idx                               = 0;
+};
+
+// GPU-driven VRAM-signaled persistent 82-CTA STQ gate_up consumer (Direction 1 & 4):
+// polls d_tables_ready and d_gu_ready[e] == seq with __ldcs streaming weight loads.
+// When out_override != nullptr (mixed STQ gate_up + GGUF down), writes FP32 [pairs][2*width]
+// directly to out_override without touching STQ records/down tables.
+void stq_decode_up_streaming(const GgufMoeDecode& state, const std::int32_t* ids,
+                             const GgufMoeWeights& banks, const StqStreamSync& sync,
+                             cudaStream_t stream, bool gated = true,
+                             const std::int8_t* pre_codes = nullptr,
+                             const float* pre_scales = nullptr, bool norm_offsets = true,
+                             float* out_override = nullptr);
 
 struct StqDecodeSum {
     const std::int32_t* ids         = nullptr; // of the first stage and of a second one
@@ -69,5 +94,19 @@ struct StqDecodeSum {
 
 void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
                      const StqDecodeSum& sum, cudaStream_t stream);
+
+// GPU-driven VRAM-signaled STQ down consumer: processes cached experts first, then dynamically
+// consumes missing experts as d_dn_ready[e] == seq arrives (with __ldcs streaming loads), and
+// posts single 4B st_release_sys_u32(&sync.retire->h_retired_epoch[layer_idx], seq) on finish.
+void stq_decode_down_streaming(const GgufMoeDecode& state, const GgufMoeWeights& banks,
+                               const StqDecodeSum& sum, const StqStreamSync& sync,
+                               cudaStream_t stream);
+
+// Native mixed (GGUF gate_up, STQ down) fast narrow path: populates STQ records from
+// sum.ids (cached) and sum.missing_ids (missing) after GGUF gate_up filled stq_decode_plane(state),
+// then runs stq_decode_middle + stq_decode_down (or stq_decode_down_streaming if sync != nullptr).
+void stq_decode_down_from_plane(const GgufMoeDecode& state, const GgufMoeWeights& banks,
+                                const StqDecodeSum& sum, const StqStreamSync* sync,
+                                bool norm_offsets, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

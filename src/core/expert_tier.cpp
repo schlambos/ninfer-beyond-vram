@@ -125,8 +125,9 @@ void ExpertTier::seed(std::size_t layer, std::span<const std::uint64_t> counts, 
     }
     double total = 0;
     for (const std::uint64_t c : counts) { total += double(c); }
-    const float sum = steady(per_pass);
-    const double scale = sum > 0 && total > 0 ? double(sum) / total : 1.0;
+    const float sum = steady(per_pass) * options_.seed_scale;
+    const double scale =
+        sum > 0 && total > 0 ? double(sum) / total : (options_.seed_scale == 0.0F ? 0.0 : 1.0);
     for (std::size_t e = 0; e < counts.size(); ++e) {
         Entry& entry = entries_[offset_[layer] + e];
         entry.count  = float(double(counts[e]) * scale);
@@ -197,6 +198,35 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
     return coldest;
 }
 
+ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t expert,
+                                                float pairs,
+                                                std::span<const unsigned char> busy) {
+    const float candidate    = entries_[index(layer, expert)].count + pairs;
+    const std::uint32_t pool = pool_of_[index(layer, expert)];
+    const auto& list         = cold_[pool];
+    std::size_t& first       = cold_next_[pool];
+    while (first < list.size()) {
+        order_cold(pool, first);
+        if (entries_[list[first].second].state == State::Held) { break; }
+        ++first;
+    }
+    constexpr std::size_t kScan = 64;
+    std::size_t held            = 0;
+    for (std::size_t at = first; at < list.size() && held < kScan; ++at) {
+        order_cold(pool, at);
+        const std::size_t i   = list[at].second;
+        const std::uint32_t l = layer_of_[i];
+        const auto e          = std::int32_t(i - offset_[l]);
+        if (entries_[i].state != State::Held) { continue; }
+        ++held;
+        if (l == layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) { continue; }
+        const float vk  = entries_[i].count;
+        const float thr = options_.gain_ratio * vk + options_.min_gain;
+        if (candidate >= thr) { return {l, e}; }
+    }
+    return {};
+}
+
 std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
     std::vector<Swap> swaps;
     // Candidates hottest first, victims coldest first, each (key, entry) with the lower entry
@@ -230,7 +260,12 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
                 continue;
             }
             if (next == std::min(out.size(), cap)) { break; }
-            const float gain = -in[c].first - out[next].first;
+            const float cand = -in[c].first;
+            const float vic  = out[next].first;
+            if (options_.decay_only_score || options_.cost_aware) {
+                if (cand < options_.gain_ratio * vic + options_.min_gain) { break; }
+            }
+            const float gain = cand - vic;
             if (gain <= 0) { break; }
             const auto [victim_layer, victim] = split(out[next++].second);
             swaps.push_back({layer, expert, victim_layer, victim, gain});

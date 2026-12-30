@@ -143,7 +143,7 @@ endfunction()
 # ptxas assume external linkage, lower computed-lane shuffles to out-of-line calls and give up
 # pipelining loads across loop back edges.
 function(ninfer_cuda_archive target)
-  if(WIN32)
+  if(WIN32 OR NINFER_STATIC_CUDA_LIBS)
     set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Static)
   endif()
   target_compile_options(${target} PRIVATE

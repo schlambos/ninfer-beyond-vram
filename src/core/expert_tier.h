@@ -43,9 +43,12 @@ struct ExpertTierOptions {
     float decay         = 0.975F;
     float min_count     = 2.0F;
     // Compatibility fields for AW2/3090 cost-aware tiering and async background fills.
-    float gain_ratio    = 1.5F;
-    float min_gain      = 2.0F;
-    bool cost_aware     = false;
+    float gain_ratio      = 1.5F;
+    float min_gain        = 2.0F;
+    bool cost_aware       = false;
+    // Ported from schllm exp/ampere-native (1b4b29d1b): rectified seed scaling and exponential-decay key.
+    float seed_scale      = 1.0F;
+    bool decay_only_score = false;
 };
 
 // What a miss costs by where the expert's bytes lie, against one that a copy reads from pinned
@@ -108,6 +111,10 @@ public:
     // pool that `busy` (a flag per expert of `layer`, the call's routes) does not mark.
     [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert,
                                           std::span<const unsigned char> busy);
+    // Demand admission with gain threshold (ported from schllm exp/ampere-native 1b4b29d1b):
+    // returns the first held victim beaten by count(layer, expert) + pairs >= gain_ratio * vic + min_gain.
+    [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert, float pairs,
+                                          std::span<const unsigned char> busy);
     // For an asynchronous background fill candidate whose routes are already recorded in `entries_`
     // (never double-counting pairs; AW2 be543ccd8).
     [[nodiscard]] Victim background_victim(std::size_t layer, std::int32_t expert,
@@ -142,6 +149,10 @@ private:
 
     [[nodiscard]] float score_of(std::size_t i) const noexcept {
         const Entry& entry = entries_[i];
+        if (options_.decay_only_score) {
+            // Exponential-decay frequency key (ported from schllm exp/ampere-native 1b4b29d1b).
+            return entry.count;
+        }
         return entry.count * costs_[i] / float(pass_ - entry.last + 1);
     }
     void refresh_cold();
