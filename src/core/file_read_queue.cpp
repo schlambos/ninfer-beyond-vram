@@ -1626,7 +1626,7 @@ struct FileReadQueue::Impl {
     }
 
     std::size_t poll_async(const FileReadQueue::AsyncCompleteFn& on_done) {
-        if (!async_supported()) { return 0; }
+        if (!async_supported() || (async_active_count_ == 0 && pending_.empty())) { return 0; }
         if (!pending_.empty()) { (void)async_flush_pending(/*wait=*/false, on_done); }
         return reap_async_cqes(on_done);
     }

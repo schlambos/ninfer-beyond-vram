@@ -684,7 +684,7 @@ struct ExpertDelivery::Impl {
         const auto cb = [&](std::uint64_t tag, const QueuedReadResult& res) {
             if ((tag & kLaTagBit) != 0) { handle_la_cqe(tag, res); }
         };
-        direct_queue->poll_async(cb);
+        if (la_inflight > 0) { direct_queue->poll_async(cb); }
         const std::uint32_t latest =
             __atomic_load_n(&la_ring_host->latest_seq, __ATOMIC_ACQUIRE);
         if (latest == 0 || latest == la_last_seq) { return; }
@@ -887,21 +887,19 @@ struct ExpertDelivery::Impl {
     bool          stream_copies_done_recorded = false;
     std::vector<std::int32_t> pending_stream_host_unpins;
 
-    // Worker thread idle-polling pause handshake (guarantees single-thread ownership of
-    // direct_queue, gpu_pref, la_copies, and host_cache during sweep/quiesce/invalidate).
-    std::atomic<int>  worker_pause_req{0};
-    std::atomic<bool> worker_paused{false};
-    bool              sweep_worker_paused = false;
+    // Worker thread idle-polling pause handshake using std::recursive_mutex (zero TOCTOU,
+    // safe for nested prime()->invalidate() / sweep_prepare()->drain()).
+    std::recursive_mutex worker_idle_mu;
+    std::atomic<int>     worker_pause_req{0};
+    bool                 sweep_worker_paused = false;
 
-    void pause_worker() noexcept {
+    void pause_worker() {
         worker_pause_req.fetch_add(1, std::memory_order_acq_rel);
-        while (service.joinable() && !stopping.load(std::memory_order_acquire) &&
-               !worker_paused.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
+        worker_idle_mu.lock();
     }
 
     void resume_worker() noexcept {
+        worker_idle_mu.unlock();
         worker_pause_req.fetch_sub(1, std::memory_order_acq_rel);
     }
 
@@ -4796,24 +4794,16 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
-                if (worker_pause_req.load(std::memory_order_acquire) > 0) {
-                    worker_paused.store(true, std::memory_order_release);
-                    std::this_thread::sleep_for(std::chrono::microseconds(20));
-                    continue;
-                }
-                if (worker_paused.load(std::memory_order_relaxed)) {
-                    worker_paused.store(false, std::memory_order_release);
-                }
-                if (la_enabled) {
-                    poll_gpu_lookahead();
-                    poll_lookahead_nvme();
+                if (la_enabled && worker_pause_req.load(std::memory_order_acquire) == 0) {
+                    std::unique_lock<std::recursive_mutex> lk(worker_idle_mu, std::try_to_lock);
+                    if (lk.owns_lock() && worker_pause_req.load(std::memory_order_acquire) == 0) {
+                        poll_gpu_lookahead();
+                        poll_lookahead_nvme();
+                    }
                 }
                 if (now < active_until) { std::this_thread::yield(); }
                 else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
                 continue;
-            }
-            if (worker_paused.load(std::memory_order_relaxed)) {
-                worker_paused.store(false, std::memory_order_release);
             }
             if (pool && !spinning && now < cpu_until) {
                 pool->spin(true);
@@ -5286,6 +5276,7 @@ void ExpertDelivery::drain() {
 }
 void ExpertDelivery::invalidate() {
     auto& p = *impl_;
+    Impl::WorkerPauseGuard pause(p);
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }
     drain();
     p.release_host_round_state(true);
@@ -5371,6 +5362,7 @@ void ExpertDelivery::recover() {
 }
 void ExpertDelivery::release_device_backing() {
     auto& p = *impl_;
+    Impl::WorkerPauseGuard pause(p);
     if (!p.options.suspendable) { throw std::logic_error("expert delivery: suspend was not enabled"); }
     if (p.released) { return; }
     drain();
@@ -5381,6 +5373,7 @@ void ExpertDelivery::release_device_backing() {
 }
 void ExpertDelivery::restore_device_backing() {
     auto& p = *impl_;
+    Impl::WorkerPauseGuard pause(p);
     if (!p.options.suspendable) { throw std::logic_error("expert delivery: suspend was not enabled"); }
     if (!p.released) { return; }
     DeviceBinding bind(p.rank.device);
@@ -5417,6 +5410,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     } else {
         invalidate();
     }
+    Impl::WorkerPauseGuard pause(p);
     p.tier->reset();
     {
         std::lock_guard lock(p.mutex);
@@ -5525,6 +5519,7 @@ bool ExpertDelivery::preload_all() {
     if (!p.can_preload_all()) { return false; }
     DeviceBinding bind(p.rank.device);
     invalidate();
+    Impl::WorkerPauseGuard pause(p);
     try {
         std::lock_guard lock(p.mutex);
         ExpertDeliveryStats delta;
@@ -5574,6 +5569,7 @@ std::uint64_t ExpertDelivery::shrink_cache(std::uint64_t bytes) {
     if (!p.options.elastic) { throw std::logic_error("expert delivery: the cache is not elastic"); }
     if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
     drain();
+    Impl::WorkerPauseGuard pause(p);
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     return p.shrink(bytes);
@@ -5600,6 +5596,7 @@ std::uint64_t ExpertDelivery::make_room(std::uint64_t bytes) {
     if (!p.options.elastic) { throw std::logic_error("expert delivery: the cache is not elastic"); }
     if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
     drain();
+    Impl::WorkerPauseGuard pause(p);
     DeviceBinding bind(p.rank.device);
     return p.make_room(bytes);
 }
@@ -5627,6 +5624,7 @@ std::uint64_t ExpertDelivery::grow_cache() {
     if (!p.options.elastic) { throw std::logic_error("expert delivery: the cache is not elastic"); }
     if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
     drain();
+    Impl::WorkerPauseGuard pause(p);
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     return p.grow();
