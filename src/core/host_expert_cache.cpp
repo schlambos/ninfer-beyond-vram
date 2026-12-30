@@ -871,6 +871,9 @@ void HostExpertCache::unpin_pref(std::int32_t slot) noexcept {
     if (ls < 0 || static_cast<std::size_t>(ls) >= p.slots.size()) { return; }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (sl.pref_pins > 0) { --sl.pref_pins; }
+    if (sl.pref_pins == 0 && !sl.valid && !sl.staging && sl.key < 0 && sl.queue == -1) {
+        p.q_push_tail(kQueueFree, ls);
+    }
 }
 
 std::int32_t HostExpertCache::lookup(std::size_t layer, std::int32_t expert,
@@ -1054,13 +1057,13 @@ std::int32_t HostExpertCache::stage_commit_pinned(std::int32_t slot, bool force_
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     if (!sl.staging) { return -1; }
     if (sl.key >= 0 && p.index[static_cast<std::size_t>(sl.key)] >= 0) {
-        const std::int32_t existing = p.index[static_cast<std::size_t>(sl.key)];
+        // Keep the duplicate staging slot `ls` detached and pinned (not on kQueueFree yet)
+        // until the caller's H2D DMA finishes and unpin_pref() releases it!
         sl.staging = false;
         sl.valid = false;
         sl.key = -1;
-        p.q_push_tail(kQueueFree, ls);
-        ++p.slots[static_cast<std::size_t>(existing)].pref_pins;
-        return encode_handle(pi, existing);
+        ++sl.pref_pins;
+        return encode_handle(pi, ls);
     }
     sl.staging = false;
     sl.valid = true;

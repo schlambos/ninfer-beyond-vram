@@ -3636,7 +3636,10 @@ struct ExpertDelivery::Impl {
         }
         std::int32_t stage_slot = -1;
         std::array<std::uint32_t, HostExpertCache::kMaxBlobs> stage_pfx{};
-        if (hslot < 0 && admit_host && call_stream && host_cache &&
+        const bool la_in_flight =
+            la_enabled && li * la_max_experts + std::size_t(e) < la_inflight_map.size() &&
+            la_inflight_map[li * la_max_experts + std::size_t(e)] >= 0;
+        if (hslot < 0 && !la_in_flight && admit_host && call_stream && host_cache &&
             direct_queue && direct_queue->async_supported() && !direct &&
             (!will_reside_in_vram || !host_exclusive) && !blobs.empty() &&
             blobs.size() <= HostExpertCache::kMaxBlobs && blobs[0].pinned == nullptr) {
@@ -4623,6 +4626,7 @@ struct ExpertDelivery::Impl {
         } else {
             handshake->phase("serving: waiting for the call's copies");
             finish(copies);
+            release_host_round_state(false);
         }
         if (timed) {
             float milliseconds = 0;
