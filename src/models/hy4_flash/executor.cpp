@@ -1757,7 +1757,10 @@ struct Executor::Impl {
     // A span of n tokens' rows between blocks: the residual streams (FP32), then its Engram rows as
     // the table stores them, which tokens have them, and the tokens and positions.
     struct SpanLayout {
-        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, bytes = 0;
+        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0;
+        std::size_t moe_ids = 0, moe_wt = 0, moe_latent = 0, moe_guard = 0, moe_fixed = 0;
+        std::size_t ffn_post = 0, shared_f32 = 0;
+        std::size_t bytes = 0;
     };
 
     [[nodiscard]] SpanLayout span_layout(std::size_t n) const {
@@ -1767,7 +1770,19 @@ struct Executor::Impl {
         at.valid     = at.engram + round_up(rows, kAlign);
         at.tokens    = at.valid + round_up(n, kAlign);
         at.positions = at.tokens + round_up(n * sizeof(std::int32_t), kAlign);
-        at.bytes     = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        std::size_t end = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        if (device.size() == 1 && model.expert_residency() != ExpertResidency::Device) {
+            const std::size_t pairs = n * cfg.top_k_experts;
+            at.moe_ids    = round_up(end, kAlign);
+            at.moe_wt     = at.moe_ids + round_up(pairs * sizeof(std::int32_t), kAlign);
+            at.moe_latent = at.moe_wt + round_up(pairs * sizeof(float), kAlign);
+            at.moe_guard  = at.moe_latent + round_up(n * cfg.expert_latent_size * 2, kAlign);
+            at.moe_fixed  = at.moe_guard + round_up(n * sizeof(float), kAlign);
+            at.ffn_post   = at.moe_fixed + round_up(n * cfg.expert_latent_size * 8, kAlign);
+            at.shared_f32 = at.ffn_post + round_up(n * cfg.hc_mult * sizeof(float), kAlign);
+            end           = at.shared_f32 + round_up(n * cfg.hidden_size * sizeof(float), kAlign);
+        }
+        at.bytes = end;
         return at;
     }
 
@@ -3013,6 +3028,141 @@ struct Executor::Impl {
         }
     }
 
+    // One compact-bank sweep per MoE layer across all `n` tokens of a prompt span (ported from
+    // wt-v2/rectified prefill_sweep:4004). Each non-resident expert is loaded from NVMe ONCE per
+    // span and reused across all ceil(n/tile) chunks with bit-exact tile-identical arithmetic.
+    void run_delivered_mini_bank_span(const PreparedLayer& pl, int n, int tile,
+                                      const std::int32_t* span_ids, const float* span_wt,
+                                      const __nv_bfloat16* span_latent, const float* span_guard,
+                                      const ExpertScratch& scratch,
+                                      unsigned long long* span_fixed, cudaStream_t st) {
+        const int E       = int(cfg.num_experts);
+        const int K       = int(cfg.top_k_experts);
+        const int lat     = int(cfg.expert_latent_size);
+        const auto block  = std::size_t(pl.moe_idx);
+        const bool stq    = pl.exp.stq_experts();
+        const bool gu_stq = pl.exp.gu_is_stq();
+        const bool mixed  = pl.exp.mixed_stq();
+
+        check_cuda(cudaMemsetAsync(span_fixed, 0, std::size_t(n) * std::size_t(lat) * 8, st),
+                   "zero span moe_fixed");
+
+        const std::size_t total_pairs = std::size_t(n) * std::size_t(K);
+        std::vector<std::int32_t> h_ids(total_pairs);
+        check_cuda(cudaMemcpyAsync(h_ids.data(), span_ids, total_pairs * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, st),
+                   "span sweep ids D2H");
+        check_cuda(ninfer::wait_for_stream(st), "span sweep ids sync");
+
+        std::vector<std::int32_t> resident_mask;
+        std::vector<std::vector<std::int32_t>> chunks;
+        delivery->sweep_plan_layer(block, h_ids.data(), h_ids.size(), resident_mask, chunks);
+
+        const auto run_subset_tiles = [&](const void* const* tables, const std::int32_t* d_mask,
+                                          const std::vector<std::uint8_t>& active) {
+            auto* filtered = static_cast<std::int32_t*>(d_sweep_ids.p);
+            ExpertSource source{};
+            source.tables     = tables;
+            source.count      = E;
+            source.rank       = 0;
+            source.delivery   = delivery.get();
+            source.accumulate = true;
+            for (int row = 0; row < n; row += tile) {
+                const int t = std::min(tile, n - row);
+                const std::size_t p0 = std::size_t(row) * std::size_t(K);
+                const std::size_t p1 = p0 + std::size_t(t) * std::size_t(K);
+                bool any = false;
+                for (std::size_t p = p0; p < p1; ++p) {
+                    const std::int32_t e = h_ids[p];
+                    if (e >= 0 && e < E && active[std::size_t(e)]) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any) { continue; }
+                const int pairs = t * K;
+                gguf::moe_keep_experts(span_ids + p0, pairs, d_mask, filtered, st);
+                const __nv_bfloat16* x_tile = span_latent + std::size_t(row) * std::size_t(lat);
+                const float*         g_tile = span_guard ? (span_guard + row) : nullptr;
+                const float*         w_tile = span_wt + p0;
+                unsigned long long*  f_tile = span_fixed + std::size_t(row) * std::size_t(lat);
+                const ops::StqExpertInput stq_x =
+                    gu_stq ? stq_input(pl, 0, x_tile, t, lat, scratch.act, st)
+                           : ops::StqExpertInput{};
+                if (stq) {
+                    run_stq_experts(pl, source, filtered, w_tile, stq_x, t, true, scratch, f_tile,
+                                    st);
+                } else if (mixed) {
+                    run_mixed_experts(pl, source, filtered, w_tile, x_tile, g_tile,
+                                      gu_stq ? &stq_x : nullptr, t, true, scratch, f_tile, st);
+                } else {
+                    run_experts_gpu(pl, source, filtered, w_tile, x_tile, g_tile, t, true, scratch,
+                                    f_tile, st);
+                }
+            }
+        };
+
+        bool any_resident = false;
+        std::vector<std::uint8_t> active(std::size_t(E), 0);
+        for (int e = 0; e < E; ++e) {
+            if (resident_mask[std::size_t(e)]) {
+                active[std::size_t(e)] = 1;
+                any_resident           = true;
+            }
+        }
+        cudaEvent_t ready[2]{nullptr, nullptr};
+        const void* const* tables[2]{nullptr, nullptr};
+        bool done_recorded[2]{false, false};
+        if (!chunks.empty()) {
+            // Overlap chunk 0's NVMe+H2D into bank 0 while resident VRAM experts compute!
+            tables[0] = delivery->sweep_load_chunk(block, 0, chunks[0], nullptr, ready[0],
+                                                   /*admit_host=*/false);
+        }
+        if (any_resident) {
+            std::memcpy(h_sweep_mask[0]->data(), resident_mask.data(), std::size_t(E) * 4);
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[0].p, h_sweep_mask[0]->data(),
+                                       std::size_t(E) * 4, cudaMemcpyHostToDevice, st),
+                       "span sweep resident mask H2D");
+            run_subset_tiles(delivery->tables(block),
+                             static_cast<const std::int32_t*>(d_sweep_mask[0].p), active);
+            check_cuda(cudaEventRecord(sweep_bank_done[0], st), "span sweep resident done");
+            done_recorded[0] = true;
+        }
+        if (chunks.empty()) { return; }
+
+        for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+            const int b = int(ci & 1U);
+            if (done_recorded[b]) {
+                check_cuda(ninfer::wait_for_event(sweep_bank_done[b]), "span sweep wait bank done");
+            }
+            auto* hmask = static_cast<std::int32_t*>(h_sweep_mask[b]->data());
+            std::memset(hmask, 0, std::size_t(E) * 4);
+            std::fill(active.begin(), active.end(), 0);
+            for (const auto e : chunks[ci]) {
+                if (e >= 0 && e < E) {
+                    hmask[std::size_t(e)]  = 1;
+                    active[std::size_t(e)] = 1;
+                }
+            }
+            check_cuda(cudaStreamWaitEvent(st, ready[b], 0), "span sweep wait bank ready");
+            check_cuda(cudaMemcpyAsync(d_sweep_mask[b].p, hmask, std::size_t(E) * 4,
+                                       cudaMemcpyHostToDevice, st),
+                       "span sweep chunk mask H2D");
+            run_subset_tiles(tables[b], static_cast<const std::int32_t*>(d_sweep_mask[b].p),
+                             active);
+            check_cuda(cudaEventRecord(sweep_bank_done[b], st), "span sweep record bank done");
+            done_recorded[b] = true;
+
+            if (ci + 1 < chunks.size()) {
+                const int nb = b ^ 1;
+                tables[nb]   = delivery->sweep_load_chunk(
+                    block, nb, chunks[ci + 1],
+                    done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb],
+                    /*admit_host=*/false);
+            }
+        }
+    }
+
     // Whether a call of T tokens runs block `pl`'s routed experts as a narrow one: on the vector
     // kernels, with a CPU share of the experts the cache lacks. Up to 8 tokens always, up to
     // CpuExperts::kMaxTokens where the first device's cache holds fewer experts than it serves and
@@ -3061,6 +3211,16 @@ struct Executor::Impl {
     }
 
     // The rows of a call, or of one chunk of a prompt span, as run_block() reads and writes them.
+    struct SpanMoECapture {
+        std::int32_t*  ids        = nullptr;
+        float*         weights    = nullptr;
+        __nv_bfloat16* latent     = nullptr;
+        float*         guard      = nullptr;
+        float*         ffn_post   = nullptr;
+        float*         shared_f32 = nullptr;
+        bool           need_guard = false;
+    };
+
     struct BlockRows {
         int tokens                    = 0;
         float* h                      = nullptr; // [tokens][hc][H], the residual streams
@@ -3076,6 +3236,7 @@ struct Executor::Impl {
         const std::uint8_t* engram       = nullptr;
         std::size_t engram_tokens        = 0;
         const std::uint8_t* engram_valid = nullptr;
+        SpanMoECapture* span_moe = nullptr;
     };
 
     // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
@@ -3574,6 +3735,42 @@ struct Executor::Impl {
                 exp_guard = static_cast<float*>(d_moe_guard_scale.p);
             }
 
+            if (rows.span_moe != nullptr) {
+                // Span Pass 1: run shared expert now while cur_bf16 is live and stash routed
+                // inputs into borrowed span buffers for the single whole-span mini-bank sweep.
+                if (!shared_first) { project_shared({gate, up}, cur_bf16, T); }
+                kernels::swiglu(static_cast<const float*>(d_shared_gate.p),
+                                static_cast<const float*>(d_shared_up.p), T,
+                                int(cfg.shared_intermediate()),
+                                static_cast<__nv_bfloat16*>(d_shared_mid.p), stream);
+                project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_shared_mid.p), T,
+                            rows.span_moe->shared_f32);
+                const std::size_t pairs = std::size_t(T) * std::size_t(top_k);
+                check_cuda(cudaMemcpyAsync(rows.span_moe->ids, d_exp_ids.p,
+                                           pairs * sizeof(std::int32_t), cudaMemcpyDeviceToDevice,
+                                           stream),
+                           "span stash ids");
+                check_cuda(cudaMemcpyAsync(rows.span_moe->weights, d_exp_wt.p,
+                                           pairs * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                           "span stash weights");
+                check_cuda(cudaMemcpyAsync(rows.span_moe->latent, d_routed_bf16.p,
+                                           std::size_t(T) * std::size_t(lat) * 2,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "span stash latent");
+                check_cuda(cudaMemcpyAsync(rows.span_moe->ffn_post, d_post.p,
+                                           std::size_t(T) * std::size_t(S) * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "span stash ffn_post");
+                if (need_guard) {
+                    check_cuda(cudaMemcpyAsync(rows.span_moe->guard, d_moe_guard_scale.p,
+                                               std::size_t(T) * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "span stash guard");
+                }
+                rows.span_moe->need_guard = need_guard;
+                return;
+            }
+
             // Zero fixed-point sums
             check_cuda(cudaMemsetAsync(d_moe_fixed.p, 0, std::size_t(T) * lat * 8, stream),
                        "zero moe_fixed");
@@ -3731,6 +3928,28 @@ struct Executor::Impl {
         }
     }
 
+    void run_block_post_moe(std::uint32_t il, int T, float* h_ptr,
+                            const unsigned long long* fixed_sums, const float* shared_f32,
+                            const float* ffn_post) {
+        const int H     = int(cfg.hidden_size);
+        const int S     = int(cfg.hc_mult);
+        const int lat   = int(cfg.expert_latent_size);
+        const int top_k = int(cfg.top_k_experts);
+        const auto& pl  = layers[il];
+        kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
+                                     nullptr, top_k, fixed_sums, stream);
+        kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
+                             static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
+                             std::int64_t(T) * lat, stream);
+        project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
+                    static_cast<float*>(d_moe_up_f32.p));
+        kernels::add_f32(static_cast<float*>(d_moe_up_f32.p), shared_f32, std::int64_t(T) * H,
+                         stream);
+        kernels::rms_rows(static_cast<const float*>(d_moe_up_f32.p), H, H, T, pl.post_ffw_norm,
+                          cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
+        kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p), ffn_post, T, S, H, stream);
+    }
+
     // The table rows of `toks` as [engram block][token][column] in h_engram_ids, and which tokens
     // have them in h_engram_valid.
     void hash_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
@@ -3870,27 +4089,84 @@ struct Executor::Impl {
         const int widest_chunk = std::min(c, n);
         const bool mini_bank_wide =
             delivery && delivery->mini_bank_slots() > 0 && widest_chunk > 8;
+        const bool span_one_sweep = mini_bank_wide && n > c && device.size() == 1;
         SweepScope sweep_scope(*this, mini_bank_wide);
-        if (mini_bank_wide) { delivery->sweep_prepare(stream, widest_chunk > 256); }
+        if (mini_bank_wide) { delivery->sweep_prepare(stream, span_one_sweep || widest_chunk > 256); }
+        auto* span_ids        = reinterpret_cast<std::int32_t*>(base + layout.moe_ids);
+        auto* span_wt         = reinterpret_cast<float*>(base + layout.moe_wt);
+        auto* span_latent     = reinterpret_cast<__nv_bfloat16*>(base + layout.moe_latent);
+        auto* span_guard      = reinterpret_cast<float*>(base + layout.moe_guard);
+        auto* span_fixed      = reinterpret_cast<unsigned long long*>(base + layout.moe_fixed);
+        auto* span_ffn_post   = reinterpret_cast<float*>(base + layout.ffn_post);
+        auto* span_shared_f32 = reinterpret_cast<float*>(base + layout.shared_f32);
+        const std::size_t lat   = cfg.expert_latent_size;
+        const std::size_t top_k = cfg.top_k_experts;
+        const std::size_t H     = cfg.hidden_size;
+        const std::size_t S_hc  = cfg.hc_mult;
+        const ExpertScratch span_scratch{d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
+                                         d_moe_dn_out};
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
-            for (int row = 0; row < n; row += c) {
-                const int t = std::min(c, n - row);
-                // An Engram block's rows are read as its chunks come, while the device runs the
-                // work queued before them.
-                if (tables && layers[il].engram_idx >= 0) {
-                    read_engram((std::size_t(layers[il].engram_idx) * n + row) * n_cols, t * n_cols,
-                                engram);
+            if (span_one_sweep && !layers[il].is_dense) {
+                bool layer_need_guard = false;
+                // Pass 1: Engram + MLA Attn + IHC + Router + Shared Expert across all tiles.
+                for (int row = 0; row < n; row += c) {
+                    const int t = std::min(c, n - row);
+                    if (tables && layers[il].engram_idx >= 0) {
+                        read_engram((std::size_t(layers[il].engram_idx) * n + row) * n_cols,
+                                    t * n_cols, engram);
+                    }
+                    SpanMoECapture cap{};
+                    cap.ids        = span_ids + std::size_t(row) * top_k;
+                    cap.weights    = span_wt + std::size_t(row) * top_k;
+                    cap.latent     = span_latent + std::size_t(row) * lat;
+                    cap.guard      = span_guard + std::size_t(row);
+                    cap.ffn_post   = span_ffn_post + std::size_t(row) * S_hc;
+                    cap.shared_f32 = span_shared_f32 + std::size_t(row) * H;
+                    run_block(il, {.tokens         = t,
+                                   .h              = h + row * row_floats,
+                                   .positions      = d_pos + row,
+                                   .sequence       = int(sequence),
+                                   .first_position = int(pos0) + row,
+                                   .prompt         = true,
+                                   .drafted_after  = logit_rows > 0 && row + t == n ? 1 : 0,
+                                   .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
+                                   .engram_tokens = std::size_t(n),
+                                   .engram_valid  = valid + row,
+                                   .span_moe      = &cap});
+                    layer_need_guard = cap.need_guard;
                 }
-                run_block(il, {.tokens         = t,
-                               .h              = h + row * row_floats,
-                               .positions      = d_pos + row,
-                               .sequence       = int(sequence),
-                               .first_position = int(pos0) + row,
-                               .prompt         = true,
-                               .drafted_after  = logit_rows > 0 && row + t == n ? 1 : 0,
-                               .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
-                               .engram_tokens = std::size_t(n),
-                               .engram_valid  = valid + row});
+                // Pass 2: ONE compact-bank NVMe sweep across all `n` tokens!
+                run_delivered_mini_bank_span(layers[il], n, c, span_ids, span_wt, span_latent,
+                                             layer_need_guard ? span_guard : nullptr, span_scratch,
+                                             span_fixed, stream);
+                // Pass 3: Combine routed sums + shared expert + post_ffw_norm + iHC post.
+                for (int row = 0; row < n; row += c) {
+                    const int t = std::min(c, n - row);
+                    run_block_post_moe(il, t, h + row * row_floats,
+                                       span_fixed + std::size_t(row) * lat,
+                                       span_shared_f32 + std::size_t(row) * H,
+                                       span_ffn_post + std::size_t(row) * S_hc);
+                }
+            } else {
+                for (int row = 0; row < n; row += c) {
+                    const int t = std::min(c, n - row);
+                    // An Engram block's rows are read as its chunks come, while the device runs the
+                    // work queued before them.
+                    if (tables && layers[il].engram_idx >= 0) {
+                        read_engram((std::size_t(layers[il].engram_idx) * n + row) * n_cols,
+                                    t * n_cols, engram);
+                    }
+                    run_block(il, {.tokens         = t,
+                                   .h              = h + row * row_floats,
+                                   .positions      = d_pos + row,
+                                   .sequence       = int(sequence),
+                                   .first_position = int(pos0) + row,
+                                   .prompt         = true,
+                                   .drafted_after  = logit_rows > 0 && row + t == n ? 1 : 0,
+                                   .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
+                                   .engram_tokens = std::size_t(n),
+                                   .engram_valid  = valid + row});
+                }
             }
         }
         join_lookahead();
