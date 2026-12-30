@@ -251,8 +251,14 @@ struct IoUring {
         }
         if (ring < 0) {
             unsigned try_flags[] = {
+#if defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+                IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+#endif
 #ifdef IORING_SETUP_DEFER_TASKRUN
                 IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+#endif
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+                IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
 #endif
 #ifdef IORING_SETUP_COOP_TASKRUN
                 IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
@@ -1628,6 +1634,12 @@ struct FileReadQueue::Impl {
     std::size_t poll_async(const FileReadQueue::AsyncCompleteFn& on_done) {
         if (!async_supported() || (async_active_count_ == 0 && pending_.empty())) { return 0; }
         if (!pending_.empty()) { (void)async_flush_pending(/*wait=*/false, on_done); }
+        // Under IORING_SETUP_DEFER_TASKRUN / COOP_TASKRUN, completed NVMe CQEs are not posted to
+        // the CQ ring until userspace invokes io_uring_enter(..., IORING_ENTER_GETEVENTS).
+        // Calling enter(0, 0, wait=true) flushes deferred task_work non-blockingly (min_complete=0).
+        if (outstanding_count_ > 0 && !ops.has_cqe(ops.ctx)) {
+            (void)ops.enter(ops.ctx, 0, 0, /*wait=*/true);
+        }
         return reap_async_cqes(on_done);
     }
 

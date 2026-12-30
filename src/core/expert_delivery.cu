@@ -838,7 +838,18 @@ struct ExpertDelivery::Impl {
                             sl.chunk_bytes[cidx], std::memory_order_relaxed);
                     }
                     off += acc;
-                    if (off < ops.size()) { direct_queue->poll_async(cb); }
+                    if (off < ops.size()) {
+                        if (acc == 0) {
+                            direct_queue->wait_async_until(
+                                [&]() {
+                                    return direct_queue->async_inflight() <
+                                           direct_queue->async_capacity();
+                                },
+                                cb);
+                        } else {
+                            direct_queue->poll_async(cb);
+                        }
+                    }
                 }
             }
         }
@@ -2528,7 +2539,18 @@ struct ExpertDelivery::Impl {
                         batch_copies[idx].bytes, std::memory_order_relaxed);
                 }
                 off += acc;
-                if (off < ops.size()) { direct_queue->poll_async(on_done); }
+                if (off < ops.size()) {
+                    if (acc == 0) {
+                        direct_queue->wait_async_until(
+                            [&]() {
+                                return direct_queue->async_inflight() <
+                                       direct_queue->async_capacity();
+                            },
+                            on_done);
+                    } else {
+                        direct_queue->poll_async(on_done);
+                    }
+                }
             }
             if (!ops.empty()) { direct_queue->wait_async_group(0, on_done); }
             record(part.copied, stream);
@@ -2963,7 +2985,18 @@ struct ExpertDelivery::Impl {
                                                                       std::memory_order_relaxed);
                         }
                         off += accepted;
-                        if (off < ops.size()) { direct_queue->poll_async(on_done); }
+                        if (off < ops.size()) {
+                            if (accepted == 0) {
+                                direct_queue->wait_async_until(
+                                    [&]() {
+                                        return direct_queue->async_inflight() <
+                                               direct_queue->async_capacity();
+                                    },
+                                    on_done);
+                            } else {
+                                direct_queue->poll_async(on_done);
+                            }
+                        }
                     }
                 };
                 submit_all(gu_ops);
