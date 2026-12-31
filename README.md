@@ -1,3 +1,12 @@
+> **NInfer - Beyond VRAM (NBV) · branch `aw2-stq-graft`: Mistral 5 Nano Unbound on an RTX 4070 Laptop (8 GB, Ada `sm_89`).**
+> Engine `f5d666600` (Engram graft on STQ, mixed STQ/MXFP4 expert dispatch, single-bank delivery),
+> deployment record `4303090bf` (six-bit dense weights). Reproduction, calibration and quality notes
+> are in [`scripts/aw2-nemochonk/`](scripts/aw2-nemochonk/README.md). For the original RTX 3090
+> setup, use the default branch. The NInfer-all introduction below is upstream's, kept as it was
+> when this branch was cut.
+>
+> [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [Getting started](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/getting-started.md) · [Model guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/nemochonk.md#rtx-4070-laptop-unbound) · [Benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
+
 # NInfer-all
 
 Run language models on your NVIDIA GPU, from Pascal to consumer Blackwell.
