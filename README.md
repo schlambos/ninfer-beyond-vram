@@ -3,61 +3,34 @@
 **Run models bigger than your GPU.**
 
 NInfer - Beyond VRAM (NBV) is a specialized fork of [NInfer-all](https://github.com/iamwavecut/ninfer-all)
-for high-performance local LLM inference on consumer NVIDIA hardware. It adds native CUDA kernels,
-offloading across GPU memory, system RAM and NVMe, speculative decoding and sensitivity-guided
-quantization for one user on one machine.
+for local LLM inference on consumer NVIDIA hardware. It uses native CUDA kernels, offloading across
+VRAM, system RAM and NVMe, speculative decoding and sensitivity-guided quantization.
 
-> **Original RTX 3090 users:** the NemoChonk RTX 3090 build is still this branch. Go to
-> [Original RTX 3090 setup](#original-rtx-3090-setup), or
-> **[download Unbound for NInfer on Hugging Face](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer)**
-> (57.8 GiB, NInfer v4, no conversion required).
+## Pick a build
 
-## Fork credit
+> **RTX 3090 + NemoChonk / Unbound (original users):** stay on this branch, `nemochonk-3090`.
+> **[Download Unbound for NInfer on Hugging Face](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer)**
+> (57.8 GiB, NInfer v4, no conversion required), then follow
+> [Original RTX 3090 setup](#original-rtx-3090-setup).
 
-NBV is a fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all), which continues
-[Neroued/ninfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line. The engine
-architecture, model families, converter, server, most CUDA kernels and the guides under
-[`docs/`](docs/README.md) come from upstream and its contributors ([CONTRIBUTORS.md](CONTRIBUTORS.md)).
-NBV changes are stacked on top, with donor code from other projects credited in commits and in
-[Lineage and credit](docs/beyond-vram/architecture.md#lineage-and-credit). The engine is Apache-2.0;
-model weights keep their own licenses.
+| Model | Tested GPU | Branch | Status |
+|---|---|---|---|
+| Mistral 5 Nano 95B-A7B (NemoChonk Preview, Unbound) | RTX 3090 24 GB | [`nemochonk-3090`](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) (default) | Published |
+| Mistral 5 Nano Unbound, six-bit dense + Engram graft | RTX 4070 Laptop 8 GB | [`aw2-stq-graft`](https://github.com/schlambos/ninfer-beyond-vram/tree/aw2-stq-graft) | Published |
+| Qwen4-35B-A3B | RTX 4070 Laptop 8 GB | [`aw2-qwen4-max-throughput`](https://github.com/schlambos/ninfer-beyond-vram/tree/aw2-qwen4-max-throughput) | Published |
+| Qwen4-35B-A3B | RTX 2060 Mobile 6 GB | [`exp/qwen4-g7-opt`](https://github.com/schlambos/ninfer-beyond-vram/tree/exp/qwen4-g7-opt) | Published, experimental |
+| Muse Glimmer 1.5 30B (dense) | RTX 4070 Laptop 8 GB | [`glimmer-aw1-ada-native`](https://github.com/schlambos/ninfer-beyond-vram/tree/glimmer-aw1-ada-native) | Published |
 
-## How NBV started
+- Each branch is a separate build. **No single checkout contains every optimization.**
+- If your card differs from the tested one, check [hardware](docs/beyond-vram/hardware.md). Kernels
+  tuned for one architecture are not automatically the best, or even selected, on another.
+- For a model NBV has not worked on, use [upstream NInfer-all](https://github.com/iamwavecut/ninfer-all),
+  which supports more models, GPUs and platforms than NBV has tested.
+- Build and run steps for each branch are in [getting started](docs/beyond-vram/getting-started.md).
 
-NBV began as `ninfer-nemochonk-3090`: a 95B mixture-of-experts model (Mistral 5 Nano, about 7B active)
-on one RTX 3090 with 24 GB of VRAM and 32 GB of system RAM. Neither memory could hold the routed
-experts, so the work went into deciding which experts live in VRAM, which in pinned RAM and which are
-read from NVMe, and into making each of those paths fast.
+<a id="models-hardware-and-status"></a>
 
-The same problem appears on smaller cards with smaller models, so NBV now covers dense and MoE models
-from a 6 GB Turing laptop GPU through Ampere and Ada. The goal is useful single-user inference:
-generation speed that holds up in real requests, measured against a reference so that quality loss
-is visible. Loading an oversized model, or a peak tokens-per-second figure on its own, is not the goal.
-
-## What NBV adds
-
-- **Expert residency for MoE models.** Exclusive VRAM/RAM expert swapping (FXS), hot-expert locking,
-  pinned host tiers, promotion of repeatedly missed experts, and KV memory lent to the expert cache.
-  See [expert residency](docs/beyond-vram/engineering/expert-residency.md).
-- **CPU and GPU working together.** Bit-exact AVX2 expert rows for misses, CPU-computed FFN rows for a
-  dense model whose layers do not fit, and stream-level waits instead of polling kernels. See
-  [hybrid inference](docs/beyond-vram/engineering/hybrid-inference.md).
-- **Architecture-specific CUDA work** for `sm_86` (RTX 3090), `sm_89` (RTX 4070 Laptop) and `sm_75`
-  (RTX 2060 Mobile). See [architecture](docs/beyond-vram/architecture.md).
-- **Speculative decoding tuned per model and card**, including a fast proxy LM head for proposals and,
-  on one branch, an opt-in lenient acceptance rule. See
-  [speculative decoding](docs/beyond-vram/engineering/speculative-decoding.md).
-- **Lossless weight transport** (scale codecs, entropy coding of FFN rows) kept separate from
-  **lossy quantization** (mixed dense bits, STQ, GGUF mixes). See
-  [weight compression](docs/beyond-vram/engineering/weight-compression.md) and
-  [quantization](docs/beyond-vram/engineering/quantization.md).
-- **Quality measurement** against a named reference: teacher-forced first-choice agreement,
-  perplexity and small task sets. See [numerical fidelity](docs/beyond-vram/engineering/numerical-fidelity.md).
-
-## Models, hardware and status
-
-Each published implementation lives on its own branch. **No single checkout contains every
-optimization.** The branches share upstream history but diverged for each model and card.
+## Supported models and hardware
 
 | Model | Branch | Implementation | Tested on | Status | Guide |
 |---|---|---|---|---|---|
@@ -74,16 +47,6 @@ The `fleet-combined` and `exp/fleet-combined-build-test-20261229` branches are i
 snapshots (`0b8bf0967` and `854fc8542`). Neither is a current unified release. Details:
 [model support](docs/beyond-vram/model-support.md) and [hardware](docs/beyond-vram/hardware.md).
 
-## Pick a build
-
-1. Find your model in the table above and use that branch.
-2. If your card differs from the tested one, check [hardware](docs/beyond-vram/hardware.md). Kernels
-   tuned for one architecture are not automatically the best, or even selected, on another.
-3. For a model NBV has not worked on, start from [upstream NInfer-all](https://github.com/iamwavecut/ninfer-all),
-   which supports more models, GPUs and platforms than NBV has tested.
-
-[Getting started](docs/beyond-vram/getting-started.md) has the build and run steps for each branch.
-
 ## Measured highlights
 
 Single-user measurements on the tested machines. Each figure belongs to its own model, workload and
@@ -99,14 +62,28 @@ statistic, so the rows are not a ranking. Methods and limits are in
 | Muse Glimmer 1.5 30B | RTX 4070 Laptop | `bc4d52dd5` | **26.77 tok/s** | Sustained 1,024-token request, model-generated tokens only; 27.44 under the replay script's convention | Uses opt-in lenient draft acceptance, which changes outputs |
 | Hy4.1 Flash Candidate D | RTX 3090 | `1b4b29d1b` (local) | **31.265 tok/s** | Mean server decode over six workloads | Experimental; perplexity 2.23% worse than Q4, slower prefill, source not public |
 
-## How the engine uses memory
+## What NBV adds
 
-NBV treats VRAM, pinned RAM and NVMe as tiers for one model. Hot weights and the KV cache stay on the
-GPU. Colder routed experts (MoE) or FFN rows (dense Glimmer) sit in pinned RAM, where the CPU can
-compute with them or copy them to the GPU over PCIe. The rest is read from the artifact on NVMe.
-The hard part is the policy: what to keep where, when to move it, and which side computes. Read
-[architecture](docs/beyond-vram/architecture.md) for the overview and
-[hybrid inference](docs/beyond-vram/engineering/hybrid-inference.md) for the CPU/GPU split.
+- **Memory tiers.** VRAM, pinned RAM and NVMe hold one model together: hot weights and the KV cache
+  stay on the GPU, colder experts or FFN rows sit in pinned RAM, and the rest is read from NVMe. See
+  [architecture](docs/beyond-vram/architecture.md).
+- **Expert residency for MoE models.** Exclusive VRAM/RAM expert swapping (FXS), hot-expert locking,
+  pinned host tiers, promotion of repeatedly missed experts, and KV memory lent to the expert cache.
+  See [expert residency](docs/beyond-vram/engineering/expert-residency.md).
+- **CPU and GPU working together.** Bit-exact AVX2 expert rows for misses, CPU-computed FFN rows for a
+  dense model whose layers do not fit, and stream-level waits instead of polling kernels. See
+  [hybrid inference](docs/beyond-vram/engineering/hybrid-inference.md).
+- **Architecture-specific CUDA work** for `sm_86` (RTX 3090), `sm_89` (RTX 4070 Laptop) and `sm_75`
+  (RTX 2060 Mobile). See [architecture](docs/beyond-vram/architecture.md).
+- **Speculative decoding tuned per model and card**, including a fast proxy LM head for proposals and,
+  on one branch, an opt-in lenient acceptance rule. See
+  [speculative decoding](docs/beyond-vram/engineering/speculative-decoding.md).
+- **Lossless weight transport** (scale codecs, entropy coding of FFN rows), kept separate from
+  **lossy quantization** (mixed dense bits, STQ, GGUF mixes). See
+  [weight compression](docs/beyond-vram/engineering/weight-compression.md) and
+  [quantization](docs/beyond-vram/engineering/quantization.md).
+- **Quality measurement** against a named reference: teacher-forced first-choice agreement,
+  perplexity and small task sets. See [numerical fidelity](docs/beyond-vram/engineering/numerical-fidelity.md).
 
 ## Documentation
 
@@ -127,10 +104,9 @@ The hard part is the policy: what to keep where, when to move it, and which side
 
 ## Original RTX 3090 setup
 
-This is the setup the fork was built for: NemoChonk Nano 95B-A7B on one RTX 3090 (24 GB, `sm_86`),
-32 GB of system RAM (about 30 GiB usable on Linux) and an NVMe SSD. It was tested on Linux. The full
-engineering history, benchmark table and rejected approaches are in
-[NemoChonk](docs/beyond-vram/models/nemochonk.md).
+Target: NemoChonk Nano 95B-A7B on one RTX 3090 (24 GB, `sm_86`), 32 GB of system RAM (about 30 GiB
+usable on Linux) and an NVMe SSD, tested on Linux. The benchmark table, branch list and rejected
+approaches for this setup are in [NemoChonk](docs/beyond-vram/models/nemochonk.md).
 
 ### Build for RTX 3090 (`sm_86`) on Linux
 
@@ -209,22 +185,28 @@ whole expert table; see [NemoChonk](docs/beyond-vram/models/nemochonk.md#portabi
 
 ## Repository branches
 
-The model branches are in the [table above](#models-hardware-and-status). `master` is an untouched
-mirror of upstream. The historical NemoChonk optimization branches (`opt/*`, `sync/*`, `fix/*`,
-`pr1-*`, `pr2-*`, `exp/fxs-wide-prefill-pal1-3090`) are kept as they were and listed in
-[NemoChonk branches](docs/beyond-vram/models/nemochonk.md#repository-branches).
+- Model branches: see [Pick a build](#pick-a-build) and
+  [Supported models and hardware](#supported-models-and-hardware).
+- `fleet-combined` and `exp/fleet-combined-build-test-20261229`: integration snapshots, not releases.
+- `master`: untouched mirror of upstream.
+- Historical NemoChonk optimization branches (`opt/*`, `sync/*`, `fix/*`, `pr1-*`, `pr2-*`,
+  `exp/fxs-wide-prefill-pal1-3090`): kept as they were and listed in
+  [NemoChonk branches](docs/beyond-vram/models/nemochonk.md#repository-branches).
 
-To update an existing clone after the rename to `ninfer-beyond-vram`:
+The repository was previously named `ninfer-nemochonk-3090`. To update an existing clone:
 
 ```bash
 git remote set-url origin https://github.com/schlambos/ninfer-beyond-vram.git
 ```
 
-## Upstream & License
+## Upstream, credit and license
 
-All core engine architecture, prefill spans, MXFP4/GDN/DSA kernels, and upstream docs (`docs/`) come
-from [**iamwavecut/ninfer-all**](https://github.com/iamwavecut/ninfer-all), continuing
-[NInfer](https://github.com/Neroued/ninfer) through the `NInfer-3090` line.
+NBV is a fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all), which continues
+[Neroued/ninfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line. The engine
+architecture, model families, converter, server, prefill spans, most CUDA kernels (including
+MXFP4/GDN/DSA) and the guides under [`docs/`](docs/README.md) come from upstream and its contributors
+([CONTRIBUTORS.md](CONTRIBUTORS.md)). Donor code from other projects is credited in commits and in
+[Lineage and credit](docs/beyond-vram/architecture.md#lineage-and-credit).
 
 The engine is licensed under **Apache-2.0**, matching upstream ([LICENSE](LICENSE)). Vendored
 libraries keep their notices under [`third_party/`](third_party). Model weights have their own
