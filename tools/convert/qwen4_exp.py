@@ -295,7 +295,7 @@ def mtp_config(source: dict) -> dict:
     if mtp_lt == ["agnes_global_attention"]:
         mtp_lt = ["full_attention"]
     if mtp_lt != ["full_attention"]:
-        raise ValueError(f"text.mtp.layer_types: expected ["full_attention"], got {mtp.get("layer_types")!r}")
+        raise ValueError(f"text.mtp.layer_types: expected ['full_attention'], got {mtp.get('layer_types')!r}")
     if is_dense(source):
         if mtp.get("num_experts") is not None:
             raise ValueError("text.mtp.num_experts: dense Qwen4's MTP block has no MoE")
