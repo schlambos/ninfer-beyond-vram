@@ -3019,6 +3019,13 @@ struct Executor::Impl {
     [[nodiscard]] std::optional<VisitPlan> visit_plan(std::size_t rank, std::size_t v) const {
         const LoopConfig& loop        = *config.loop;
         const qwen3_5::LoopVisit visit = loop.visits[v];
+        if (loop.plain) {
+            // No entry, mixer, update or LoopCD: the visit runs its stored layer on the stack
+            // the previous visit left, with states of its own.
+            VisitPlan out;
+            out.pass = visit.pass;
+            return out;
+        }
         if (visit.layer < loop.core_begin || visit.layer >= loop.coda_end) { return std::nullopt; }
         const LoopWeights& weights    = loop_weights(rank);
         const LoopLayerWeights& layer = weights.layers.at(visit.layer - loop.core_begin);

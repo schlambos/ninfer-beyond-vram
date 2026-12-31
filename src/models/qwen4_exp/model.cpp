@@ -1959,8 +1959,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
         weights.layers.push_back(std::move(layer));
     }
-    if (config.loop && config.loop->adapter) {
+    if (config.loop && config.loop->adapter && !config.loop->plain) {
         weights.loop = bind_loop(b, config, 0, tensor_parallel ? &shares[0] : nullptr);
+    } else if (config.loop) {
+        // A plain loop stores no adapter weights; its visits run the stored layers as they are.
+        weights.loop = LoopWeights{};
     }
     // Every other rank's replicas and runs of each layer.
     for (std::size_t rank = 1; tensor_parallel && rank < options.ranks; ++rank) {
