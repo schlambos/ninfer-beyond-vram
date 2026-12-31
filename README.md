@@ -1,3 +1,13 @@
+> **NInfer - Beyond VRAM (NBV) · branch `exp/qwen4-g7-opt`: Qwen4-35B-A3B on an RTX 2060 Mobile (6 GB, Turing `sm_75`).**
+> Implementation `22bca9292` (Q6_K heads, proposal-only proxy head, Turing kernels, continuation-aware
+> expert cache). Deployment, conversion and evaluation files are in
+> [`scripts/g7-qwen4/`](scripts/g7-qwen4/README.md), with donor credits in
+> [`QWEN4-INTEL-SPEED-ATTRIBUTION.md`](scripts/g7-qwen4/QWEN4-INTEL-SPEED-ATTRIBUTION.md).
+> This branch is experimental. The RTX 3090 NemoChonk text below is inherited from the default branch
+> at the time this branch was cut and does not describe Qwen4.
+>
+> [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [Getting started](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/getting-started.md) · [Model guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/qwen4.md#rtx-2060-mobile) · [Benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
+
 # NInfer · NemoChonk-3090
 
 **Run Mistral 5 Nano (95B total, 7B active) on one RTX 3090 with 24 GB VRAM and 32 GB system RAM.**
