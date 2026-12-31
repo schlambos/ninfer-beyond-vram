@@ -227,11 +227,49 @@ def encoded_table_digest(source: LogicalSource, *, rows_per_chunk: int = 1 << 18
     return digest.hexdigest()
 
 
+def configure_ngram_artifact(model, table) -> None:
+    """Name the rows of an existing n-gram table artifact (`--source ngram=TABLE.ninfer`) without
+    reading them, for a model stored without its table. A llama.cpp split then converts from its
+    first shard alone: Unsloth's Qwen4 releases keep the table in the second shard, the same bytes
+    in every quant of a table type, and the model reads the named artifact at run time."""
+    if "ngram/table" in model.parameters:
+        raise ValueError("--source ngram=TABLE.ninfer names the table of a model stored without it "
+                         "(--components text,...); store rows from a GGUF or HF table")
+    stored = table.directory.components.get("ngram", {}).get("config")
+    if not isinstance(stored, dict):
+        raise ValueError(f"{table.path}: not an n-gram table artifact")
+    descriptor = model.components["ngram"]["config"]
+    for key, value in descriptor.items():
+        if stored.get(key) != value:
+            raise ValueError(f"{table.path}: the table's {key} differs from the model's")
+    # As in qwen4_exp/ngram_component.cpp::stored_rows, require the actual table,
+    # not a text artifact that merely references it.
+    binding = table.directory.bindings.get("ngram/table", {})
+    obj = table.by_id.get(binding.get("object"))
+    if (obj is None or obj.format != stored.get("format")
+            or tuple(obj.shape) != (descriptor["rows"], descriptor["row_width"])):
+        raise ValueError(f"{table.path}: missing or incompatible ngram/table object")
+    digest = stored.get("table_sha256")
+    if stored.get("format") not in ("bf16", "gguf_iq4_nl", "gguf_q8_0", "gguf_q5_1", FORMAT) or not (
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError(f"{table.path}: the table artifact names no row format and SHA-256")
+    descriptor["format"] = stored["format"]
+    descriptor["table_sha256"] = digest
+    print(f"naming the {stored['format']} n-gram table of {table.path} (SHA-256 {digest})",
+          flush=True)
+
+
 def configure_ngram(model, recipe, table) -> None:
-    """Select HF FP8 rows, Strata's FP8 table or a GGUF's stored rows for either text recipe."""
+    """Select HF FP8 rows, Strata's FP8 table, a GGUF's stored rows (including Q5_1), or an
+    existing table artifact's rows (configure_ngram_artifact)."""
+    from tools.artifact.reader import Artifact
+
     from .qwen4_exp_gguf import configure_ngram_gguf
     from .sources.gguf import GGUFFile
 
+    if isinstance(table, Artifact):
+        configure_ngram_artifact(model, table)
+        return
     if isinstance(table, GGUFFile) and is_strata_fp8_table(table):
         descriptor = model.components["ngram"]["config"]
         source, counter = strata_fp8_source(table, descriptor)
@@ -248,8 +286,8 @@ def configure_ngram(model, recipe, table) -> None:
         configure_ngram_gguf(model, recipe, table)
         return
     if not isinstance(table, SafetensorsSource):
-        raise ValueError("--source ngram must name an HF safetensors table or a "
-                         "GGUF")
+        raise ValueError("--source ngram must name an HF safetensors table, a GGUF, or an "
+                         "n-gram table artifact (.ninfer)")
     descriptor = model.components["ngram"]["config"]
     if any(name.endswith("ngram_embedding.weight_scale") for name in table.weight_map):
         source = nvidia_q8_ngram_source(table, descriptor)
