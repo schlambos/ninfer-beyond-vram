@@ -166,9 +166,12 @@ def agnes31_stq(model, recipe, sources):
         if any(name.endswith(role) for role in DIRECT_ROLES):
             continue
         if "/moe/experts/" in name:
+            # A per-expert width from the allocation wins over its layer bank's, which wins
+            # over the default.
             role = "gate_up" if name.endswith("/gate_up") else "down"
             layer = name.split("/moe/experts/")[0]
-            stq(name, bits_for(f"{layer}/moe/experts/{role}", DEFAULT_EXPERT_BITS))
+            stq(name, bits_for(name, bits_for(f"{layer}/moe/experts/{role}",
+                                              DEFAULT_EXPERT_BITS)))
             continue
         if name == "text/output_head":
             stq(name, bits_for(name, DEFAULT_HEAD_BITS))
@@ -184,16 +187,14 @@ def agnes31_stq(model, recipe, sources):
         if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
             recipe.separate(name)
 
-    # Layers 20-27 are bit-identical copies of layers 16-19: one stored copy, three visits. The
-    # artifact numbers its layers locally, so a --layers slice maps the release's layers first.
-    source_layers = tuple(model.source_layers or range(layers))
-    for source, target in SHARED.items():
-        if source not in source_layers or target not in source_layers:
-            continue
-        local, local_target = source_layers.index(source), source_layers.index(target)
-        prefix, target_prefix = f"text/layers/{local}/", f"text/layers/{local_target}/"
-        for name in [n for n in model.parameters if n.startswith(prefix)]:
-            recipe.share(name, target_prefix + name[len(prefix):])
+    # The stored artifact holds each distinct layer once; the engine's plain loop visits run
+    # stored layers 16-19 three times, so there is nothing to share here. A 48-layer artifact
+    # built without stored layers aliases layers 20-27 to layers 16-19 instead.
+    if layers == 48:
+        for layer, target in SHARED.items():
+            prefix, target_prefix = f"text/layers/{layer}/", f"text/layers/{target}/"
+            for name in [n for n in model.parameters if n.startswith(prefix)]:
+                recipe.share(name, target_prefix + name[len(prefix):])
 
     if "ngram" in model.components:
         configure_ngram(model, recipe, sources["ngram"])

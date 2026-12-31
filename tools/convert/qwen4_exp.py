@@ -615,7 +615,7 @@ def tokenizer_resources(root, overrides, scratch):
 
 
 def build_model(base, *, components=("text", "ngram"), companions=None, resource_overrides=None,
-                layers=None, loop_metadata=None, repeat=None):
+                layers=None, loop_metadata=None, repeat=None, stored_layers=None):
     """A Qwen3.8-Flash-Next or dense Qwen4 checkpoint's text component, optionally its Vision
     tower and its MTP block, and its n-gram table (absent from a dense model without PLE).
 
@@ -661,7 +661,8 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         raise ValueError("dense Qwen4 takes no loop adapter: the adapters update a router and a "
                          "shared expert, which its MLP blocks lack")
     adapter = None
-    if "loop" in selected:
+    plain_loop = (companions or {}).get("loop_config")
+    if "loop" in selected and plain_loop is None:
         from .loop_adapter import read_adapter
 
         if "loop" not in (companions or {}) or loop_metadata is None:
@@ -678,12 +679,8 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         return model
     config = text_config(base.config)
     begin, end = 0, config["num_hidden_layers"]
-    if layers is not None:
-        if (not isinstance(layers, (tuple, list)) or len(layers) != 2
-                or any(type(v) is not int for v in layers)
-                or not 0 <= layers[0] < layers[1] <= end):
-            raise ValueError(f"--layers requires 0 <= begin < end <= {end} (end excluded)")
-        begin, end = layers
+    if repeat is not None and stored_layers is not None:
+        raise ValueError("repeat and stored_layers cannot be combined")
     if repeat is not None:
         if layers is not None or "loop" in selected or is_dense(base.config):
             raise ValueError("repeat cannot be combined with --layers, loop adapter, or dense models")
@@ -703,7 +700,26 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         config["layer_types"] = [orig_types[s] for s in source_layers]
         config["ple_layers"] = [i for i, s in enumerate(source_layers) if s in orig_ple]
         config["repeat"] = {"core_begin": cb, "core_end": ce, "passes": passes}
+    elif stored_layers is not None:
+        # The stored layers of a model whose checkpoint repeats some of them (Agnes 3.1
+        # Flash): an arbitrary list of source layers, in stored order.
+        if layers is not None:
+            raise ValueError("stored_layers replaces the --layers range")
+        source_layers = tuple(stored_layers)
+        if (not source_layers or len(set(source_layers)) != len(source_layers)
+                or any(type(v) is not int or not 0 <= v < end for v in source_layers)):
+            raise ValueError(f"stored_layers must be distinct source layers in [0, {end})")
+        all_types, all_ple = config["layer_types"], config["ple_layers"]
+        config["num_hidden_layers"] = len(source_layers)
+        config["layer_types"] = [all_types[v] for v in source_layers]
+        config["ple_layers"] = [source_layers.index(v) for v in all_ple if v in source_layers]
     else:
+        if layers is not None:
+            if (not isinstance(layers, (tuple, list)) or len(layers) != 2
+                    or any(type(v) is not int for v in layers)
+                    or not 0 <= layers[0] < layers[1] <= end):
+                raise ValueError(f"--layers requires 0 <= begin < end <= {end} (end excluded)")
+            begin, end = layers
         source_layers = tuple(range(begin, end))
         config["num_hidden_layers"] = len(source_layers)
         config["layer_types"] = config["layer_types"][begin:end]
@@ -717,7 +733,8 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         return model
     records = {"text": {"config": config}}
     if "loop" in selected:
-        records["loop"] = {"config": loop_config(adapter, config, begin), "target": "text"}
+        records["loop"] = {"config": plain_loop if plain_loop is not None
+                           else loop_config(adapter, config, begin), "target": "text"}
     if config["ple_layers"]:
         records["ngram"] = {"config": ngram_config(base.config)}
     if "vision" in selected:
@@ -810,7 +827,7 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         _mtp(builder, mtp_store, config, records["mtp"]["config"])
     if "ngram" in selected and "ngram" in records:
         _ngram_table(model)
-    if "loop" in selected:
+    if "loop" in selected and adapter is not None:
         _loop(builder, adapter, config, begin)
     if config.get("fp32_direct", False):
         from dataclasses import replace
