@@ -595,7 +595,7 @@ __device__ __forceinline__ Q8Quad load_q8x4_direct(const std::uint8_t* block, in
 
 // sm_89 HC up mix for T >= 2: zero staged_rows SMEM, direct aligned 32-bit Q8 decode inside m loop
 // Mode 2: zero staged_rows SMEM, direct aligned 32-bit load_q8x4_direct inside m loop
-template <class G, class Columns>
+template <class G, int T>
 __global__ void __launch_bounds__(kStreams * 32)
     hc_up_mix_q8_direct_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
                                const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
