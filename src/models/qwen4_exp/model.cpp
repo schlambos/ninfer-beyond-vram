@@ -1659,7 +1659,9 @@ const char* family_name(const TextConfig& config) noexcept {
 // Every MoE block of the model, the text layers' and then the MTP block's.
 std::vector<MoeWeights*> moe_blocks(TextWeights& weights, std::optional<MtpWeights>& mtp) {
     std::vector<MoeWeights*> blocks;
-    for (auto& layer : weights.layers) { blocks.push_back(&layer.moe); }
+    for (auto& layer : weights.layers) {
+        if (!layer.moe.gate.empty()) { blocks.push_back(&layer.moe); }
+    }
     if (mtp) { blocks.push_back(&mtp->layer.moe); }
     return blocks;
 }
