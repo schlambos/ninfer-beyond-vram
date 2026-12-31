@@ -39,7 +39,8 @@ void rotate(const float* x, std::int64_t rows, const Rpbh& rotation, float* out,
   const std::int64_t dim = rotation.dim(), block = rotation.block;
   const float normalization = float(1.0 / std::sqrt(double(block)));
   run(parallel, rows, [&](std::int64_t row) {
-    std::vector<float> values(static_cast<std::size_t>(dim));
+    thread_local std::vector<float> values;
+    if (values.size() < static_cast<std::size_t>(dim)) { values.resize(static_cast<std::size_t>(dim)); }
     for (std::int64_t i = 0; i < dim; ++i) {
       values[i] = x[row * dim + rotation.permutation[i]] * float(rotation.signs[i]);
     }

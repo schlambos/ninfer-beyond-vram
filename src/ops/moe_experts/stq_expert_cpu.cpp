@@ -176,9 +176,16 @@ void stq_cpu_rows(const StqCpuMatrix& w, const StqCpuActivation& x, int row_begi
     const int width             = stq_width(w.format);
     const auto sums_of_tiles    = sums_of(width, backend);
     const std::size_t row_bytes = std::size_t(stq_row_bytes(w.format, w.k));
-    std::vector<std::int32_t> sums(std::size_t(x.tokens()) * kTile);
+    std::int32_t stack_sums[16 * kTile];
+    std::int32_t* sums = stack_sums;
+    const std::size_t need = std::size_t(x.tokens()) * kTile;
+    if (x.tokens() > 16) {
+        thread_local std::vector<std::int32_t> heap_sums;
+        if (heap_sums.size() < need) { heap_sums.resize(need); }
+        sums = heap_sums.data();
+    }
     for (int first = row_begin; first < row_end; first += kTile) {
-        sums_of_tiles(width, w.tiles + std::size_t(first) * row_bytes, x, sums.data());
+        sums_of_tiles(width, w.tiles + std::size_t(first) * row_bytes, x, sums);
         for (int t = 0; t < x.tokens(); ++t) {
             float* out = y + std::size_t(t) * y_stride + first;
             for (int r = 0; r < kTile; ++r) {

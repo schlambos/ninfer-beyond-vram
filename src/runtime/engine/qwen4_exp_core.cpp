@@ -1068,9 +1068,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             contrast = line;
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%s: %s, core layers %u-%u in %u pass(es), "
                            "%zu layer visits a token%s",
-                           family.c_str(), loop->core_begin, loop->core_end - 1, loop->passes,
+                           family.c_str(),
+                           loop->adapter ? "loop adapter" : "weight-shared repeat",
+                           loop->core_begin, loop->core_end - 1, loop->passes,
                            loop->visits.size(), contrast.c_str());
     }
     if (model->tensor_parallel()) {
