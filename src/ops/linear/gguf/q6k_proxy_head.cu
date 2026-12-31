@@ -966,6 +966,7 @@ Q6KProxyHead& Q6KProxyHead::operator=(Q6KProxyHead&& other) noexcept {
     pick_exact_    = other.pick_exact_;
     vocab_rows_    = other.vocab_rows_;
     proposal_rows_ = other.proposal_rows_;
+    proposal_only_ = other.proposal_only_;
     grid_          = other.grid_;
     total_bytes_   = other.total_bytes_;
     other.w_q6k_   = nullptr;
@@ -982,6 +983,7 @@ Q6KProxyHead& Q6KProxyHead::operator=(Q6KProxyHead&& other) noexcept {
     other.pick_exact_    = nullptr;
     other.vocab_rows_  = 0;
     other.proposal_rows_ = 0;
+    other.proposal_only_ = false;
     other.total_bytes_ = 0;
     return *this;
 }
@@ -1005,6 +1007,7 @@ void Q6KProxyHead::release() noexcept {
     pick_prow_ = nullptr;
     w_q6k_ = nullptr;
     vocab_rows_ = proposal_rows_ = 0;
+    proposal_only_ = false;
     total_bytes_ = 0;
 }
 
@@ -1020,11 +1023,15 @@ bool Q6KProxyHead::supported(std::int32_t vocab_rows, std::int32_t k, std::int32
 
 void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_t k,
                          const std::int32_t* proposal_ids_dev, std::int32_t proposal_rows,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, bool proposal_only) {
     release();
     if (!supported(vocab_rows, k, proposal_rows)) {
         throw std::invalid_argument("q6k_proxy_head: unsupported geometry or device");
     }
+    if (proposal_only && (proposal_ids_dev == nullptr || proposal_rows <= 0)) {
+        throw std::invalid_argument("q6k_proxy_head: proposal-only build needs a proposal shortlist");
+    }
+    const std::int32_t scan_rows = proposal_only ? proposal_rows : vocab_rows;
 
     int dev = 0;
     check_cuda(cudaGetDevice(&dev), "cudaGetDevice");
@@ -1034,14 +1041,18 @@ void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_kernel<7>, kThreads, 0);
     grid_ = std::min(kMaxGrid, std::max(1, per_sm) * prop.multiProcessorCount);
 
-    const std::int32_t n_tiles = vocab_rows / 16;
+    const std::int32_t n_tiles = scan_rows / 16;
     const std::size_t wq_bytes = std::size_t(n_tiles) * kVq * 32 * 16; // 121.25 MiB for 248,320
     const std::size_t sc_bytes = std::size_t(n_tiles) * kVq * 8 * 16;  // 30.31 MiB for 248,320
-    const std::size_t perm_bytes = std::size_t(vocab_rows) * sizeof(std::int32_t);
+    const std::size_t perm_bytes = std::size_t(scan_rows) * sizeof(std::int32_t);
     const std::size_t qs_bytes   = std::size_t(kMaxCols) * kHidden;
     const std::size_t ds_bytes   = std::size_t(kMaxCols) * kXblk * sizeof(half2);
     const std::size_t cand_bytes = std::size_t(kMaxCols) * grid_ * kTopB * sizeof(float2);
     const std::size_t part_bytes = std::size_t(grid_) * sizeof(float2);
+    const std::size_t mention_bytes = std::size_t(kMaxCols) * 512 * sizeof(float);
+    const std::size_t pick_prow_bytes = std::size_t(kMaxCols) * kMaxRescore * sizeof(std::int32_t);
+    const std::size_t pick_approx_bytes = std::size_t(kMaxRescore) * sizeof(float);
+    const std::size_t pick_exact_bytes = std::size_t(kMaxCols) * kMaxRescore * sizeof(float);
 
     try {
         check_cuda(cudaMalloc(&wq_, wq_bytes), "malloc wq");
@@ -1051,13 +1062,14 @@ void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_
         check_cuda(cudaMalloc(&ds_, ds_bytes), "malloc ds");
         check_cuda(cudaMalloc(&block_cands_, cand_bytes), "malloc block_cands");
         check_cuda(cudaMalloc(&tile_part_, part_bytes), "malloc tile_part");
-        check_cuda(cudaMalloc(&mention_exact_, std::size_t(kMaxCols) * 512 * sizeof(float)), "malloc mention_exact");
-        check_cuda(cudaMalloc(&pick_prow_, std::size_t(kMaxCols) * kMaxRescore * sizeof(std::int32_t)), "malloc pick_prow");
-        check_cuda(cudaMalloc(&pick_approx_, kMaxRescore * sizeof(float)), "malloc pick_approx");
-        check_cuda(cudaMalloc(&pick_exact_, std::size_t(kMaxCols) * kMaxRescore * sizeof(float)), "malloc pick_exact");
+        check_cuda(cudaMalloc(&mention_exact_, mention_bytes), "malloc mention_exact");
+        check_cuda(cudaMalloc(&pick_prow_, pick_prow_bytes), "malloc pick_prow");
+        check_cuda(cudaMalloc(&pick_approx_, pick_approx_bytes), "malloc pick_approx");
+        check_cuda(cudaMalloc(&pick_exact_, pick_exact_bytes), "malloc pick_exact");
 
-        // Build unified permutation on host: [proposal_ids..., remaining_ids...]
-        std::vector<std::int32_t> h_perm(static_cast<std::size_t>(vocab_rows));
+        // Full form: [proposal_ids..., remaining_ids...]. Proposal-only form stops after the
+        // shortlist but still validates every public id against the full vocabulary.
+        std::vector<std::int32_t> h_perm(static_cast<std::size_t>(scan_rows));
         if (proposal_ids_dev != nullptr && proposal_rows > 0) {
             std::vector<std::int32_t> h_prop(static_cast<std::size_t>(proposal_rows));
             check_cuda(cudaMemcpyAsync(h_prop.data(), proposal_ids_dev,
@@ -1075,11 +1087,16 @@ void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_
                 seen[id] = 1;
                 h_perm[out_idx++] = id;
             }
-            for (std::int32_t id = 0; id < vocab_rows; ++id) {
-                if (!seen[id]) { h_perm[out_idx++] = id; }
+            if (!proposal_only) {
+                for (std::int32_t id = 0; id < vocab_rows; ++id) {
+                    if (!seen[id]) { h_perm[out_idx++] = id; }
+                }
+            }
+            if (out_idx != scan_rows) {
+                throw std::logic_error("q6k_proxy_head: permutation geometry mismatch");
             }
         } else {
-            for (std::int32_t id = 0; id < vocab_rows; ++id) { h_perm[id] = id; }
+            for (std::int32_t id = 0; id < scan_rows; ++id) { h_perm[id] = id; }
             proposal_rows = 0;
         }
         check_cuda(cudaMemcpyAsync(perm_, h_perm.data(), perm_bytes, cudaMemcpyHostToDevice, stream),
@@ -1117,7 +1134,9 @@ void Q6KProxyHead::build(const void* w_q6k, std::int32_t vocab_rows, std::int32_
         w_q6k_         = static_cast<const std::uint8_t*>(w_q6k);
         vocab_rows_    = vocab_rows;
         proposal_rows_ = proposal_rows;
-        total_bytes_   = wq_bytes + sc_bytes + perm_bytes + qs_bytes + ds_bytes + cand_bytes + part_bytes;
+        proposal_only_ = proposal_only;
+        total_bytes_   = wq_bytes + sc_bytes + perm_bytes + qs_bytes + ds_bytes + cand_bytes + part_bytes +
+                         mention_bytes + pick_prow_bytes + pick_approx_bytes + pick_exact_bytes;
     } catch (...) {
         release();
         throw;
@@ -1158,6 +1177,9 @@ void Q6KProxyHead::proposal_step(const void* x_bf16, const std::int32_t* mention
 
 void Q6KProxyHead::verify_head(const void* x_bf16, std::int32_t cols, std::int32_t rescore_k,
                                void* out_logits_bf16, cudaStream_t stream) const {
+    if (proposal_only_) {
+        throw std::logic_error("q6k_proxy_head: target verify is unavailable in a proposal-only build");
+    }
     if (!ready() || cols < 1 || cols > kMaxCols) {
         throw std::invalid_argument("q6k_proxy_head: verify_head invalid state or cols");
     }
@@ -1208,6 +1230,9 @@ void Q6KProxyHead::dflash2_select(const void* x_bf16, std::int32_t cols, std::in
         throw std::invalid_argument("q6k_proxy_head: invalid dflash2_select arguments");
     }
     const bool shortlist = use_shortlist && proposal_rows_ > 0;
+    if (proposal_only_ && !shortlist) {
+        throw std::logic_error("q6k_proxy_head: full-vocabulary selection is unavailable in a proposal-only build");
+    }
     const int scan_rows  = shortlist ? proposal_rows_ : vocab_rows_;
     const int n_tiles    = scan_rows / 16;
     const int vgrid      = std::min(grid_, n_tiles);

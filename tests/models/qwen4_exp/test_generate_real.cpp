@@ -50,6 +50,7 @@
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
+#include "models/kv_storage_name.h"
 #include "../real_test_env.h"
 #include "runtime/engine/model_instance.h"
 
@@ -104,6 +105,20 @@ std::vector<int> device_list() {
     std::stringstream stream(value != nullptr ? value : "0");
     for (std::string item; std::getline(stream, item, ',');) { out.push_back(std::stoi(item)); }
     return out;
+}
+
+std::vector<std::int32_t> token_list(const char* value) {
+    std::vector<std::int32_t> out;
+    std::stringstream stream(value);
+    for (std::string item; std::getline(stream, item, ',');) {
+        out.push_back(static_cast<std::int32_t>(std::stol(item)));
+    }
+    return out;
+}
+
+std::uint32_t env_u32(const char* name, std::uint32_t fallback) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? static_cast<std::uint32_t>(std::stoul(value)) : fallback;
 }
 
 // The executor queues on its own (non-blocking) streams: read the logits after they are done.
@@ -1141,6 +1156,11 @@ int check_images(const Model& model, DeviceContext& device, ExecutorOptions opti
 
 // Full-vocabulary numerical evidence with teacher-forced inputs. Fixed-mode repetition is
 // checked here; a separate comparison evaluates resident versus hybrid on identical records.
+// Optional environment inputs score arbitrary prefixes and can exercise the plain decode proxy:
+// NINFER_QWEN4_EXP_LOGITS_TOKENS (comma-separated ids) or LOGITS_TEXT_FILE (with
+// optional LOGITS_TOKEN_LIMIT), LOGITS_PREFIX, LOGITS_STEPS, LOGITS_NAME,
+// LOGITS_PROXY_RESCORE_K and LOGITS_DECODE (1 selects decode even when K=0).
+// The original two fixtures remain the default.
 int record_logits(const Model& model, DeviceContext& device, ExecutorOptions options,
                   const std::filesystem::path& report_path, const std::string& residency) {
     options.max_context = 4096;
@@ -1152,10 +1172,53 @@ int record_logits(const Model& model, DeviceContext& device, ExecutorOptions opt
     if (residency == "host") { options.hybrid_experts.cpu_threads = 8; }
     const auto domain = model.resources().public_token_count;
     const auto vocab = model.config().vocab_size;
-    const auto seed = model.resources().tokenizer->encode(
-        "The river reaches the old mill. Calculate 17 * 23. "
-        "def square(x): return x * x\nВ библиотеке хранятся карты. 北京是中国的首都。\n");
-    if (seed.empty()) { throw std::runtime_error("empty numerical fixture tokens"); }
+    const auto proxy_k = env_u32("NINFER_QWEN4_EXP_LOGITS_PROXY_RESCORE_K", 0);
+    if (proxy_k > 256) { throw std::runtime_error("logits proxy rescore exceeds 256"); }
+    const bool decode_path = env_u32("NINFER_QWEN4_EXP_LOGITS_DECODE", proxy_k == 0 ? 0 : 1) != 0;
+    struct Fixture {
+        int prefix;
+        int steps;
+        std::vector<std::int32_t> ids;
+    };
+    std::vector<Fixture> fixtures;
+    const char* custom = std::getenv("NINFER_QWEN4_EXP_LOGITS_TOKENS");
+    const char* text_file = std::getenv("NINFER_QWEN4_EXP_LOGITS_TEXT_FILE");
+    if (custom != nullptr || text_file != nullptr) {
+        std::vector<std::int32_t> ids;
+        if (custom != nullptr) {
+            ids = token_list(custom);
+        } else {
+            std::ifstream input(text_file);
+            if (!input) { throw std::runtime_error("cannot open custom logits text file"); }
+            const std::string text((std::istreambuf_iterator<char>(input)),
+                                   std::istreambuf_iterator<char>());
+            ids = model.resources().tokenizer->encode(text, {.parse_added_tokens = true});
+            const auto limit = env_u32("NINFER_QWEN4_EXP_LOGITS_TOKEN_LIMIT", 0);
+            if (limit > 0 && ids.size() > limit) { ids.resize(limit); }
+        }
+        const auto prefix_value = env_u32("NINFER_QWEN4_EXP_LOGITS_PREFIX", 1);
+        if (prefix_value < 1 || prefix_value >= ids.size() || prefix_value > options.max_context) {
+            throw std::runtime_error("custom logits prefix must be in [1, tokens) and max_context");
+        }
+        const auto steps_value = env_u32("NINFER_QWEN4_EXP_LOGITS_STEPS", ids.size() - prefix_value);
+        if (steps_value < 1 || steps_value > options.max_context ||
+            prefix_value + steps_value > ids.size() || ids.size() > options.max_context) {
+            throw std::runtime_error("custom logits fixture needs steps >= 1 and "
+                                     "prefix + steps <= tokens <= max_context");
+        }
+        fixtures.push_back({static_cast<int>(prefix_value), static_cast<int>(steps_value),
+                            std::move(ids)});
+    } else {
+        const auto seed = model.resources().tokenizer->encode(
+            "The river reaches the old mill. Calculate 17 * 23. "
+            "def square(x): return x * x\nВ библиотеке хранятся карты. 北京是中国的首都。\n");
+        if (seed.empty()) { throw std::runtime_error("empty numerical fixture tokens"); }
+        for (const int prefix : {128, 2112}) {
+            std::vector<std::int32_t> ids(prefix + 15);
+            for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = seed[i % seed.size()]; }
+            fixtures.push_back({prefix, 16, std::move(ids)});
+        }
+    }
     const auto payload_path = std::filesystem::path(report_path.string() + ".bf16");
     std::ofstream payload(payload_path, std::ios::binary);
     payload.exceptions(std::ios::badbit | std::ios::failbit);
@@ -1164,26 +1227,53 @@ int record_logits(const Model& model, DeviceContext& device, ExecutorOptions opt
         {"dma_share", options.hybrid_experts.dma_share ? nlohmann::json(*options.hybrid_experts.dma_share)
                                                        : nlohmann::json("auto")},
         {"prefill_chunk", options.prefill_chunk},
-        {"kv", "bf16"}, {"prefixes", nlohmann::json::array()}, {"records", nlohmann::json::array()}};
+        {"kv", models::kv_storage_name(options.kv_cache)},
+        {"proxy_rescore_k", proxy_k},
+        {"scoring_path", !decode_path ? "forward-full" : proxy_k == 0 ? "decode-full" : "decode-proxy-requested"},
+        {"prefixes", nlohmann::json::array()}, {"records", nlohmann::json::array()}};
     Executor executor(model, device, options);
     std::vector<__nv_bfloat16> logits(vocab);
     std::size_t offset = 0;
-    for (const int prefix : {128, 2112}) {
-        std::vector<std::int32_t> ids(prefix + 15);
-        for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = seed[i % seed.size()]; }
-        report["prefixes"].push_back({{"prefix", prefix}, {"tokens", ids}});
+    for (const auto& fixture : fixtures) {
+        const int prefix = fixture.prefix;
+        const auto& ids = fixture.ids;
+        nlohmann::json description{{"prefix", prefix}, {"tokens", ids}};
+        if (const char* name = std::getenv("NINFER_QWEN4_EXP_LOGITS_NAME")) {
+            description["name"] = name;
+        }
+        report["prefixes"].push_back(std::move(description));
         std::vector<std::vector<__nv_bfloat16>> expected;
         for (int repeat = 0; repeat < 2; ++repeat) {
             executor.reset(0);
-            for (std::size_t at = 0; at < std::size_t(prefix); at += options.prefill_chunk) {
-                executor.forward(0, std::span(ids).subspan(at,
-                    std::min<std::size_t>(options.prefill_chunk, prefix - at)), 1);
+            if (!decode_path) {
+                for (std::size_t at = 0; at < std::size_t(prefix); at += options.prefill_chunk) {
+                    executor.forward(0, std::span(ids).subspan(at,
+                        std::min<std::size_t>(options.prefill_chunk, prefix - at)), 1);
+                }
+            } else {
+                for (std::size_t at = 0; at + 1 < std::size_t(prefix); at += options.prefill_chunk) {
+                    executor.forward(0, std::span(ids).subspan(at,
+                        std::min<std::size_t>(options.prefill_chunk, prefix - 1 - at)), 0);
+                }
+                std::uint32_t sequence = 0;
+                executor.decode(std::span(&sequence, 1), std::span(ids).subspan(prefix - 1, 1),
+                                std::span<const std::uint32_t>{}, proxy_k);
             }
-            for (int step = 0; step < 16; ++step) {
-                if (step) { executor.forward(0, std::span(ids).subspan(prefix + step - 1, 1), 1); }
+            for (int step = 0; step < fixture.steps; ++step) {
+                if (step) {
+                    if (!decode_path) {
+                        executor.forward(0, std::span(ids).subspan(prefix + step - 1, 1), 1);
+                    } else {
+                        std::uint32_t sequence = 0;
+                        executor.decode(std::span(&sequence, 1),
+                                        std::span(ids).subspan(prefix + step - 1, 1),
+                                        std::span<const std::uint32_t>{}, proxy_k);
+                    }
+                }
                 read_logits(executor, logits);
                 for (std::size_t i = 0; i < domain; ++i) {
-                    if (!std::isfinite(__bfloat162float(logits[i]))) {
+                    const float value = __bfloat162float(logits[i]);
+                    if (std::isnan(value) || (proxy_k == 0 && !std::isfinite(value))) {
                         throw std::runtime_error("non-finite numerical fixture logits");
                     }
                 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# G7 Qwen4-35B-A3B launcher (Unsloth Dynamic 3.5 IQ2_S). Flags follow AW2 ninfer-qwen4.service.
+# G7 Qwen4-35B-A3B engineered Q6_K heads with full target scoring and proposal-only proxy.
 set -euo pipefail
 M=/home/matt/ninfer-lab/models/qwen4
-exec /home/matt/ninfer-lab/bin-qwen4-ud35/ninfer-serve \
-  /home/matt/ninfer-lab/models/qwen4-ud35/Qwen4-35B-A3B-UD3.5-IQ2_S-ninfer-v4.ninfer \
+exec /home/matt/ninfer-lab/bin-qwen4-intel-speed/ninfer-serve \
+  /home/matt/ninfer-lab/models/qwen4-intel-speed/candidate-q6k-head.ninfer \
   --ngram-table $M/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
   --ngram-residency disk \
   --model-id Qwen4-35B-A3B \

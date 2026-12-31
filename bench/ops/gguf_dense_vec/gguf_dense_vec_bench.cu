@@ -50,7 +50,7 @@ static std::vector<std::string> candidates(const std::string& shape) {
     else if (shape == "q6_1088x2560") { blk("ffn_gate_shexp.weight"); blk("ffn_up_shexp.weight"); }
     else if (shape == "q6_12032x2560") { c.push_back("blk.0.ffn_gate.weight"); c.push_back("blk.0.ffn_up.weight"); }
     else if (shape == "q6_2560x12032") c.push_back("blk.0.ffn_down.weight");
-    else if (shape == "q6_head259840x2560") { c.push_back("output.weight"); }
+    else if (shape == "q6_head259840x2560" || shape == "q6_head248320x2048") { c.push_back("output.weight"); }
     else if (shape == "q8_8192x2560") { for (int i = 0; i < 5; ++i) { c.push_back("blk." + std::to_string(i) + ".ffn_gate.weight"); c.push_back("blk." + std::to_string(i) + ".ffn_up.weight"); } }
     else if (shape == "q8_2560x8192") blk("ffn_down.weight", 0, 5);
     else if (shape == "q8_2560x2560") { for (int i = 0; i < 5; ++i) { c.push_back("blk." + std::to_string(i) + ".attn_q.weight"); c.push_back("blk." + std::to_string(i) + ".attn_output.weight"); } }
@@ -209,6 +209,8 @@ int main(int argc, char** argv) {
     const int only_T = argc > 2 ? atoi(argv[2]) : 0;
     const char* only_var = argc > 3 ? argv[3] : nullptr;
     const int reps = 200;
+    const bool bf16 = getenv("GGUF_OUT_BF16") != nullptr;
+    const int element = bf16 ? 2 : 4;
     cudaDeviceProp p{}; CK(cudaGetDeviceProperties(&p, 0));
     printf("device %s sm_%d%d SMs %d\n", p.name, p.major, p.minor, p.multiProcessorCount);
     std::vector<Shape> shapes = {
@@ -219,6 +221,7 @@ int main(int argc, char** argv) {
         {"q6_12032x2560", GGML_TYPE_Q6_K, 12032, 2560},
         {"q6_2560x12032", GGML_TYPE_Q6_K, 2560, 12032},
         {"q6_head259840x2560", GGML_TYPE_Q6_K, 259840, 2560},
+        {"q6_head248320x2048", GGML_TYPE_Q6_K, 248320, 2048},
         {"q8_7680x576", GGML_TYPE_Q8_0, 7680, 576},
         {"q8_8192x2560", GGML_TYPE_Q8_0, 8192, 2560},
         {"q8_2560x8192", GGML_TYPE_Q8_0, 2560, 8192},
@@ -254,34 +257,38 @@ int main(int argc, char** argv) {
             for (int i = 0; i < pool; ++i) { std::uint8_t* d; CK(cudaMalloc(&d, wbytes)); CK(cudaMemcpy(d, host.data(), wbytes, cudaMemcpyHostToDevice)); dw.push_back(d); }
         }
         const int npool = (int)dw.size();
-        printf("-- %s: weights %s, pool %d x %.1f MiB\n", sh.name, real ? "REAL (gguf)" : "random", npool, wbytes / 1048576.0);
+        printf("-- %s: weights %s, pool %d x %.1f MiB, output %s\n", sh.name,
+               real ? "REAL (gguf)" : "random", npool, wbytes / 1048576.0, bf16 ? "BF16" : "FP32");
         for (int T = 1; T <= 8; ++T) {
             if (only_T && T != only_T) continue;
             Act act = make_act(sh.k, T, 99);
-            std::int8_t* dq; half2* dds; float *dout, *dref;
+            std::int8_t* dq; half2* dds; void *dout, *dref;
             CK(cudaMalloc(&dq, act.q.size())); CK(cudaMalloc(&dds, act.ds.size() * 4));
             CK(cudaMemcpy(dq, act.q.data(), act.q.size(), cudaMemcpyHostToDevice));
             CK(cudaMemcpy(dds, act.ds.data(), act.ds.size() * 4, cudaMemcpyHostToDevice));
             const std::size_t on = std::size_t(sh.rows) * T;
-            CK(cudaMalloc(&dout, on * 4)); CK(cudaMalloc(&dref, on * 4));
+            CK(cudaMalloc(&dout, on * element)); CK(cudaMalloc(&dref, on * element));
             auto vars = variants_for(sh.type, T, sh.rows, sh.k);
             bool have_ref = false; double base_us = 0;
             for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+                if (bf16 && vars[vi].name.find("FLOOR") != std::string::npos) continue;
                 if (only_var && vars[vi].name.find(only_var) == std::string::npos && vi != 0) continue;
-                auto make_args = [&](int w, float* out) {
+                auto make_args = [&](int w, void* out) {
                     VecArgs a{};
                     a.weight = dw[w % npool]; a.row_bytes = row_bytes; a.rows = sh.rows; a.k = sh.k;
                     a.qs = dq; a.ds = dds;
-                    a.out.bf16 = nullptr; a.out.f32 = out; a.out.column_stride = sh.rows; a.out.epilogue = Epilogue::Store;
+                    a.out.bf16 = bf16 ? static_cast<__nv_bfloat16*>(out) : nullptr;
+                    a.out.f32 = bf16 ? nullptr : static_cast<float*>(out);
+                    a.out.column_stride = sh.rows; a.out.epilogue = Epilogue::Store;
                     return a;
                 };
                 // correctness: run once into dout, compare against the first variant's output
-                CK(cudaMemset(dout, 0xFF, on * 4));
+                CK(cudaMemset(dout, 0xFF, on * element));
                 vars[vi].fn(make_args(0, dout), st); CK(cudaGetLastError()); CK(cudaStreamSynchronize(st));
-                if (!have_ref) { CK(cudaMemcpy(dref, dout, on * 4, cudaMemcpyDeviceToDevice)); have_ref = true; }
-                std::vector<float> a(on), b(on);
-                CK(cudaMemcpy(a.data(), dout, on * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), dref, on * 4, cudaMemcpyDeviceToHost));
-                const bool same = std::memcmp(a.data(), b.data(), on * 4) == 0;
+                if (!have_ref) { CK(cudaMemcpy(dref, dout, on * element, cudaMemcpyDeviceToDevice)); have_ref = true; }
+                std::vector<std::uint8_t> a(on * element), b(on * element);
+                CK(cudaMemcpy(a.data(), dout, on * element, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), dref, on * element, cudaMemcpyDeviceToHost));
+                const bool same = std::memcmp(a.data(), b.data(), on * element) == 0;
                 // timing: graph of `n` launches over the pool
                 const int n = std::max(4, std::min(16, int((256u << 20) / std::max<std::size_t>(wbytes, 1))));
                 cudaGraph_t g; cudaGraphExec_t ge;

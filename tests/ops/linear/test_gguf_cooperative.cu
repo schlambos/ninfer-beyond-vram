@@ -8,6 +8,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -351,13 +352,33 @@ void moe_products() {
     }
 }
 
+constexpr vec::MoeProduct kProducts[] = {vec::MoeProduct::Up, vec::MoeProduct::Fused,
+                                         vec::MoeProduct::Down};
+
+// Adapted from the combined donor's route test at 854fc8542, using this G7 tree's
+// moe_schedule(args, fused, chunk) signature rather than the donor's newer one.
+template <ggml_type Type>
+bool cooperative_experts(int chunk) {
+    unsigned long long sums = 0;
+    for (const vec::MoeProduct product : kProducts) {
+        MoeVecArgs args{};
+        args.k = 2048;
+        args.per_token = 8;
+        args.pairs = 64;
+        args.weighted = product == vec::MoeProduct::Down ? &sums : nullptr;
+        if (vec::moe_schedule<Type>(args, product == vec::MoeProduct::Fused, chunk).cooperative) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <ggml_type Type>
 void route_dispatch() {
     using ninfer::ops::DeviceRouteProfile;
     using ninfer::ops::install_device_route_profile;
     using Family = vec::VectorFamily;
     constexpr const char* dense_key = Type == GGML_TYPE_Q4_K ? "gguf_vector/q4_k" : "gguf_vector/q6_k";
-    constexpr const char* moe_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k";
     constexpr const char* up_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k";
     DeviceRouteProfile profile;
     profile.hardware_class = "test";
@@ -365,8 +386,7 @@ void route_dispatch() {
         profile.routes[dense_key] = {{width, "cooperative"}};
         install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
         if (!vec::cooperative_loads<Type, Family::Dense>(width) ||
-            vec::cooperative_loads<Type, Family::Moe>(width) ||
-            vec::cooperative_loads<Type, Family::MoeUp>(width)) {
+            vec::cooperative_loads<Type, Family::MoeUp>(width) || cooperative_experts<Type>(width)) {
             throw std::runtime_error("a dense profile enabled the wrong GGUF vector family");
         }
         profile.routes[dense_key] = {{width, "scalar"}};
@@ -375,19 +395,16 @@ void route_dispatch() {
             throw std::runtime_error("a scalar dense profile selected cooperative decoding");
         }
     }
+    profile.routes.clear();
+    for (const vec::MoeProduct product : kProducts) {
+        profile.routes[std::string(vec::moe_loads_key<Type>(product))] = {{8, "cooperative"}};
+    }
+    install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
     for (const int width : {1, 2, 4, 8}) {
-        profile.routes.clear();
-        profile.routes[moe_key] = {{width, "cooperative"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
-        if (!vec::cooperative_loads<Type, Family::Moe>(width) ||
+        if (!cooperative_experts<Type>(width) ||
             vec::cooperative_loads<Type, Family::Dense>(width) ||
             vec::cooperative_loads<Type, Family::MoeUp>(width)) {
             throw std::runtime_error("a MoE profile enabled the wrong GGUF vector family");
-        }
-        profile.routes[moe_key] = {{width, "scalar"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
-        if (vec::cooperative_loads<Type, Family::Moe>(width)) {
-            throw std::runtime_error("a scalar MoE profile selected cooperative decoding");
         }
     }
     for (const int width : {1, 2, 4}) {
@@ -395,8 +412,7 @@ void route_dispatch() {
         profile.routes[up_key] = {{width, "cooperative"}};
         install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
         if (!vec::cooperative_loads<Type, Family::MoeUp>(width) ||
-            vec::cooperative_loads<Type, Family::Dense>(width) ||
-            vec::cooperative_loads<Type, Family::Moe>(width)) {
+            vec::cooperative_loads<Type, Family::Dense>(width) || cooperative_experts<Type>(width)) {
             throw std::runtime_error("a MoE-up profile enabled the wrong GGUF vector family");
         }
         profile.routes[up_key] = {{width, "scalar"}};
@@ -406,23 +422,22 @@ void route_dispatch() {
         }
     }
     profile.routes[dense_key] = {{8, "unsupported"}};
-    profile.routes[moe_key] = {{8, "unsupported"}};
     profile.routes[up_key] = {{8, "unsupported"}};
+    for (const vec::MoeProduct product : kProducts) {
+        profile.routes[std::string(vec::moe_loads_key<Type>(product))] = {{8, "unsupported"}};
+    }
     install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
     if (vec::cooperative_loads<Type, Family::Dense>(1) ||
-        vec::cooperative_loads<Type, Family::Dense>(8) ||
-        vec::cooperative_loads<Type, Family::Moe>(8) ||
+        vec::cooperative_loads<Type, Family::Dense>(8) || cooperative_experts<Type>(8) ||
         vec::cooperative_loads<Type, Family::MoeUp>(8) ||
         vec::cooperative_loads<Type, Family::Dense>(0) ||
         vec::cooperative_loads<Type, Family::Dense>(9) ||
-        vec::cooperative_loads<Type, Family::Moe>(3) ||
-        vec::cooperative_loads<Type, Family::MoeUp>(8)) {
+        vec::cooperative_loads<Type, Family::MoeUp>(3)) {
         throw std::runtime_error("unsupported cooperative profile route was selected");
     }
     install_device_route_profile(nullptr);
-    if (vec::cooperative_loads<Type, Family::Dense>(1) ||
-        vec::cooperative_loads<Type, Family::Moe>(8) ||
-        vec::cooperative_loads<Type, Family::MoeUp>(8)) {
+    if (vec::cooperative_loads<Type, Family::Dense>(1) || cooperative_experts<Type>(8) ||
+        vec::cooperative_loads<Type, Family::MoeUp>(4)) {
         throw std::runtime_error("cooperative route enabled without a profile");
     }
     if (vec::cooperative_loads<GGML_TYPE_Q5_K>(1)) {

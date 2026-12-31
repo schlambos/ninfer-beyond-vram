@@ -1769,8 +1769,15 @@ private:
 };
 
 // The staged shape of a call of `columns` columns: {rows a warp, warps a block}.
-inline std::pair<int, int> q6k_staged_shape(const Q6kSchedule& sc, int columns) {
+// The automatic 248,320 x 2,048 head route uses 4 x 4 from two columns: real-tensor
+// sm_75 measurements at T = 2 and 3 beat 2 x 1, while T = 1, wider calls and every
+// other geometry retain the established default. Explicit schedules and grouped products are unchanged.
+inline std::pair<int, int> q6k_staged_shape(const Q6kSchedule& sc, int columns,
+                                            int rows = 0, int k = 0) {
     if (sc.rows != 0) { return {sc.rows, sc.warps}; }
+    if (sc.automatic && rows == 248320 && k == 2048 && (columns == 2 || columns == 3)) {
+        return {4, 4};
+    }
     return columns >= 4 ? std::pair<int, int>{4, 4} : std::pair<int, int>{2, 1};
 }
 
@@ -1821,7 +1828,7 @@ bool launch_q6k_dense(const VecArgs& args, cudaStream_t stream) {
     }
     const int ks = args.k == 2560 ? 2560 : args.k == 5120 ? 5120 : 0;
     const auto staged = [&]<int KS>() {
-        const auto [r, w] = q6k_staged_shape(sc, T);
+        const auto [r, w] = q6k_staged_shape(sc, T, args.rows, args.k);
         if (r == 4) { return launch_q6k_scheduled<T, KS, 4, 4, true>(args, stream); }
         if (w == 1) { return launch_q6k_scheduled<T, KS, 2, 1, true>(args, stream); }
         return launch_q6k_scheduled<T, KS, 2, 4, true>(args, stream);

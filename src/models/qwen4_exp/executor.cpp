@@ -2078,8 +2078,10 @@ struct Executor::Impl {
                 RankBinding bind(device, model.head_rank());
                 if (hw.qtype == QType::GGUF_Q6_K && hw.layout == QuantLayout::GgufBlocks &&
                     hw.qdata != nullptr &&
-                    ops::gguf::Q6KProxyHead::supported(hw.n, hw.k, base_prop)) {
-                    q6k_proxy.build(hw.qdata, hw.n, hw.k, prop_ids, base_prop, nullptr);
+                    ops::gguf::Q6KProxyHead::supported(hw.n, hw.k, base_prop) &&
+                    (!options.proposal_only_proxy || base_prop > 0)) {
+                    q6k_proxy.build(hw.qdata, hw.n, hw.k, prop_ids, base_prop, nullptr,
+                                    options.proposal_only_proxy);
                     q6k_proxy_enabled = q6k_proxy.ready();
                 }
             }
@@ -9005,7 +9007,7 @@ struct Executor::Impl {
     void run_head(std::span<const Part> parts, RankState& rank, std::int32_t t,
                   std::uint32_t logit_rows) {
         const Tensor head_mixed = head_input(parts, rank, final_mixer, t, logit_rows);
-        if (active_proxy_rescore_k > 0 && q6k_proxy.ready() &&
+        if (active_proxy_rescore_k > 0 && q6k_proxy.ready() && !q6k_proxy.proposal_only() &&
             head_mixed.ne[1] >= 1 && head_mixed.ne[1] <= ops::gguf::Q6KProxyHead::kMaxCols) {
             q6k_proxy.verify_head(head_mixed.data, head_mixed.ne[1], active_proxy_rescore_k,
                                   rank.logits, rank.stream);
@@ -9998,7 +10000,7 @@ struct Executor::Impl {
                 }
             }
             const bool proxy_head_segment =
-                active_proxy_rescore_k > 0 && q6k_proxy.ready() &&
+                active_proxy_rescore_k > 0 && q6k_proxy.ready() && !q6k_proxy.proposal_only() &&
                 segment.head && segment.begin == layers.size() &&
                 logit_rows >= 1 && logit_rows <= ops::gguf::Q6KProxyHead::kMaxCols;
             if (replay && !proxy_head_segment) {

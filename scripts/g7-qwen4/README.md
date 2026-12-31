@@ -10,12 +10,16 @@ deployment and the measurement tools.
 
 The three files `run-qwen4.sh`, `device-profiles.json` and `ninfer-qwen4.service`
 are copies from `/home/matt/ninfer-lab/config/qwen4/`. The installed systemd
-unit matches this copy. It runs `bin-qwen4-ud35/ninfer-serve` with the model
-ID `Qwen4-35B-A3B`. The launcher binds to `127.0.0.1` by default; set
-`QWEN4_BIND_HOST` to override the bind host. The installed G7 service sets
-that variable in a host-local systemd drop-in, intentionally outside Git.
-The profile was calibrated at `b687f484d` and used by both final builds.
-`run-gsq.sh` is the preserved pre-UD launcher, separate from the service.
+unit matches this copy. It runs `bin-qwen4-intel-speed/ninfer-serve` with
+`models/qwen4-intel-speed/candidate-q6k-head.ninfer` (artifact ID
+`0c1201c6a7654c49af7fcc864bbe773f`) and model ID `Qwen4-35B-A3B`. The launcher
+uses the engine defaults for the proposal-only greedy draft path and measured
+automatic schedule; target scoring stays full and no environment override is required.
+It binds to `127.0.0.1` by default; set `QWEN4_BIND_HOST` to override the bind
+host. The installed G7 service sets that variable in a host-local systemd
+drop-in, intentionally outside Git. The profile was calibrated at `b687f484d`
+and used by the incumbent and engineered builds. `run-gsq.sh` is the preserved
+pre-UD launcher, separate from the service.
 
 `deployment.sha256` identifies the installed binaries, shared configuration
 and model files relative to `/home/matt/ninfer-lab/`; host-local drop-ins are
@@ -23,7 +27,10 @@ not included. The generated executables
 and model weights stay outside Git. The IQ2_S file is 15,104,378,624 bytes,
 artifact ID `f45fb849732d4c0ead6fff26c40b2c14`, with 1,190 objects and
 15,100,999,424 payload bytes. The writer generates a fresh UUID per
-conversion, so the full-file hashes identify the original files.
+conversion, so the full-file hashes identify the original files. The engineered
+candidate's full-file SHA-256 is
+`7876955d719529c635e7b8efbbc24b8688fe2ee88dc0bd05936447763759e997`; the
+incumbent artifact and launcher remain preserved for the owner's explicit decision.
 
 ## Build and conversion
 

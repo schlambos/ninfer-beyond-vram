@@ -7,11 +7,13 @@ import argparse, http.client, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
+ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--port", type=int, default=8080)
 ap.add_argument("--reqdir", required=True)
 ap.add_argument("--outdir", required=True)
 ap.add_argument("--plan", required=True, help="rounds separated by ';', workload names separated by ','")
-ap.add_argument("--unit", default="ninfer-raon.service")
+ap.add_argument("--unit", default="", help="optional systemd unit for journal capture")
+ap.add_argument("--server-log", type=Path, help="standalone server log to copy instead of journalctl")
 ap.add_argument("--idle-before", type=float, default=20.0)
 ap.add_argument("--idle-after", type=float, default=20.0)
 ap.add_argument("--gap", type=float, default=4.0, help="seconds idle between requests")
@@ -58,7 +60,7 @@ threading.Thread(target=guard, daemon=True).start()
 
 
 def get_json(path, timeout=15):
-    c = http.client.HTTPConnection("127.0.0.1", a.port, timeout=timeout)
+    c = http.client.HTTPConnection(a.host, a.port, timeout=timeout)
     c.request("GET", path)
     r = c.getresponse()
     d = r.read()
@@ -86,7 +88,7 @@ def run_request(name, rnd, rep, body):
     m0 = meminfo()
     ev("req_start", name=name, round=rnd, rep=rep)
     data = json.dumps(body).encode()
-    conn = http.client.HTTPConnection("127.0.0.1", a.port, timeout=3000)
+    conn = http.client.HTTPConnection(a.host, a.port, timeout=3000)
     current["conn"] = conn
     t_post = time.time()
     conn.request("POST", "/v1/chat/completions", body=data, headers={"Content-Type": "application/json"})
@@ -167,9 +169,11 @@ def run_request(name, rnd, rep, body):
     return r
 
 
-cur = subprocess.run(["journalctl", "-u", a.unit, "-n", "0", "--show-cursor", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout
-cursor = re.search(r"cursor: (\S+)", cur).group(1)
-ev("session_start", plan=a.plan, port=a.port, cursor=cursor)
+cursor = None
+if a.unit:
+    cur = subprocess.run(["journalctl", "-u", a.unit, "-n", "0", "--show-cursor", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout
+    cursor = re.search(r"cursor: (\S+)", cur).group(1)
+ev("session_start", plan=a.plan, host=a.host, port=a.port, cursor=cursor)
 print("plan:", a.plan, flush=True)
 time.sleep(a.idle_before)
 ev("idle_before_end")
@@ -188,6 +192,11 @@ try:
     time.sleep(a.idle_after)
 finally:
     ev("session_end", aborted=abort.is_set())
-    jr = subprocess.run(["journalctl", "-u", a.unit, "--after-cursor", cursor, "-o", "short-iso-precise", "--no-pager"], capture_output=True, text=True).stdout
+    if a.unit:
+        jr = subprocess.run(["journalctl", "-u", a.unit, "--after-cursor", cursor, "-o", "short-iso-precise", "--no-pager"], capture_output=True, text=True).stdout
+    elif a.server_log:
+        jr = a.server_log.read_text()
+    else:
+        jr = ""
     (out / "journal.txt").write_text(jr)
     abort.set()

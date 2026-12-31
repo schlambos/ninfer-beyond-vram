@@ -19,8 +19,10 @@ Build (G7; compile line of ggml_vec_q6_k.cu from `ninja -t commands` plus the st
       -O3 -DNDEBUG -std=c++20 --generate-code=arch=compute_75,code=[sm_75] --extended-lambda -Xcudafe=--diag_suppress=177 \
       -x cu bench/ops/gguf_dense_vec/gguf_dense_vec_bench.cu -o gguf_dense_vec_bench
     RAON_GGUF=.../raon-1-mini-Q6_K.gguf RAON_GGUF2=.../dflash-raon-1-mini-Q8_0.gguf ./gguf_dense_vec_bench q6_5120x2560 1
+    GGUF_OUT_BF16=1 RAON_GGUF=.../qwen4-iq2-xs.gguf ./gguf_dense_vec_bench q6_head248320x2048 2
+    (GGUF_OUT_BF16 checks and times BF16 output like the Qwen4 head and skips the FP32-only FLOOR line.)
     (arguments: shape-substring, T; shapes q6_5120x2560 q6_2560x5120 q6_576x2560 q6_1088x2560 q6_12032x2560 q6_2560x12032
-     q6_head259840x2560 q8_7680x576 q8_2560x1088 q8_8192x2560 q8_2560x8192 q8_2560x2560 q8_640x2560)
+     q6_head259840x2560 q6_head248320x2048 q8_7680x576 q8_2560x1088 q8_8192x2560 q8_2560x8192 q8_2560x2560 q8_640x2560)
 
 `bench/models/raon1/rda_chain_bench.cpp` times one RDA layer's whole GPU chain as a graph of 18 layers in the variants the executor
 switches between (serial/grouped products, one or three convolutions, side chain serial or on a GraphBranch, KDA kernel); it links
