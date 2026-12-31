@@ -50,6 +50,11 @@ constexpr RoleMarker kInklingRoles[]    = {{"<|message_system|>", ChatRole::Syst
                                            {"<|message_user|>", ChatRole::User},
                                            {"<|message_model|>", ChatRole::Assistant},
                                            {"<|message_tool|>", ChatRole::Tool}};
+// Xing4.1-Flash turns: <_system>, <_user>, <_bot> (closed by <_end>), <_observation> (tools).
+constexpr RoleMarker kXingRoles[]       = {{"<_system>", ChatRole::System},
+                                           {"<_user>", ChatRole::User},
+                                           {"<_bot>", ChatRole::Assistant},
+                                           {"<_observation>", ChatRole::Tool}};
 constexpr std::string_view kVisionStart = "<|vision_start|>";
 constexpr std::string_view kVisionEnd   = "<|vision_end|>";
 
@@ -279,6 +284,9 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         }
         if (find_role(output, kDeepSeekRoles, 0, role_at) != nullptr) {
             return inspect_marker_layout(output, media, kDeepSeekRoles, kDeepSeekImage);
+        }
+        if (find_role(output, kXingRoles, 0, role_at) != nullptr) {
+            return inspect_marker_layout(output, media, kXingRoles, {});
         }
     }
     PromptLayout result;

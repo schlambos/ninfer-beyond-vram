@@ -29,6 +29,7 @@ struct Hy4Markers;
 struct Mistral5Markers;
 struct MuseMarkers;
 enum class MuseBlock : std::uint8_t;
+struct XingMarkers;
 } // namespace frontend
 class Frontend;
 
@@ -153,7 +154,8 @@ private:
                   // turn), a call's body (a forced call) or a content body (a continuation).
                   std::optional<frontend::MuseBlock> muse_start = {},
                   // A response format constrains the answer.
-                  bool formatted = false);
+                  bool formatted                                            = false,
+                  std::shared_ptr<const frontend::XingMarkers> xing         = {});
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 

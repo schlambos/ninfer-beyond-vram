@@ -11,6 +11,7 @@
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/maintained_template.h"
 #include "models/qwen3_5/frontend/muse_output.h"
+#include "models/qwen3_5/frontend/xing_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -1161,6 +1162,17 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::Xing4_1Flash) {
+        // Xing4.1-Flash's official generation_config.json (temperature 0.8, top_p 0.95).
+        sampling.thinking      = {.temperature       = 0.8F,
+                                  .top_k             = kSamplingTopKCap,
+                                  .top_p             = 0.95F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::DeepSeekV41) {
         // DeepSeek-V4.1's recommended sampling (temperature 1.0, top_p 1.0), thinking or not,
         // with top_k held at the 64 candidates the sampler keeps.
@@ -1248,16 +1260,18 @@ public:
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
                                         options.architecture != Architecture::Hy4Flash &&
+                                        options.architecture != Architecture::Xing4_1Flash &&
                                         options.architecture != Architecture::MuseGlimmer)),
           tokenizer(resources.tokenizer),
-          processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::Mistral5    ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
-                    : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
-                                                                        : processor_options(resources)),
+          processor(!options.vision_enabled                              ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Gemma4       ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::DeepSeekV41  ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Mistral5     ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Inkling2     ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Hy4Flash     ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Xing4_1Flash ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::MuseGlimmer  ? fi::ProcessorOptions{}
+                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
@@ -1503,6 +1517,15 @@ public:
                                                           fi::kHy4ThinkClose, hy4->think_close);
             return;
         }
+        if (options.architecture == Architecture::Xing4_1Flash) {
+            xing = std::make_shared<const fi::XingMarkers>(fi::XingMarkers::from(*tokenizer));
+            if (xing->think_close < 0) {
+                throw std::invalid_argument("Xing4.1-Flash's tokenizer lacks its </think> marker");
+            }
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          fi::kXingThinkClose, xing->think_close);
+            return;
+        }
         if (options.architecture == Architecture::DeepSeekV41) {
             // DeepSeek-V4.1's prompt opens its reasoning as Qwen's does, and its tool calls are
             // DSML. A reached thinking budget closes the reasoning with Qwen's guidance (or
@@ -1591,6 +1614,7 @@ public:
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
                : hy4      ? fi::ToolCallSyntax::Hy4
+               : xing     ? fi::ToolCallSyntax::Xing
                : muse     ? fi::ToolCallSyntax::Muse
                           : fi::ToolCallSyntax::Qwen;
     }
@@ -1636,6 +1660,7 @@ public:
     // that writes Qwen3.5's spaced close and for the other dialects.
     std::optional<TokenId> compact_close;
     std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
+    std::shared_ptr<const fi::XingMarkers> xing; // the Xing4.1-Flash dialect, null for Qwen
     std::shared_ptr<const fi::MuseMarkers> muse; // the Muse Glimmer dialect, null for Qwen
     // `<|start|>assistant`, the tokens a Muse generation prompt ends with.
     std::vector<TokenId> muse_header_open;
@@ -2408,12 +2433,13 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
     const bool flint_syntax = impl_->flint && !impl_->mistral5;
-    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
+    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4 || impl_->xing)) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "
                                     "Mistral 5's or Muse Glimmer's tool-call syntax, which " +
                                     std::string(impl_->gemma   ? "Gemma 4"
                                                 : flint_syntax ? "Flint"
-                                                               : "Hy4-Flash") +
+                                                : impl_->hy4   ? "Hy4-Flash"
+                                                               : "Xing4.1-Flash") +
                                     " does not use");
     }
     if (structured.kind != StructuredOutputKind::None && tools && flint_syntax) {
@@ -2476,6 +2502,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             envelope.alternative_format =
                 impl_->deepseek   ? fi::deepseek_structured_tool_call_format(*tools)
                 : impl_->hy4      ? fi::hy4_structured_tool_call_format(*tools)
+                : impl_->xing     ? fi::xing_structured_tool_call_format(*tools)
                 : impl_->gemma    ? fi::gemma_structured_tool_call_format(*tools)
                 : impl_->mistral5 ? fi::mistral5_structured_tool_call_format(*tools)
                                   : fi::structured_tool_call_format(*tools);
@@ -2502,6 +2529,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             tools->forced_tool_name.empty()) {
             reasoning_call = impl_->deepseek ? fi::kDeepSeekCallsOpen
                              : impl_->hy4    ? fi::kHy4CallsOpen
+                             : impl_->xing   ? fi::kXingCallOpen
                                              : fi::kToolOpen;
             const std::string calls =
                 !envelope.alternative_format.empty() ? envelope.alternative_format
@@ -2630,7 +2658,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
         impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start,
-        structured.kind != StructuredOutputKind::None);
+        structured.kind != StructuredOutputKind::None, impl_->xing);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

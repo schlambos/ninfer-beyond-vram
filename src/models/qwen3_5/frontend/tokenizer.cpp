@@ -131,6 +131,10 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
+// cl100k_base split used by Xing4.1-Flash: letters without combining marks, 1-3 digit groups.
+constexpr std::string_view kCl100kSplitPattern =
+    R"cl100k((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)cl100k";
+
 // Flint's three splits, applied in turn to the pieces of the one before: digits in groups of up to
 // three, runs of CJK ideographs and kana, then o200k's words.
 constexpr std::string_view kFlintSplitPatterns[] = {
@@ -201,11 +205,14 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
         const auto& splits = pre["pretokenizers"];
         const auto& bytes  = splits.back();
         if (splits.size() == 2) {
-            const bool o200k = isolates(splits[0], kO200kSplitPattern);
+            const bool o200k  = isolates(splits[0], kO200kSplitPattern);
             const bool tekken = isolates(splits[0], kTekkenSplitPattern);
+            const bool cl100k = isolates(splits[0], kCl100kSplitPattern);
             if (tekken) { pipeline.split = ByteLevelSplit::Tekken; }
-            require(tekken || o200k || isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
+            require(tekken || o200k || cl100k || isolates(splits[0], kQwenSplitPattern),
+                    "pre_tokenizer.Split");
             if (o200k) { pipeline.split = ByteLevelSplit::O200k; }
+            if (cl100k) { pipeline.split = ByteLevelSplit::Cl100k; }
         } else {
             require(splits.size() == std::size(kFlintSplitPatterns) + 1, "pre_tokenizer");
             const auto all = [&](std::span<const std::string_view> patterns) {
@@ -776,6 +783,81 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+// cl100k_base word split (Xing4.1-Flash): same structure as qwen_word_end, with \p{L}+
+// (excluding combining marks), \p{N}{1,3} (up to three digits), and [^\s\p{L}\p{N}]+.
+std::size_t cl100k_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = input_codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+
+    if (const std::size_t contraction = contraction_end(text, begin, text.size());
+        contraction != std::string_view::npos) {
+        return contraction;
+    }
+
+    const bool has_next     = after_first < text.size();
+    const std::int32_t next = has_next ? input_codepoint_at(text, after_first).value : 0;
+    if (uni::is_letter(cp) ||
+        (is_non_newline_non_letter_non_number(cp) && has_next && uni::is_letter(next))) {
+        std::size_t end = uni::is_letter(cp) ? begin : after_first;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
+            if (!uni::is_letter(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    if (uni::is_number(cp)) {
+        std::size_t end = begin;
+        for (int count = 0; count < 3 && end < text.size(); ++count) {
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
+            if (!uni::is_number(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    const auto is_non_space_non_letter_number = [](std::int32_t value) noexcept {
+        return !uni::is_whitespace(value) && !uni::is_letter(value) && !uni::is_number(value);
+    };
+    if ((cp == ' ' && has_next && is_non_space_non_letter_number(next)) ||
+        is_non_space_non_letter_number(cp)) {
+        std::size_t end = cp == ' ' ? after_first : begin;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
+            if (!is_non_space_non_letter_number(value.value)) { break; }
+            end += value.length;
+        }
+        while (end < text.size()) {
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
+            if (!is_newline(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    if (uni::is_whitespace(cp)) {
+        std::size_t end              = begin;
+        std::size_t last_begin       = begin;
+        std::size_t last_newline_end = std::string_view::npos;
+        std::size_t count            = 0;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
+            if (!uni::is_whitespace(value.value)) { break; }
+            last_begin = end;
+            end += value.length;
+            ++count;
+            if (is_newline(value.value)) { last_newline_end = end; }
+        }
+        if (last_newline_end != std::string_view::npos) { return last_newline_end; }
+        if (end == text.size()) { return end; }
+        return count >= 2 ? last_begin : end;
+    }
+
+    return after_first;
+}
+
 // Flint's o200k word pattern over the letters: the "upper" class (Lu, Lt, Lm, Lo, M), which a word
 // may start with, and the "lower" class (Ll, Lm, Lo, M), which a word that does not end in capitals
 // ends with.
@@ -1033,6 +1115,7 @@ std::size_t o200k_word_end(std::string_view text, std::size_t begin, bool tekken
 // piece of Flint's and DeepSeek's first two splits from one word to the next.
 std::size_t split_word_end(ByteLevelSplit split, std::string_view text, std::size_t begin,
                            std::size_t& piece_end) {
+    if (split == ByteLevelSplit::Cl100k) { return cl100k_word_end(text, begin); }
     if (split == ByteLevelSplit::O200k || split == ByteLevelSplit::Tekken) {
         return o200k_word_end(text, begin, split == ByteLevelSplit::Tekken, piece_end);
     }
@@ -1561,6 +1644,9 @@ constexpr std::size_t kWordLookaheadBytes = 4;
 // ideograph or kana, punctuation or a symbol decide it alone; the same decide a DeepSeek word.
 bool reusable_word_end(ByteLevelSplit split, std::int32_t next) noexcept {
     if (split == ByteLevelSplit::Qwen) { return !uni::is_whitespace(next); }
+    if (split == ByteLevelSplit::Cl100k) {
+        return !uni::is_whitespace(next) && !uni::is_number(next);
+    }
     // A longer numeric suffix can change every earlier group of that number.
     if (split == ByteLevelSplit::Tekken) { return uni::is_punctuation(next) || uni::is_symbol(next); }
     // o200k_base has no CJK split: an ideograph or kana is a letter its word may continue with.

@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
+#include "models/qwen3_5/frontend/xing_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/exact_json.h"
@@ -83,6 +84,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // The generation prompt's header gets the function as its recipient; the call's invoke
         // tag names it again (render_as writes that part).
         return {.head = " to=", .tail = {}};
+    case ToolCallSyntax::Xing:
+        return {.head = std::string(kXingCallOpen), .tail = {}};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }
@@ -1013,12 +1016,14 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         // any other user-sourced bytes.
         ForcedCallOpener opener = forced_call_opener(options.tool_call_syntax);
         if (options.tool_call_syntax == ToolCallSyntax::Flint ||
-            options.tool_call_syntax == ToolCallSyntax::Hy4) {
+            options.tool_call_syntax == ToolCallSyntax::Hy4 ||
+            options.tool_call_syntax == ToolCallSyntax::Xing) {
             const auto contract =
                 build_tool_call_output_contract(options.tool_jsons, true, options.forced_tool_name);
             if (forced_call_opens_argument(*contract)) {
-                opener.tail =
-                    options.tool_call_syntax == ToolCallSyntax::Flint ? kFlintKeyOpen : kHy4KeyOpen;
+                opener.tail = options.tool_call_syntax == ToolCallSyntax::Flint ? kFlintKeyOpen
+                              : options.tool_call_syntax == ToolCallSyntax::Hy4 ? kHy4KeyOpen
+                                                                                : kXingKeyOpen;
             }
         }
         output.text.append(opener.head);

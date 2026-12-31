@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
+#include "models/qwen3_5/frontend/xing_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
@@ -1059,21 +1060,24 @@ public:
          std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close,
          std::shared_ptr<const fi::Hy4Markers> hy4_,
          std::shared_ptr<const fi::Mistral5Markers> mistral5_,
-         std::shared_ptr<const fi::MuseMarkers> muse_, std::optional<fi::MuseBlock> muse_start)
+         std::shared_ptr<const fi::MuseMarkers> muse_, std::optional<fi::MuseBlock> muse_start,
+         std::shared_ptr<const fi::XingMarkers> xing_)
         : gemma(undivided(output) ? nullptr : std::move(gemma_)),
           flint(undivided(output) ? nullptr : std::move(flint_)),
           deepseek(undivided(output) ? nullptr : std::move(deepseek_)),
           inkling(undivided(output) ? nullptr : std::move(inkling_)),
           hy4(undivided(output) ? nullptr : std::move(hy4_)),
           mistral5(undivided(output) ? nullptr : std::move(mistral5_)),
-          muse(undivided(output) ? nullptr : std::move(muse_)), tokenizer(std::move(tokenizer_)),
+          muse(undivided(output) ? nullptr : std::move(muse_)),
+          xing(undivided(output) ? nullptr : std::move(xing_)), tokenizer(std::move(tokenizer_)),
           policy(std::move(policy_)), thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           split_reasoning(starts_in_reasoning && !undivided(output)),
           // Copied, not moved: the body still asks whether the request declared tools. Gemma's,
           // Flint's, DeepSeek's, Inkling's, Hy4's and Muse's calls go through their own decoders;
           // the Qwen decoder would seed its own opener for a forced call.
-          tool_call_output(undivided(output) || gemma || flint || deepseek || inkling || hy4 || muse
+          tool_call_output(undivided(output) || gemma || flint || deepseek || inkling || hy4 ||
+                                   muse || xing
                                ? nullptr
                                : tool_call_output_,
                            output.tool_name_max_length) {
@@ -1090,10 +1094,13 @@ public:
         // markers), but its thinking tokens are counted up to the same close.
         const fi::DeepSeekMarkers* deepseek_close = deepseek ? deepseek.get() : deepseek_.get();
         const fi::Hy4Markers* hy4_close           = hy4 ? hy4.get() : hy4_.get();
+        const fi::XingMarkers* xing_close         = xing ? xing.get() : xing_.get();
         if (deepseek_close != nullptr && deepseek_close->think_close >= 0) {
             close_token = deepseek_close->think_close;
         } else if (hy4_close != nullptr && hy4_close->think_close >= 0) {
             close_token = hy4_close->think_close;
+        } else if (xing_close != nullptr && xing_close->think_close >= 0) {
+            close_token = xing_close->think_close;
         } else {
             close_token = compact_close;
         }
@@ -1110,7 +1117,8 @@ public:
         // loop guard reads it. Cost: one close-marker scan per generated thinking token.
         semantic.in_reasoning = starts_in_reasoning;
         collect_open_reasoning = split_reasoning && gemma == nullptr && flint == nullptr &&
-                                 !deepseek && !inkling && !hy4 && tool_call_output_ != nullptr;
+                                 !deepseek && !inkling && !hy4 && !xing &&
+                                 tool_call_output_ != nullptr;
         if (gemma && tool_call_output_ != nullptr) {
             // A forced call's opener, `<|tool_call>call:NAME{`, is already in the prompt.
             gemma_tools.emplace(tool_call_output_->forced_tool_name);
@@ -1145,6 +1153,12 @@ public:
             hy4_tools.emplace(tool_call_output_);
             tool_guard =
                 ToolCallGuard{.open_tag = fi::kHy4CallsOpen, .close_tag = fi::kHy4CallsClose};
+        } else if (xing && tool_call_output_ != nullptr) {
+            xing_tools.emplace(tool_call_output_);
+            tool_guard = ToolCallGuard{.open_tag    = fi::kXingCallOpen,
+                                       .close_tag   = fi::kXingCallClose,
+                                       .value_open  = fi::kXingValueOpen,
+                                       .value_close = fi::kXingValueClose};
         } else if (muse && tool_call_output_ != nullptr) {
             // A call message's ATEM body; a forced call's prompt ends inside its invoke.
             muse_tools.emplace(tool_call_output_);
@@ -1258,6 +1272,8 @@ public:
     // ATEM body goes into the content for muse_tools (present when the request declared tools).
     std::shared_ptr<const fi::MuseMarkers> muse;
     std::optional<fi::MuseToolCallDecoder> muse_tools;
+    std::shared_ptr<const fi::XingMarkers> xing;
+    std::optional<fi::XingToolCallDecoder> xing_tools;
 
     // The functions a Muse call may name; null without tools.
     [[nodiscard]] const fi::ToolCallOutputContract* muse_contract() const noexcept {
@@ -1616,12 +1632,13 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call,
     std::shared_ptr<const frontend::Mistral5Markers> mistral5,
     std::shared_ptr<const frontend::MuseMarkers> muse,
-    std::optional<frontend::MuseBlock> muse_start, bool formatted)
+    std::optional<frontend::MuseBlock> muse_start, bool formatted,
+    std::shared_ptr<const frontend::XingMarkers> xing)
     : impl_(std::make_unique<Impl>(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output), std::move(gemma),
           std::move(flint), std::move(deepseek), std::move(inkling), compact_close, std::move(hy4),
-          std::move(mistral5), std::move(muse), muse_start)) {
+          std::move(mistral5), std::move(muse), muse_start, std::move(xing))) {
     impl_->grammar = std::move(grammar);
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
@@ -1630,7 +1647,7 @@ OutputSession::OutputSession(
     impl_->semantic.exact_close   = grammar_constrains;
     // The dialects with a close marker of their own feed `</think>` for that token.
     const bool whole_close         = impl_->gemma || impl_->flint || impl_->inkling || impl_->hy4 ||
-                                     impl_->muse ||
+                                     impl_->muse || impl_->xing ||
                                      impl_->tokenizer->encode(std::string(kThinkClose)).size() == 1;
     impl_->state.whole_close       = whole_close;
     impl_->semantic.whole_close    = whole_close;
@@ -2636,6 +2653,7 @@ PublishedOutput OutputSession::commit_tokens() {
                          : impl_->inkling_tools
                              ? impl_->feed_messages(*impl_->inkling_tools, delta.text)
                          : impl_->hy4_tools  ? impl_->hy4_tools->feed(delta.text)
+                         : impl_->xing_tools ? impl_->xing_tools->feed(delta.text)
                          : impl_->muse_tools ? impl_->feed_messages(*impl_->muse_tools, delta.text)
                                              : impl_->tool_call_output.feed(delta.text);
             if (impl_->foreign_calls) { delta.text = impl_->foreign_calls->feed(delta.text); }
@@ -2682,6 +2700,11 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.content     = std::move(hy4.content);
             terminal.tool_calls  = std::move(hy4.tool_calls);
             terminal.diagnostics = hy4.diagnostics;
+        } else if (impl_->xing_tools) {
+            auto xing            = impl_->xing_tools->finish(ended_by_model);
+            terminal.content     = std::move(xing.content);
+            terminal.tool_calls  = std::move(xing.tool_calls);
+            terminal.diagnostics = xing.diagnostics;
         } else if (impl_->muse_tools) {
             auto muse            = impl_->muse_tools->finish(ended_by_model);
             terminal.content     = std::move(muse.content);

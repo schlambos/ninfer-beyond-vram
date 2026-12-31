@@ -153,7 +153,7 @@ struct TokenizerVocabulary;
 // The pre-tokenizer of a byte-level tokenizer: Qwen's one split, Flint's or DeepSeek's three
 // (digits in groups of up to three, CJK runs, then o200k's words or DeepSeek's), or o200k_base's
 // one (Inkling 2: its words, digits in groups of up to three).
-enum class ByteLevelSplit : std::uint8_t { Qwen, Flint, DeepSeek, O200k, Tekken };
+enum class ByteLevelSplit : std::uint8_t { Qwen, Cl100k, Flint, DeepSeek, O200k, Tekken };
 
 class Tokenizer {
 public:
