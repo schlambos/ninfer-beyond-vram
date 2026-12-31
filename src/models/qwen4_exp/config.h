@@ -89,10 +89,22 @@ struct LoopConfig {
     // The visit that leaves stored layer `layer`'s output in the stack: the last pass's for a
     // core layer.
     [[nodiscard]] std::uint32_t visit_of(std::uint32_t layer) const noexcept {
+        if (plain) {
+            for (std::size_t v = visits.size(); v-- > 0;) {
+                if (visits[v].layer == layer) { return static_cast<std::uint32_t>(v); }
+            }
+            return layer;
+        }
         return layer < core_begin ? layer : layer + (passes - 1) * core_layers();
     }
     // The visit that runs stored layer `layer` first: its pass-0 visit for a core layer.
     [[nodiscard]] std::uint32_t first_visit_of(std::uint32_t layer) const noexcept {
+        if (plain) {
+            for (std::size_t v = 0; v < visits.size(); ++v) {
+                if (visits[v].layer == layer) { return static_cast<std::uint32_t>(v); }
+            }
+            return layer;
+        }
         return layer < core_end ? layer : layer + (passes - 1) * core_layers();
     }
     // A pipeline stage that begins at stored layer `layer` would leave the looping core's passes on

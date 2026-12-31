@@ -2835,6 +2835,7 @@ struct Executor::Impl {
             finish_layer_plan(stored.back(), i, 0);
         }
         layers = visit_plans(std::move(stored), 0);
+        index_expert_layers();
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             rank_embedding_tables.push_back(model.token_table(r));
             std::vector<LayerPlan> plans;
@@ -2846,6 +2847,26 @@ struct Executor::Impl {
             rank_layers.push_back(visit_plans(std::move(plans), r));
         }
     }
+
+    // The distinct stored layers the visit plans reference, in first-appearance order: the
+    // expert layers the cache, misses and stream serve. A plain loop that revisits earlier
+    // stored layers shares their pools and tables without pools for the unused copies.
+    void index_expert_layers() {
+        expert_dense_.assign(config.num_hidden_layers, kNoExpert);
+        expert_stored_.clear();
+        for (const LayerPlan& plan : layers) {
+            if (plan.layer < config.num_hidden_layers && expert_dense_[plan.layer] == kNoExpert) {
+                expert_dense_[plan.layer] = expert_stored_.size();
+                expert_stored_.push_back(plan.layer);
+            }
+        }
+        text_experts_ = expert_stored_.size();
+    }
+
+    static constexpr std::size_t kNoExpert = ~std::size_t(0);
+    std::vector<std::size_t> expert_dense_;
+    std::vector<std::uint32_t> expert_stored_;
+    std::size_t text_experts_ = 0;
 
     // The loop adapter's copy on `rank` (LoopWeights; rank 0's without tensor parallelism).
     [[nodiscard]] const LoopWeights& loop_weights(std::size_t rank) const {
@@ -6025,7 +6046,12 @@ struct Executor::Impl {
     // adapter's visits of one layer read its experts through the same tables); the route records
     // and the slot pools' prefetches follow the calls.
     [[nodiscard]] std::size_t expert_of(std::size_t call) const {
-        return call < layers.size() ? layers[call].layer : text_experts();
+        if (call >= layers.size()) { return text_experts(); }
+        const std::uint32_t stored = layers[call].layer;
+        if (stored < expert_dense_.size() && expert_dense_[stored] != kNoExpert) {
+            return expert_dense_[stored];
+        }
+        return text_experts();
     }
 
     // Whether pinned memory holds only some of the host experts: the others are read from the
@@ -6038,8 +6064,8 @@ struct Executor::Impl {
                (model.mtp_weights() && located(model.mtp_weights()->layer.moe));
     }
 
-    // The text model's expert layers: its stored layers.
-    [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
+    // The text model's expert layers: the stored layers its visits reference.
+    [[nodiscard]] std::size_t text_experts() const noexcept { return text_experts_; }
 
     // A device-resident MTP block has no entries for the disk stream. Native MTP
     // experts beside GGUF text experts also stay on the device under host placement.
@@ -6058,10 +6084,16 @@ struct Executor::Impl {
     // plan), then the MTP block's (mtp_expert_layer).
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
     expert_layers() const {
+        std::vector<const LayerPlan*> first(text_experts_, nullptr);
+        for (const LayerPlan& plan : layers) {
+            if (plan.layer >= expert_dense_.size()) { continue; }
+            const std::size_t dense = expert_dense_[plan.layer];
+            if (dense != kNoExpert && first[dense] == nullptr) { first[dense] = &plan; }
+        }
         std::vector<std::pair<const LayerPlan*, const MoeWeights*>> out;
-        for (std::uint32_t i = 0; i < text_experts(); ++i) {
-            const std::size_t visit = config.loop ? config.loop->first_visit_of(i) : i;
-            out.emplace_back(&layers.at(visit), &model.weights().layers[i].moe);
+        out.reserve(text_experts_ + 1);
+        for (std::size_t i = 0; i < text_experts_; ++i) {
+            out.emplace_back(first[i], &model.weights().layers[expert_stored_[i]].moe);
         }
         if (mtp_expert_layer()) { out.emplace_back(&mtp->layer, &model.mtp_weights()->layer.moe); }
         return out;

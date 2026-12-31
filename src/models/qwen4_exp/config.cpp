@@ -385,7 +385,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
          "router_rank", "coda_router_rank", "lora_alpha", "mixer_rank", "entry_rank",
          "mixer_layers", "mixer_source", "entry_scale", "gate_slots", "trained_passes",
          "max_passes", "passes", "loop_cd"},
-        {"delta_scale", "plain"}, "loop config");
+        {"delta_scale", "plain", "explicit_visits"}, "loop config");
     const auto& architectures = value.at("architectures");
     if (!architectures.is_array() || architectures.size() != 1 ||
         architectures[0] != "LoopedQwen4ExpAdapter") {
@@ -416,6 +416,21 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     loop.coda_end   = loop.core_end + integer(value, "coda_lora_layers", false);
     if (loop.core_begin >= loop.core_end || loop.coda_end > text.num_hidden_layers) {
         throw ArtifactError("loop core and coda layers lie outside the text model");
+    }
+    std::vector<qwen3_5::LoopVisit> explicit_visits;
+    if (value.contains("explicit_visits")) {
+        if (!loop.plain) { throw ArtifactError("loop explicit_visits requires a plain loop"); }
+        const auto& visits = value.at("explicit_visits");
+        if (!visits.is_array() || visits.empty()) {
+            throw ArtifactError("loop explicit_visits must be a non-empty array of layers");
+        }
+        for (const auto& item : visits) {
+            const auto layer = artifact::require_u64(item, "loop explicit visit", false);
+            if (layer >= text.num_hidden_layers) {
+                throw ArtifactError("loop explicit visit lies outside the text model");
+            }
+            explicit_visits.push_back({static_cast<std::uint32_t>(layer), 0});
+        }
     }
     // A rank of 0 leaves those updates out (an adapter without a coda router's, for instance, or
     // one whose updates are all zero: the converter stores none of them).
@@ -511,7 +526,10 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     if (loop.plain) { loop.cd_omega = 0; }
     if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
     // Pass 0 runs every layer in order; the later passes repeat the core after it, before the
-    // layers that follow it.
+    // layers that follow it. A plain loop may name its visits explicitly.
+    if (!explicit_visits.empty()) {
+        loop.visits = std::move(explicit_visits);
+    } else {
     for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
         if (layer == loop.core_end) {
             for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
@@ -528,6 +546,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
                 loop.visits.push_back({core, pass});
             }
         }
+    }
     }
     text.loop = std::move(loop);
 }
