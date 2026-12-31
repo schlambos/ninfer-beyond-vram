@@ -1932,7 +1932,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         return std::find(config.ple_layers.begin(), config.ple_layers.end(), i) !=
                config.ple_layers.end();
     };
+    std::vector<bool> layer_referenced(config.num_hidden_layers, true);
+    if (config.loop) {
+        std::fill(layer_referenced.begin(), layer_referenced.end(), false);
+        for (const auto& visit : config.loop->visits) {
+            if (visit.layer < config.num_hidden_layers) { layer_referenced[visit.layer] = true; }
+        }
+    }
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        if (!layer_referenced[i]) {
+            weights.layers.push_back(LayerWeights{.attn_hc = {}, .mlp_hc = {},
+                                                  .mixer = std::monostate{}, .moe = {},
+                                                  .ple = std::nullopt});
+            continue;
+        }
         // An aliased layer runs its source's weights: the same bound tensors, its own state.
         if (config.aliased(i)) { weights.layers.push_back(weights.layers[config.source_layer(i)]); continue; }
         const std::string p = "text/layers/" + std::to_string(i) + "/";

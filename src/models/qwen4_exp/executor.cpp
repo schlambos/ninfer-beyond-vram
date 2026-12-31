@@ -2918,34 +2918,42 @@ struct Executor::Impl {
             head_columns = static_cast<std::int32_t>(
                 std::clamp<std::uint64_t>(kHeadGatherBytes / (widest * 2), 1, max_logit_rows));
         }
-        std::vector<LayerPlan> stored;
-        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-            if (config.aliased(i)) {
-                // The source's plan: its projections and its expert tables, which the cache and
-                // the stream fill for every visit that runs them.
-                stored.push_back(stored[config.source_layer(i)]);
-                finish_layer_plan(stored.back(), config.source_layer(i), 0);
-                continue;
+        std::vector<bool> referenced(config.num_hidden_layers, true);
+        if (config.loop) {
+            std::fill(referenced.begin(), referenced.end(), false);
+            for (std::uint32_t v = 0; v < config.visits(); ++v) {
+                const std::uint32_t layer = config.visit_layer(v);
+                if (layer < config.num_hidden_layers) { referenced[layer] = true; }
             }
-            stored.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
-                                             config.num_experts,
-                                             tensor() ? &w.layers[i].moe : nullptr));
-            finish_layer_plan(stored.back(), i, 0);
+        }
+        std::vector<LayerPlan> stored(config.num_hidden_layers);
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (!referenced[i]) { continue; }
+            if (config.aliased(i)) {
+                stored[i] = stored[config.source_layer(i)];
+                finish_layer_plan(stored[i], config.source_layer(i), 0);
+            } else {
+                stored[i] = make_layer_plan(w.layers[i], model.stages().placement(i).stage,
+                                            config.num_experts,
+                                            tensor() ? &w.layers[i].moe : nullptr);
+                finish_layer_plan(stored[i], i, 0);
+            }
         }
         layers = visit_plans(std::move(stored), 0);
         index_expert_layers();
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             rank_embedding_tables.push_back(model.token_table(r));
-            std::vector<LayerPlan> plans;
+            std::vector<LayerPlan> plans(config.num_hidden_layers);
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                if (!referenced[i]) { continue; }
                 if (config.aliased(i)) {
-                    plans.push_back(plans[config.source_layer(i)]);
-                    finish_layer_plan(plans.back(), config.source_layer(i), r);
+                    plans[i] = plans[config.source_layer(i)];
+                    finish_layer_plan(plans[i], config.source_layer(i), r);
                     continue;
                 }
-                plans.push_back(make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
-                                                &w.layers[i].moe));
-                finish_layer_plan(plans.back(), i, r);
+                plans[i] = make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
+                                           &w.layers[i].moe);
+                finish_layer_plan(plans[i], i, r);
             }
             rank_layers.push_back(visit_plans(std::move(plans), r));
         }
@@ -7029,9 +7037,12 @@ struct Executor::Impl {
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
         // Experts in the files: their copies follow their reads, after the pinned ones are queued.
-        // The stored layer whose weights the call runs: its plan's, which an aliased layer shares
-        // with its source.
-        const MoeWeights& stored = model.weights().layers[layers[index].layer].moe;
+        // The stored layer whose weights this dense expert slot runs.
+        const std::size_t stored_idx = layer < text_experts_ ? expert_stored_[layer]
+                                                              : model.weights().layers.size();
+        const MoeWeights& stored = stored_idx < model.weights().layers.size()
+                                       ? model.weights().layers[stored_idx].moe
+                                       : model.mtp_weights()->layer.moe;
         const std::vector<ExpertLocation>* files[3] = {&stored.located_gate, &stored.located_up,
                                                        &stored.located_down};
         std::array<std::vector<ExpertFiles::Item>, 3> items;
