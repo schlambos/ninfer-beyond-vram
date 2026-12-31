@@ -11205,6 +11205,12 @@ struct Executor::Impl {
             options.max_context <= kSpanChunks * options.prefill_chunk) {
             return;
         }
+        // With host experts and an automatic expert cache, the memory a longer span would take
+        // serves the slot pools instead: keep the 8-chunk span and let the cache have it.
+        if (model.options().experts == ExpertResidency::Host &&
+            options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache) {
+            return;
+        }
         // A token's stack, MoE input and injection, and a loop adapter's pass states: nearly all
         // of its planes (allocate_span).
         const std::uint64_t token_bytes =
