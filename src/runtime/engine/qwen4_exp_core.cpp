@@ -634,6 +634,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.dflash2         = dflash2;
     executor.dspine          = dspine;
     executor.draft_min_p     = speculative.draft_min_p.value_or(0.0F);
+    executor.proposal_only_proxy = speculative.backend == SpeculativeBackend::Mtp;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
@@ -3041,11 +3042,12 @@ struct Qwen4ExpCore::Impl {
                                          : nullptr};
     }
 
-    // Exact-safe Q6_K proxy rescore depth for a decode/verify batch: 128 for pure greedy,
-    // 256 for narrow top_k (<=32), and 0 (exact full Q6_K) whenever logprobs, grammar masks,
-    // penalties, prompt scoring, readouts, or wide/unbounded sampling apply.
+    // MTP target verification always takes the full-vocabulary path; its Q6_K proxy is used only
+    // by the independent greedy draft proposal. Other speculative backends retain their existing
+    // rescore policy.
     [[nodiscard]] std::int32_t batch_proxy_rescore_k(
         std::span<const std::shared_ptr<Request>> batch) {
+        if (backend == SpeculativeBackend::Mtp) { return 0; }
         std::int32_t k = 128;
         const auto check_sampling = [&](const ResolvedSamplingParameters& sp, bool exempt_penalties) -> bool {
             if (!exempt_penalties && (sp.presence_penalty != 0.0F || sp.frequency_penalty != 0.0F)) {

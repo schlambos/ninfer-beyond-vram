@@ -31,17 +31,20 @@ public:
     [[nodiscard]] static bool supported(std::int32_t vocab_rows, std::int32_t k,
                                         std::int32_t proposal_rows = 0);
 
-    // Build the unified permuted 2-bit proxy from resident device Q6_K weights `w_q6k`
+    // Build the permuted 2-bit proxy from resident device Q6_K weights `w_q6k`
     // ([vocab_rows, k]). When `proposal_ids_dev != nullptr && proposal_rows > 0`, places those
-    // rows first in [0..proposal_rows) so both MTP proposal and target verify share one buffer.
+    // rows first in [0..proposal_rows) so MTP proposal and target verify can share one buffer.
+    // `proposal_only` allocates and packs just those proposal rows; target verify and full-vocabulary
+    // DFlash2 selection are unavailable in that form and throw instead of reading missing storage.
     void build(const void* w_q6k, std::int32_t vocab_rows, std::int32_t k,
                const std::int32_t* proposal_ids_dev, std::int32_t proposal_rows,
-               cudaStream_t stream);
+               cudaStream_t stream, bool proposal_only = false);
 
     [[nodiscard]] bool ready() const noexcept { return wq_ != nullptr; }
     [[nodiscard]] std::size_t bytes() const noexcept { return total_bytes_; }
     [[nodiscard]] std::int32_t vocab_rows() const noexcept { return vocab_rows_; }
     [[nodiscard]] std::int32_t proposal_rows() const noexcept { return proposal_rows_; }
+    [[nodiscard]] bool proposal_only() const noexcept { return proposal_only_; }
 
     // MTP Proposal Mode (T = 1, shortlist [0..proposal_rows) + optional exact DraftMentions).
     // Outputs remapped public token IDs `out_top1` (required), `out_top2` (optional), and
@@ -83,6 +86,7 @@ private:
     float* pick_exact_         = nullptr;
     std::int32_t vocab_rows_   = 0;
     std::int32_t proposal_rows_= 0;
+    bool proposal_only_        = false;
     std::int32_t grid_         = 144;
     std::size_t total_bytes_   = 0;
 };

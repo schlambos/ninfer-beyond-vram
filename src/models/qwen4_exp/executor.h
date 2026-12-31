@@ -161,6 +161,8 @@ struct ExecutorOptions {
     bool dspine = false;
     // Absolute greedy-draft probability floor; zero disables confidence computation.
     float draft_min_p = 0;
+    // Build the Q6_K proxy only for MTP proposal rows; target verification stays full-vocabulary.
+    bool proposal_only_proxy = false;
     // --gumbel-sampling: draft() may take samplers, whose rows' MTP block then draws its drafts.
     bool sampled_drafts = false;
     // follow() may chain a lone sequence's next drafts to its verification.
