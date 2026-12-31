@@ -1,3 +1,12 @@
+> **NInfer - Beyond VRAM (NBV) · branch `glimmer-aw1-ada-native`: Muse Glimmer 1.5 30B (dense) on an RTX 4070 Laptop (8 GB, Ada `sm_89`).**
+> Implementation `bc4d52dd5` (CPU-computed FFN rows, lossless Huffman FFN transport, stream waits
+> with `cuStreamWaitValue32`, DFlash2 tree). The deployed configuration enables opt-in lenient
+> draft acceptance, which changes outputs; see the model guide. Example configurations are in
+> [`tests/models/muse_glimmer_aw1/`](tests/models/muse_glimmer_aw1). The NInfer-all introduction
+> below is upstream's, kept as it was when this branch was cut.
+>
+> [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [Getting started](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/getting-started.md) · [Model guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/glimmer.md) · [Benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
+
 # NInfer-all
 
 Run language models on your NVIDIA GPU, from Pascal to consumer Blackwell.
