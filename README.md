@@ -1,3 +1,10 @@
+> **NInfer - Beyond VRAM (NBV) · branch `aw2-qwen4-max-throughput`: Qwen4-35B-A3B on an RTX 4070 Laptop (8 GB, Ada `sm_89`).**
+> Implementation `8a4361b40` (Q6_K proxy LM head, 8 GB VRAM reclamation, `sm_89` MoE and
+> hyper-connection kernels, commit-stream overlap). A later local build of this work is not published.
+> The NInfer-all introduction below is upstream's, kept as it was when this branch was cut.
+>
+> [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [Getting started](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/getting-started.md) · [Model guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/qwen4.md#rtx-4070-laptop) · [Benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
+
 # NInfer-all
 
 Run language models on your NVIDIA GPU, from Pascal to consumer Blackwell.
