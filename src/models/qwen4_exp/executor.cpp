@@ -84,6 +84,7 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/stq_rows.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
 
@@ -6467,9 +6468,82 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
-        // The GPU copies every missing STQ expert.
+        const char* stq_cpu_env = std::getenv("NINFER_STQ_CPU");
+        const bool allow_stq_cpu =
+            (stq_cpu_env == nullptr || std::string_view(stq_cpu_env) != "0") &&
+            model.options().experts == ExpertResidency::Host;
+        bool stq_cpu_all_ok = true;
+        std::vector<std::pair<std::pair<const void*, int>, std::shared_ptr<const ops::StqCpuBasis>>>
+            stq_cpu_bases;
+        const auto get_stq_basis = [&](const RpbhInput& basis, int k) {
+            const std::pair<const void*, int> key{basis.permutation, k};
+            for (const auto& [have, ptr] : stq_cpu_bases) {
+                if (have == key) { return ptr; }
+            }
+            auto ptr = std::make_shared<ops::StqCpuBasis>(basis, k);
+            stq_cpu_bases.emplace_back(key, ptr);
+            return ptr;
+        };
+        if (allow_stq_cpu) {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const LayerPlan* plan = expert[i].first;
+                if (!plan->moe.stq) { continue; }
+                const MoeWeights& mw = *expert[i].second;
+                if (!mw.input_basis || !mw.middle_basis) { stq_cpu_all_ok = false; continue; }
+                const int h_in = int(config.hidden_size);
+                const int w_mid = int(config.moe_intermediate_size);
+                const RpbhInput in_b  = model.rpbh_input(*mw.input_basis, plan->rank);
+                const RpbhInput mid_b = model.rpbh_input(*mw.middle_basis, plan->rank);
+                const std::size_t n_exp = out[i].experts;
+                bool ok = !out[i].projections[0].host.empty() && !out[i].projections[2].host.empty();
+                std::vector<QType> gu_f, dn_f;
+                std::vector<std::uint64_t> gu_n, dn_n;
+                std::vector<float> gu_s, dn_s;
+                gu_f.reserve(n_exp); dn_f.reserve(n_exp);
+                gu_n.reserve(n_exp); dn_n.reserve(n_exp);
+                gu_s.reserve(n_exp); dn_s.reserve(n_exp);
+                for (std::size_t e = 0; e < n_exp && ok; ++e) {
+                    if (out[i].projections[0].host[e] == nullptr ||
+                        out[i].projections[2].host[e] == nullptr ||
+                        mw.gate.empty() || mw.down.empty()) {
+                        ok = false;
+                        break;
+                    }
+                    const Weight gw = native_weight(model.weight(mw.gate[e]).view);
+                    const Weight dw = native_weight(model.weight(mw.down[e]).view);
+                    if (!ops::stq_cpu_supported(gw.qtype, h_in, in_b) ||
+                        !ops::stq_cpu_supported(dw.qtype, w_mid, mid_b)) {
+                        ok = false;
+                        break;
+                    }
+                    gu_f.push_back(gw.qtype);
+                    dn_f.push_back(dw.qtype);
+                    gu_n.push_back(std::uint64_t(static_cast<const std::byte*>(gw.scales) -
+                                                 static_cast<const std::byte*>(gw.qdata)));
+                    dn_n.push_back(std::uint64_t(static_cast<const std::byte*>(dw.scales) -
+                                                 static_cast<const std::byte*>(dw.qdata)));
+                    gu_s.push_back(ops::stq_expert_factor(gw.qtype, h_in, in_b));
+                    dn_s.push_back(ops::stq_expert_factor(dw.qtype, w_mid, mid_b));
+                }
+                if (ok) {
+                    out[i].stq.input_basis     = get_stq_basis(in_b, h_in);
+                    out[i].stq.middle_basis    = get_stq_basis(mid_b, w_mid);
+                    out[i].stq.gate_up_formats = std::move(gu_f);
+                    out[i].stq.down_formats    = std::move(dn_f);
+                    out[i].stq.gate_up_norms   = std::move(gu_n);
+                    out[i].stq.down_norms      = std::move(dn_n);
+                    out[i].stq.gate_up_factors = std::move(gu_s);
+                    out[i].stq.down_factors    = std::move(dn_s);
+                } else {
+                    stq_cpu_all_ok = false;
+                }
+            }
+        } else {
+            stq_cpu_all_ok = false;
+        }
         if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
+                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; }) &&
+            !stq_cpu_all_ok) {
             miss.cpu_balance = false;
             miss.cpu_share   = 0.0;
         }

@@ -41,6 +41,7 @@
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
 
 #include <array>
 #include <chrono>
@@ -81,6 +82,17 @@ struct MissLayer {
         }
     };
     std::array<Projection, 3> projections;   // gate, up, down
+    // Host-resident STQ routed experts executed on CPU (reuses ops::stq_cpu_rows).
+    struct StqInfo {
+        std::shared_ptr<const ops::StqCpuBasis> input_basis, middle_basis;
+        std::vector<QType> gate_up_formats, down_formats;
+        std::vector<std::uint64_t> gate_up_norms, down_norms;
+        std::vector<float> gate_up_factors, down_factors;
+        [[nodiscard]] bool enabled() const noexcept {
+            return input_basis != nullptr && middle_basis != nullptr &&
+                   !gate_up_formats.empty() && !down_formats.empty();
+        }
+    } stq;
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products
     // Rotated experts (ops::GgufMoeWeights::middle_signs), whose begin() is given the rotated input.
     std::vector<float> middle_signs;
