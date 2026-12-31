@@ -31,7 +31,9 @@ from pathlib import Path
 
 import torch
 
-from tools.convert.methods import fp8_row_maxabs, import_encoded
+from dataclasses import replace
+
+from tools.convert.methods import grouped_absmax, import_encoded
 from tools.convert.model import Parameter
 from tools.convert.official_recipes import _hyper_connection_matrix, _q8_0_source
 from tools.convert.orbitquant import input_basis, stq_absmax
@@ -58,6 +60,12 @@ TRUNK_ROLES = (
     "/moe/shared/gate", "/moe/shared/up", "/moe/shared/down",
     "/ple/key", "/ple/value",
 )
+
+
+def grouped_absmax_cpu(request):
+    """tools/convert/methods.py::grouped_absmax on the host, for a matrix that does not fit
+    beside the STQ workspace on the device."""
+    return grouped_absmax(replace(request, device="cpu"))
 
 
 def stq_format(bits: float) -> str:
@@ -146,7 +154,10 @@ def agnes31_stq(model, recipe, sources):
         if not name.startswith(("text/", "mtp/")):
             continue
         if name == "text/token_embedding":
-            recipe.assign(name, format="fp8_e4m3fn_row_bf16", method=fp8_row_maxabs)
+            # The engine's FP8 token table is Qwen3.5's 248320 x 5120; a 2048-wide table takes
+            # the native Q8 rows, which the embedding op reads a row of. Its 1 GiB of BF16 does
+            # not fit beside the STQ workspace on a 6 GiB card, so it quantizes on the host.
+            recipe.assign(name, format="q8_g32_fp16", method=grouped_absmax_cpu)
             continue
         if _hyper_connection_matrix(name, parameter):
             recipe.assign(name, format="gguf_q8_0", method=import_encoded,
