@@ -73,7 +73,7 @@ struct LoopConfig {
     // Visit v runs stored layer visits[v].layer in pass visits[v].pass (0 outside the core).
     std::vector<qwen3_5::LoopVisit> visits;
 
-    [[nodiscard]] bool looping() const noexcept { return passes > 1; }
+    [[nodiscard]] bool looping() const noexcept { return passes > 1 && !plain; }
     [[nodiscard]] std::uint32_t core_layers() const noexcept { return core_end - core_begin; }
     [[nodiscard]] bool core(std::uint32_t layer) const noexcept {
         return layer >= core_begin && layer < core_end;
