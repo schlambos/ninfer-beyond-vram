@@ -2827,12 +2827,21 @@ struct Executor::Impl {
             head_columns = static_cast<std::int32_t>(
                 std::clamp<std::uint64_t>(kHeadGatherBytes / (widest * 2), 1, max_logit_rows));
         }
-        std::vector<LayerPlan> stored;
+        std::vector<bool> referenced(config.num_hidden_layers, true);
+        if (config.loop) {
+            std::fill(referenced.begin(), referenced.end(), false);
+            for (std::uint32_t v = 0; v < config.visits(); ++v) {
+                const std::uint32_t layer = config.visit_layer(v);
+                if (layer < config.num_hidden_layers) { referenced[layer] = true; }
+            }
+        }
+        std::vector<LayerPlan> stored(config.num_hidden_layers);
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-            stored.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
-                                             config.num_experts,
-                                             tensor() ? &w.layers[i].moe : nullptr));
-            finish_layer_plan(stored.back(), i, 0);
+            if (!referenced[i]) { continue; }
+            stored[i] = make_layer_plan(w.layers[i], model.stages().placement(i).stage,
+                                        config.num_experts,
+                                        tensor() ? &w.layers[i].moe : nullptr);
+            finish_layer_plan(stored[i], i, 0);
         }
         layers = visit_plans(std::move(stored), 0);
         index_expert_layers();
@@ -6543,7 +6552,11 @@ struct Executor::Impl {
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
         // Experts in the files: their copies follow their reads, after the pinned ones are queued.
-        const MoeWeights& stored                = model.weights().layers[layer].moe;
+        const std::size_t stored_idx = layer < text_experts_ ? expert_stored_[layer]
+                                                              : model.weights().layers.size();
+        const MoeWeights& stored = stored_idx < model.weights().layers.size()
+                                       ? model.weights().layers[stored_idx].moe
+                                       : model.mtp_weights()->layer.moe;
         const std::vector<ExpertLocation>* files[3] = {&stored.located_gate, &stored.located_up,
                                                        &stored.located_down};
         std::array<std::vector<ExpertFiles::Item>, 3> items;
