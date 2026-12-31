@@ -5,7 +5,11 @@
 #include "core/device_wait.h"
 #include "core/host_service_watch.h"
 
+#include <cuda.h>
+
 #include <chrono>
+#include <cstdlib>
+#include <stdexcept>
 #include <new>
 #include <thread>
 #include <utility>
@@ -62,6 +66,8 @@ CudaHostHandshake::CudaHostHandshake(const RankContext& rank, std::uint32_t* seq
                                      std::string owner)
     : sequence_(sequence), ordinal_(rank.device), owner_(std::move(owner)),
       phase_since_ns_(steady_ns()) {
+    const char* wait = std::getenv("NINFER_HANDSHAKE_STREAM_WAIT");
+    stream_wait_     = !(wait != nullptr && wait[0] == '0');
     DeviceBinding bind(rank.device);
     CUDA_CHECK(cudaHostAlloc(&host_, sizeof(Mailbox), cudaHostAllocMapped | cudaHostAllocPortable));
     try {
@@ -123,6 +129,18 @@ void CudaHostHandshake::wait_prepared(cudaStream_t stream) {
         wait_host(*static_cast<Mailbox*>(host_), false);
         return;
     }
+    if (stream_wait_) {
+        // The stream's front end waits on the mapped word instead of an SM spinning on it. An idle
+        // SM keeps a power-sharing laptop (NVIDIA Dynamic Boost) from reading the wait as GPU load
+        // and moving the CPU's budget to the card. publish cleared `ready`; prepared() sets it.
+        auto* box = static_cast<Mailbox*>(device_);
+        const CUresult r = cuStreamWaitValue32(stream, reinterpret_cast<CUdeviceptr>(&box->ready),
+                                               1, CU_STREAM_WAIT_VALUE_EQ);
+        if (r != CUDA_SUCCESS) {
+            throw std::runtime_error("CudaHostHandshake: cuStreamWaitValue32 failed");
+        }
+        return;
+    }
     wait_phase<<<1, 1, 0, stream>>>(device(), false, host_answer_limit_ns());
     CUDA_CHECK(cudaGetLastError());
 }
@@ -160,6 +178,7 @@ bool CudaHostHandshake::final_ready(std::uint32_t sequence) const noexcept {
 }
 void CudaHostHandshake::prepared(std::uint32_t sequence) noexcept {
     Atomic(static_cast<Mailbox*>(host_)->prepared).store(sequence, cuda::memory_order_release);
+    Atomic(static_cast<Mailbox*>(host_)->ready).store(1, cuda::memory_order_release);
     note_host_service_progress(ordinal_);
 }
 void CudaHostHandshake::completed(std::uint32_t sequence) noexcept {

@@ -21,6 +21,8 @@ struct Mailbox {
     // bookkeeping and stores `requested`: a worker may start on the operands then, but
     // must not overwrite the publisher's output buffers or tables until `requested`.
     alignas(64) std::uint32_t inputs_ready = 0;
+    // 0 from publish until the worker's prepared(), then 1: the word a stream wait compares.
+    alignas(64) std::uint32_t ready = 0;
 };
 
 // Naturally aligned 32-bit loads/stores to mapped host memory are system-atomic even on PCIe
@@ -44,6 +46,7 @@ __device__ inline void publish(DeviceMailbox mailbox, std::uint32_t tag, std::ui
     mailbox.box->tag    = tag;
     mailbox.box->width  = width;
     mailbox.box->flags  = flags;
+    Atomic(mailbox.box->ready).store(0, cuda::memory_order_relaxed);
     Atomic(mailbox.box->requested).store(sequence, cuda::memory_order_release);
 }
 
@@ -58,6 +61,7 @@ __device__ inline void publish_inputs(DeviceMailbox mailbox, std::uint32_t tag,
     mailbox.box->tag    = tag;
     mailbox.box->width  = width;
     mailbox.box->flags  = flags;
+    Atomic(mailbox.box->ready).store(0, cuda::memory_order_relaxed);
     Atomic(mailbox.box->inputs_ready).store(sequence, cuda::memory_order_release);
 }
 
