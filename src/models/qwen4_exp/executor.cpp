@@ -2655,7 +2655,7 @@ struct Executor::Impl {
     }
 
     // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
-    [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
+    [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->adapter && config.loop->looping(); }
 
     // Whether a pass of more than kVectorTokens columns, of one sequence or several, can give each
     // column the bits a decode step gives it (exact_wide): on one device, without a loop adapter's
@@ -2970,7 +2970,7 @@ struct Executor::Impl {
     // for shared_projections).
     void finish_layer_plan(LayerPlan& plan, std::uint32_t layer, std::size_t rank) {
         plan.layer = layer;
-        if (plan.shared_expert || !config.loop || !config.loop->looping() ||
+        if (plan.shared_expert || !config.loop || !config.loop->adapter || !config.loop->looping() ||
             layer < config.loop->core_begin || layer >= config.loop->coda_end) {
             return;
         }
@@ -3006,7 +3006,7 @@ struct Executor::Impl {
         out.reserve(loop.visits.size());
         for (std::size_t v = 0; v < loop.visits.size(); ++v) {
             LayerPlan plan = stored.at(loop.visits[v].layer);
-            if (loop.looping()) { plan.loop = visit_plan(rank, v); }
+            if (loop.adapter && loop.looping()) { plan.loop = visit_plan(rank, v); }
             out.push_back(std::move(plan));
         }
         return out;
