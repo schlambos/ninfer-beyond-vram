@@ -1120,6 +1120,18 @@ ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
+    if (architecture == Architecture::AgnesPro) {
+        // Agnes 3.1 Pro's generation_config.json (temperature 1.0, top_p 0.95, top_k 20), the
+        // same whether or not the request reasons.
+        sampling.thinking      = {.temperature       = 1.0F,
+                                  .top_k             = 20,
+                                  .top_p             = 0.95F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Mistral5) {
         // Nano Preview recommends min-p 0.005 at temperature and top-p 1.
         sampling.thinking = {.temperature = 1.0F, .top_k = kSamplingTopKCap, .top_p = 1.0F,

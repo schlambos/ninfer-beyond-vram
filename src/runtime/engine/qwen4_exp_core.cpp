@@ -603,7 +603,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             {.chat_template_path = options.chat_template_path,
              .diagnostics        = &options.diagnostic_observer,
              .architecture =
-                 text.dense() ? models::Architecture::Qwen4 : models::Architecture::Qwen4Exp,
+                 text.agnes ? models::Architecture::AgnesPro
+                            : text.dense() ? models::Architecture::Qwen4
+                                           : models::Architecture::Qwen4Exp,
              .vision_enabled           = options.enable_vision,
              .max_context              = options.max_context,
              .media_cache_bytes        = options.media_cache_bytes,
@@ -637,8 +639,17 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
+    // An artifact may declare the checkpoint's own YaRN rotation (its factor over its
+    // original window); an explicit --rope-yarn / --rope-yarn-factor still wins.
+    auto rope_options = options;
+    if (text.yarn_factor > 1.0F && options.rope_yarn_factor <= 1.0F && !options.rope_yarn) {
+        rope_options.rope_yarn_factor = text.yarn_factor;
+    }
+    const std::uint32_t native_context =
+        text.yarn_native_context != 0 ? text.yarn_native_context
+                                      : text.max_position_embeddings;
     const runtime::RopeScalingPlan rope = runtime::resolve_rope_scaling(
-        options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling);
+        rope_options, native_context, runtime::kQwen4ExpRopeScaling);
     executor.rope_yarn       = rope.yarn;
     executor.gdn_state_fp16  = options.gdn_state_fp16;
     // A chunk also holds a verification of every speculative row at once.
@@ -1155,7 +1166,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     ConstructedQwen4Exp out;
     const auto& stats     = model->storage_stats();
     out.load.architecture = std::string(models::architecture_name(
-        text.dense() ? models::Architecture::Qwen4 : models::Architecture::Qwen4Exp));
+        text.agnes ? models::Architecture::AgnesPro
+                   : text.dense() ? models::Architecture::Qwen4
+                                  : models::Architecture::Qwen4Exp));
     out.load.model_name   = model->info().name;
     out.load.prefill_signature = "qwen4_exp";
     std::set<std::string> formats;

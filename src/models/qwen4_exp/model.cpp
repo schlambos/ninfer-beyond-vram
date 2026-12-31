@@ -1609,10 +1609,12 @@ bool is_qwen4_exp(const artifact::Reader& reader) {
     return config.is_object() && config.contains("architectures") &&
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
            (config.at("architectures")[0] == "Qwen4ExpForCausalLM" ||
-            config.at("architectures")[0] == "Qwen4ForCausalLM");
+            config.at("architectures")[0] == "Qwen4ForCausalLM" ||
+            config.at("architectures")[0] == "AgnesProForCausalLM");
 }
 
 const char* family_name(const TextConfig& config) noexcept {
+    if (config.agnes) { return "Agnes 3.1 Pro"; }
     if (config.dense()) { return "dense Qwen4"; }
     // A MoE model at hidden 2048 is Qwen4-35B-A3B; Flash-Next and Edge0 run at 2560.
     return config.hidden_size == 2048 ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";

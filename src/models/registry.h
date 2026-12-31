@@ -20,6 +20,7 @@ enum class Architecture {
     Inkling2,
     Hy4Flash,
     Xing4_1Flash,
+    AgnesPro,
     Mistral5,
     MuseGlimmer
 };

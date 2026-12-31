@@ -53,9 +53,11 @@ TextConfig parse_text_config(const Json& value) {
         throw ArtifactError("Qwen4 text config: architectures must name one architecture");
     }
     const bool dense = architectures[0] == "Qwen4ForCausalLM";
+    const bool agnes = architectures[0] == "AgnesProForCausalLM";
     if (dense ? value.at("model_type") != "qwen4_text"
-              : architectures[0] != "Qwen4ExpForCausalLM" ||
-                    value.at("model_type") != "qwen4_exp_text") {
+              : agnes ? value.at("model_type") != "agnes_pro_text"
+                      : architectures[0] != "Qwen4ExpForCausalLM" ||
+                            value.at("model_type") != "qwen4_exp_text") {
         throw ArtifactError("Qwen4 text config: architecture/model_type mismatch");
     }
     if (dense) {
@@ -180,8 +182,16 @@ TextConfig parse_text_config(const Json& value) {
     out.indexer_compress_ratio = integer(value, "indexer_compress_ratio");
     out.indexer_budget         = integer(value, "indexer_budget");
     const auto& rope           = value.at("rope_parameters");
-    artifact::require_members(rope, {"rope_theta", "partial_rotary_factor", "mrope_section"}, {},
+    artifact::require_members(rope, {"rope_theta", "partial_rotary_factor", "mrope_section"},
+                              {"yarn_factor", "original_max_position_embeddings"},
                               "Qwen4Exp RoPE");
+    if (rope.contains("yarn_factor")) {
+        out.yarn_factor = positive_float(rope, "yarn_factor");
+    }
+    if (rope.contains("original_max_position_embeddings")) {
+        out.yarn_native_context = integer(rope, "original_max_position_embeddings");
+    }
+    out.agnes = agnes;
     out.rope_theta            = positive_float(rope, "rope_theta");
     out.partial_rotary_factor = positive_float(rope, "partial_rotary_factor");
     const auto& sections      = rope.at("mrope_section");

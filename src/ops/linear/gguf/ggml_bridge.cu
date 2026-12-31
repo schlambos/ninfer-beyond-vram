@@ -61,10 +61,16 @@ const DeviceFacts& device_facts() {
         check(cudaGetDeviceProperties(&properties, device), "device properties");
         facts[device].cc       = 100 * properties.major + 10 * properties.minor;
         facts[device].sm_count = properties.multiProcessorCount;
-        // On Pascal (sm_60, sm_61), sharedMemPerBlockOptin is 0; the usable limit is
+        // The per-block opt-in limit, from the attribute the runtime validates launches against:
+        // cudaDeviceProp reports the SM-wide figure on this driver, which is larger than any block
+        // may take and made a ring that cannot fit ask for more than the device grants.
+        int optin = 0;
+        check(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+              "device attribute");
+        // On Pascal (sm_60, sm_61), the opt-in attribute is 0; the usable limit is
         // sharedMemPerBlock (48 KiB).
         facts[device].shared_per_block_optin =
-            std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin);
+            std::max<std::size_t>(properties.sharedMemPerBlock, std::size_t(optin));
     });
     return facts[device];
 }

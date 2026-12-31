@@ -136,6 +136,12 @@ struct TextConfig {
     float rope_theta                     = 0;
     float partial_rotary_factor          = 0;
     std::array<std::uint32_t, 3> mrope_section{};
+    // The checkpoint's own YaRN rotation, when the artifact declares it: the factor over the
+    // original window the frequencies ramp from (0: none declared).
+    float yarn_factor                 = 0;
+    std::uint32_t yarn_native_context = 0;
+    // Agnes 3.1 Pro: this family's mathematics under the Agnes architecture name.
+    bool agnes = false;
     std::uint32_t indexer_n_heads        = 0;
     std::uint32_t indexer_head_dim       = 0;
     std::uint32_t indexer_compress_ratio = 0;
