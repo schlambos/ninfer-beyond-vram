@@ -40,9 +40,11 @@ from __future__ import annotations
 from .config_fields import _f32, _fixed, _positive, _rope_source
 
 _EXP_ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
-                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-# The MoE text config's model types: Flash-Next's and the qwen4_moe alias.
-_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe")
+                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                      "AgnesMoeForConditionalGeneration", "AgnesMoeForCausalLM")
+# The MoE text config's model types: Flash-Next's, qwen4_moe and agnes_moe aliases.
+_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe",
+                    "agnes_moe_text", "agnes_moe")
 _DENSE_ARCHITECTURES = ("Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 # Every architecture this adapter converts; the converter routes them all here.
 _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
@@ -200,8 +202,13 @@ def text_config(source: dict) -> dict:
         layers = ["linear_attention" if (i + 1) % interval else "full_attention"
                   for i in range(result["num_hidden_layers"])]
     elif isinstance(layers, list):
-        # transformers names the sparse-attention blocks "indexed_attention" and saves that name.
-        layers = ["full_attention" if k == "indexed_attention" else k for k in layers]
+        # Normalize transformers ("indexed_attention") and Agnes ("agnes_*") layer type names.
+        _aliases = {
+            "indexed_attention": "full_attention",
+            "agnes_delta_attention": "linear_attention",
+            "agnes_global_attention": "full_attention",
+        }
+        layers = [_aliases.get(k, k) for k in layers]
     if (
         not isinstance(layers, list)
         or len(layers) != result["num_hidden_layers"]
@@ -284,7 +291,11 @@ def mtp_config(source: dict) -> dict:
         raise ValueError("text.mtp must describe the MTP block")
     _fixed(mtp, "num_hidden_layers", 1, "text.mtp")
     _fixed(mtp, "hybrid", True, "text.mtp")
-    _fixed(mtp, "layer_types", ["full_attention"], "text.mtp")
+    mtp_lt = mtp.get("layer_types")
+    if mtp_lt == ["agnes_global_attention"]:
+        mtp_lt = ["full_attention"]
+    if mtp_lt != ["full_attention"]:
+        raise ValueError(f"text.mtp.layer_types: expected ["full_attention"], got {mtp.get("layer_types")!r}")
     if is_dense(source):
         if mtp.get("num_experts") is not None:
             raise ValueError("text.mtp.num_experts: dense Qwen4's MTP block has no MoE")
@@ -604,7 +615,7 @@ def tokenizer_resources(root, overrides, scratch):
 
 
 def build_model(base, *, components=("text", "ngram"), companions=None, resource_overrides=None,
-                layers=None, loop_metadata=None):
+                layers=None, loop_metadata=None, repeat=None):
     """A Qwen3.8-Flash-Next or dense Qwen4 checkpoint's text component, optionally its Vision
     tower and its MTP block, and its n-gram table (absent from a dense model without PLE).
 
@@ -673,10 +684,30 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
                 or not 0 <= layers[0] < layers[1] <= end):
             raise ValueError(f"--layers requires 0 <= begin < end <= {end} (end excluded)")
         begin, end = layers
-    source_layers = tuple(range(begin, end))
-    config["num_hidden_layers"] = len(source_layers)
-    config["layer_types"] = config["layer_types"][begin:end]
-    config["ple_layers"] = [i - begin for i in config["ple_layers"] if begin <= i < end]
+    if repeat is not None:
+        if layers is not None or "loop" in selected or is_dense(base.config):
+            raise ValueError("repeat cannot be combined with --layers, loop adapter, or dense models")
+        cb, ce, passes = repeat
+        span = ce - cb
+        if not (0 <= cb < ce and passes >= 2 and cb + passes * span <= end):
+            raise ValueError(f"invalid repeat {repeat!r} for {end} layers")
+        orig_types = config["layer_types"]
+        for p_idx in range(1, passes):
+            if orig_types[cb + p_idx * span : cb + (p_idx + 1) * span] != orig_types[cb:ce]:
+                raise ValueError("repeated block layer_types differ across passes")
+        source_layers = tuple(range(0, ce)) + tuple(range(cb + passes * span, end))
+        orig_ple = set(config["ple_layers"])
+        if any(s in orig_ple for s in range(ce, cb + passes * span)):
+            raise ValueError("repeat cannot drop a PLE layer")
+        config["num_hidden_layers"] = len(source_layers)
+        config["layer_types"] = [orig_types[s] for s in source_layers]
+        config["ple_layers"] = [i for i, s in enumerate(source_layers) if s in orig_ple]
+        config["repeat"] = {"core_begin": cb, "core_end": ce, "passes": passes}
+    else:
+        source_layers = tuple(range(begin, end))
+        config["num_hidden_layers"] = len(source_layers)
+        config["layer_types"] = config["layer_types"][begin:end]
+        config["ple_layers"] = [i - begin for i in config["ple_layers"] if begin <= i < end]
     if selected == {"loop"}:
         if resource_overrides:
             raise ValueError("a loop adapter overlay has no frontend resources")

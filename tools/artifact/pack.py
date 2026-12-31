@@ -106,7 +106,9 @@ def plan_storage(directory, objects, *, group=False, pages=False, order=None):
         for _, triplet in experts:
             for start, size in triplet:
                 if start in spans:
-                    raise ArtifactError("duplicate expert range")
+                    if spans[start][0] != size:
+                        raise ArtifactError("overlapping expert range with mismatched size")
+                    continue
                 spans[start] = (size, layer)
     todo = sorted(list(spans) + list(tables))
     if order is not None and set(order) != set(by_layer):
