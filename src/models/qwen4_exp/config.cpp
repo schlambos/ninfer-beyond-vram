@@ -452,7 +452,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
          "router_rank", "coda_router_rank", "lora_alpha", "mixer_rank", "entry_rank",
          "mixer_layers", "mixer_source", "entry_scale", "gate_slots", "trained_passes",
          "max_passes", "passes", "loop_cd"},
-        {"delta_scale"}, "loop config");
+        {"delta_scale", "plain"}, "loop config");
     const auto& architectures = value.at("architectures");
     if (!architectures.is_array() || architectures.size() != 1 ||
         architectures[0] != "LoopedQwen4ExpAdapter") {
@@ -470,6 +470,10 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         throw ArtifactError("a loop adapter takes LoopCD-Hidden (--loop-cd-mode hidden)");
     }
     LoopConfig loop;
+    if (value.contains("plain")) {
+        if (!value.at("plain").is_boolean()) { throw ArtifactError("loop plain must be boolean"); }
+        loop.plain = value.at("plain").get<bool>();
+    }
     const auto& core = value.at("core_layers");
     if (!core.is_array() || core.size() != 2) {
         throw ArtifactError("loop core_layers must be [begin, end]");
@@ -486,8 +490,8 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     loop.coda_lora_rank   = integer(value, "coda_lora_rank", false);
     loop.router_rank      = integer(value, "router_rank", false);
     loop.coda_router_rank = integer(value, "coda_router_rank", false);
-    loop.mixer_rank       = integer(value, "mixer_rank");
-    loop.entry_rank       = integer(value, "entry_rank");
+    loop.mixer_rank       = integer(value, "mixer_rank", !loop.plain);
+    loop.entry_rank       = integer(value, "entry_rank", !loop.plain);
     for (const auto rank : {loop.lora_rank, loop.coda_lora_rank, loop.router_rank,
                             loop.coda_router_rank, loop.mixer_rank, loop.entry_rank}) {
         if (rank > 128 || rank % 4 != 0) {
@@ -557,10 +561,6 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     const std::string scope = artifact::require_id(cd.at("scope"), "LoopCD scope");
     if (scope != "stack" && scope != "stream") {
         throw ArtifactError("LoopCD scope is stack or stream");
-    }
-    if (value.contains("plain")) {
-        if (!value.at("plain").is_boolean()) { throw ArtifactError("loop plain must be boolean"); }
-        loop.plain = value.at("plain").get<bool>();
     }
     loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
                                   ? reference == "first"
