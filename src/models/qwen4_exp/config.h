@@ -64,6 +64,8 @@ struct LoopConfig {
     bool cd_reference_first    = false;
     bool cd_rms_match          = true;
     bool cd_per_stream         = false;
+    // False for checkpoint-native weight sharing (text.repeat): no adapter weights, LoRA, mixers or LoopCD.
+    bool adapter = true;
     // Visit v runs stored layer visits[v].layer in pass visits[v].pass (0 outside the core).
     std::vector<qwen3_5::LoopVisit> visits;
 

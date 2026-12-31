@@ -1915,7 +1915,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
         weights.layers.push_back(std::move(layer));
     }
-    if (config.loop) {
+    if (config.loop && config.loop->adapter) {
         weights.loop = bind_loop(b, config, 0, tensor_parallel ? &shares[0] : nullptr);
     }
     // Every other rank's replicas and runs of each layer.
@@ -1958,7 +1958,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             layers.push_back(std::move(layer));
         }
         weights.rank_layers.push_back(std::move(layers));
-        if (config.loop) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
+        if (config.loop && config.loop->adapter) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
     }
     std::optional<MtpWeights> mtp_weights;
     if (mtp_config) {
@@ -2026,7 +2026,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                           stored_bytes(b, last, seen), options.ranks,
                                           config.loop ? &*config.loop : nullptr);
         }
-        if (config.loop) { check_loop_stages(*config.loop, stages); }
+        if (config.loop && config.loop->adapter) { check_loop_stages(*config.loop, stages); }
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             const std::size_t rank = stages.placement(i).stage;
             for (const WeightId id : layer_weights(weights.layers[i], device_experts)) {

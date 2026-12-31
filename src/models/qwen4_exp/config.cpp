@@ -111,7 +111,7 @@ TextConfig parse_text_config(const Json& value) {
              "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed",
              "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject", "gdn_a_is_log",
              "gdn_gate_silu", "expert_output_scales", "expert_rotation", "expert_rotation_block",
-             "shared_expert_rotation"},
+             "shared_expert_rotation", "repeat"},
             "Qwen4Exp text config");
     }
     TextConfig out;
@@ -375,7 +375,64 @@ TextConfig parse_text_config(const Json& value) {
         }
         out.latent_moe = moe;
     }
+    if (!dense && value.contains("repeat")) {
+        const Json& repeat = value.at("repeat");
+        artifact::require_members(repeat, {"core_begin", "core_end", "passes"}, {},
+                                  "Qwen4Exp text.repeat");
+        LoopConfig shared;
+        shared.adapter    = false;
+        shared.core_begin = integer(repeat, "core_begin", false);
+        shared.core_end   = integer(repeat, "core_end");
+        shared.coda_end   = shared.core_end;
+        shared.passes     = integer(repeat, "passes");
+        if (shared.core_begin >= shared.core_end || shared.core_end > out.num_hidden_layers ||
+            shared.passes < 2) {
+            throw ArtifactError("Qwen4Exp text.repeat: invalid core range or pass count");
+        }
+        // Populate visits without adapter weights, mixers, LoRA, or damping.
+        for (std::uint32_t layer = 0; layer < out.num_hidden_layers; ++layer) {
+            if (layer == shared.core_end) {
+                for (std::uint32_t pass = 1; pass < shared.passes; ++pass) {
+                    for (std::uint32_t core = shared.core_begin; core < shared.core_end; ++core) {
+                        shared.visits.push_back({core, pass});
+                    }
+                }
+            }
+            shared.visits.push_back({layer, 0});
+        }
+        if (shared.core_end == out.num_hidden_layers) {
+            for (std::uint32_t pass = 1; pass < shared.passes; ++pass) {
+                for (std::uint32_t core = shared.core_begin; core < shared.core_end; ++core) {
+                    shared.visits.push_back({core, pass});
+                }
+            }
+        }
+        out.loop = std::move(shared);
+    }
     return out;
+}
+
+void fill_loop_visits(LoopConfig& loop, std::uint32_t num_hidden_layers) {
+    // Pass 0 runs every layer in order; the later passes repeat the core after it, before the
+    // layers that follow it.
+    loop.visits.clear();
+    for (std::uint32_t layer = 0; layer < num_hidden_layers; ++layer) {
+        if (layer == loop.core_end) {
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                    loop.visits.push_back({core, pass});
+                }
+            }
+        }
+        loop.visits.push_back({layer, 0});
+    }
+    if (loop.core_end == num_hidden_layers) {
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                loop.visits.push_back({core, pass});
+            }
+        }
+    }
 }
 
 void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& options) {
@@ -505,25 +562,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         loop.cd_omega = loop.passes >= 3 ? cd.at("omega").get<float>() : 0.0F;
     }
     if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
-    // Pass 0 runs every layer in order; the later passes repeat the core after it, before the
-    // layers that follow it.
-    for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
-        if (layer == loop.core_end) {
-            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
-                for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
-                    loop.visits.push_back({core, pass});
-                }
-            }
-        }
-        loop.visits.push_back({layer, 0});
-    }
-    if (loop.core_end == text.num_hidden_layers) {
-        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
-            for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
-                loop.visits.push_back({core, pass});
-            }
-        }
-    }
+    fill_loop_visits(loop, text.num_hidden_layers);
     text.loop = std::move(loop);
 }
 
@@ -531,6 +570,9 @@ TextConfig parse_text_config(const artifact::Directory& directory,
                              const LoopDepthOptions& options) {
     TextConfig text = parse_text_config(directory.component("text").config);
     if (directory.components.contains("loop")) {
+        if (text.loop && !text.loop->adapter) {
+            throw ArtifactError("loop adapter cannot attach to a model with weight-shared repeat");
+        }
         const auto& component = directory.component("loop");
         if (component.target != "text") { throw ArtifactError("loop: target must be text"); }
         apply_loop(text, component.config, options);
