@@ -32,6 +32,7 @@ from .sources.gguf import GGUFFile, open_gguf
 from .sources.lora import LoraSource
 from .sources.orbitquant import ExpertPack, StqFolder
 from .sources.safetensors import SafetensorsSource
+from .sources.hf_remote import RemoteSafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .orbitquant import RECIPES as ORBITQUANT_RECIPES
 from .orbitquant import add_orbitquant
@@ -240,6 +241,19 @@ def main(argv=None):
         help="primary checkpoint/config and default resources",
     )
     parser.add_argument(
+        "--model-remote",
+        default=None,
+        metavar="REPO@REVISION",
+        help="read the weights of --model from this Hugging Face revision by byte range "
+             "instead of from local safetensors files",
+    )
+    parser.add_argument(
+        "--model-remote-cache-mib",
+        type=int,
+        default=8192,
+        help="how much memory the remote source keeps fetched tensors in (default 8192)",
+    )
+    parser.add_argument(
         "--recipe",
         required=True,
         help="official name or Python file[:function]; defaults to configure in a file",
@@ -434,6 +448,18 @@ def main(argv=None):
                   {name: {"path": str(path)} for name, path in paths.items()})
             return
         base = stack.enter_context(SafetensorsSource(args.model))
+        if args.model_remote is not None:
+            # --model stays the folder of the release's configuration and tokenizer
+            # resources; the weights are read from the hub by byte range, so a
+            # checkpoint larger than the free disk still converts.
+            repo, _, revision = args.model_remote.rpartition('@')
+            if not repo or not revision:
+                raise ValueError('--model-remote takes REPO@REVISION')
+            base.close()
+            base = stack.enter_context(
+                RemoteSafetensorsSource(repo, revision, args.model,
+                                        cache_bytes=args.model_remote_cache_mib << 20)
+            )
         architectures = base.config.get("architectures") or [None]
         adapter = None
         if "lora" in paths:

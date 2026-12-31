@@ -231,7 +231,8 @@ def configure_ngram_artifact(model, table) -> None:
     """Name the rows of an existing n-gram table artifact (`--source ngram=TABLE.ninfer`) without
     reading them, for a model stored without its table. A llama.cpp split then converts from its
     first shard alone: Unsloth's Qwen4 releases keep the table in the second shard, the same bytes
-    in every quant of a table type, and the model reads the named artifact at run time."""
+    in every quant of a table type, and the model reads the named artifact at run time, so a table
+    already converted for another release of the same architecture is not packed twice."""
     if "ngram/table" in model.parameters:
         raise ValueError("--source ngram=TABLE.ninfer names the table of a model stored without it "
                          "(--components text,...); store rows from a GGUF or HF table")
@@ -260,8 +261,8 @@ def configure_ngram_artifact(model, table) -> None:
 
 
 def configure_ngram(model, recipe, table) -> None:
-    """Select HF FP8 rows, Strata's FP8 table, a GGUF's stored rows (including Q5_1), or an
-    existing table artifact's rows (configure_ngram_artifact)."""
+    """Select HF FP8 rows, Strata's FP8 table, a GGUF's stored rows (BF16, IQ4_NL, Q5_1 or Q8_0,
+    including Q5_1), or an existing table artifact's rows (configure_ngram_artifact)."""
     from tools.artifact.reader import Artifact
 
     from .qwen4_exp_gguf import configure_ngram_gguf
@@ -286,8 +287,8 @@ def configure_ngram(model, recipe, table) -> None:
         configure_ngram_gguf(model, recipe, table)
         return
     if not isinstance(table, SafetensorsSource):
-        raise ValueError("--source ngram must name an HF safetensors table, a GGUF, or an "
-                         "n-gram table artifact (.ninfer)")
+        raise ValueError("--source ngram must name an HF safetensors table, a BF16, IQ4_NL, Q5_1 "
+                         "or Q8_0 GGUF, or an n-gram table artifact (.ninfer)")
     descriptor = model.components["ngram"]["config"]
     if any(name.endswith("ngram_embedding.weight_scale") for name in table.weight_map):
         source = nvidia_q8_ngram_source(table, descriptor)
