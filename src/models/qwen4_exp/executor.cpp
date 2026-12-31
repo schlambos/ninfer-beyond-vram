@@ -10632,7 +10632,7 @@ struct Executor::Impl {
         // serves the slot pools instead: keep the 8-chunk span and let the cache have it.
         if (model.options().experts == ExpertResidency::Host &&
             options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache) {
-            span_chunks = 1; // no prompt span: its planes serve the expert cache
+            span_chunks = 4; // a short prompt span; the rest of the planes serve the expert cache
             return;
         }
         // A token's stack, MoE input and injection, and a loop adapter's pass states: nearly all
