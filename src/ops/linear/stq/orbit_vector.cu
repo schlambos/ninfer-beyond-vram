@@ -92,6 +92,29 @@ struct Call {
     float factor = 0;
 };
 
+// 6 bits require more than the two words of NarrowWindow. Use the library's
+// AnyWindow with constant width and let the joined kernel consume its decoded
+// uint2 directly. Preserve the generic matrix path for wider prompt batches.
+struct SixWindow : orbit::cuda::AnyWindow {
+    __device__ __forceinline__ explicit SixWindow(int lane)
+        : AnyWindow(lane, orbit::cuda::AnyWidth(6)) {}
+    __device__ __forceinline__ uint2 codes(uint2 decoded) const { return decoded; }
+};
+
+struct SixCursor {
+    static constexpr int kWords = orbit::format(6).tile_words();
+    const std::uint32_t* tile;
+    __device__ SixCursor() = default;
+    __device__ __forceinline__ SixCursor(const SixWindow&, const std::uint32_t* base) : tile(base) {}
+    __device__ __forceinline__ uint2 words_at(const SixWindow& window, int at) const {
+        return window.AnyWindow::codes(tile + at);
+    }
+    __device__ __forceinline__ uint2 words(const SixWindow& window, int ahead) const {
+        return words_at(window, ahead * kWords);
+    }
+    __device__ __forceinline__ void move(int tiles) { tile += std::ptrdiff_t(tiles) * kWords; }
+};
+
 // The library's tiles_kernel over the bands of several matrices: a block takes kBands of the one
 // whose blocks hold it, its warps share out the groups of tiles.
 template <int kBits, int kBands, class Inputs>
@@ -110,13 +133,13 @@ __global__ void __launch_bounds__(Bounds<kBands>::kThreads, Bounds<kBands>::kBlo
     for (int i = thread; i < kCount; i += int(blockDim.x)) { total[i / kLanes][i % kLanes] = 0; }
     __syncthreads();
 
-    using Window = NarrowWindow<kBits, Inputs::warp_window(kBits)>;
+    using Window = std::conditional_t<kBits == 6, SixWindow, NarrowWindow<kBits, Inputs::warp_window(kBits)>>;
     const Window window(lane);
     const orbit::cuda::Tiles tiles{own.tiles, std::int64_t(c.across) * kWords, kWords, own.bands,
                                    c.across};
     const int groups = (c.across + kGroup - 1) / kGroup, whole = c.across / kGroup;
     Inputs inputs(x, tiles, c.columns, lane, warp);
-    TileCursor<kBits, Window> cursors[kBands];
+    std::conditional_t<kBits == 6, SixCursor, TileCursor<kBits, Window>> cursors[kBands];
 #pragma unroll
     for (int b = 0; b < kBands; ++b) {
         cursors[b] = {window, tiles.at(min(first + b, own.bands - 1), 0) +
@@ -249,7 +272,7 @@ bool orbit_vector_products(std::span<const OrbitVectorProduct> products, const s
     if (products.empty() || columns > kOrbitVectorColumns) { return false; }
     const Weight& front = *products.front().weight;
     const int bits      = stq_width(front.qtype);
-    if (bits < 2 || bits > 5) { return false; }
+    if (bits < 2 || bits > 6 || (bits == 6 && columns != 1)) { return false; }
     if (current_device_tier() < DeviceTier::Turing) { return false; } // no INT8 tensor cores
     const Card card = current_card();
     for (std::size_t first = 0; first < products.size(); first += kTogether) {
@@ -284,6 +307,9 @@ bool orbit_vector_products(std::span<const OrbitVectorProduct> products, const s
             break;
         case 4:
             run.template operator()<4>();
+            break;
+        case 6:
+            launch<6, OneRow>(c, codes, card, stream);
             break;
         default:
             run.template operator()<5>();
