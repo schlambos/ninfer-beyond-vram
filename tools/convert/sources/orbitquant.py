@@ -151,7 +151,7 @@ class StqFolder:
     FIXED = {"format": "orbitquant-stq", "rotation": "rpbh", "tile_order": "output_major",
              "activation": "absmax_int8"}
     BASIS = ("rotation_seed", "block_size", "rotation_rounds")
-    BANK = re.compile(r"(\w+)_(?:codes_n\d+|norms)|experts_n\d+")
+    BANK = re.compile(r"(\w+)_(?:codes_n\d+|norms)|(?:\w+_)?experts_n\d+")
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -284,9 +284,12 @@ def expert_rows(store: SafetensorsSource, root: str, name: str,
         raise ValueError(f"{store.path}:{norms}: {stored} are not the norms of {n} rows")
     out = []
     for rate, item in RATES.items():
-        if not store.has(f"{root}experts_n{rate}"):
+        list_key = f"{root}{name}_experts_n{rate}"
+        if not store.has(list_key):
+            list_key = f"{root}experts_n{rate}"
+        if not store.has(list_key):
             continue
-        held = store.read_flat(f"{root}experts_n{rate}").to(torch.int64)
+        held = store.read_flat(list_key).to(torch.int64)
         tiles = f"{root}{name}_codes_n{rate}"
         size = prod(store.describe(tiles).shape)
         if size != len(held) * rows * item.row_bytes(k):
