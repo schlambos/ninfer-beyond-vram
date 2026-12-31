@@ -39,10 +39,13 @@ from __future__ import annotations
 
 from .config_fields import _f32, _fixed, _positive, _rope_source
 
+from .agnes_aliases import (AGNES_ARCHITECTURES, AGNES_MODEL_TYPES, normalize_layer_types)
+
 _EXP_ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
-                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-# The MoE text config's model types: Flash-Next's and the qwen4_moe alias.
-_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe")
+                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                      *AGNES_ARCHITECTURES)
+# The MoE text config's model types: Flash-Next's, the qwen4_moe alias and Agnes 3.1 Flash's.
+_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe", *AGNES_MODEL_TYPES)
 _DENSE_ARCHITECTURES = ("Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 # Every architecture this adapter converts; the converter routes them all here.
 _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
@@ -200,8 +203,10 @@ def text_config(source: dict) -> dict:
         layers = ["linear_attention" if (i + 1) % interval else "full_attention"
                   for i in range(result["num_hidden_layers"])]
     elif isinstance(layers, list):
-        # transformers names the sparse-attention blocks "indexed_attention" and saves that name.
+        # transformers names the sparse-attention blocks "indexed_attention" and saves that name;
+        # Agnes 3.1 Flash saves its own two names.
         layers = ["full_attention" if k == "indexed_attention" else k for k in layers]
+        layers = normalize_layer_types(layers)
     if (
         not isinstance(layers, list)
         or len(layers) != result["num_hidden_layers"]
@@ -282,6 +287,8 @@ def mtp_config(source: dict) -> dict:
     mtp = raw.get("mtp")
     if not isinstance(mtp, dict):
         raise ValueError("text.mtp must describe the MTP block")
+    if isinstance(mtp.get("layer_types"), list):
+        mtp = {**mtp, "layer_types": normalize_layer_types(mtp["layer_types"])}
     _fixed(mtp, "num_hidden_layers", 1, "text.mtp")
     _fixed(mtp, "hybrid", True, "text.mtp")
     _fixed(mtp, "layer_types", ["full_attention"], "text.mtp")

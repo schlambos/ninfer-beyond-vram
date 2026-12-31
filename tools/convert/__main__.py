@@ -32,6 +32,7 @@ from .sources.gguf import GGUFFile, open_gguf
 from .sources.lora import LoraSource
 from .sources.orbitquant import ExpertPack, StqFolder
 from .sources.safetensors import SafetensorsSource
+from .sources.hf_remote import RemoteSafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .orbitquant import RECIPES as ORBITQUANT_RECIPES
 from .orbitquant import add_orbitquant
@@ -117,6 +118,11 @@ def usable_cpus(
 
 
 def _open_named_source(name: str, path: Path, block_sources: frozenset[str]):
+    if name == "ngram" and path.suffix == ".ninfer":
+        # An existing table artifact, named by a model stored without its table.
+        from tools.artifact.reader import Artifact
+
+        return Artifact(path)
     if path.suffix == ".gguf":
         # The ternary and GGUF block recipes read their block formats themselves, without gguf-py.
         if name in block_sources:
@@ -228,6 +234,19 @@ def main(argv=None):
         type=Path,
         required=True,
         help="primary checkpoint/config and default resources",
+    )
+    parser.add_argument(
+        "--model-remote",
+        default=None,
+        metavar="REPO@REVISION",
+        help="read the weights of --model from this Hugging Face revision by byte range "
+             "instead of from local safetensors files",
+    )
+    parser.add_argument(
+        "--model-remote-cache-mib",
+        type=int,
+        default=8192,
+        help="how much memory the remote source keeps fetched tensors in (default 8192)",
     )
     parser.add_argument(
         "--recipe",
@@ -424,6 +443,18 @@ def main(argv=None):
                   {name: {"path": str(path)} for name, path in paths.items()})
             return
         base = stack.enter_context(SafetensorsSource(args.model))
+        if args.model_remote is not None:
+            # --model stays the folder of the release's configuration and tokenizer
+            # resources; the weights are read from the hub by byte range, so a
+            # checkpoint larger than the free disk still converts.
+            repo, _, revision = args.model_remote.rpartition('@')
+            if not repo or not revision:
+                raise ValueError('--model-remote takes REPO@REVISION')
+            base.close()
+            base = stack.enter_context(
+                RemoteSafetensorsSource(repo, revision, args.model,
+                                        cache_bytes=args.model_remote_cache_mib << 20)
+            )
         architectures = base.config.get("architectures") or [None]
         adapter = None
         if "lora" in paths:
