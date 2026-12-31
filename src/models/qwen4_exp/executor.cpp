@@ -11315,6 +11315,10 @@ struct Executor::Impl {
             (drafter && 2 * std::uint64_t(drafter_window()) > kept)) {
             return;
         }
+        if (model.options().experts == ExpertResidency::Host &&
+            options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache) {
+            return;
+        }
         RankBinding bind(device, 0);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
