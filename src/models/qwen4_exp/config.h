@@ -64,6 +64,10 @@ struct LoopConfig {
     bool cd_reference_first    = false;
     bool cd_rms_match          = true;
     bool cd_per_stream         = false;
+    // A plain loop: the visits run the stored layers with none of the adapter's work (no
+    // entry, mixers, low-rank updates or LoopCD), for a checkpoint that is itself the expanded
+    // model (Agnes 3.1 Flash's three visits to its middle four layers).
+    bool plain = false;
     // Visit v runs stored layer visits[v].layer in pass visits[v].pass (0 outside the core).
     std::vector<qwen3_5::LoopVisit> visits;
 

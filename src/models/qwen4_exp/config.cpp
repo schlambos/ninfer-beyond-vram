@@ -491,6 +491,10 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     if (scope != "stack" && scope != "stream") {
         throw ArtifactError("LoopCD scope is stack or stream");
     }
+    if (value.contains("plain")) {
+        if (!value.at("plain").is_boolean()) { throw ArtifactError("loop plain must be boolean"); }
+        loop.plain = value.at("plain").get<bool>();
+    }
     loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
                                   ? reference == "first"
                                   : options.cd_reference == LoopCdReference::First;
@@ -504,6 +508,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     } else {
         loop.cd_omega = loop.passes >= 3 ? cd.at("omega").get<float>() : 0.0F;
     }
+    if (loop.plain) { loop.cd_omega = 0; }
     if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
     // Pass 0 runs every layer in order; the later passes repeat the core after it, before the
     // layers that follow it.
