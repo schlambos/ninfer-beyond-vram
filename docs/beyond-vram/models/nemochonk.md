@@ -1,6 +1,6 @@
 # NemoChonk on NBV
 
-NInfer - Beyond VRAM (NBV) began with this model: Mistral and NVIDIA's NemoChonk Nano 95B-A7B
+NInfer - Beyond VRAM (NBV) runs Mistral and NVIDIA's NemoChonk Nano 95B-A7B
 Preview (`MXFP4`, 95.2B total and about 7B active parameters, 28 routed MoE layers × 512 experts,
 top-10 routing, 262,144-token context) on one RTX 3090. The same geometry carries nokeep's
 **Unbound** fine-tune and **Uncensored v2**. Upstream's model guide is
@@ -13,8 +13,90 @@ Two branches carry NBV work for this model:
 | [`nemochonk-3090`](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) (default) | RTX 3090 24 GB, 32 GB RAM | Preview MXFP4 v4, or [Unbound for NInfer](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer) | `5735c34b5`; benchmarked engine `23fd66cc0` |
 | [`aw2-stq-graft`](https://github.com/schlambos/ninfer-beyond-vram/tree/aw2-stq-graft) | RTX 4070 Laptop 8 GB, 61 GiB RAM | Unbound with six-bit STQ dense weights, built locally | `f5d666600`; deployment record `4303090bf` |
 
-Build, download and launch steps for the RTX 3090 are in the
-[README](../../../README.md#original-rtx-3090-setup).
+Build, download and launch steps: [RTX 3090](#rtx-3090) and
+[RTX 4070 Laptop](#rtx-4070-laptop-unbound).
+
+## RTX 3090
+
+Target: NemoChonk Nano 95B-A7B on one RTX 3090 (24 GB, `sm_86`), 32 GB of system RAM (about 30 GiB
+usable on Linux) and an NVMe SSD, tested on Linux.
+
+### Build for RTX 3090 (`sm_86`) on Linux
+
+Follow [`docs/build-linux.md`](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/build-linux.md) with `-DCMAKE_CUDA_ARCHITECTURES=86`:
+
+```bash
+cmake -S . -B build-sm86 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.3/bin/nvcc \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DNINFER_BUILD_APPS=ON
+cmake --build build-sm86 --parallel
+```
+
+If CMake links CUDA 12 host libraries next to CUDA 13 headers, struct layouts disagree and route
+profiles break. See [the CUDA ABI note](#cuda-1213-abi-trap).
+
+A native Windows (MSVC) build of this branch fails at `5735c34b5`
+([issue #2](https://github.com/schlambos/ninfer-beyond-vram/issues/2)), and a Windows 11 WDDM report
+shows test failures and slower long-context decode than an older tip
+([issue #3](https://github.com/schlambos/ninfer-beyond-vram/issues/3)). Both are open.
+
+### Download Unbound for NInfer
+
+The [ready-to-run NInfer v4 release](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer)
+contains the `.ninfer` file tested on the RTX 3090. You don't need the original checkpoint
+or a conversion step.
+
+On a 32 GB system, **stop any running model servers before downloading**. From the repository root,
+use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) to download the
+model and verify its SHA-256:
+
+```bash
+hf download schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer \
+  Mistral-5-Nano-95B-A7B-Unbound-MXFP4-ninferall-v4.ninfer \
+  SHA256SUMS.txt LICENSE.md NOTICE \
+  --local-dir ./models/unbound
+(cd ./models/unbound && sha256sum -c SHA256SUMS.txt)
+```
+
+Check for `OK` before launching. To reproduce the conversion yourself, use
+[Mistral-5-Nano-95B-A7B-Unbound by nokeep](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound)
+with the [`mistral5_mxfp4` recipe](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/weight-conversion.md).
+
+### Recommended 3090 + 32 GB launch config
+
+Unbound loaded with a 262,144-token context limit and returned a text completion on the reference
+system. That checks startup and generation, not full-context recall or throughput; the throughput
+figures in [benchmarks](../benchmarks.md) were measured with Preview. To serve Preview or Uncensored v2 instead, change both the
+file path and `--model-id`.
+
+Set `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) so pinned host allocations succeed. For hybrid
+CPU+GPU execution, use the `performance` CPU governor and `sudo nvidia-smi -pm 1`.
+
+```bash
+export NINFER_NO_FUSED_NARROW=1   # required: fused narrow path stays off
+./build-sm86/apps/ninfer-serve \
+  ./models/unbound/Mistral-5-Nano-95B-A7B-Unbound-MXFP4-ninferall-v4.ninfer \
+  --model-id Mistral-5-Nano-95B-A7B-Unbound \
+  --max-concurrency 1 \
+  --host 0.0.0.0 --port 8080 \
+  --expert-residency host \
+  --expert-host-mib 26500 \
+  --host-cache-mib 512 \
+  --expert-fxs \
+  --expert-pal1 \
+  --dense-bits mixed \
+  --lm-head-q6 \
+  --expert-cache-adaptive \
+  --structured-output \
+  --max-context 262144
+```
+
+`--expert-fxs` and `--expert-lock` are mutually exclusive. With 64 GB or more of RAM you can pin the
+whole expert table; see [portability](#portability-and-the-32-gb-target).
+
+## Repository branches
 
 ## Why 3090 + 32 GB RAM needs its own path
 
@@ -60,7 +142,7 @@ Clean topic commits stacked on `iamwavecut/ninfer-all` `2026-12-18.8` (`b037463c
 ## Benchmark launch
 
 The RTX 3090 benchmarks below used the Preview artifact with the same flags as the
-[recommended launch](../../../README.md#recommended-3090--32-gb-launch-config), on `127.0.0.1`,
+[recommended launch](#recommended-3090--32-gb-launch-config), on `127.0.0.1`,
 with `--model-id NemoChonk-Nano-95B-A7B`.
 
 ## Verified benchmarks & quality gates
@@ -68,7 +150,7 @@ with `--model-id NemoChonk-Nano-95B-A7B`.
 The current Preview result is 111.56 tok/s at `23fd66cc0`; see [benchmarks](../benchmarks.md) for
 its method and counter caveat.
 
-### What changed on the reference RTX 3090
+### What changed on the RTX 3090
 
 The [default-branch merge](https://github.com/schlambos/ninfer-beyond-vram/commit/65244c2dc) includes three changes. No new launch flags are required.
 

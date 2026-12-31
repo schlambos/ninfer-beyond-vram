@@ -40,7 +40,7 @@ additions work there.
 
 - `LimitMEMLOCK=infinity` for pinned host memory.
 - NVIDIA persistence mode on (`nvidia-smi -pm 1`).
-- The RTX 3090 runs used the `schedutil` governor under `acpi-cpufreq`; the original guide
-  recommends `performance` for hybrid CPU+GPU runs.
+- The RTX 3090 runs used the `schedutil` governor under `acpi-cpufreq`; the [NemoChonk launch notes](models/nemochonk.md#recommended-3090--32-gb-launch-config)
+  recommend `performance` for hybrid CPU+GPU runs.
 
 [Back to the NBV overview](../../README.md)

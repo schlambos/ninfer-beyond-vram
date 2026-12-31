@@ -35,8 +35,7 @@ Some saved requests and reference outputs stayed on the test machines.
 
 `bench_quick.py`: five prompts (code, story, thinking, Chinese, French) × 2 rounds × 400 tokens,
 greedy, drafting off, fresh server. Statistic: mean of the five category medians. Preview MXFP4 v4
-artifact, 262,144-token context, the [launch flags](models/nemochonk.md#benchmark-launch) of the
-original setup.
+artifact, 262,144-token context, the RTX 3090 [launch flags](models/nemochonk.md#benchmark-launch).
 
 | Build | Code | Story | Thinking | Chinese | French | Mean of medians |
 |---|---:|---:|---:|---:|---:|---:|
