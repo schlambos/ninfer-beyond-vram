@@ -6746,7 +6746,7 @@ struct Executor::Impl {
         bool stq_cpu_all_ok = true;
         std::vector<std::pair<std::pair<const void*, int>, std::shared_ptr<const ops::StqCpuBasis>>>
             stq_cpu_bases;
-        const auto get_stq_basis = [&](const RpbhInput& basis, int k) {
+        const auto get_stq_basis = [&](const RpbhInput& basis, int k) -> std::shared_ptr<const ops::StqCpuBasis> {
             const std::pair<const void*, int> key{basis.permutation, k};
             for (const auto& [have, ptr] : stq_cpu_bases) {
                 if (have == key) { return ptr; }

@@ -917,18 +917,20 @@ struct ExpertMisses::Impl {
         }
         if (layer.stq.enabled()) {
             shared_stq.fit(token_count, hidden);
-            std::vector<std::vector<std::int8_t>> tok_codes(std::size_t(token_count), std::vector<std::int8_t>(std::size_t(hidden)));
+            std::vector<std::int8_t> tok_codes(std::size_t(token_count) * std::size_t(hidden));
             std::vector<float> tok_scales(std::size_t(token_count), 0.0F);
             pool->run(
                 std::size_t(token_count),
                 [&](std::size_t tok) {
-                    std::vector<float> space;
+                    thread_local std::vector<float> space;
                     tok_scales[tok] = layer.stq.input_basis->quantize(
-                        m + tok * std::size_t(hidden), tok_codes[tok].data(), space);
+                        m + tok * std::size_t(hidden),
+                        tok_codes.data() + tok * std::size_t(hidden), space);
                 },
                 [] {}, pin);
             for (int tok = 0; tok < token_count; ++tok) {
-                shared_stq.set(tok, tok_codes[std::size_t(tok)].data(), tok_scales[std::size_t(tok)]);
+                shared_stq.set(tok, tok_codes.data() + std::size_t(tok) * std::size_t(hidden),
+                               tok_scales[std::size_t(tok)]);
             }
             std::int32_t first = 0;
             for (auto& job : cpu_experts) {
@@ -941,7 +943,8 @@ struct ExpertMisses::Impl {
                     job.stq_input.fit(n, hidden);
                     for (int j = 0; j < n; ++j) {
                         const auto tok = std::size_t(job.tokens[std::size_t(j)]);
-                        job.stq_input.set(j, tok_codes[tok].data(), tok_scales[tok]);
+                        job.stq_input.set(j, tok_codes.data() + tok * std::size_t(hidden),
+                                          tok_scales[tok]);
                     }
                 }
                 job.stq_middle.fit(n, width);
@@ -988,7 +991,7 @@ struct ExpertMisses::Impl {
                 }
             }
             // Per-token scratch stored inside pieces parallel loop
-            std::vector<std::vector<std::int8_t>> mid_codes(pieces.size(), std::vector<std::int8_t>(std::size_t(width)));
+            std::vector<std::int8_t> mid_codes(pieces.size() * std::size_t(width));
             std::vector<float> mid_scales(pieces.size(), 0.0F);
             pool->run(
                 pieces.size(),
@@ -1000,15 +1003,16 @@ struct ExpertMisses::Impl {
                     ops::gguf_cpu_swiglu_bf16(job.gate_up_stq.data() + gu_at,
                                               job.gate_up_stq.data() + gu_at + width, width,
                                               job.middle_bf16.data() + m_at, backend);
-                    std::vector<float> space;
+                    thread_local std::vector<float> space;
                     mid_scales[index] = layer.stq.middle_basis->quantize(
-                        job.middle_bf16.data() + m_at, mid_codes[index].data(), space);
+                        job.middle_bf16.data() + m_at,
+                        mid_codes.data() + index * std::size_t(width), space);
                 },
                 [] {}, pin);
             for (std::size_t index = 0; index < pieces.size(); ++index) {
                 const Piece& piece = pieces[index];
-                cpu_experts[piece.job].stq_middle.set(piece.token, mid_codes[index].data(),
-                                                      mid_scales[index]);
+                cpu_experts[piece.job].stq_middle.set(
+                    piece.token, mid_codes.data() + index * std::size_t(width), mid_scales[index]);
             }
             parts.clear();
             for (const auto& job : cpu_experts) {
