@@ -362,6 +362,8 @@ struct ExpertMisses::Impl {
     std::vector<CpuExpert> cpu_experts;
     ops::GgufCpuActivation shared, shared_up; // the request's tokens, quantized once per format
     ops::StqCpuActivation shared_stq;
+    std::vector<std::int8_t> stq_tok_codes, stq_mid_codes;
+    std::vector<float> stq_tok_scales, stq_mid_scales;
     std::vector<Piece> pieces;
     std::vector<RowPart> parts;
     std::vector<RowTask> tasks;
@@ -504,7 +506,8 @@ struct ExpertMisses::Impl {
         // A CPU share needs a layer whose formats have CPU products.
         const bool cpu = (options.cpu_share > 0 || options.cpu_balance) &&
                          std::any_of(layers.begin(), layers.end(), [](const MissLayer& layer) {
-                             return std::all_of(layer.projections.begin(), layer.projections.end(),
+                             return layer.stq.enabled() ||
+                                    std::all_of(layer.projections.begin(), layer.projections.end(),
                                                 [](const auto& p) { return ops::gguf_cpu_supported(p.format); });
                          });
         for (std::size_t r = 0; r < ranks.size(); ++r) {
@@ -792,7 +795,7 @@ struct ExpertMisses::Impl {
     // The bytes of one projection of `expert` that the CPU reads in place: pinned, or in the locked
     // block (ExpertLocation::locked); null for an expert only the files hold.
     static const void* cpu_source(const MissLayer::Projection& projection, std::int32_t expert) {
-        if (projection.expert_bytes == 0) { return projection.host.empty() ? nullptr : projection.host[0]; }
+        if (projection.bytes_of(expert) == 0) { return projection.host.empty() ? nullptr : projection.host[0]; }
         if (const void* pinned = pinned_source(projection, expert, false)) { return pinned; }
         return projection.located.empty() ? nullptr
                                           : projection.located[std::size_t(expert)].locked;
@@ -890,7 +893,7 @@ struct ExpertMisses::Impl {
         const bool own_up             = up_p.format != gate_p.format;
         // The layer's hidden and middle widths: 2560 and 640, or 2048 and 512.
         const int hidden              = down_p.rows;
-        const int width               = gate_p.rows;
+        const int width               = layer.stq.enabled() ? down_p.k : gate_p.rows;
         // The call's tokens, and one expert's: a narrow call's, or a wide call's at most
         // kGgufMoeVectorPairs (the CPU takes no expert with more).
         const int capacity            = int(cpu_tokens);
@@ -903,20 +906,22 @@ struct ExpertMisses::Impl {
         }
         if (layer.stq.enabled()) {
             shared_stq.fit(token_count, hidden);
-            std::vector<std::int8_t> tok_codes(std::size_t(token_count) * std::size_t(hidden));
-            std::vector<float> tok_scales(std::size_t(token_count), 0.0F);
-            pool->run(
-                std::size_t(token_count),
-                [&](std::size_t tok) {
-                    thread_local std::vector<float> space;
-                    tok_scales[tok] = layer.stq.input_basis->quantize(
-                        m + tok * std::size_t(hidden),
-                        tok_codes.data() + tok * std::size_t(hidden), space);
-                },
-                [] {}, pin);
-            for (int tok = 0; tok < token_count; ++tok) {
-                shared_stq.set(tok, tok_codes.data() + std::size_t(tok) * std::size_t(hidden),
-                               tok_scales[std::size_t(tok)]);
+            stq_tok_codes.resize(std::size_t(token_count) * std::size_t(hidden));
+            stq_tok_scales.resize(std::size_t(token_count));
+            auto& tok_codes = stq_tok_codes;
+            auto& tok_scales = stq_tok_scales;
+            auto do_tok = [&](std::size_t tok) {
+                thread_local std::vector<float> space;
+                std::int8_t* dst = tok_codes.data() + tok * std::size_t(hidden);
+                const float sc = layer.stq.input_basis->quantize(
+                    m + tok * std::size_t(hidden), dst, space);
+                tok_scales[tok] = sc;
+                shared_stq.set(int(tok), dst, sc);
+            };
+            if (token_count == 1) {
+                do_tok(0);
+            } else {
+                pool->run(std::size_t(token_count), do_tok, [] {}, pin);
             }
             std::int32_t first = 0;
             for (auto& job : cpu_experts) {
@@ -976,9 +981,10 @@ struct ExpertMisses::Impl {
                     pieces.push_back({i, j, 0, false});
                 }
             }
-            // Per-token scratch stored inside pieces parallel loop
-            std::vector<std::int8_t> mid_codes(pieces.size() * std::size_t(width));
-            std::vector<float> mid_scales(pieces.size(), 0.0F);
+            stq_mid_codes.resize(pieces.size() * std::size_t(width));
+            stq_mid_scales.resize(pieces.size());
+            auto& mid_codes = stq_mid_codes;
+            auto& mid_scales = stq_mid_scales;
             pool->run(
                 pieces.size(),
                 [&](std::size_t index) {
@@ -990,16 +996,13 @@ struct ExpertMisses::Impl {
                                               job.gate_up_stq.data() + gu_at + width, width,
                                               job.middle_bf16.data() + m_at, backend);
                     thread_local std::vector<float> space;
-                    mid_scales[index] = layer.stq.middle_basis->quantize(
-                        job.middle_bf16.data() + m_at,
-                        mid_codes.data() + index * std::size_t(width), space);
+                    std::int8_t* dst = mid_codes.data() + index * std::size_t(width);
+                    const float sc = layer.stq.middle_basis->quantize(
+                        job.middle_bf16.data() + m_at, dst, space);
+                    mid_scales[index] = sc;
+                    job.stq_middle.set(piece.token, dst, sc);
                 },
                 [] {}, pin);
-            for (std::size_t index = 0; index < pieces.size(); ++index) {
-                const Piece& piece = pieces[index];
-                cpu_experts[piece.job].stq_middle.set(
-                    piece.token, mid_codes.data() + index * std::size_t(width), mid_scales[index]);
-            }
             parts.clear();
             for (const auto& job : cpu_experts) {
                 parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
@@ -1988,6 +1991,7 @@ struct ExpertMisses::Impl {
                 work += ExpertSplit::cpu_work(expert_megabytes(layer, job.expert),
                                               int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
+                    if (layer.stq.enabled() && k == 1) { job.bytes[1] = nullptr; continue; }
                     job.bytes[std::size_t(k)] = static_cast<const std::uint8_t*>(
                         cpu_source(layer.projections[std::size_t(k)], job.expert));
                 }
