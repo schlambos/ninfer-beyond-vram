@@ -6590,6 +6590,24 @@ struct Executor::Impl {
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
             const std::size_t widest_draft =
                 std::size_t(config.num_experts_per_tok) * kVectorTokens;
+            std::vector<std::uint32_t> stored_visits(expert.size(), 1);
+            {
+                std::vector<int> stream_of(config.num_hidden_layers, -1);
+                std::size_t next = 0;
+                for (std::uint32_t l = 0; l < config.num_hidden_layers; ++l) {
+                    if (!config.aliased(l)) { stream_of[l] = int(next++); }
+                }
+                std::vector<std::uint32_t> counts(next, 0);
+                for (std::uint32_t l = 0; l < config.num_hidden_layers; ++l) {
+                    const std::uint32_t src = config.source_layer(l);
+                    if (src < stream_of.size() && stream_of[src] >= 0) {
+                        ++counts[std::size_t(stream_of[src])];
+                    }
+                }
+                for (std::size_t i = 0; i < counts.size() && i < stored_visits.size(); ++i) {
+                    stored_visits[i] = std::max<std::uint32_t>(1, counts[i]);
+                }
+            }
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
@@ -6608,7 +6626,8 @@ struct Executor::Impl {
                                 plan->moe.down.table_p()},
                     .fixed   = {fixed(plan->moe.gate), fixed(plan->moe.up), fixed(plan->moe.down)},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts()});
+                    .own_pool    = i >= text_experts(),
+                    .visits      = stored_visits[i]});
             }
             std::vector<std::pair<std::uint32_t, std::uint32_t>> prewarm_ranking;
             if (!options.hybrid_experts.routing_profile.empty()) {

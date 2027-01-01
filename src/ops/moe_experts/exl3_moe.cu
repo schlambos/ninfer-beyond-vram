@@ -1,6 +1,6 @@
-// EXL3 routed experts for NInfer. Ported from Basalt-4090 (MIT, gdwrd) exl3_kernels.cu and headers; the
-// trellis layout, mul1 codebook and tile order are ExLlamaV3\x27s (MIT, commit
-// bd1f519172406a9560bd5c90e61000691bb69a07, Copyright (c) 2025 Turboderp).
+// EXL3 routed experts for NInfer. Ported from Basalt-4090 (MIT, gdwrd) exl3_kernels.cu,
+// exl3_rows.cuh and exl3_in_out.cuh; the trellis layout, mul1 codebook and tile order are
+// ExLlamaV3's (MIT, commit bd1f519172406a9560bd5c90e61000691bb69a07, Copyright (c) 2025 Turboderp).
 #include "exl3_moe.h"
 
 #include "core/qtype.h"
@@ -13,8 +13,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -52,7 +50,7 @@ __global__ void build_groups_kernel(const void* const* gate_table, const void* c
     for (int g = threadIdx.x; g < ng; g += blockDim.x) {
         const int e = active[g];
         grp_gate[g] = reinterpret_cast<unsigned long long>(gate_table[e]);
-        grp_up[g] = reinterpret_cast<unsigned long long>(up_table[e]);
+        grp_up[g]   = reinterpret_cast<unsigned long long>(up_table[e]);
         grp_down[g] = reinterpret_cast<unsigned long long>(down_table[e]);
         grp_start[g] = bounds[e];
     }
@@ -60,8 +58,8 @@ __global__ void build_groups_kernel(const void* const* gate_table, const void* c
     if (threadIdx.x == 0) { grp_start[ng] = entries; }
     for (int i = threadIdx.x; i < entries; i += blockDim.x) {
         const int p = sorted[i];
-        ent_dst[i] = p;
-        ent_tok[i] = p / top;
+        ent_dst[i]  = p;
+        ent_tok[i]  = p / top;
     }
 }
 
@@ -97,8 +95,7 @@ std::size_t exl3_moe_scratch_bytes(int pairs, int experts, int hidden, int width
     off = al256(off + e * sizeof(int32_t));            // grp_start
     off = al256(off + p * sizeof(int32_t));            // ent_dst
     off = al256(off + p * sizeof(int32_t));            // ent_tok
-    off = al256(off + sizeof(int32_t) + 252);          // n_groups (256-aligned block)
-    off = al256(off);
+    off = al256(off + 256);                            // n_groups
     return off + al256(exl3_act_scratch_bytes(p, hidden, width));
 }
 
@@ -106,7 +103,8 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
                       QType down_type, const void* const* gate_table, const void* const* up_table,
                       const void* const* down_table, const int32_t* bounds, const int32_t* sorted,
                       const int32_t* active, const int32_t* active_count, int pairs,
-                      const void* x_bf16, float* rows_out, void* scratch, cudaStream_t stream) {
+                      const void* x_bf16, float* rows_out, unsigned long long* fixed_out,
+                      const float* weights, void* scratch, cudaStream_t stream) {
     if (!exl3_moe_type_supported(gate_type) || gate_type != up_type ||
         !exl3_moe_type_supported(down_type)) {
         throw std::invalid_argument("exl3_moe: unsupported EXL3 bank formats");
@@ -136,9 +134,10 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
     auto* et = reinterpret_cast<int32_t*>(take(cap * sizeof(int32_t)));
     auto* ng = reinterpret_cast<int32_t*>(take(256));
     build_groups_kernel<<<1, 1024, 0, stream>>>(
-        gate_table, up_table, down_table, bounds, sorted, active, active_count, experts, top, gg, gu, gd,
-        gs, ed, et, ng);
+        gate_table, up_table, down_table, bounds, sorted, active, active_count, experts, top, gg,
+        gu, gd, gs, ed, et, ng);
     check("exl3 groups");
+
     uint8_t* sp = p;
     auto split = [&](std::size_t rows, int n, ek::ActRef& r) {
         r.hi = reinterpret_cast<__half*>(sp);
@@ -154,7 +153,6 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
     sp += al256(2 * cap * std::size_t(nf) * sizeof(float));
     split(cap, nf, ha);
     float* dn_out = reinterpret_cast<float*>(sp);
-    (void)dn_out;
     const unsigned gy = unsigned(std::min<int>(experts, pairs));
     const dim3 grid_gu(unsigned(2 * nf / 16), gy);
     const dim3 grid_d(unsigned(ne / 16), gy);
@@ -162,49 +160,21 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
     const dim3 grid_mid(unsigned(nf / ek::kHad), unsigned(cap));
     const dim3 grid_out(unsigned(ne / ek::kHad), unsigned(cap));
     ek::RowsArgs rgu{gg, gu, gs, ng, xa, gu_out, 0, 0, (long long)cap, 2, ne, nf};
-    ek::RowsArgs rd{gd, nullptr, gs, ng, ha, reinterpret_cast<float*>(sp), 0, 0, (long long)cap, 1, nf, ne};
-    float* out = rows_out;
+    ek::RowsArgs rd{gd, nullptr, gs, ng, ha, dn_out, 0, 0, (long long)cap, 1, nf, ne};
+
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
-    ek::exl3_in_kernel<<<grid_in, ek::kHad, 0, stream>>>(gg, gu, gs, ng, et, x, xa, vec_off_g, vec_off_g,
-                                                         ne, nf, (long long)cap);
-    {
-        const int nb = ne / ek::kHad;
-        if (nb % 5 == 0) {
-            switch (k2g) {
-            case 6: ek::launch_pdl(ek::exl3_rows_kernel<6, 0, 5>, grid_gu, dim3(160), 0, stream, rgu); break;
-            case 7: ek::launch_pdl(ek::exl3_rows_kernel<7, 0, 5>, grid_gu, dim3(160), 0, stream, rgu); break;
-            default: ek::launch_pdl(ek::exl3_rows_kernel<8, 0, 5>, grid_gu, dim3(160), 0, stream, rgu); break;
-            }
-        } else {
-            switch (k2g) {
-            case 6: ek::launch_pdl(ek::exl3_rows_kernel<6, 0, 8>, grid_gu, dim3(256), 0, stream, rgu); break;
-            case 7: ek::launch_pdl(ek::exl3_rows_kernel<7, 0, 8>, grid_gu, dim3(256), 0, stream, rgu); break;
-            default: ek::launch_pdl(ek::exl3_rows_kernel<8, 0, 8>, grid_gu, dim3(256), 0, stream, rgu); break;
-            }
-        }
-    }
-    ek::launch_pdl(ek::exl3_mid_kernel, grid_mid, dim3(ek::kHad), 0, stream, gg, gu, gd, gs, ng, gu_out,
-                   ha, vec_off_g, vec_off_g, vec_off_d, ne, nf, (long long)cap, 0.0f);
-    {
-        const int nb = nf / ek::kHad;
-        const float* dn_out_c = reinterpret_cast<const float*>(sp);
-        // dn buffer is at sp + al256(factor)? recompute via rd.out pointer
-        (void)dn_out_c;
-        if (nb % 5 == 0) {
-            switch (k2d) {
-            case 6: ek::launch_pdl(ek::exl3_rows_kernel<6, 0, 5>, grid_d, dim3(160), 0, stream, rd); break;
-            case 7: ek::launch_pdl(ek::exl3_rows_kernel<7, 0, 5>, grid_d, dim3(160), 0, stream, rd); break;
-            default: ek::launch_pdl(ek::exl3_rows_kernel<8, 0, 5>, grid_d, dim3(160), 0, stream, rd); break;
-            }
-        } else {
-            switch (k2d) {
-            case 6: ek::launch_pdl(ek::exl3_rows_kernel<6, 0, 8>, grid_d, dim3(256), 0, stream, rd); break;
-            case 7: ek::launch_pdl(ek::exl3_rows_kernel<7, 0, 8>, grid_d, dim3(256), 0, stream, rd); break;
-            default: ek::launch_pdl(ek::exl3_rows_kernel<8, 0, 8>, grid_d, dim3(256), 0, stream, rd); break;
-            }
-        }
-        ek::launch_pdl(ek::exl3_out_kernel, grid_out, dim3(ek::kHad), 0, stream, gd, gs, ng, ed, rd.out,
-                       out, vec_off_d, ne, nf);
+    ek::exl3_in_kernel<<<grid_in, ek::kHad, 0, stream>>>(gg, gu, gs, ng, et, x, xa, vec_off_g,
+                                                         vec_off_g, ne, nf, (long long)cap);
+    launch_rows(k2g, grid_gu, stream, rgu);
+    ek::launch_pdl(ek::exl3_mid_kernel, grid_mid, dim3(ek::kHad), 0, stream, gg, gu, gd, gs, ng,
+                   gu_out, ha, vec_off_g, vec_off_g, vec_off_d, ne, nf, (long long)cap, 0.0f);
+    launch_rows(k2d, grid_d, stream, rd);
+    if (fixed_out != nullptr && weights != nullptr) {
+        ek::launch_pdl(ek::exl3_out_fixed_kernel, grid_out, dim3(ek::kHad), 0, stream, gd, gs, ng,
+                       ed, et, weights, dn_out, fixed_out, vec_off_d, ne, nf);
+    } else {
+        ek::launch_pdl(ek::exl3_out_kernel, grid_out, dim3(ek::kHad), 0, stream, gd, gs, ng, ed,
+                       dn_out, rows_out, vec_off_d, ne, nf);
     }
     check("exl3 chain");
 }
