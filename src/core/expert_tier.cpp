@@ -1,3 +1,6 @@
+// Additive AW2 ExpertTier helpers (prompt()/background_victim()) from AW2
+// `~/ninfer-lab/src/ninfer-agnes` @ 3c1fc4c0fd8993e98d000042fef5b5984301a044
+// (src/core/expert_tier.{h,cpp}); needed by the ported size-class ExpertCache.
 #include "core/expert_tier.h"
 
 #include <algorithm>

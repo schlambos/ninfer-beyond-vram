@@ -1,5 +1,9 @@
 #pragma once
 
+// Additive AW2 ExpertTier helpers (prompt()/background_victim()) from AW2
+// `~/ninfer-lab/src/ninfer-agnes` @ 3c1fc4c0fd8993e98d000042fef5b5984301a044
+// (src/core/expert_tier.{h,cpp}); needed by the ported size-class ExpertCache.
+
 // Which routed experts a device expert cache holds, decided by how often and how recently decode
 // and verification calls route to them, for every MoE family with host or disk experts. Each such
 // call adds one to the count of every (token, expert) pair it routes. An expert's score is its

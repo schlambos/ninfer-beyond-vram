@@ -1,3 +1,9 @@
+// Ported from AW2 `~/ninfer-lab/src/ninfer-agnes` branch exp/agnes31-aw2 @
+// 3c1fc4c0fd8993e98d000042fef5b5984301a044, file src/models/qwen4_exp/expert_cache.{h,cpp};
+// the byte-size-class partition and per-class slot pools come from AW2 commit
+// 908401b9ac59c6bfb341bf06ac6571212fb18981 (feat(qwen4_exp): segregate ExpertCache slots
+// into optimal byte-size classes per layer, reusing ExpertTier). Adapted for G7's
+// exp/agnes31-g7 branch and its mixed-width Agnes 3.1 Flash STQ artifact.
 #include "models/qwen4_exp/expert_cache.h"
 
 #include "core/device_buffer.h"

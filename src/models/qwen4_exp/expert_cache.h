@@ -1,6 +1,10 @@
 #pragma once
 
 #include "core/host_expert_cache.h"
+// Byte-size-class partition and per-class slot pools originate from AW2 exp/agnes31-aw2
+// commit 908401b9ac59c6bfb341bf06ac6571212fb18981 (feat(qwen4_exp): segregate ExpertCache slots
+// into optimal byte-size classes per layer, reusing ExpertTier), ported and adapted across
+// G7 exp/agnes31-g7 (8d9bf7862, 52a5b060b, a7319a76b).
 
 // A device cache of the routed experts of host-resident banks. Every expert of a layer is reached
 // through device tables of base pointers (one per projection) that the expert kernels read; a
