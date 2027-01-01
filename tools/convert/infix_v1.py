@@ -385,6 +385,45 @@ def build_model(base: SafetensorsSource, *, resource_overrides=None) -> Model:
     return model
 
 
+def source_tensors(config: dict) -> dict[str, list[str]]:
+    """The checkpoint tensors each logical parameter reads, for a streaming converter."""
+    h, vocab = config["hidden_size"], config["vocab_size"]
+    out: dict[str, list[str]] = {
+        "text/token_embedding": ["model.embed_tokens.weight"],
+        "text/output_head": ["lm_head.weight"],
+        "text/final_norm": ["model.norm.weight"],
+    }
+    e = config["num_experts"]
+    for i in range(config["num_hidden_layers"]):
+        src = f"model.layers.{i}."
+        p = f"text/layers/{i}/"
+        a = p + "attention/"
+        out[a + "query"] = [src + "self_attn.q_proj.weight"]
+        out[a + "key"] = [src + "self_attn.k_proj.weight"]
+        out[a + "value"] = [src + "self_attn.v_proj.weight"]
+        out[a + "output"] = [src + "self_attn.o_proj.weight"]
+        out[a + "query_norm"] = [src + "self_attn.q_norm.weight"]
+        out[a + "key_norm"] = [src + "self_attn.k_norm.weight"]
+        out[a + "sinks"] = [src + "self_attn.softmax_offset"]
+        out[p + "input_norm"] = [src + "input_layernorm.weight"]
+        out[p + "ffn_norm"] = [src + "post_attention_layernorm.weight"]
+        if i < config["dense_layers"]:
+            out[p + "mlp/gate"] = [src + "mlp.gate_proj.weight"]
+            out[p + "mlp/up"] = [src + "mlp.up_proj.weight"]
+            out[p + "mlp/down"] = [src + "mlp.down_proj.weight"]
+            continue
+        m = p + "moe/"
+        out[m + "router"] = [src + "moe.gate.weight"]
+        out[m + "router_bias"] = [src + "moe.router_bias"]
+        out[m + "gate_up"] = [src + "moe.gate_proj.weight", src + "moe.gate_proj.weight_scale",
+                              src + "moe.up_proj.weight", src + "moe.up_proj.weight_scale"]
+        out[m + "down"] = [src + "moe.down_proj.weight", src + "moe.down_proj.weight_scale"]
+        out[m + "shared_gate"] = [src + "share_expert.gate_proj.weight"]
+        out[m + "shared_up"] = [src + "share_expert.up_proj.weight"]
+        out[m + "shared_down"] = [src + "share_expert.down_proj.weight"]
+    return out
+
+
 def infix_v1(model, recipe, sources):
     """Keep every stored format: experts as gguf_mxfp4 rows, BF16 matrices, FP32 vectors."""
     if model.config.get("architectures") != list(ARCHITECTURES):
