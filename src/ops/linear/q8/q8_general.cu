@@ -14,7 +14,7 @@ __global__ void q8_verify_rows(Q8LinearOperands a, Output output) {
     using Schedule = q8_instances::SimtR4T4W2G16S2;
     constexpr int R = Schedule::kBlockRows;
     constexpr int W = Schedule::kWarpsPerRow;
-    static_assert(W == 2 && K % (W * 256) == 0 && T >= 1 && T <= 4);
+    static_assert(W == 2 && K % (W * 256) == 0 && T >= 1 && T <= 8);
     __shared__ float partial[R][W][T];
     const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
     const int local_row = warp / W, split = warp % W;
@@ -113,6 +113,10 @@ Q8Launch select_q8_general_launch(std::int32_t tokens, DType out) {
         if (tokens == 2) return verify_q8_t<2>;
         if (tokens == 3) return verify_q8_t<3>;
         if (tokens == 4) return verify_q8_t<4>;
+        if (tokens == 5) return verify_q8_t<5>;
+        if (tokens == 6) return verify_q8_t<6>;
+        if (tokens == 7) return verify_q8_t<7>;
+        if (tokens == 8) return verify_q8_t<8>;
     }
     if (out == DType::FP32) {
         if (tokens <= 4) return simt_fp32<SimtR4T4W2G16S2>;

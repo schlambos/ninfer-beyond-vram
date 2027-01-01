@@ -358,12 +358,12 @@ exl3_rows_narrow_band2_kernel(RowsArgs a) {
     pdl_wait();
     for (int bi = (int) blockIdx.y; bi < ng; bi += (int) gridDim.y) {
         const int g = a.grp_idx ? a.grp_idx[bi] : bi;
-        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
-        const int nc = e1 - e0;
-        if (nc <= 0) continue;
+        const int g_e0 = a.grp_start[g], g_e1 = a.grp_start[g + 1];
         const size_t bstride = (size_t) kt_n * W;
         const uint32_t* t0 = (const uint32_t*) (gptr[g]) + (size_t) band0 * bstride;
         const uint32_t* t1 = t0 + bstride;
+        for (int e0 = g_e0; e0 < g_e1; e0 += 4) {
+        const int nc = min(4, g_e1 - e0);
         const size_t xrow = (size_t) (e0 + min(eb, nc - 1)) * a.n_in;
         const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? xm.lo : xm.hi) + xrow) + tig;
         const float* __restrict__ inv0 = xm.inv + (size_t) (e0 + min(ec0, nc - 1)) * nb;
@@ -421,7 +421,8 @@ exl3_rows_narrow_band2_kernel(RowsArgs a) {
             for (int ww = 1; ww < NWARP; ++ww) v += part[ww][b2][c][o];
             om[(size_t) (e0 + c) * a.n_out + 16 * (band0 + b2) + o] = v;
         }
-        if (bi + (int) gridDim.y < ng) __syncthreads();
+        if (e0 + 4 < g_e1 || bi + (int) gridDim.y < ng) __syncthreads();
+        }
     }
 }
 
