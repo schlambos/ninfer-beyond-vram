@@ -34,9 +34,14 @@ def main():
     ap.add_argument("--prompt-ids", required=True)
     ap.add_argument("--logits", type=Path, required=True)
     args = ap.parse_args()
-    sys.path.insert(0, str(args.ref_dir))
-    from configuration_infix_v1 import InfixV1Config
-    from modeling_infix_v1 import InfixV1ForCausalLM
+    import importlib
+    args.ref_dir.mkdir(parents=True, exist_ok=True)
+    (args.ref_dir / "__init__.py").touch(exist_ok=True)
+    sys.path.insert(0, str(args.ref_dir.parent))
+    module = importlib.import_module(f"{args.ref_dir.name}.modeling_infix_v1")
+    InfixV1ForCausalLM = module.InfixV1ForCausalLM
+    InfixV1Config = importlib.import_module(
+        f"{args.ref_dir.name}.configuration_infix_v1").InfixV1Config
 
     config_dict = json.loads((args.hf_dir / "config.json").read_text())
     config_dict.pop("quantization_config", None)
