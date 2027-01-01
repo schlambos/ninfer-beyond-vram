@@ -688,6 +688,14 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.kv_resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
         options.kv_cache);
+    // On single-GPU small-VRAM hosts (<=8 GiB) with host-resident experts, halve the default
+    // streamed KV device pool (32768 -> 16384 positions) so ~214 MiB stays in the expert cache.
+    if (!options.kv_resident_positions && !options.tensor_parallel &&
+        options.expert_residency == ExpertResidency::Host && device.size() == 1 &&
+        device.rank(0).props.totalGlobalMem <= (9ULL << 30) &&
+        executor.kv_resident == kDefaultKvResidentPositions) {
+        executor.kv_resident = kDefaultKvResidentPositions / 2;
+    }
     executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&

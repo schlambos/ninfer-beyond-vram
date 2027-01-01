@@ -156,8 +156,85 @@ NINFER_STQ_INLINE __m128i first_bytes(const std::uint8_t* tile, int tile_bytes) 
 template <int kTokens, class Decoder>
 void sums(const Decoder& decoder, const std::uint8_t* tiles, const StqCpuActivation& x, int t,
           std::int32_t* out) {
-    const int count     = x.k() / orbit::kTile;
-    const __m256 factor = _mm256_set1_ps(decoder.factor());
+    const int count      = x.k() / orbit::kTile;
+    const int tbytes     = decoder.tile_bytes();
+    const __m256 factor  = _mm256_set1_ps(decoder.factor());
+    if constexpr (kTokens == 1) {
+        // Single sequential pass over all tiles and input codes: 8 YMM accumulators in registers.
+        __m256i sum[kOutputs];
+        for (int o = 0; o < kOutputs; ++o) { sum[o] = _mm256_setzero_si256(); }
+        const std::int16_t* input = x.codes(t);
+        const std::uint8_t* tile  = tiles;
+        for (int at = 0; at < count; ++at, tile += tbytes) {
+            if (at + 4 < count) {
+                _mm_prefetch(reinterpret_cast<const char*>(tile + 4 * tbytes), _MM_HINT_T0);
+            }
+            const auto* in    = reinterpret_cast<const __m256i*>(input + 32 * at);
+            const __m256i in0 = _mm256_loadu_si256(in);
+            const __m256i in1 = _mm256_loadu_si256(in + 1);
+            for (int o = 0; o < kOutputs; ++o) {
+                const Codes c = decoder.slots(tile, o, factor);
+                sum[o]        = _mm256_add_epi32(
+                    sum[o], _mm256_add_epi32(_mm256_madd_epi16(c.first, in0),
+                                             _mm256_madd_epi16(c.second, in1)));
+            }
+        }
+        for (int o = 0; o < kOutputs; ++o) {
+            const __m128i four =
+                _mm_add_epi32(_mm256_castsi256_si128(sum[o]), _mm256_extracti128_si256(sum[o], 1));
+            const __m128i two             = _mm_hadd_epi32(four, four);
+            out[t * orbit::kTile + o]     = _mm_cvtsi128_si32(two);
+            out[t * orbit::kTile + o + 8] = _mm_extract_epi32(two, 1);
+        }
+        return;
+    }
+    if constexpr (kTokens == 2) {
+        // Two passes of 4 outputs each (8 YMM accumulators per pass): 4x fewer tile passes.
+        const std::int16_t* in_a = x.codes(t);
+        const std::int16_t* in_b = x.codes(t + 1);
+        for (int o0 = 0; o0 < kOutputs; o0 += 4) {
+            __m256i sa[4], sb[4];
+            for (int k = 0; k < 4; ++k) {
+                sa[k] = _mm256_setzero_si256();
+                sb[k] = _mm256_setzero_si256();
+            }
+            const std::uint8_t* tile = tiles;
+            for (int at = 0; at < count; ++at, tile += tbytes) {
+                if (at + 4 < count) {
+                    _mm_prefetch(reinterpret_cast<const char*>(tile + 4 * tbytes), _MM_HINT_T0);
+                }
+                const auto* pa    = reinterpret_cast<const __m256i*>(in_a + 32 * at);
+                const auto* pb    = reinterpret_cast<const __m256i*>(in_b + 32 * at);
+                const __m256i a0  = _mm256_loadu_si256(pa);
+                const __m256i a1  = _mm256_loadu_si256(pa + 1);
+                const __m256i b0  = _mm256_loadu_si256(pb);
+                const __m256i b1  = _mm256_loadu_si256(pb + 1);
+                for (int k = 0; k < 4; ++k) {
+                    const Codes c = decoder.slots(tile, o0 + k, factor);
+                    sa[k]         = _mm256_add_epi32(
+                        sa[k], _mm256_add_epi32(_mm256_madd_epi16(c.first, a0),
+                                                _mm256_madd_epi16(c.second, a1)));
+                    sb[k]         = _mm256_add_epi32(
+                        sb[k], _mm256_add_epi32(_mm256_madd_epi16(c.first, b0),
+                                                _mm256_madd_epi16(c.second, b1)));
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                const int o = o0 + k;
+                const __m128i fa =
+                    _mm_add_epi32(_mm256_castsi256_si128(sa[k]), _mm256_extracti128_si256(sa[k], 1));
+                const __m128i ta              = _mm_hadd_epi32(fa, fa);
+                out[t * orbit::kTile + o]     = _mm_cvtsi128_si32(ta);
+                out[t * orbit::kTile + o + 8] = _mm_extract_epi32(ta, 1);
+                const __m128i fb =
+                    _mm_add_epi32(_mm256_castsi256_si128(sb[k]), _mm256_extracti128_si256(sb[k], 1));
+                const __m128i tb                    = _mm_hadd_epi32(fb, fb);
+                out[(t + 1) * orbit::kTile + o]     = _mm_cvtsi128_si32(tb);
+                out[(t + 1) * orbit::kTile + o + 8] = _mm_extract_epi32(tb, 1);
+            }
+        }
+        return;
+    }
     const std::int16_t* inputs[kTokens];
     for (int i = 0; i < kTokens; ++i) { inputs[i] = x.codes(t + i); }
     // L1-cache blocking over K tiles (64 tiles = ~6 KB STQ3 + ~32 KB inputs) so the 8 output

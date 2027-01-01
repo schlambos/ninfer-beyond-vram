@@ -352,6 +352,7 @@ struct ExpertMisses::Impl {
         std::uint32_t host_calls  = 0;
         // The copy kernel's megabytes of the last request the balance times, read at the next.
         double timed_megabytes = 0;
+        bool timed_copy_event  = false;
         cudaEvent_t copying    = nullptr; // balance only: before a request's copies
         cudaEvent_t copied     = nullptr; // after them (timed for the balance)
         std::uint32_t served   = 0;
@@ -1656,10 +1657,20 @@ struct ExpertMisses::Impl {
         // This request's copies: the copy kernel of its call, or the copy engine.
         const bool kernel = waiting == nullptr && copy_kernel && tokens <= kernel_tokens;
         if (rank.timed_megabytes > 0) {
-            // The device copied the last copy-kernel request (its call's stream ran past the copy
-            // kernel): its times are in.
-            const double microseconds = rank.segments->published_microseconds();
-            if (microseconds > 0) { rank.split.copied(rank.timed_megabytes, microseconds); }
+            if (rank.timed_copy_event) {
+                if (cudaEventQuery(rank.copied) == cudaSuccess) {
+                    float milliseconds = 0;
+                    CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.copying, rank.copied));
+                    if (milliseconds > 0) {
+                        rank.split.copied(rank.timed_megabytes, 1e3 * double(milliseconds));
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            } else {
+                const double microseconds = rank.segments->published_microseconds();
+                if (microseconds > 0) { rank.split.copied(rank.timed_megabytes, microseconds); }
+            }
             rank.timed_megabytes = 0;
         }
         if (kernel) {
@@ -1813,7 +1824,7 @@ struct ExpertMisses::Impl {
             const double microseconds = compute(layer, rank, tokens, [&] {
                 if (!disk) { choose(); }
                 publish();
-            });
+            }, waiting == nullptr);
             if (options.cpu_balance) { split.computed(cpu_work_done, microseconds); }
         } else {
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
@@ -1828,10 +1839,13 @@ struct ExpertMisses::Impl {
                 CUDA_CHECK(ninfer::wait_for_event(rank.copied));
             }
         }
-        if (waiting == nullptr && options.cpu_balance && gpu_count > 0 && staged_bytes > 0 &&
-            mapped == 0) {
-            if (kernel) {
-                rank.timed_megabytes = double(staged_bytes) / 1e6; // read at the next request
+        if (options.cpu_balance && gpu_count > 0 && staged_bytes > 0 && mapped == 0) {
+            if (waiting != nullptr) {
+                rank.timed_megabytes  = double(staged_bytes) / 1e6;
+                rank.timed_copy_event = true;
+            } else if (kernel) {
+                rank.timed_megabytes  = double(staged_bytes) / 1e6; // read at the next request
+                rank.timed_copy_event = false;
             } else {
                 float milliseconds = 0;
                 CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.copying, rank.copied));

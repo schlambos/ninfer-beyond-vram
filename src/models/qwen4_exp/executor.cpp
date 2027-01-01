@@ -6891,7 +6891,6 @@ struct Executor::Impl {
         const bool allow_stq_cpu =
             (stq_cpu_env == nullptr || std::string_view(stq_cpu_env) != "0") &&
             model.options().experts == ExpertResidency::Host;
-        bool stq_cpu_all_ok = true;
         std::vector<std::pair<std::pair<const void*, int>, std::shared_ptr<const ops::StqCpuBasis>>>
             stq_cpu_bases;
         const auto get_stq_basis = [&](const RpbhInput& basis, int k) -> std::shared_ptr<const ops::StqCpuBasis> {
@@ -6908,7 +6907,7 @@ struct Executor::Impl {
                 const LayerPlan* plan = expert[i].first;
                 if (!plan->moe.stq) { continue; }
                 const MoeWeights& mw = *expert[i].second;
-                if (!mw.input_basis || !mw.middle_basis) { stq_cpu_all_ok = false; continue; }
+                if (!mw.input_basis || !mw.middle_basis) { continue; }
                 const int h_in = int(config.hidden_size);
                 const int w_mid = int(config.moe_intermediate_size);
                 const RpbhInput in_b  = model.rpbh_input(*mw.input_basis, plan->rank);
@@ -6953,23 +6952,14 @@ struct Executor::Impl {
                     out[i].stq.down_norms      = std::move(dn_n);
                     out[i].stq.gate_up_factors = std::move(gu_s);
                     out[i].stq.down_factors    = std::move(dn_s);
-                } else {
-                    stq_cpu_all_ok = false;
                 }
             }
-        } else {
-            stq_cpu_all_ok = false;
         }
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; }) &&
-            !stq_cpu_all_ok) {
+        // STQ layers without CPU support fall back to GPU copies per-layer in ExpertMisses.
         // The GPU copies every missing EXL3 expert.
         if (std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
                 return plan.moe.exl3;
             })) {
-            miss.cpu_balance = false;
-            miss.cpu_share   = 0.0;
-        }
             miss.cpu_balance = false;
             miss.cpu_share   = 0.0;
         }
