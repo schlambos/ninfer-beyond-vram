@@ -294,9 +294,14 @@ EngramGraft::EngramGraft(const fs::path& path, const Model& model, std::uint32_t
         dev_codes_stage_  = DeviceBuffer(max_ids * std::size_t(meta_.head_dim));
         dev_scales_stage_ = DeviceBuffer(max_ids * std::size_t(meta_.head_dim / 32));
         // Bounded VRAM row cache: exact donor row bytes (256 FP8 codes + 8 UE8M0 scales),
-        // direct-mapped by engram_cache_slot. Budget cap 512 MiB; default ~320 MiB here so
-        // the 3090 keeps headroom beside the elastic expert cache (peak 23.6 GiB measured).
-        cache_slots_ = spec_.cache_slots ? std::uint32_t(spec_.cache_slots) : 640000U;
+        // direct-mapped by engram_cache_slot. On 8-12 GiB cards keep it compact (65,536 slots,
+        // ~16.8 MiB) so the freed ~147 MiB goes to the elastic routed-expert cache; 24 GiB+ cards
+        // keep 640,000 slots. Bit-exact identical donor lookups regardless of cache size.
+        std::size_t dev_free = 0, dev_total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&dev_free, &dev_total));
+        const std::uint32_t default_slots =
+            dev_total <= (std::size_t(12) << 30) ? 65536U : 640000U;
+        cache_slots_ = spec_.cache_slots ? std::uint32_t(spec_.cache_slots) : default_slots;
         cache_data_  = DeviceBuffer(std::size_t(cache_slots_) * 264);
         cache_tags_  = DeviceBuffer(std::size_t(cache_slots_) * sizeof(std::int32_t));
         CUDA_CHECK(cudaMemset(cache_tags_.p, 0xFF, cache_tags_.bytes));

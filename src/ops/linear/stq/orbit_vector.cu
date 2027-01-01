@@ -92,13 +92,48 @@ struct Call {
     float factor = 0;
 };
 
-// 6 bits require more than the two words of NarrowWindow. Use the library's
-// AnyWindow with constant width and let the joined kernel consume its decoded
-// uint2 directly. Preserve the generic matrix path for wider prompt batches.
-struct SixWindow : orbit::cuda::AnyWindow {
-    __device__ __forceinline__ explicit SixWindow(int lane)
-        : AnyWindow(lane, orbit::cuda::AnyWidth(6)) {}
-    __device__ __forceinline__ uint2 codes(uint2 decoded) const { return decoded; }
+// Compile-time 6-bit STQ decoder (rate 96, tile_words 48, lane_bits 48, window_bits 15).
+// Each lane's 8 windows span 57 bits starting at (lane * 48 - 9 + 1536) % 1536:
+// 3 words for even lanes (off=23) and 2 words for odd lanes (off=7), never 4.
+// Bit-exact with orbit::cuda::AnyWindow(lane, AnyWidth(6)), separating loads from decode
+// and eliminating the AnyWidth runtime struct so both OneRow and FewRows (columns 1..8) run fast.
+struct SixWindow {
+    static constexpr int kTileWords = orbit::format(6).tile_words(); // 48
+    int w0, w1, w2, off;
+
+    __device__ __forceinline__ explicit SixWindow(int lane) {
+        const int start = (lane * 48 - 9 + 1536) % 1536;
+        w0              = start / 32;
+        w1              = w0 + 1 < kTileWords ? w0 + 1 : 0;
+        w2              = w1 + 1 < kTileWords ? w1 + 1 : 0;
+        off             = start & 31;
+    }
+
+    __device__ __forceinline__ static std::uint32_t hash_slot(std::uint32_t window) {
+        constexpr auto kCodebook = orbit::codebook_constants(6);
+        return (window * kCodebook.multiplier) & kCodebook.masks[0];
+    }
+
+    __device__ __forceinline__ uint2 codes(uint3 words) const {
+        const std::uint32_t hi  = __funnelshift_l(words.y, words.x, off);
+        const std::uint32_t lo  = __funnelshift_l(words.z, words.y, off);
+        const std::uint32_t mid = __funnelshift_l(lo, hi, 18);
+
+        const std::uint32_t h0 = hash_slot(hi >> 17);
+        const std::uint32_t h1 = hash_slot((hi << 6) >> 17);
+        const std::uint32_t h2 = hash_slot((hi << 12) >> 17);
+        const std::uint32_t h3 = hash_slot(mid >> 17);
+        const std::uint32_t h4 = hash_slot((mid << 6) >> 17);
+        const std::uint32_t h5 = hash_slot((mid << 12) >> 17);
+        const std::uint32_t h6 = hash_slot((lo << 4) >> 17);
+        const std::uint32_t h7 = hash_slot((lo << 10) >> 17);
+
+        return make_uint2(
+            __byte_perm(orbit::cuda::two_codes<6>(h0, h1), orbit::cuda::two_codes<6>(h2, h3),
+                        0x6420),
+            __byte_perm(orbit::cuda::two_codes<6>(h4, h5), orbit::cuda::two_codes<6>(h6, h7),
+                        0x6420));
+    }
 };
 
 struct SixCursor {
@@ -106,11 +141,12 @@ struct SixCursor {
     const std::uint32_t* tile;
     __device__ SixCursor() = default;
     __device__ __forceinline__ SixCursor(const SixWindow&, const std::uint32_t* base) : tile(base) {}
-    __device__ __forceinline__ uint2 words_at(const SixWindow& window, int at) const {
-        return window.AnyWindow::codes(tile + at);
+    __device__ __forceinline__ uint3 words_at(const SixWindow& w, int at) const {
+        const std::uint32_t* t = tile + at;
+        return make_uint3(t[w.w0], t[w.w1], t[w.w2]);
     }
-    __device__ __forceinline__ uint2 words(const SixWindow& window, int ahead) const {
-        return words_at(window, ahead * kWords);
+    __device__ __forceinline__ uint3 words(const SixWindow& w, int ahead) const {
+        return words_at(w, ahead * kWords);
     }
     __device__ __forceinline__ void move(int tiles) { tile += std::ptrdiff_t(tiles) * kWords; }
 };
@@ -146,14 +182,16 @@ __global__ void __launch_bounds__(Bounds<kBands>::kThreads, Bounds<kBands>::kBlo
                                   std::int64_t(warp) * kGroup * kWords};
     }
     int sums[kBands][kSums] = {};
-    // The words of a group's tiles, and then in their place the codes.
-    uint2 codes[kBands][kGroup];
+    // The words of a group's tiles, decoded into uint2 codes for multiply().
+    using Raw = std::conditional_t<kBits == 6, uint3, uint2>;
+    Raw raw[kBands][kGroup];
     const auto multiply = [&] {
 #pragma unroll
         for (int b = 0; b < kBands; ++b) {
+            uint2 decoded[kGroup];
 #pragma unroll
-            for (int i = 0; i < kGroup; ++i) { codes[b][i] = window.codes(codes[b][i]); }
-            inputs.multiply(sums[b], codes[b]);
+            for (int i = 0; i < kGroup; ++i) { decoded[i] = window.codes(raw[b][i]); }
+            inputs.multiply(sums[b], decoded);
         }
     };
     int g = warp;
@@ -161,7 +199,7 @@ __global__ void __launch_bounds__(Bounds<kBands>::kThreads, Bounds<kBands>::kBlo
 #pragma unroll
         for (int i = 0; i < kGroup; ++i) {
 #pragma unroll
-            for (int b = 0; b < kBands; ++b) { codes[b][i] = cursors[b].words(window, i); }
+            for (int b = 0; b < kBands; ++b) { raw[b][i] = cursors[b].words(window, i); }
         }
         inputs.load();
 #pragma unroll
@@ -174,7 +212,7 @@ __global__ void __launch_bounds__(Bounds<kBands>::kThreads, Bounds<kBands>::kBlo
         for (int i = 0; i < kGroup; ++i) {
             const int column = min(i, c.across - 1 - g * kGroup) * kWords;
 #pragma unroll
-            for (int b = 0; b < kBands; ++b) { codes[b][i] = cursors[b].words_at(window, column); }
+            for (int b = 0; b < kBands; ++b) { raw[b][i] = cursors[b].words_at(window, column); }
         }
         inputs.load_end(g);
         multiply();
@@ -272,7 +310,7 @@ bool orbit_vector_products(std::span<const OrbitVectorProduct> products, const s
     if (products.empty() || columns > kOrbitVectorColumns) { return false; }
     const Weight& front = *products.front().weight;
     const int bits      = stq_width(front.qtype);
-    if (bits < 2 || bits > 6 || (bits == 6 && columns != 1)) { return false; }
+    if (bits < 2 || bits > 6) { return false; }
     if (current_device_tier() < DeviceTier::Turing) { return false; } // no INT8 tensor cores
     const Card card = current_card();
     for (std::size_t first = 0; first < products.size(); first += kTogether) {
@@ -309,7 +347,7 @@ bool orbit_vector_products(std::span<const OrbitVectorProduct> products, const s
             run.template operator()<4>();
             break;
         case 6:
-            launch<6, OneRow>(c, codes, card, stream);
+            run.template operator()<6>();
             break;
         default:
             run.template operator()<5>();
