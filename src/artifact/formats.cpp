@@ -73,6 +73,9 @@ constexpr std::array kFormats = {
     std::pair{QType::NF4_G128_FP16, std::string_view{"nf4_g128_fp16"}},
     std::pair{QType::NF5_G64_FP16, std::string_view{"nf5_g64_fp16"}},
     std::pair{QType::INT8, std::string_view{"int8"}},
+    std::pair{QType::EXL3_3_ROW_FP16, std::string_view{"exl3_3_row_fp16"}},
+    std::pair{QType::EXL3_3_5_ROW_FP16, std::string_view{"exl3_3_5_row_fp16"}},
+    std::pair{QType::EXL3_4_ROW_FP16, std::string_view{"exl3_4_row_fp16"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -85,6 +88,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
     std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
     std::pair{QuantLayout::CodeRows, std::string_view{"code_rows_v1"}},
+    std::pair{QuantLayout::Exl3Tiles, std::string_view{"exl3_tiles_m16_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

@@ -34,6 +34,10 @@ enum class QuantLayout : std::uint16_t {
     TrellisTiles = 9,
     // The TCQ and NF formats: every row's codes in turn, then every row's FP16 scales.
     CodeRows = 10,
+    // EXL3 mul1 expert banks (shape experts x rows x columns): each expert's 16 x 16 tiles in
+    // output-major band order, all experts' codes together, then every expert's FP16 input
+    // (columns) and output (rows) scale vectors.
+    Exl3Tiles = 11,
 };
 
 inline constexpr int kColumnTileRows  = 64;

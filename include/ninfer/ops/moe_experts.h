@@ -153,6 +153,9 @@ struct GgufMoeWeights {
     const float* middle_signs   = nullptr;
     std::int32_t rotation_block = 128;
     const StqMoeWeights* stq    = nullptr; // of STQ routed tables
+    // EXL3 mul1 routed experts (EXL3_*_ROW_FP16 gate/up/down tables), one [codes|suh|svh] blob
+    // per matrix per expert.
+    bool exl3                   = false;
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -166,6 +169,10 @@ struct GgufMoeWeights {
 [[nodiscard]] std::size_t moe_experts_stq_workspace_bytes(std::int32_t hidden, std::int32_t experts,
                                                           std::int32_t tokens, std::int32_t top,
                                                           const StqMoeWeights& stq);
+// The same of EXL3 experts.
+[[nodiscard]] std::size_t moe_experts_exl3_workspace_bytes(std::int32_t hidden,
+                                                         std::int32_t experts,
+                                                         std::int32_t tokens, std::int32_t top);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -201,7 +208,8 @@ struct GgufMoeStage {
                                                   const float* input_signs    = nullptr,
                                                   const Tensor* rotated       = nullptr,
                                                   std::int32_t rotation_block = 128,
-                                                  const StqMoeWeights* stq    = nullptr);
+                                                  const StqMoeWeights* stq    = nullptr,
+                                                  bool exl3                   = false);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,

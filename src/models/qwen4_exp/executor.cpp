@@ -862,6 +862,27 @@ ExpertTable make_stq_table(const Model& model, std::span<const WeightId> ids,
     return out;
 }
 
+// A table of located EXL3 experts: each expert's blob (codes then FP16 vectors), moving between
+// the artifact's files and the stream's slots.
+ExpertTable make_exl3_table(std::span<const ExpertLocation> locations) {
+    ExpertTable out;
+    for (const ExpertLocation& at : locations) {
+        if (out.rows == 0) {
+            out.format = at.format;
+            out.rows   = at.rows;
+        } else if (at.format != out.format || at.rows != out.rows) {
+            throw std::invalid_argument("every expert of an EXL3 bank must share its format and rows");
+        }
+        out.pointers.push_back(at.pinned);
+        out.device_pointers.push_back(at.pinned_device != nullptr ? at.pinned_device : at.pinned);
+        out.p51.sizes.push_back(std::int64_t(at.bytes));
+    }
+    out.table = std::make_shared<DeviceBuffer>(out.pointers.size() * sizeof(void*));
+    out.table->copy_from_host(out.device_pointers.data(), out.device_pointers.size() * sizeof(void*));
+    out.seal();
+    return out;
+}
+
 // The up bank of STQ experts, whose up rows follow the gate rows in the gate bank: its experts have
 // no bytes.
 ExpertTable make_empty_table(const ExpertTable& gate) {
@@ -976,6 +997,8 @@ struct MoePlan {
     std::optional<LatentPlan> latent;
     // STQ experts: `gate` locates each one's joined gate and up rows, `up` nothing.
     std::shared_ptr<const StqExpertPlan> stq;
+    // EXL3 experts: three per-expert banks (gate, up, down), each expert [codes|suh|svh].
+    bool exl3 = false;
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
@@ -1025,6 +1048,7 @@ struct MoePlan {
         out.middle_signs = static_cast<const float*>(middle_signs.data);
         out.rotation_block = rotation_block;
         out.stq            = stq ? &stq->weights : nullptr;
+        out.exl3           = exl3;
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -2394,8 +2418,12 @@ struct Executor::Impl {
             throw std::invalid_argument("--expert-cache-adaptive requires native host experts");
         }
         if (!native_host && model.options().experts != ExpertResidency::Host &&
-            (!options.hybrid_experts.routing_profile.empty() ||
-             !options.hybrid_experts.record_profile.empty())) {
+            (!options.hybrid_experts.routing_profile.empty() &&
+             model.options().experts != ExpertResidency::Disk)) {
+            throw std::invalid_argument("expert routing profiles require host experts");
+        }
+        if (!native_host && !options.hybrid_experts.record_profile.empty() &&
+            model.options().experts != ExpertResidency::Host) {
             throw std::invalid_argument("expert routing profiles require host experts");
         }
         const auto residency = model.options().experts;
@@ -3413,6 +3441,15 @@ struct Executor::Impl {
             }
             return plan;
         }
+        if (lw.moe.exl3) {
+            plan.moe.gate            = make_exl3_table(lw.moe.located_gate);
+            plan.moe.up              = make_exl3_table(lw.moe.located_up);
+            plan.moe.down            = make_exl3_table(lw.moe.located_down);
+            plan.moe.exl3            = true;
+            plan.moe.device_resident = true;
+            plan_shared_expert(plan, lw.moe);
+            return plan;
+        }
         if (lw.moe.input_basis) {
             const bool pinned = model.options().experts == ExpertResidency::Host;
             StqBank gate_up, down;
@@ -3526,7 +3563,7 @@ struct Executor::Impl {
         const bool blocks = std::all_of(ids.begin(), ids.end(), [&](WeightId id) {
             return is_gguf(native_weight(model.weight(id).view).qtype);
         });
-        if (blocks && !plan.moe.stq) {
+        if (blocks && !plan.moe.stq && !plan.moe.exl3) {
             plan.moe.shared_gate_table = make_table(model, std::span(&moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&moe.shared_down, 1));
@@ -3653,7 +3690,10 @@ struct Executor::Impl {
         std::size_t bytes = 0;
         bool blocks       = layers.empty();
         for (const LayerPlan& plan : layers) {
-            if (plan.moe.stq) {
+            if (plan.moe.exl3) {
+                bytes = std::max(bytes, ops::moe_experts_exl3_workspace_bytes(
+                                            hidden, experts, tokens, top));
+            } else if (plan.moe.stq) {
                 bytes = std::max(bytes, ops::moe_experts_stq_workspace_bytes(
                                             hidden, experts, tokens, top, plan.moe.stq->weights));
             } else {
@@ -6570,9 +6610,42 @@ struct Executor::Impl {
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
                     .own_pool    = i >= text_experts()});
             }
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> prewarm_ranking;
+            if (!options.hybrid_experts.routing_profile.empty()) {
+                const auto prof = models::read_basalt_profile(
+                    options.hybrid_experts.routing_profile, config.num_hidden_layers,
+                    config.num_experts);
+                std::vector<int> stream_of(config.num_hidden_layers, -1);
+                std::size_t next = 0;
+                for (std::uint32_t l = 0; l < config.num_hidden_layers; ++l) {
+                    if (!config.aliased(l)) { stream_of[l] = int(next++); }
+                }
+                std::vector<double> score(next * config.num_experts, 0.0);
+                for (std::size_t r = 0; r < prof.size(); ++r) {
+                    const std::uint32_t l = config.source_layer(prof[r].first);
+                    if (l >= stream_of.size() || stream_of[l] < 0) { continue; }
+                    score[std::size_t(stream_of[l]) * config.num_experts + prof[r].second] +=
+                        1.0 / double(r + 1);
+                }
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> ranked;
+                for (std::size_t li = 0; li < next; ++li) {
+                    for (std::uint32_t e = 0; e < config.num_experts; ++e) {
+                        if (score[li * config.num_experts + e] > 0.0) {
+                            ranked.emplace_back(std::uint32_t(li), e);
+                        }
+                    }
+                }
+                std::stable_sort(ranked.begin(), ranked.end(),
+                    [&](const auto& a, const auto& b) {
+                        return score[std::size_t(a.first) * config.num_experts + a.second] >
+                               score[std::size_t(b.first) * config.num_experts + b.second];
+                    });
+                prewarm_ranking = std::move(ranked);
+            }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, true,
-                ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
+                ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+                std::move(prewarm_ranking));
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
@@ -6736,9 +6809,10 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
-        // The GPU copies every missing STQ expert.
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
+        // The GPU copies every missing STQ or EXL3 expert.
+        if (std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+                return plan.moe.stq != nullptr || plan.moe.exl3;
+            })) {
             miss.cpu_balance = false;
             miss.cpu_share   = 0.0;
         }
@@ -9472,7 +9546,7 @@ struct Executor::Impl {
                 // experts it took (stage_wide).
                 const auto stage =
                     ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs, rotated,
-                                                m.rotation_block, m.banks().stq);
+                                                m.rotation_block, m.banks().stq, m.banks().exl3);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -9499,7 +9573,8 @@ struct Executor::Impl {
                 return;
             }
             const auto stage = ops::moe_experts_gguf_begin(
-                mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block, m.banks().stq);
+                mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block, m.banks().stq,
+                m.banks().exl3);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);

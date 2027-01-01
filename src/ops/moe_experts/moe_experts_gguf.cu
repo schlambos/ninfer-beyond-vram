@@ -23,6 +23,7 @@
 #include "core/pdl_arch.cuh"
 #include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 #include "ops/moe_experts/stq_decode.h"
+#include "ops/moe_experts/exl3_moe.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <cuda_bf16.h>
@@ -744,6 +745,12 @@ void stq_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weights
     }
 }
 
+GgufMoeStage exl3_begin(const Tensor& m, WorkspaceArena& workspace, cudaStream_t stream, int top,
+                        bool summed);
+void exl3_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weights,
+              const GgufMoeWeights& banks, WorkspaceArena& workspace, void* out, detail::SumTo to,
+              cudaStream_t stream);
+
 // A wide call whose routed down products take the matrix kernel, in one sum over the routed and the
 // shared expert's down planes: `out` receives FP32 values or the fixed-point sum. The shared
 // expert's plane is the smaller, so it runs first and waits. False, with nothing queued, for every
@@ -752,6 +759,12 @@ bool run_joined(const Tensor& m, const Tensor& ids, const Tensor& weights, const
                 const GgufMoeWeights& banks, WorkspaceArena& workspace, void* out, detail::SumTo to,
                 cudaStream_t stream) {
     const Shape g = check_stage_inputs(m, ids, weights, banks);
+    if (banks.exl3) {
+        require(shared == nullptr, "the caller adds an EXL3 model's shared expert");
+        const GgufMoeStage stage = exl3_begin(m, workspace, stream, g.top, false);
+        exl3_add(stage, ids, weights, banks, workspace, out, to, stream);
+        return true;
+    }
     if (banks.stq != nullptr) {
         require(shared == nullptr, "the caller adds an STQ model's shared expert");
         const GgufMoeStage stage = stq_begin(m, workspace, stream, g.top, *banks.stq, false);
@@ -800,8 +813,88 @@ bool run_joined(const Tensor& m, const Tensor& ids, const Tensor& weights, const
              banks.middle_signs, banks.rotation_block);
     return true;
 }
+constexpr std::int32_t kExl3Tokens = 1024;
+
+GgufMoeStage exl3_begin(const Tensor& m, WorkspaceArena& workspace, cudaStream_t stream, int top,
+                        bool summed = true) {
+    const std::int32_t tokens = m.ne[1];
+    const Shape g             = shape_of(m.ne[0], top);
+    require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
+            "m must be BF16 [hidden, tokens]");
+    GgufMoeStage stage;
+    stage.tokens = tokens;
+    stage.hidden = g.hidden;
+    stage.top    = g.top;
+    stage.routed = m.data;
+    if (!summed) { return stage; }
+    Tensor fixed = workspace.alloc(DType::I64, {g.hidden, tokens});
+    CUDA_CHECK(cudaMemsetAsync(fixed.data, 0, fixed.bytes(), stream));
+    stage.fixed = static_cast<unsigned long long*>(fixed.data);
+    return stage;
+}
+
+void exl3_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weights,
+              const GgufMoeWeights& banks, WorkspaceArena& workspace, void* out, detail::SumTo to,
+              cudaStream_t stream) {
+    const Shape g = shape_of(banks.hidden, banks.top);
+    require(banks.exl3 && banks.gate.experts != nullptr && banks.up.experts != nullptr &&
+                banks.down.experts != nullptr && banks.expert_scales == nullptr &&
+                banks.middle_signs == nullptr && banks.stq == nullptr,
+            "EXL3 experts need their three tables and no scales or signs");
+    require(exl3_moe_type_supported(banks.gate.format) &&
+                banks.gate.format == banks.up.format &&
+                exl3_moe_type_supported(banks.down.format),
+            "EXL3 experts need supported gate/up/down formats");
+    const auto* x = static_cast<const __nv_bfloat16*>(stage.routed);
+    for (std::int32_t first = 0; first < stage.tokens; first += kExl3Tokens) {
+        auto scope                = workspace.scope();
+        const std::int32_t tokens = std::min(kExl3Tokens, stage.tokens - first);
+        const std::int32_t pairs  = tokens * g.top;
+        const auto* own = static_cast<const std::int32_t*>(ids.data) + std::int64_t(first) * g.top;
+        const auto routing = gguf::moe_sort_routes(
+            own, pairs, banks.experts,
+            workspace.alloc_bytes(gguf::moe_routing_bytes(banks.experts, pairs)).data, stream);
+        auto* const rows = static_cast<float*>(workspace.alloc(DType::FP32, {g.hidden, pairs}).data);
+        void* scratch = workspace.alloc_bytes(
+            exl3_moe_scratch_bytes(pairs, banks.experts, g.hidden, g.width)).data;
+        exl3_moe_grouped(g.hidden, g.width, g.top, banks.experts, banks.gate.format,
+                         banks.up.format, banks.down.format,
+                         reinterpret_cast<const void* const*>(banks.gate.experts),
+                         reinterpret_cast<const void* const*>(banks.up.experts),
+                         reinterpret_cast<const void* const*>(banks.down.experts),
+                         routing.bounds, routing.sorted, routing.active, routing.active_count,
+                         pairs, x + std::int64_t(first) * g.hidden, rows, scratch, stream);
+        const std::size_t value =
+            to == detail::SumTo::Values ? sizeof(float) : sizeof(std::int64_t);
+        detail::launch_expert_sum(
+            {.products  = rows,
+             .weights   = static_cast<const float*>(weights.data) + std::int64_t(first) * g.top,
+             .ids       = own,
+             .per_token = g.top,
+             .rows      = g.hidden,
+             .tokens    = tokens,
+             .out =
+                 static_cast<std::byte*>(out) + std::size_t(first) * std::size_t(g.hidden) * value,
+             .to = to},
+            stream);
+    }
+}
+
 } // namespace
 
+
+std::size_t moe_experts_exl3_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                             std::int32_t tokens, std::int32_t top) {
+    require(tokens > 0 && experts > 0, "tokens and experts must be positive");
+    const Shape g = shape_of(hidden, top);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::I64, {g.hidden, tokens});
+    const std::int32_t pairs = std::min(tokens, kExl3Tokens) * g.top;
+    (void)layout.alloc_bytes(gguf::moe_routing_bytes(experts, pairs));
+    (void)layout.alloc(DType::FP32, {g.hidden, pairs});
+    (void)layout.alloc_bytes(exl3_moe_scratch_bytes(pairs, experts, g.hidden, g.width));
+    return layout.peak_bytes(1);
+}
 
 std::size_t moe_experts_stq_workspace_bytes(std::int32_t hidden, std::int32_t experts,
                                             std::int32_t tokens, std::int32_t top,
@@ -828,10 +921,14 @@ std::size_t moe_experts_stq_workspace_bytes(std::int32_t hidden, std::int32_t ex
 GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace, cudaStream_t stream,
                                     std::int32_t top, const float* input_signs,
                                     const Tensor* rotated, std::int32_t rotation_block,
-                                    const StqMoeWeights* stq) {
+                                    const StqMoeWeights* stq, bool exl3) {
     if (stq != nullptr) {
         require(input_signs == nullptr && rotated == nullptr, "STQ experts take no signs");
         return stq_begin(m, workspace, stream, top, *stq);
+    }
+    if (exl3) {
+        require(input_signs == nullptr && rotated == nullptr, "EXL3 experts take no signs");
+        return exl3_begin(m, workspace, stream, top);
     }
     const std::int32_t tokens = m.ne[1];
     const Shape g             = shape_of(m.ne[0], top);
@@ -869,6 +966,11 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
             "the stage began with other experts");
     require(banks.experts >= g.top && banks.experts <= kExperts,
             "experts must be in [top-k, 512]");
+    if (banks.exl3) {
+        require(shared == nullptr, "the caller adds an EXL3 model's shared expert");
+        return exl3_add(stage, ids, weights, banks, workspace, stage.fixed,
+                        detail::SumTo::AddFixed, stream);
+    }
     if (banks.stq != nullptr) {
         require(shared == nullptr, "the caller adds an STQ model's shared expert");
         return stq_add(stage, ids, weights, banks, workspace, stage.fixed, detail::SumTo::AddFixed,
@@ -985,6 +1087,7 @@ bool tensor_core(const GgufMoeWeights& banks) {
 } // namespace
 
 bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
+    if (banks.exl3) { return false; }
     if (banks.stq != nullptr) {
         return known(banks.hidden) && banks.expert_scales == nullptr &&
                banks.middle_signs == nullptr &&
@@ -1851,7 +1954,8 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
         return;
     }
     const auto stage = moe_experts_gguf_begin(m, workspace, stream, g.top, banks.input_signs,
-                                              nullptr, banks.rotation_block, banks.stq);
+                                              nullptr, banks.rotation_block, banks.stq,
+                                              banks.exl3);
     moe_experts_gguf_add(stage, m, ids, weights, shared, banks, workspace, stream);
     moe_experts_gguf_finish(stage, y, stream);
 }

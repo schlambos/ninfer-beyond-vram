@@ -6,6 +6,7 @@
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
+#include <cstring>
 #include <string>
 
 namespace ninfer::models {
@@ -127,6 +128,31 @@ ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     "experts; give one with --expert-profile");
     }
     return std::move(*profile);
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> read_basalt_profile(
+    const std::filesystem::path& path, std::uint32_t n_layers, std::uint32_t n_expert) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { throw std::runtime_error("cannot read expert profile " + path.string()); }
+    std::uint32_t hdr[5] = {};
+    file.read(reinterpret_cast<char*>(hdr), sizeof hdr);
+    if (!file || hdr[0] != 1 || hdr[1] != n_layers || hdr[2] != n_expert || hdr[4] > n_layers * n_expert) {
+        throw std::invalid_argument(path.string() + ": not a Basalt expert profile of this model");
+    }
+    const std::uint64_t pairs = hdr[4];
+    std::vector<std::uint16_t> raw(pairs * 2);
+    file.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size() * 2));
+    if (!file) { throw std::invalid_argument(path.string() + ": truncated Basalt expert profile"); }
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    out.reserve(pairs);
+    for (std::uint64_t i = 0; i < pairs; ++i) {
+        const std::uint32_t l = raw[i * 2], e = raw[i * 2 + 1];
+        if (l >= n_layers || e >= n_expert) {
+            throw std::invalid_argument(path.string() + ": Basalt expert profile pair out of range");
+        }
+        out.emplace_back(l, e);
+    }
+    return out;
 }
 
 std::vector<std::pair<std::uint32_t, std::uint32_t>> pinning_order(const ExpertRouteCounts& counts,
