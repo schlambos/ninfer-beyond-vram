@@ -1,3 +1,6 @@
+# Portions of this converter's model layout and math are adapted from the InfiX-V1-preview
+# reference release (InfiX-ai/InfiX-V1-preview, revision f6914710a20bd8da433d60efad49eff5e97efff1),
+# Copyright (c) 2026 InfiX, MIT License; see src/models/infix_v1/LICENSE-InfiX-V1 and NOTICE.
 """InfiX-V1 (InfixV1ForCausalLM) from its Hugging Face checkpoint.
 
 InfiX-V1-preview stores its routed experts in MXFP4 (block 32, E2M1 codes with an E8M0 scale,
