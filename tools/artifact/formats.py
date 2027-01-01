@@ -102,6 +102,15 @@ class TrellisFormat:
 
 
 @dataclass(frozen=True, slots=True)
+class Exl3Format:
+    """EXL3 mul1 expert storage: 16 x 16 tiles of `rate` bits per 16 weights and input/output
+    FP16 scale vectors per matrix, per expert in a (experts, rows, columns) bank."""
+
+    name: str
+    rate: int
+
+
+@dataclass(frozen=True, slots=True)
 class CodeRowFormat:
     """Rows of codes of `rate` bits per four weights with FP16 scales, as Fermion Research stores them.
 
@@ -133,6 +142,7 @@ NumericFormat: TypeAlias = (
     | GgufFormat
     | RowBlockFormat
     | TrellisFormat
+    | Exl3Format
     | CodeRowFormat
 )
 
@@ -225,6 +235,12 @@ TCQ1_25_ROW_FP16 = CodeRowFormat("tcq1_25_row_fp16", 5)
 TCQ1_5_ROW_FP16 = CodeRowFormat("tcq1_5_row_fp16", 6)
 TCQ1_75_ROW_FP16 = CodeRowFormat("tcq1_75_row_fp16", 7)
 TCQ2_ROW_FP16 = CodeRowFormat("tcq2_row_fp16", 8)
+EXL3_3_ROW_FP16 = Exl3Format("exl3_3_row_fp16", 48)
+EXL3_3_5_ROW_FP16 = Exl3Format("exl3_3_5_row_fp16", 56)
+EXL3_4_ROW_FP16 = Exl3Format("exl3_4_row_fp16", 64)
+EXL3_FORMATS = MappingProxyType(
+    {item.name: item for item in (EXL3_3_ROW_FP16, EXL3_3_5_ROW_FP16, EXL3_4_ROW_FP16)}
+)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -333,6 +349,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **ROW_BLOCK_FORMATS,
         **TRELLIS_FORMATS,
         **CODE_ROW_FORMATS,
+        **EXL3_FORMATS,
     }
 )
 

@@ -82,7 +82,8 @@ public:
     ExpertStream(DeviceContext& device, const std::vector<std::filesystem::path>& files,
                  std::vector<ExpertStreamLayer> layers,
                  std::span<const std::uint64_t> bytes_by_rank, bool grows = false,
-                 const ExpertDiskReads& disk = {});
+                 const ExpertDiskReads& disk = {},
+                 std::vector<std::pair<std::uint32_t, std::uint32_t>> prewarm_ranking = {});
     ~ExpertStream();
     ExpertStream(const ExpertStream&)            = delete;
     ExpertStream& operator=(const ExpertStream&) = delete;

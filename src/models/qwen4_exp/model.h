@@ -93,6 +93,9 @@ struct MoeWeights {
     // middles. An expert's gate and up rows are then one matrix, which `gate` holds; `up` names it
     // again.
     std::optional<qwen3_5::RpbhUse> input_basis, middle_basis;
+    // EXL3 mul1 experts (EXL3_*_ROW_FP16): three per-expert banks gate, up and down, each expert
+    // [codes | suh | svh]; disk-resident only in this port.
+    bool exl3 = false;
     // One per expert; empty when the experts stay in the files, which `located` then describes.
     std::vector<WeightId> gate, up, down;
     std::vector<ExpertLocation> located_gate, located_up, located_down;

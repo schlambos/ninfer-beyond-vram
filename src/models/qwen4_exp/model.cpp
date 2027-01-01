@@ -1,5 +1,6 @@
 #include "models/expert_routing.h"
 #include "models/qwen4_exp/model.h"
+#include <cstdio>
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
@@ -491,6 +492,39 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
         }
         return out;
     };
+    if (is_exl3(geometry.format)) {
+        // A banked EXL3 matrix bank (experts x rows x cols): each expert's codes at its row run,
+        // and its FP16 vectors in the bank's scale plane behind the parent's code plane.
+        if (geometry.layout != QuantLayout::Exl3Tiles || geometry.shape.size() != 3 ||
+            geometry.shape[1] != rows || geometry.shape[2] != k) {
+            throw artifact::ArtifactError(name + ": an EXL3 expert's matrix does not fit its bank");
+        }
+        const std::uint64_t experts = geometry.shape[0];
+        const std::uint64_t own = rows * k;
+        if (part.begin % own != 0 || part.end - part.begin != own || part.end > geometry.elements ||
+            part.begin / own >= experts) {
+            throw artifact::ArtifactError(name + ": an EXL3 expert's range does not tile its bank");
+        }
+        const std::uint64_t expert = part.begin / own;
+        const std::uint64_t code_bytes = rows * geometry.code_bytes_per_row;
+        const std::uint64_t vec_bytes = 2 * (rows + k);
+        const std::uint64_t object_offset = reader.directory().tensor(part.object).offset;
+        const auto codes = reader.segments(object_offset + expert * code_bytes, code_bytes);
+        const auto vecs = reader.segments(
+            object_offset + geometry.scale_offset + expert * vec_bytes, vec_bytes);
+        if (codes.empty() || vecs.empty() || codes.size() + vecs.size() > 2) {
+            throw artifact::ArtifactError(name + ": an EXL3 expert spans more than two files");
+        }
+        ExpertLocation out{.bytes     = code_bytes + vec_bytes,
+                           .format    = geometry.format,
+                           .row_bytes = 0,
+                           .rows      = static_cast<std::int32_t>(rows),
+                           .norms     = code_bytes};
+        std::size_t at = 0;
+        for (const auto& run : codes) { out.runs[at++] = {run.file_index, run.file_offset, run.bytes}; }
+        for (const auto& run : vecs) { out.runs[at++] = {run.file_index, run.file_offset, run.bytes}; }
+        return out;
+    }
     if (is_stq(geometry.format)) {
         // The tiles and, from the next multiple of 256 bytes on, the rows' BF16 norms. A whole
         // object keeps its original contiguous layout. A banked object stores each expert's codes
@@ -766,6 +800,33 @@ bool ternary_experts(const artifact::Reader& reader, const std::string& prefix) 
            stored_as(reader, prefix + "experts/0/gate", QType::GGUF_P5_1);
 }
 
+bool exl3_experts(const artifact::Reader& reader, const std::string& prefix) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found = bindings.find(prefix + "experts/0/gate");
+    return found != bindings.end() && !found->second.parts.empty() &&
+           is_exl3(reader.geometry(found->second.parts.front().object).format);
+}
+
+// EXL3 experts: experts/E/gate, experts/E/up, experts/E/down, one banked matrix per expert.
+void bind_exl3_experts(Bindings& b, const TextConfig& c, const std::string& m,
+                       ExpertResidency residency, MoeWeights& out) {
+    const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
+    if (c.latent_moe || c.expert_rotation || c.expert_output_scales) {
+        throw artifact::ArtifactError(m + "experts: EXL3 experts take no latent width, rotation or multipliers");
+    }
+    if (residency != ExpertResidency::Disk) {
+        throw std::invalid_argument("EXL3 experts require --expert-residency disk");
+    }
+    out.exl3 = true;
+    const auto& reader = b.binder.reader();
+    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+        const std::string x = m + "experts/" + std::to_string(e) + "/";
+        out.located_gate.push_back(locate(reader, x + "gate", w, h));
+        out.located_up.push_back(locate(reader, x + "up", w, h));
+        out.located_down.push_back(locate(reader, x + "down", h, w));
+    }
+}
+
 // Whether the block at `prefix` has the routed experts of an OrbitQuant calibration.
 bool stq_experts(const artifact::Reader& reader, const std::string& prefix) {
     const auto found = reader.directory().bindings.find(prefix + "experts/0/gate_up");
@@ -860,9 +921,11 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
     if (!split.empty() && !c.latent_moe) {
         bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out);
     }
-    const bool stq = stq_experts(b.binder.reader(), m);
+    const bool exl3 = exl3_experts(b.binder.reader(), m);
+    const bool stq = !exl3 && stq_experts(b.binder.reader(), m);
+    if (exl3) { bind_exl3_experts(b, c, m, residency, out); }
     if (stq) { bind_stq_experts(b, c, m, input, residency, out); }
-    for (std::uint32_t e = 0; e < c.num_experts && split.empty() && !stq; ++e) {
+    for (std::uint32_t e = 0; e < c.num_experts && split.empty() && !stq && !exl3; ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
         // Pieces of their own: the downs share an object with those of experts that move.
         const bool fixed = residency != ExpertResidency::Device &&
@@ -1778,6 +1841,76 @@ void settle_host_experts(const std::vector<MoeWeights*>& blocks,
     if (streamed || (!held && options.stream_partial)) { options.experts = ExpertResidency::Disk; }
 }
 
+// Automatic repeated-layer detection (ported from Basalt-4090's expert_dedup): a layer whose
+// routed-expert banks are the same stored regions as an earlier layer's and whose other weights
+// are byte-identical to that layer's runs that layer's weights. Object identity is the fast path
+// ("two layers at one file offset are not read"); distinct objects are compared in full.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> detect_duplicate_layers(
+    const artifact::Reader& reader, const TextConfig& config) {
+    const auto& bindings = reader.directory().bindings;
+    const std::uint32_t layers = config.num_hidden_layers;
+    const std::string base = "text/layers/";
+    const auto expert_sig = [&](std::uint32_t layer) {
+        std::vector<std::string> sig;
+        const std::string prefix = base + std::to_string(layer) + "/moe/experts/";
+        for (auto it = bindings.lower_bound(prefix); it != bindings.end(); ++it) {
+            if (!it->first.starts_with(prefix)) { break; }
+            std::string row = it->first.substr(prefix.size());
+            for (const auto& part : it->second.parts) {
+                row += "|" + std::to_string(part.object.index) + ":" +
+                       std::to_string(part.begin) + ":" + std::to_string(part.end);
+            }
+            sig.push_back(std::move(row));
+        }
+        return sig;
+    };
+    const auto object_bytes = [&](const artifact::ObjectHandle handle) -> std::vector<std::byte> {
+        const auto& obj = reader.directory().object(handle);
+        const auto offset = std::visit([](const auto& value) { return value.offset; }, obj);
+        const auto bytes = std::visit([](const auto& value) { return value.bytes; }, obj);
+        return reader.read_range(offset, bytes);
+    };
+    const auto same_other = [&](std::uint32_t a, std::uint32_t b) {
+        const std::string pa = base + std::to_string(a) + "/";
+        const std::string pb = base + std::to_string(b) + "/";
+        auto ia = bindings.lower_bound(pa);
+        auto ib = bindings.lower_bound(pb);
+        while (true) {
+            while (ia != bindings.end() && ia->first.starts_with(pa) &&
+                   ia->first.find("/moe/experts/", pa.size()) != std::string::npos) { ++ia; }
+            while (ib != bindings.end() && ib->first.starts_with(pb) &&
+                   ib->first.find("/moe/experts/", pb.size()) != std::string::npos) { ++ib; }
+            const bool enda = ia == bindings.end() || !ia->first.starts_with(pa);
+            const bool endb = ib == bindings.end() || !ib->first.starts_with(pb);
+            if (enda || endb) { return enda && endb; }
+            if (ia->first.substr(pa.size()) != ib->first.substr(pb.size())) { return false; }
+            const auto& va = ia->second.parts;
+            const auto& vb = ib->second.parts;
+            if (va.size() != vb.size()) { return false; }
+            for (std::size_t p = 0; p < va.size(); ++p) {
+                if (va[p].begin != vb[p].begin || va[p].end != vb[p].end) { return false; }
+                if (va[p].object == vb[p].object) { continue; }
+                if (object_bytes(va[p].object) != object_bytes(vb[p].object)) { return false; }
+            }
+            ++ia; ++ib;
+        }
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> aliases;
+    std::vector<std::vector<std::string>> sigs(layers);
+    for (std::uint32_t l = 0; l < layers; ++l) { sigs[l] = expert_sig(l); }
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        if (sigs[l].empty()) { continue; }
+        for (std::uint32_t c = 0; c < l; ++c) {
+            if (sigs[c] != sigs[l]) { continue; }
+            // Candidate canonical c must itself be canonical (no alias chain).
+            if (std::any_of(aliases.begin(), aliases.end(),
+                            [&](const auto& p) { return p.first == c; })) { continue; }
+            if (same_other(c, l)) { aliases.emplace_back(l, c); break; }
+        }
+    }
+    return aliases;
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer,
                                   const DiagnosticObserver* diagnostics) {
@@ -1786,7 +1919,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
-    apply_layer_aliases(config, options.layer_aliases);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> aliases = options.layer_aliases;
+    if (aliases.empty()) { aliases = detect_duplicate_layers(reader, config); }
+    if (!aliases.empty()) {
+        apply_layer_aliases(config, aliases);
+        if (options.layer_aliases.empty()) {
+            std::fprintf(stderr, "layer dedup: %zu repeated layers share their source\x27s weights\n",
+                         aliases.size());
+        }
+    }
     override_experts_per_token(config.num_experts_per_tok, config.num_experts,
                                options.experts_per_token);
     const std::string family = family_name(config);

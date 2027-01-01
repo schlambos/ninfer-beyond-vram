@@ -52,6 +52,12 @@ ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     std::span<const std::size_t> experts,
                                     const ExpertRouteCounts& embedded = {});
 
+// Basalt-4090's expert profile (a .prof file): version, n_layers, n_expert, slots, n_ranked
+// (uint32 LE), then n_ranked (layer, expert) uint16 pairs ranked by descending routing frequency,
+// then an n_layers x n_expert int32 rank table. Returns the ranked pairs for a model of that shape.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> read_basalt_profile(
+    const std::filesystem::path& path, std::uint32_t n_layers, std::uint32_t n_expert);
+
 // The order in which a host that cannot pin every expert pins them, as (layer, expert) pairs: by
 // falling share of their layer's routes from rank `cached` on, since a device cache of that many
 // experts holds the ranks before it; then those, the rarest first.

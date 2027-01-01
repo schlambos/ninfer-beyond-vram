@@ -29,6 +29,8 @@ from .formats import (
     NumericFormat,
     QuantFormat,
     TrellisFormat,
+    Exl3Format,
+    EXL3_FORMATS,
     get_format,
 )
 
@@ -133,6 +135,7 @@ COLUMN_TILES_M64_V1 = Layout("column_tiles_m64_v1", 256, frozenset(("gguf_mxfp4"
 TRELLIS_TILES_M16_V1 = Layout("trellis_tiles_m16_v1", 256, frozenset(TRELLIS_FORMATS))
 
 CODE_ROWS_V1 = Layout("code_rows_v1", 256, frozenset(CODE_ROW_FORMATS))
+EXL3_TILES_M16_V1 = Layout("exl3_tiles_m16_v1", 256, frozenset(EXL3_FORMATS))
 
 LAYOUTS = MappingProxyType(
     {
@@ -148,6 +151,7 @@ LAYOUTS = MappingProxyType(
             COLUMN_TILES_M64_V1,
             TRELLIS_TILES_M16_V1,
             CODE_ROWS_V1,
+            EXL3_TILES_M16_V1,
         )
     }
 )
@@ -375,6 +379,33 @@ def trellis_tiles_geometry(
     )
 
 
+def exl3_tiles_geometry(
+    format: str | Exl3Format, shape: Sequence[int]
+) -> RowScaleGeometry:
+    """One bank of experts: every experts tiles in turn, then every experts FP16 vectors."""
+    spec = _format(format)
+    if not isinstance(spec, Exl3Format):
+        raise ValueError("exl3_tiles_m16_v1 requires an EXL3 format")
+    dims = _shape(shape, rank=3)
+    experts, n, k = dims
+    if n % TRELLIS_TILE_ROWS or k % K_ALIGNMENT:
+        raise ValueError(
+            f"exl3_tiles_m16_v1 requires rows divisible by {TRELLIS_TILE_ROWS} and columns by "
+            f"{K_ALIGNMENT}, got {tuple(dims)}"
+        )
+    code_plane_bytes = experts * n * (k * spec.rate // 128)
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = experts * 2 * (n + k)
+    return RowScaleGeometry(
+        n=experts * n,
+        k=k,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 def code_rows_geometry(
     format: str | CodeRowFormat, shape: Sequence[int]
 ) -> RowScaleGeometry:
@@ -467,4 +498,6 @@ def encoded_size(
         return trellis_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is CODE_ROWS_V1:
         return code_rows_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is EXL3_TILES_M16_V1:
+        return exl3_tiles_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

@@ -223,9 +223,11 @@ struct ExpertStream::Impl {
     // Separate 256 MiB HostExpertCache shards let growing KV reclaim RAM cleanly
     // while avoiding empty over-pinning that starves the OS page cache (n-gram mmap).
     static constexpr std::uint64_t shard_bytes = 256ULL << 20;
-    static constexpr std::size_t kSpanHeadroomSlots = 1800; // ~2.65 GiB GPU span shrink buffer
+    static constexpr std::size_t kSpanHeadroomSlots = 512; // ~1.2 GiB GPU span shrink buffer at EXL3 slot size
     std::vector<std::unique_ptr<HostExpertCache>> host;
     std::vector<std::vector<int>> host_owner;
+    // Optional ranked (layer, expert) placement for the startup fill of the device slots.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> prewarm_ranking;
     cudaEvent_t host_ready        = nullptr;
     std::size_t evict_shard       = 0;
     std::uint64_t host_budget_cap = 0;
@@ -477,9 +479,10 @@ struct ExpertStream::Impl {
 
     Impl(DeviceContext& d, const std::vector<std::filesystem::path>& paths,
          std::vector<ExpertStreamLayer> specs, std::span<const std::uint64_t> bytes_by_rank,
-         bool grows, const ExpertDiskReads& disk)
+         bool grows, const ExpertDiskReads& disk,
+         std::vector<std::pair<std::uint32_t, std::uint32_t>> ranking = {})
         : device(d), originals(paths.size()), mirrored(!disk.mirror.empty()),
-          reads(expert_read_files(paths, disk.mirror)) {
+          reads(expert_read_files(paths, disk.mirror)), prewarm_ranking(std::move(ranking)) {
         for (auto& spec : specs) {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
@@ -1490,8 +1493,10 @@ struct ExpertStream::Impl {
 ExpertStream::ExpertStream(DeviceContext& device, const std::vector<std::filesystem::path>& files,
                            std::vector<ExpertStreamLayer> layers,
                            std::span<const std::uint64_t> bytes_by_rank, bool grows,
-                           const ExpertDiskReads& disk)
-    : impl_(std::make_unique<Impl>(device, files, std::move(layers), bytes_by_rank, grows, disk)) {}
+                           const ExpertDiskReads& disk,
+                           std::vector<std::pair<std::uint32_t, std::uint32_t>> ranking)
+    : impl_(std::make_unique<Impl>(device, files, std::move(layers), bytes_by_rank, grows, disk,
+                                   std::move(ranking))) {}
 
 ExpertStream::~ExpertStream() = default;
 
@@ -1564,6 +1569,26 @@ void ExpertStream::prewarm_host_tier() {
         if (pool.empty.size() + host_free == 0) { break; }
     }
     CUDA_CHECK(ninfer::wait_for_stream(stream));
+    if (!impl_->prewarm_ranking.empty()) {
+        const std::size_t want = pool.slots.size();
+        std::size_t placed = 0;
+        for (const auto& [li, e] : impl_->prewarm_ranking) {
+            if (placed >= want) { break; }
+            if (li >= impl_->layers.size()) { continue; }
+            auto& layer = impl_->layers[li];
+            if (e >= layer.slot_of.size()) { continue; }
+            if (layer.fixed(e) || layer.slot_of[e] >= 0) { ++placed; continue; }
+            const std::int32_t id = static_cast<std::int32_t>(e);
+            ++impl_->call;
+            impl_->missing.assign(1, id);
+            impl_->load_missing(li, SpanCall::None, stream);
+            layer.share[id] = 1.0F;
+            layer.last[id]  = layer.calls;
+            ++placed;
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        std::fprintf(stderr, "expert stream: seeded %zu GPU slots from the expert ranking\n", placed);
+    }
     std::fprintf(stderr,
                  "expert stream: HostTier ready | %zu shards (%zu slots, %.1f MiB pinned, "
                  "budget %.1f MiB) | prewarmed %zu GPU + %llu host = %llu/%zu movable experts\n",

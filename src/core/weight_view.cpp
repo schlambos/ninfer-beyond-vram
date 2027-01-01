@@ -106,6 +106,22 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         }
         return out;
     }
+    if (layout == QuantLayout::Exl3Tiles) {
+        if (!is_exl3(format) || shape.size() != 3 || shape[1] % 16 != 0 || shape[2] % 128 != 0) {
+            throw std::invalid_argument(
+                "Exl3Tiles requires an EXL3 format over whole 16-row output bands and 128-value "
+                "input blocks");
+        }
+        const std::uint64_t experts = shape[0], rows = shape[1], cols = shape[2];
+        out.group_size         = cols;
+        out.padded_columns     = cols;
+        out.code_bytes_per_row = mul(cols, std::uint64_t(exl3_rate(format))) / 128;
+        out.code_bytes         = mul(mul(experts, rows), out.code_bytes_per_row);
+        out.scale_offset       = aligned(out.code_bytes, 256);
+        out.scale_bytes        = mul(experts, mul(2, add(rows, cols)));
+        out.bytes              = add(out.scale_offset, out.scale_bytes);
+        return out;
+    }
     if (shape.size() != 2) { throw std::invalid_argument("quantized weight must be a matrix"); }
     const auto n       = shape[0];
     const auto k       = shape[1];

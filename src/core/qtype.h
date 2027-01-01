@@ -136,6 +136,12 @@ enum class QType : std::uint16_t {
     NF4_G128_FP16    = 65,
     NF5_G64_FP16     = 66,
     STQ5_ROW_BF16    = 67,
+    // EXL3 mul1 trellises (Exl3Tiles only): 16 x 16 tiles of 3.0, 3.5 and 4.0 bits a weight,
+    // tail-biting streams whose state indexes the fp16 mul1 codebook, with one fp16 input scale
+    // vector and one fp16 output scale vector per matrix. y = H inner H per 128-value blocks.
+    EXL3_3_ROW_FP16   = 68,
+    EXL3_3_5_ROW_FP16 = 69,
+    EXL3_4_ROW_FP16   = 70,
     // Plus n: the STQ width of n bits per 16 weights, an even number from 16 to 128 that has no
     // name above. stq_format(n) is the type of any width.
     STQ_ROW_BF16 = 1024,
@@ -184,6 +190,21 @@ inline constexpr int kStqMinRate = 16, kStqMaxRate = 128;
 }
 
 [[nodiscard]] constexpr bool is_stq(QType format) { return stq_rate(format) != 0; }
+
+// The EXL3 mul1 format: K2 is twice the bits a weight (6, 7, 8); 0 for every other one.
+[[nodiscard]] constexpr int exl3_k2(QType format) {
+    switch (format) {
+    case QType::EXL3_3_ROW_FP16: return 6;
+    case QType::EXL3_3_5_ROW_FP16: return 7;
+    case QType::EXL3_4_ROW_FP16: return 8;
+    default: return 0;
+    }
+}
+
+[[nodiscard]] constexpr bool is_exl3(QType format) { return exl3_k2(format) != 0; }
+
+// Bits per 16 weights of an EXL3 format (K2 * 8); 0 for every other one.
+[[nodiscard]] constexpr int exl3_rate(QType format) { return exl3_k2(format) * 8; }
 
 // The library's name of an STQ format's width (`bits` of orbitquant::stq): bits a weight, or for a
 // fraction bits per 16 weights.
