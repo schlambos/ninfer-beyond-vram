@@ -106,7 +106,7 @@ def main():
         topk_weights = topk_prob * float(config.routed_scaling_factor)
         out = torch.zeros_like(x2d)
         for e in range(E):
-            slot_idx, token_idx = torch.where(indices == e)
+            token_idx, slot_idx = torch.where(indices == e)
             if token_idx.numel() == 0:
                 continue
             cur = x2d[token_idx].float()
