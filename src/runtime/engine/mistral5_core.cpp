@@ -81,7 +81,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "--vision-residency resident or overlay");
     }
     if ((!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
-        (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
+        (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 5)) ||
         (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed) || spec.mtp_attention_window.value_or(0) ||
         (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
         spec.draft_experts || !spec.draft_model.empty() ||

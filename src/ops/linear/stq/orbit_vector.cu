@@ -100,6 +100,7 @@ struct Call {
 struct SixWindow {
     static constexpr int kTileWords = orbit::format(6).tile_words(); // 48
     int w0, w1, w2, off;
+    std::uint32_t even, odd; // FP16 Tensor Core operand B (WarpWindow<6>)
 
     __device__ __forceinline__ explicit SixWindow(int lane) {
         const int start = (lane * 48 - 9 + 1536) % 1536;
@@ -107,11 +108,36 @@ struct SixWindow {
         w1              = w0 + 1 < kTileWords ? w0 + 1 : 0;
         w2              = w1 + 1 < kTileWords ? w1 + 1 : 0;
         off             = start & 31;
+        // exact_sums(6) is false -> kScaleLater = true (1.0f16 in mma, then fma.rn.f16x2).
+        constexpr std::uint32_t kOnes = 0x3C003C00U;
+        const int column = lane / 4, first = (lane % 4) * 2;
+        even = column == first ? kOnes : 0U;
+        odd  = column == first + 1 ? kOnes : 0U;
     }
 
     __device__ __forceinline__ static std::uint32_t hash_slot(std::uint32_t window) {
         constexpr auto kCodebook = orbit::codebook_constants(6);
         return (window * kCodebook.multiplier) & kCodebook.masks[0];
+    }
+
+    __device__ __forceinline__ std::uint32_t four_codes(std::uint32_t h0, std::uint32_t h1,
+                                                        std::uint32_t h2, std::uint32_t h3) const {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        constexpr std::uint32_t kFactor2 = 0x10001U * orbit::cuda::code_factor(6);
+        constexpr std::uint32_t kRound2  = 0x5E005E00U;
+        std::uint32_t first, second;
+        constexpr std::uint32_t kZero = 0U;
+        asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, "
+            "{%6, %7}, {%8, %8};"
+            : "=r"(first), "=r"(second)
+            : "r"(h0), "r"(h2), "r"(h1), "r"(h3), "r"(even), "r"(odd), "r"(kZero));
+        asm("fma.rn.f16x2 %0, %0, %1, %2;" : "+r"(first) : "r"(kFactor2), "r"(kRound2));
+        asm("fma.rn.f16x2 %0, %0, %1, %2;" : "+r"(second) : "r"(kFactor2), "r"(kRound2));
+        return __byte_perm(first, second, 0x6420);
+#else
+        return __byte_perm(orbit::cuda::two_codes<6>(h0, h1), orbit::cuda::two_codes<6>(h2, h3),
+                           0x6420);
+#endif
     }
 
     __device__ __forceinline__ uint2 codes(uint3 words) const {
@@ -128,11 +154,7 @@ struct SixWindow {
         const std::uint32_t h6 = hash_slot((lo << 4) >> 17);
         const std::uint32_t h7 = hash_slot((lo << 10) >> 17);
 
-        return make_uint2(
-            __byte_perm(orbit::cuda::two_codes<6>(h0, h1), orbit::cuda::two_codes<6>(h2, h3),
-                        0x6420),
-            __byte_perm(orbit::cuda::two_codes<6>(h4, h5), orbit::cuda::two_codes<6>(h6, h7),
-                        0x6420));
+        return make_uint2(four_codes(h0, h1, h2, h3), four_codes(h4, h5, h6, h7));
     }
 };
 
@@ -143,7 +165,7 @@ struct SixCursor {
     __device__ __forceinline__ SixCursor(const SixWindow&, const std::uint32_t* base) : tile(base) {}
     __device__ __forceinline__ uint3 words_at(const SixWindow& w, int at) const {
         const std::uint32_t* t = tile + at;
-        return make_uint3(t[w.w0], t[w.w1], t[w.w2]);
+        return make_uint3(__ldcs(t + w.w0), __ldcs(t + w.w1), __ldcs(t + w.w2));
     }
     __device__ __forceinline__ uint3 words(const SixWindow& w, int ahead) const {
         return words_at(w, ahead * kWords);

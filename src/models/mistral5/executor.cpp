@@ -356,7 +356,7 @@ struct Core : Products {
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
     // of the request limit. The two orders bind different KV and recurrence pointers.
-    static constexpr std::uint32_t kGraphTokens = 4;
+    static constexpr std::uint32_t kGraphTokens = 6;
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
         DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
@@ -398,6 +398,11 @@ struct Core : Products {
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
+    // Zero-VRAM contiguous Tekken-prefix shortlist view of model.head for MTP drafting only.
+    // Target verification in run() always uses the full 262,144-row model.head.
+    std::optional<ninfer::Weight> draft_head_blocks;
+    Matrix draft_head_matrix{};
+    int draft_vocab = vocab;
     std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
     DeviceBuffer pixels;
     // A streamed tower's window (Model::Vision::streamed): block i's matrices go to slot i % 2 on
@@ -819,6 +824,27 @@ struct Core : Products {
             }
         }
         if (model.mtp) {
+            if (!model.mtp->head && !model.head.rank && model.head.blocks &&
+                is_stq(model.head.blocks->qtype)) {
+                std::size_t df = 0, dt = 0;
+                CUDA_CHECK(cudaMemGetInfo(&df, &dt));
+                int dv = dt <= (std::size_t(12) << 30) ? 49152 : vocab;
+                if (const char* env = std::getenv("NINFER_MTP_DRAFT_VOCAB")) {
+                    const int v = std::atoi(env);
+                    dv = v > 0 ? v : vocab;
+                }
+                dv = std::clamp((dv / kTrellisTileRows) * kTrellisTileRows, 1024, vocab);
+                if (dv < vocab) {
+                    draft_vocab              = dv;
+                    draft_head_blocks        = *model.head.blocks;
+                    draft_head_blocks->n     = draft_vocab;
+                    draft_head_matrix        = model.head;
+                    draft_head_matrix.blocks = &*draft_head_blocks;
+                    std::fprintf(stderr,
+                                 "Mistral 5: MTP shortlist draft head %d/%d rows (0 MiB extra VRAM)\n",
+                                 draft_vocab, vocab);
+                }
+            }
             const std::uint32_t rows = draft_rows();
             draft_ids                = DeviceBuffer((1 + options.mtp_tokens) * rows * sizeof(int));
             draft_probs              = DeviceBuffer(options.mtp_tokens * rows * sizeof(float));
@@ -2767,18 +2793,21 @@ struct Core : Products {
             routed_experts(l, down, x, routed, tmp, n);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
-        Tensor head(logits.p, DType::BF16, {vocab, n});
+        const int head_rows = (!d.head && draft_head_blocks) ? draft_vocab : vocab;
+        Tensor head(logits.p, DType::BF16, {head_rows, n});
         if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
+        } else if (draft_head_blocks) {
+            linear(draft_head_matrix, state, static_cast<B*>(logits.p), draft_vocab, hidden, n);
         } else {
             project_head(state, static_cast<B*>(logits.p), n);
         }
         Tensor token(ids + n, DType::I32, {n}),
             logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
         auto scope = head_space->scope();
-        ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        ops::argmax_logprobs(head, nullptr, head_rows, token, logprob, *head_space, stream);
     }
 
     // Executor::draft() for up to draft_rows() sequences.
