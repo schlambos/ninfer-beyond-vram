@@ -54,6 +54,13 @@ ninfer_app(ninfer-perplexity ninfer_app_perplexity BUILD_ID
   SOURCES perplexity/main.cpp perplexity/corpus.cpp perplexity/evaluation.cpp
   LIBRARIES ninfer_engine ninfer_product_logging ninfer_product_launch_config ninfer_product_hub
             ninfer::json)
+ninfer_app(ninfer-infix ninfer_app_infix
+  SOURCES infix-cli/main.cpp
+          ../src/models/infix_v1/config.cpp
+          ../src/models/infix_v1/model.cpp
+          ../src/models/infix_v1/executor.cpp
+          ../src/models/infix_v1/kernels.cu
+  LIBRARIES ninfer_artifact ${NINFER_CUBLAS_TARGET} ${NINFER_CUDART_TARGET})
 ninfer_app(ninfer-ngram-profile ninfer_app_ngram_profile
   SOURCES ngram_profile/main.cpp
   LIBRARIES ninfer_model_runtime ninfer_product_prompt_input ninfer_product_launch_config

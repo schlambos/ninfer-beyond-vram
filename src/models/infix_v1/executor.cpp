@@ -1,0 +1,422 @@
+#include "models/infix_v1/executor.h"
+
+#include "models/infix_v1/kernels.h"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ninfer::models::infix_v1 {
+namespace {
+
+void cuda_check(cudaError_t error, const char* what) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("InfiX: ") + what + ": " + cudaGetErrorString(error));
+    }
+}
+
+std::size_t round_up(std::size_t value, std::size_t to) {
+    return (value + to - 1) / to * to;
+}
+
+std::size_t align256(std::size_t value) { return round_up(value, 256); }
+
+} // namespace
+
+Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
+    : model_(model), device_(device), options_(options), stream_(device.stream) {
+    const TextConfig& c = model.config();
+    if (options_.max_context == 0 || options_.prefill_chunk == 0 || options_.sequences == 0 ||
+        options_.max_logit_rows == 0) {
+        throw std::invalid_argument("InfiX executor: invalid options");
+    }
+    if (c.top_k_experts > 32) { throw std::invalid_argument("InfiX executor: top_k > 32"); }
+    cublasHandle_t handle = nullptr;
+    if (cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS) {
+        cublas_ = handle;
+    }
+    positions_.assign(options_.sequences, 0);
+    max_rows_ = int(std::max(options_.prefill_chunk, options_.sequences));
+    cache_.resize(c.num_hidden_layers);
+    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+        LayerCache& lc = cache_[i];
+        lc.kv_heads    = int(c.layer_kv_heads(i));
+        lc.qk_dim      = int(c.layer_qk_dim(i));
+        lc.v_dim       = int(c.layer_v_dim(i));
+        if (!c.sliding(i)) {
+            lc.slots  = int(options_.max_context + 1);
+            lc.ring   = 0;
+            lc.window = 0;
+        } else {
+            lc.ring   = int(round_up(std::size_t(c.sliding_window) + options_.prefill_chunk + 8, 64));
+            lc.slots  = lc.ring;
+            lc.window = int(c.sliding_window);
+        }
+        lc.k_head_stride = std::int64_t(lc.slots) * lc.qk_dim;
+        lc.k_seq_stride  = lc.k_head_stride * lc.kv_heads;
+        lc.v_head_stride = std::int64_t(lc.slots) * lc.v_dim;
+        lc.v_seq_stride  = lc.v_head_stride * lc.kv_heads;
+        const std::size_t kb = std::size_t(lc.k_seq_stride) * options_.sequences * 2;
+        const std::size_t vb = std::size_t(lc.v_seq_stride) * options_.sequences * 2;
+        lc.k = DeviceBuffer(kb);
+        lc.v = DeviceBuffer(vb);
+        lc.k.fill(0);
+        lc.v.fill(0);
+        kv_bytes_ += kb + vb;
+    }
+    const std::size_t logit_bytes =
+        std::size_t(options_.max_logit_rows) * c.vocab_size * sizeof(__nv_bfloat16);
+    logits_ = DeviceBuffer(logit_bytes);
+    // Workspace: worst-case per-chunk activations. Computed from the largest layer geometry.
+    const std::size_t t = options_.prefill_chunk;
+    const std::size_t h = c.hidden_size;
+    std::size_t max_q = 0, max_k = 0, max_v = 0, max_attn = 0;
+    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+        max_q    = std::max<std::size_t>(max_q, std::size_t(c.layer_heads(i)) * c.layer_qk_dim(i));
+        max_k    = std::max<std::size_t>(max_k, std::size_t(c.layer_kv_heads(i)) * c.layer_qk_dim(i));
+        max_v    = std::max<std::size_t>(max_v, std::size_t(c.layer_kv_heads(i)) * c.layer_v_dim(i));
+        max_attn = std::max<std::size_t>(max_attn, std::size_t(c.layer_heads(i)) * c.layer_v_dim(i));
+    }
+    const std::size_t max_width = std::max<std::size_t>(c.intermediate_size,
+                                                        c.shared_intermediate_size);
+    const std::size_t pairs = t * c.top_k_experts;
+    std::size_t need = 0;
+    need += align256(t * h * 2);            // h
+    need += align256(t * h * 2);            // x
+    need += align256(t * max_q * 2);        // q
+    need += align256(t * max_k * 2);        // k
+    need += align256(t * max_v * 2);        // v
+    need += align256(t * max_attn * 2);     // attention output
+    need += align256(t * h * 2);            // projection output
+    need += align256(t * max_width * 2);    // gate
+    need += align256(t * max_width * 2);    // up
+    need += align256(t * max_width * 2);    // middle
+    need += align256(pairs * c.moe_intermediate_size * 4); // expert middle FP32
+    need += align256(t * h * 4);            // expert out FP32
+    need += align256(t * h * 2);            // moe BF16
+    need += align256(t * h * 2);            // shared/temp
+    need += std::size_t(8) << 20;           // headroom
+    workspace_bytes_ = need;
+    workspace_       = std::make_unique<WorkspaceArena>(workspace_bytes_);
+    d_tokens_        = DeviceBuffer(std::size_t(t) * 4);
+    d_positions_     = DeviceBuffer(std::size_t(t) * 4);
+    d_sequences_     = DeviceBuffer(std::size_t(t) * 4);
+    counts_          = DeviceBuffer(std::size_t(c.num_experts) * 4);
+    starts_          = DeviceBuffer(std::size_t(c.num_experts) * 4);
+    sorted_pairs_    = DeviceBuffer(pairs * 4);
+    ids_             = DeviceBuffer(pairs * 4);
+    weights_f_       = DeviceBuffer(pairs * 4);
+    expert_middle_   = DeviceBuffer(pairs * c.moe_intermediate_size * 4);
+    expert_out_f32_  = DeviceBuffer(std::size_t(t) * h * 4);
+    resident_tables_.resize(c.num_hidden_layers);
+    if (model.expert_residency() == ExpertResidency::Device) {
+        for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+            if (!c.moe(i)) { continue; }
+            const std::uint64_t e = c.num_experts;
+            const std::uint64_t w = c.moe_intermediate_size;
+            const std::int64_t rb_gu   = std::int64_t(h) / 32 * 17;
+            const std::int64_t rb_down = std::int64_t(w) / 32 * 17;
+            const auto& lw   = model.weights().layers[i];
+            const auto* gate_base = static_cast<const std::byte*>(lw.gate_up.qdata);
+            const auto* down_base = static_cast<const std::byte*>(lw.down.qdata);
+            if (gate_base == nullptr || down_base == nullptr) {
+                throw std::runtime_error("InfiX: resident expert bank lacks a device pointer");
+            }
+            std::vector<const void*> table(std::size_t(4 * e));
+            for (std::uint64_t x = 0; x < e; ++x) {
+                const std::byte* gate = gate_base + std::int64_t(x * 2 * w) * rb_gu;
+                table[std::size_t(x)]          = gate;
+                table[std::size_t(e + x)]      = gate + std::int64_t(w) * rb_gu;
+                table[std::size_t(2 * e + x)]  = gate;
+                table[std::size_t(3 * e + x)]  = down_base + std::int64_t(x * h) * rb_down;
+            }
+            resident_tables_[i] = DeviceBuffer(table.size() * sizeof(void*));
+            resident_tables_[i].copy_from_host(table.data(), table.size() * sizeof(void*));
+        }
+    } else {
+        std::vector<ExpertDeliveryLayer> layers;
+        for (const auto& bank : model.expert_banks()) { layers.push_back(bank.delivery); }
+        ExpertDeliveryOptions options;
+        options.pair_capacity    = std::uint32_t(std::size_t(options_.prefill_chunk) *
+                                                 c.top_k_experts);
+        options.top_k            = c.top_k_experts;
+        options.cache_bytes      = options_.expert_cache_bytes;
+        options.keep_free_bytes  = options_.expert_keep_free_bytes;
+        options.device_waits     = false;
+        delivery_ = std::make_unique<ExpertDelivery>(device_.rank(0), model.expert_files(),
+                                                     std::move(layers), options);
+        delivery_->prime(nullptr);
+        startup_stats_ = delivery_->stats();
+    }
+}
+
+Executor::~Executor() {
+    if (delivery_) {
+        try { delivery_->drain(); } catch (...) {}
+    }
+    delivery_.reset();
+    if (cublas_ != nullptr) { cublasDestroy(static_cast<cublasHandle_t>(cublas_)); }
+    if (workspace_) { workspace_.reset(); }
+}
+
+void* Executor::alloc(std::size_t bytes) { return workspace_->alloc_bytes(bytes).data; }
+
+const ExecutorOptions& Executor::options() const noexcept { return options_; }
+
+ExecutorMemory Executor::memory() const noexcept {
+    ExecutorMemory out;
+    out.kv_bytes        = kv_bytes_;
+    out.workspace_bytes = workspace_bytes_;
+    out.logits_bytes    = logits_.bytes;
+    out.weights_bytes   = model_.storage_stats().device_bytes(0);
+    out.experts         = delivery_ ? delivery_->memory() : ExpertDeliveryMemory{};
+    return out;
+}
+
+void Executor::reset(std::uint32_t sequence) {
+    if (sequence >= options_.sequences) { throw std::out_of_range("InfixX sequence"); }
+    positions_[sequence] = 0;
+}
+
+std::uint32_t Executor::position(std::uint32_t sequence) const {
+    return positions_.at(sequence);
+}
+
+void Executor::synchronize() const { cuda_check(cudaStreamSynchronize(stream_), "sync"); }
+
+void Executor::check_experts() const {
+    if (delivery_) { delivery_->check(); }
+}
+
+ExpertDeliveryStats Executor::expert_stats() const {
+    if (!delivery_) { return {}; }
+    return delivery_->stats() - startup_stats_;
+}
+
+ExpertDeliveryMemory Executor::expert_memory() const noexcept {
+    return delivery_ ? delivery_->memory() : ExpertDeliveryMemory{};
+}
+
+std::string Executor::expert_description() const {
+    if (!delivery_) { return "routed experts resident on the GPU"; }
+    return "routed experts delivered through ExpertDelivery (" +
+           (model_.expert_residency() == ExpertResidency::Disk ? std::string("disk files")
+                                                               : std::string("pinned host memory and files")) +
+           ")"; 
+}
+
+void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows) {
+    if (sequence >= options_.sequences) { throw std::out_of_range("InfiX sequence"); }
+    if (tokens.empty()) { throw std::invalid_argument("InfiX forward: empty tokens"); }
+    if (logit_rows > options_.max_logit_rows) {
+        throw std::invalid_argument("InfiX forward: more logit rows than allocated");
+    }
+    std::size_t at = 0;
+    logit_rows_    = 0;
+    while (at < tokens.size()) {
+        const std::size_t n = std::min<std::size_t>(options_.prefill_chunk, tokens.size() - at);
+        const bool last     = at + n == tokens.size();
+        const std::uint32_t want = last ? logit_rows : 0;
+        if (want > n) {
+            throw std::invalid_argument("InfiX forward: logit_rows exceeds the last chunk");
+        }
+        process_chunk(sequence, tokens.subspan(at, n), positions_[sequence], want);
+        positions_[sequence] += std::uint32_t(n);
+        at += n;
+    }
+}
+
+void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                             std::uint32_t start_pos, std::uint32_t logit_rows) {
+    const TextConfig& c = model_.config();
+    const int t           = int(tokens.size());
+    const std::int64_t h  = c.hidden_size;
+    const int hidden      = int(h);
+    const int experts     = int(c.num_experts);
+    const int top_k       = int(c.top_k_experts);
+    const int pairs       = t * top_k;
+    const int moe_width   = int(c.moe_intermediate_size);
+    const int shared_width = int(c.shared_intermediate_size);
+    const int dense_width = int(c.intermediate_size);
+    const float eps       = c.rms_norm_eps;
+    // Stage tokens, positions and sequences.
+    std::vector<std::int32_t> h_tokens(t), h_pos(t), h_seq(t, std::int32_t(sequence));
+    for (int i = 0; i < t; ++i) {
+        h_tokens[i] = tokens[std::size_t(i)];
+        h_pos[i]    = std::int32_t(start_pos) + i;
+    }
+    cuda_check(cudaMemcpy(d_tokens_.p, h_tokens.data(), std::size_t(t) * 4,
+                          cudaMemcpyHostToDevice), "tokens copy");
+    cuda_check(cudaMemcpy(d_positions_.p, h_pos.data(), std::size_t(t) * 4,
+                          cudaMemcpyHostToDevice), "positions copy");
+    cuda_check(cudaMemcpy(d_sequences_.p, h_seq.data(), std::size_t(t) * 4,
+                          cudaMemcpyHostToDevice), "sequences copy");
+    workspace_->reset();
+    auto* hbuf     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
+    auto* x        = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
+    std::size_t max_q = 0, max_k = 0, max_v = 0, max_attn = 0;
+    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+        max_q    = std::max<std::size_t>(max_q, std::size_t(c.layer_heads(i)) * c.layer_qk_dim(i));
+        max_k    = std::max<std::size_t>(max_k, std::size_t(c.layer_kv_heads(i)) * c.layer_qk_dim(i));
+        max_v    = std::max<std::size_t>(max_v, std::size_t(c.layer_kv_heads(i)) * c.layer_v_dim(i));
+        max_attn = std::max<std::size_t>(max_attn, std::size_t(c.layer_heads(i)) * c.layer_v_dim(i));
+    }
+    auto* qbuf     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_q * 2));
+    auto* kbuf     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_k * 2));
+    auto* vbuf     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_v * 2));
+    auto* attn_out = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_attn * 2));
+    auto* proj_out = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
+    const std::size_t max_width = std::max<std::size_t>(dense_width, shared_width);
+    auto* gate     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_width * 2));
+    auto* up       = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_width * 2));
+    auto* middle   = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_width * 2));
+    auto* moe_bf16 = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
+    auto* expert_middle = static_cast<float*>(expert_middle_.p);
+    auto* expert_out    = static_cast<float*>(expert_out_f32_.p);
+    auto* ids           = static_cast<std::int32_t*>(ids_.p);
+    auto* route_w       = static_cast<float*>(weights_f_.p);
+    auto* counts        = static_cast<std::int32_t*>(counts_.p);
+    auto* starts        = static_cast<std::int32_t*>(starts_.p);
+    auto* sorted        = static_cast<std::int32_t*>(sorted_pairs_.p);
+    const auto* d_tok   = static_cast<const std::int32_t*>(d_tokens_.p);
+    const auto* d_pos   = static_cast<const std::int32_t*>(d_positions_.p);
+    const auto* d_seq   = static_cast<const std::int32_t*>(d_sequences_.p);
+    const std::int64_t row_bytes_gu   = std::int64_t(hidden) / 32 * 17;
+    const std::int64_t row_bytes_down = std::int64_t(moe_width) / 32 * 17;
+    const std::uint64_t table_stride  = std::uint64_t(experts);
+    kernels::embed(static_cast<const __nv_bfloat16*>(model_.weights().token_embedding.qdata),
+                   d_tok, t, hidden, hbuf, stream_);
+    const auto W = [&](const Weight& w) {
+        return static_cast<const __nv_bfloat16*>(w.qdata);
+    };
+    for (std::uint32_t li = 0; li < c.num_hidden_layers; ++li) {
+        const LayerWeights& lw = model_.weights().layers[li];
+        LayerCache& lc         = cache_[li];
+        const int heads        = int(c.layer_heads(li));
+        const int kv_heads     = int(c.layer_kv_heads(li));
+        const int qk_dim       = int(c.layer_qk_dim(li));
+        const int v_dim        = int(c.layer_v_dim(li));
+        const int rotary_dim   = int(c.layer_rotary_dim(li));
+        kernels::rmsnorm_bf16(hbuf, model_.vector(lw.input_norm), hidden, t, eps, x, stream_);
+        kernels::linear_bf16(x, W(lw.attention.query), qbuf, t, heads * qk_dim, hidden, cublas_,
+                             stream_);
+        kernels::linear_bf16(x, W(lw.attention.key), kbuf, t, kv_heads * qk_dim, hidden, cublas_,
+                             stream_);
+        kernels::linear_bf16(x, W(lw.attention.value), vbuf, t, kv_heads * v_dim, hidden, cublas_,
+                             stream_);
+        kernels::QkvPostArgs qa;
+        qa.q_in          = qbuf;
+        qa.k_in          = kbuf;
+        qa.v_in          = vbuf;
+        qa.q_norm        = model_.vector(lw.attention.query_norm);
+        qa.k_norm        = model_.vector(lw.attention.key_norm);
+        qa.q_out         = qbuf;
+        qa.k_cache       = static_cast<__nv_bfloat16*>(lc.k.p);
+        qa.v_cache       = static_cast<__nv_bfloat16*>(lc.v.p);
+        qa.sequences     = d_seq;
+        qa.positions     = d_pos;
+        qa.tokens        = t;
+        qa.query_heads   = heads;
+        qa.kv_heads      = kv_heads;
+        qa.qk_dim        = qk_dim;
+        qa.v_dim         = v_dim;
+        qa.rotary_dim    = rotary_dim;
+        qa.rope_theta    = c.layer_rope_theta(li);
+        qa.eps           = eps;
+        qa.k_head_stride = lc.k_head_stride;
+        qa.k_seq_stride  = lc.k_seq_stride;
+        qa.v_head_stride = lc.v_head_stride;
+        qa.v_seq_stride  = lc.v_seq_stride;
+        qa.slots         = lc.slots;
+        qa.ring          = lc.ring;
+        kernels::qkv_post(qa, stream_);
+        kernels::AttentionArgs aa;
+        aa.q             = qbuf;
+        aa.out           = attn_out;
+        aa.k_cache       = static_cast<const __nv_bfloat16*>(lc.k.p);
+        aa.v_cache       = static_cast<const __nv_bfloat16*>(lc.v.p);
+        aa.sequences     = d_seq;
+        aa.positions     = d_pos;
+        aa.sinks         = model_.vector(lw.attention.sinks);
+        aa.rows          = t;
+        aa.query_heads   = heads;
+        aa.kv_heads      = kv_heads;
+        aa.qk_dim        = qk_dim;
+        aa.v_dim         = v_dim;
+        aa.k_head_stride = lc.k_head_stride;
+        aa.k_seq_stride  = lc.k_seq_stride;
+        aa.v_head_stride = lc.v_head_stride;
+        aa.v_seq_stride  = lc.v_seq_stride;
+        aa.slots         = lc.slots;
+        aa.ring          = lc.ring;
+        aa.window        = lc.window;
+        aa.scale         = 1.0f / std::sqrt(float(qk_dim));
+        kernels::attention(aa, stream_);
+        kernels::linear_bf16(attn_out, W(lw.attention.output), proj_out, t, hidden, heads * v_dim,
+                             cublas_, stream_);
+        kernels::add_bf16(hbuf, proj_out, std::int64_t(t) * h, stream_);
+        kernels::rmsnorm_bf16(hbuf, model_.vector(lw.ffn_norm), hidden, t, eps, x, stream_);
+        if (!c.moe(li)) {
+            kernels::linear_bf16(x, W(lw.dense_gate), gate, t, dense_width, hidden, cublas_,
+                                 stream_);
+            kernels::linear_bf16(x, W(lw.dense_up), up, t, dense_width, hidden, cublas_, stream_);
+            kernels::clamped_swiglu_bf16(gate, up, dense_width, t, c.swiglu_limit_shared, middle,
+                                         stream_);
+            kernels::linear_bf16(middle, W(lw.dense_down), proj_out, t, hidden, dense_width,
+                                 cublas_, stream_);
+            kernels::add_bf16(hbuf, proj_out, std::int64_t(t) * h, stream_);
+            continue;
+        }
+        // Shared expert.
+        kernels::linear_bf16(x, W(lw.shared_gate), gate, t, shared_width, hidden, cublas_, stream_);
+        kernels::linear_bf16(x, W(lw.shared_up), up, t, shared_width, hidden, cublas_, stream_);
+        kernels::clamped_swiglu_bf16(gate, up, shared_width, t, c.swiglu_limit_shared, middle,
+                                     stream_);
+        kernels::linear_bf16(middle, W(lw.shared_down), proj_out, t, hidden, shared_width, cublas_,
+                             stream_);
+        // Routed experts.
+        kernels::router_topk(x, model_.vector(lw.router), model_.vector(lw.router_bias), t, hidden,
+                             experts, top_k, c.routed_scaling_factor, ids, route_w, stream_);
+        kernels::route_group(ids, pairs, experts, counts, starts, sorted, stream_);
+        const void* const* tables = nullptr;
+        if (delivery_) {
+            const std::size_t layer = std::size_t(lw.delivery_layer);
+            delivery_->begin(layer, ids, std::uint32_t(pairs), stream_);
+            delivery_->await(stream_);
+            tables = delivery_->tables(layer);
+        } else {
+            tables = static_cast<const void* const*>(resident_tables_[li].p);
+        }
+        cuda_check(cudaMemsetAsync(expert_out, 0, std::size_t(t) * h * 4, stream_),
+                   "expert memset");
+        kernels::moe_gate_up(x, t, hidden, moe_width, top_k, c.swiglu_limit, tables,
+                             tables + table_stride, row_bytes_gu, experts, counts, starts, sorted,
+                             expert_middle, stream_);
+        kernels::moe_down(tables + 3 * table_stride, row_bytes_down, experts, hidden, moe_width,
+                          top_k, counts, starts, sorted, expert_middle, route_w, expert_out,
+                          stream_);
+        kernels::f32_to_bf16(expert_out, moe_bf16, std::int64_t(t) * h, stream_);
+        kernels::add_bf16(moe_bf16, proj_out, std::int64_t(t) * h, stream_);
+        kernels::add_bf16(hbuf, moe_bf16, std::int64_t(t) * h, stream_);
+    }
+    kernels::rmsnorm_bf16(hbuf, model_.vector(model_.weights().final_norm), hidden, t, eps, x,
+                          stream_);
+    if (logit_rows > 0) {
+        const int rows = int(logit_rows);
+        const auto* head_x = x + std::int64_t(t - rows) * h;
+        kernels::linear_bf16(head_x, W(model_.weights().output_head),
+                             static_cast<__nv_bfloat16*>(logits_.p), rows, int(c.vocab_size), hidden,
+                             cublas_, stream_);
+        logit_rows_ = logit_rows;
+    }
+}
+
+} // namespace ninfer::models::infix_v1
