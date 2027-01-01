@@ -55,6 +55,9 @@ public:
 private:
     [[nodiscard]] std::string describe() const;
 
+    // Captured waits for preparation use cuStreamWaitValue32 on Mailbox::ready rather than a
+    // polling kernel (NINFER_HANDSHAKE_STREAM_WAIT=0 restores the kernel).
+    bool stream_wait_ = true;
     void* host_ = nullptr;
     void* device_ = nullptr;
     std::uint32_t* sequence_ = nullptr;

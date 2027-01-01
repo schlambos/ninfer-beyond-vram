@@ -263,12 +263,13 @@ struct Core : Products {
     // Where the sequences' caches cannot all reach max_context, the device bytes they share
     // (Options::share_context); 0 otherwise.
     std::uint64_t shared = 0;
-    static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
-    // What the device keeps free beside the planned memory, as the other own families do: room for
-    // the CUDA graphs where this run captures them, else for the kernels CUDA loads at their first
-    // launch (lazy module loading), which a prompt or reply reaches after startup.
-    static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
-    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+    // FP8 MQA KV grows ~0.4 MiB per 1,000 tokens; 64 MiB headroom covers ~160K tokens before
+    // make_room shrinks the elastic expert cache, reclaiming 192 MiB for expert slots on 8 GiB cards.
+    static constexpr std::size_t kKvHeadroom = std::size_t(64) << 20;
+    // What the device keeps free beside the planned memory: room for CUDA graphs or lazy kernel
+    // loading. Reclaiming excess reserve (320 -> 128 MiB) feeds ~60 extra MXFP4 expert cache slots.
+    static constexpr std::size_t kGraphReserve  = std::size_t(128) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(128) << 20;
     [[nodiscard]] std::size_t launch_reserve() const {
         return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }

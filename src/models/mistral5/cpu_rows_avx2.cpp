@@ -32,11 +32,56 @@ struct ScaledCodes {
 constexpr ScaledCodes kScaledCodes;
 
 // For one input, decode both signs with a byte shuffle before widening. F16C widens the scaled
-// codes; a scale outside the exact range multiplies them in FP32.
+// codes; a scale outside the exact range multiplies them in FP32. Processes two rows per pass
+// to reuse the loaded activation block across both rows (bit-exact with single-row order).
 void single(const CpuRowsCall& call) {
-    const __m128i mask = _mm_set1_epi8(15);
-    rows<1>(call, [&](const std::uint8_t* w, float* sums) {
-        __m256 acc[4] = {};
+    const __m128i mask        = _mm_set1_epi8(15);
+    const __m128i zero        = _mm_setzero_si128();
+    const std::int64_t stride = std::int64_t(call.k / 32) * kMxfp4Block;
+    const float* const x0     = call.x[0];
+    int r                     = call.begin;
+    for (; r + 1 < call.end; r += 2) {
+        const std::uint8_t* w0 = call.weights + std::int64_t(r) * stride;
+        const std::uint8_t* w1 = w0 + stride;
+        __m256 acc0[4] = {}, acc1[4] = {};
+        for (int at = 0; at < call.k; at += 32, w0 += kMxfp4Block, w1 += kMxfp4Block) {
+            const __m256 xv0 = _mm256_loadu_ps(x0 + at);
+            const __m256 xv1 = _mm256_loadu_ps(x0 + at + 8);
+            const __m256 xv2 = _mm256_loadu_ps(x0 + at + 16);
+            const __m256 xv3 = _mm256_loadu_ps(x0 + at + 24);
+            const auto accum = [&](const std::uint8_t* w, __m256 (&acc)[4]) {
+                const __m128i values =
+                    _mm_load_si128(reinterpret_cast<const __m128i*>(kScaledCodes.bytes[w[0]]));
+                const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1));
+                const __m128i lo    = _mm_shuffle_epi8(values, _mm_and_si128(codes, mask));
+                const __m128i hi =
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
+                const auto add = [&](const auto& scaled) {
+                    acc[0] = _mm256_fmadd_ps(
+                        scaled(_mm256_cvtph_ps(_mm_unpacklo_epi8(zero, lo))), xv0, acc[0]);
+                    acc[2] = _mm256_fmadd_ps(
+                        scaled(_mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi))), xv2, acc[2]);
+                    acc[1] = _mm256_fmadd_ps(
+                        scaled(_mm256_cvtph_ps(_mm_unpackhi_epi8(zero, lo))), xv1, acc[1]);
+                    acc[3] = _mm256_fmadd_ps(
+                        scaled(_mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi))), xv3, acc[3]);
+                };
+                if (w[0] >= kExactFirst && w[0] <= kExactLast) [[likely]] {
+                    add([](__m256 value) { return value; });
+                } else {
+                    const __m256 scale = _mm256_set1_ps(block_scale(w[0]));
+                    add([&](__m256 value) { return _mm256_mul_ps(value, scale); });
+                }
+            };
+            accum(w0, acc0);
+            accum(w1, acc1);
+        }
+        call.out[0][r]     = tree(_mm256_add_ps(acc0[0], acc0[2]), _mm256_add_ps(acc0[1], acc0[3]));
+        call.out[0][r + 1] = tree(_mm256_add_ps(acc1[0], acc1[2]), _mm256_add_ps(acc1[1], acc1[3]));
+    }
+    for (; r < call.end; ++r) {
+        const std::uint8_t* w = call.weights + std::int64_t(r) * stride;
+        __m256 acc[4]         = {};
         for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
             const __m128i values =
                 _mm_load_si128(reinterpret_cast<const __m128i*>(kScaledCodes.bytes[w[0]]));
@@ -47,13 +92,12 @@ void single(const CpuRowsCall& call) {
             const auto add = [&](const auto& scaled) {
                 for (int h = 0; h < 2; ++h) {
                     const auto expand = [&](const __m128i bytes) {
-                        const __m128i zero = _mm_setzero_si128();
                         return scaled(_mm256_cvtph_ps(h ? _mm_unpackhi_epi8(zero, bytes)
                                                         : _mm_unpacklo_epi8(zero, bytes)));
                     };
-                    const float* x = call.x[0] + at + 8 * h;
+                    const float* x = x0 + at + 8 * h;
                     acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
-                    acc[2 + h] = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
+                    acc[2 + h]     = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
                 }
             };
             if (w[0] >= kExactFirst && w[0] <= kExactLast) [[likely]] {
@@ -63,8 +107,13 @@ void single(const CpuRowsCall& call) {
                 add([&](__m256 value) { return _mm256_mul_ps(value, scale); });
             }
         }
-        sums[0] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
-    });
+        call.out[0][r] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+    }
+    for (int i = call.begin; i < call.end; i += 8) {
+        __m256 x = _mm256_loadu_ps(call.out[0] + i);
+        if (call.activate) { x = clamped_relu2(x); }
+        _mm256_storeu_ps(call.out[0] + i, to_bf16(x));
+    }
 }
 
 template <int C>
@@ -116,7 +165,13 @@ void cpu_tiles_avx2(const CpuRowsCall& call) {
     const int blocks     = call.k / 32;
     alignas(32) float acc[32][kDownTile];
     alignas(32) float scales[kDownTile];
-    std::vector<std::uint32_t> active(static_cast<std::size_t>(blocks));
+    std::uint32_t active_stack[256];
+    std::vector<std::uint32_t> active_heap;
+    std::uint32_t* active = active_stack;
+    if (blocks > 256) {
+        active_heap.resize(static_cast<std::size_t>(blocks));
+        active = active_heap.data();
+    }
     for (int c = 0; c < call.columns; ++c) {
         const float* x = call.x[c];
         for (int b = 0; b < blocks; ++b) {
