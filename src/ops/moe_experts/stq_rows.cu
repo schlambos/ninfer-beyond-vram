@@ -731,6 +731,7 @@ void launch_matrix(const CallOf<kBits>& c, cudaStream_t stream) {
 } // namespace
 
 StqRowsRoute stq_rows_route(int pairs) {
+    if (pairs <= 128) { return StqRowsRoute::Simt; }
     const bool cores              = tensor_cores();
     const std::string_view routed = device_route_schedule("moe_stq_rows", pairs);
     if (routed == "simt") { return StqRowsRoute::Simt; }
