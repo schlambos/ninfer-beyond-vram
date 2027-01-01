@@ -846,6 +846,29 @@ void exl3_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weight
                 exl3_moe_type_supported(banks.down.format),
             "EXL3 experts need supported gate/up/down formats");
     const auto* x = static_cast<const __nv_bfloat16*>(stage.routed);
+    if (stage.tokens >= 2048) {
+        auto scope = workspace.scope();
+        const std::int32_t pairs = stage.tokens * g.top;
+        const auto* own = static_cast<const std::int32_t*>(ids.data);
+        const auto routing = gguf::moe_sort_routes(
+            own, pairs, banks.experts,
+            workspace.alloc_bytes(gguf::moe_routing_bytes(banks.experts, pairs)).data, stream);
+        void* scratch = workspace.alloc_bytes(
+            exl3_moe_prefill_scratch_bytes(g.hidden, g.width)).data;
+        const auto* w_ptr = static_cast<const float*>(weights.data);
+        unsigned long long* fixed_dst =
+            to == detail::SumTo::AddFixed ? static_cast<unsigned long long*>(out) : nullptr;
+        float* fp32_dst =
+            to == detail::SumTo::Values ? static_cast<float*>(out) : nullptr;
+        exl3_moe_prefill_fp16(g.hidden, g.width, g.top, banks.experts, banks.gate.format,
+                              banks.up.format, banks.down.format,
+                              reinterpret_cast<const void* const*>(banks.gate.experts),
+                              reinterpret_cast<const void* const*>(banks.up.experts),
+                              reinterpret_cast<const void* const*>(banks.down.experts),
+                              routing.bounds, routing.sorted, routing.active, routing.active_count,
+                              stage.tokens, x, w_ptr, fixed_dst, fp32_dst, scratch, stream);
+        return;
+    }
     for (std::int32_t first = 0; first < stage.tokens; first += kExl3Tokens) {
         auto scope                = workspace.scope();
         const std::int32_t tokens = std::min(kExl3Tokens, stage.tokens - first);
@@ -906,10 +929,16 @@ std::size_t moe_experts_exl3_workspace_bytes(std::int32_t hidden, std::int32_t e
     const Shape g = shape_of(hidden, top);
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::I64, {g.hidden, tokens});
-    const std::int32_t pairs = std::min(tokens, kExl3Tokens) * g.top;
-    (void)layout.alloc_bytes(gguf::moe_routing_bytes(experts, pairs));
-    (void)layout.alloc(DType::FP32, {g.hidden, pairs});
-    (void)layout.alloc_bytes(exl3_moe_scratch_bytes(pairs, experts, g.hidden, g.width));
+    if (tokens >= 2048) {
+        const std::int32_t full_pairs = tokens * g.top;
+        (void)layout.alloc_bytes(gguf::moe_routing_bytes(experts, full_pairs));
+        (void)layout.alloc_bytes(exl3_moe_prefill_scratch_bytes(g.hidden, g.width));
+    } else {
+        const std::int32_t pairs = std::min(tokens, kExl3Tokens) * g.top;
+        (void)layout.alloc_bytes(gguf::moe_routing_bytes(experts, pairs));
+        (void)layout.alloc(DType::FP32, {g.hidden, pairs});
+        (void)layout.alloc_bytes(exl3_moe_scratch_bytes(pairs, experts, g.hidden, g.width));
+    }
     if (tokens <= kVectorTokens) {
         (void)layout.alloc_bytes(moe_experts_gguf_shared_workspace_bytes(tokens));
     }

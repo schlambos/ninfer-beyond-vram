@@ -293,13 +293,16 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
                 preloaded = true;
             }
         }
-    } else if ((int) by < ng) {
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    else if ((int) by < ng) {
         const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
         const char* t0 = (const char*) (gptr[g0]) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
     }
+#endif
     pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
         const int g = a.grp_idx ? a.grp_idx[bi] : bi;
@@ -319,6 +322,101 @@ exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[N > 0 ? NWARP : 1][2][4][32];
     exl3_rows_stage<K2, N, NWARP>(a, blockIdx.x, blockIdx.y, part, wsmem);
+}
+
+
+// Dedicated NARROW (nc <= 4) 2-band fused mul1 kernel: eliminates the NARROW=false register bloat
+// (140 -> ~80 regs), reuses transformed activations 2x across two consecutive 16-row bands (32 rows/block),
+// and preserves the exact FP32 accumulation order per row.
+template<int K2, int NWARP, int MINBLK>
+__global__ void __launch_bounds__(32 * NWARP, MINBLK)
+exl3_rows_narrow_band2_kernel(RowsArgs a) {
+    __shared__ float part[NWARP][2][4][16];
+    const int bands2 = a.n_out / 32;
+    const int m = (int) blockIdx.x / bands2;
+    const int band0 = 2 * ((int) blockIdx.x % bands2);
+    const unsigned long long* gptr = (m && a.grp_ptr_b) ? a.grp_ptr_b : a.grp_ptr;
+    const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
+                    a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
+    float* om = a.out + (size_t) m * a.cap * a.n_out;
+    const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = a.n_in / kHad;
+    const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
+    const int kt_n = a.n_in / 16;
+    constexpr int W = tile_words<K2, 0>();
+    using LW = LaneWin<K2, 0>;
+    const LW lw(lane);
+    const int gid = lane >> 2, tig = lane & 3;
+    const int eb = gid & 3, ec0 = (2 * tig) & 3, ec1 = ec0 + 1;
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int bi = (int) blockIdx.y; bi < ng; bi += (int) gridDim.y) {
+        const int g = a.grp_idx ? a.grp_idx[bi] : bi;
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        const int nc = e1 - e0;
+        if (nc <= 0) continue;
+        const size_t bstride = (size_t) kt_n * W;
+        const uint32_t* t0 = (const uint32_t*) (gptr[g]) + (size_t) band0 * bstride;
+        const uint32_t* t1 = t0 + bstride;
+        const size_t xrow = (size_t) (e0 + min(eb, nc - 1)) * a.n_in;
+        const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? xm.lo : xm.hi) + xrow) + tig;
+        const float* __restrict__ inv0 = xm.inv + (size_t) (e0 + min(ec0, nc - 1)) * nb;
+        const float* __restrict__ inv1 = xm.inv + (size_t) (e0 + min(ec1, nc - 1)) * nb;
+        float rh0[4] = {0.f, 0.f, 0.f, 0.f}, rh1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            const uint32_t* __restrict__ tb0 = t0 + (size_t) (8 * b) * W;
+            const uint32_t* __restrict__ tb1 = t1 + (size_t) (8 * b) * W;
+            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+            float dh0[4] = {0.f, 0.f, 0.f, 0.f}, dh1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint2 h = __ldg(xh + 32 * b + 4 * i);
+                uint32_t w0[LW::NW], w1[LW::NW], st[8], af[4];
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(tb0 + i * W + lw.idx[j]);
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w1[j] = __ldg(tb1 + i * W + lw.idx[j]);
+                lw.states(w0, st);
+                tile_frag<K2, 0>(st, af);
+                mma16816(dh0, af, h.x, h.y);
+                lw.states(w1, st);
+                tile_frag<K2, 0>(st, af);
+                mma16816(dh1, af, h.x, h.y);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float sc = (j & 1) ? s1 : s0;
+                rh0[j] = fmaf(dh0[j], sc, rh0[j]);
+                rh1[j] = fmaf(dh1[j], sc, rh1[j]);
+            }
+        }
+        float r0[4], r1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r0[j] = rh0[j] + __shfl_xor_sync(0xffffffffu, rh0[j], 2);
+            r1[j] = rh1[j] + __shfl_xor_sync(0xffffffffu, rh1[j], 2);
+        }
+        if (tig < 2) {
+            if (ec0 < nc) {
+                part[warp][0][ec0][gid] = r0[0]; part[warp][0][ec0][gid + 8] = r0[2];
+                part[warp][1][ec0][gid] = r1[0]; part[warp][1][ec0][gid + 8] = r1[2];
+            }
+            if (ec1 < nc) {
+                part[warp][0][ec1][gid] = r0[1]; part[warp][0][ec1][gid + 8] = r0[3];
+                part[warp][1][ec1][gid] = r1[1]; part[warp][1][ec1][gid + 8] = r1[3];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < 32 * nc) {
+            const int c = threadIdx.x >> 5, b2 = (threadIdx.x >> 4) & 1, o = threadIdx.x & 15;
+            float v = part[0][b2][c][o];
+#pragma unroll
+            for (int ww = 1; ww < NWARP; ++ww) v += part[ww][b2][c][o];
+            om[(size_t) (e0 + c) * a.n_out + 16 * (band0 + b2) + o] = v;
+        }
+        if (bi + (int) gridDim.y < ng) __syncthreads();
+    }
 }
 
 }  // namespace

@@ -9357,8 +9357,8 @@ struct Executor::Impl {
     // [hidden, T] contiguous) after the routed call, which left it out. Its gate and up and their
     // updates in FP32, the activation in BF16, the down and its update in FP32
     // (ops::moe_experts_add_scaled).
-    void add_shared_expert(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
-                           const Tensor& score, Tensor& y) {
+    void compute_shared_expert(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
+                               Tensor& expert) {
         const SharedExpertPlan& p = plan.shared_expert.value();
         WorkspaceArena& ws        = *rank.workspace;
         const cudaStream_t s      = rank.stream;
@@ -9386,13 +9386,22 @@ struct Executor::Impl {
         }
         Tensor activation = ws.alloc(DType::BF16, {p.gate.rows, t});
         ops::silu_mul(gate, up, activation, s);
-        Tensor expert = ws.alloc(DType::FP32, {p.down.rows, t});
         project(p.down, activation, expert, ws, s);
         if (const LoraPlan* down = plan.update(LoopLoraRole::SharedDown)) {
             std::array<std::int32_t, 1> offset{};
             const Tensor u = project_updates(std::span(&down, 1), activation, ws, s, offset);
             ops::lowrank_expand_add(u, 0, down->up, down->gate, expert, s);
         }
+    }
+
+    void add_shared_expert(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
+                           const Tensor& score, Tensor& y) {
+        const SharedExpertPlan& p = plan.shared_expert.value();
+        WorkspaceArena& ws        = *rank.workspace;
+        const cudaStream_t s      = rank.stream;
+        auto scope                = ws.scope();
+        Tensor expert             = ws.alloc(DType::FP32, {p.down.rows, mixed.ne[1]});
+        compute_shared_expert(plan, rank, mixed, expert);
         ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
@@ -9451,7 +9460,7 @@ struct Executor::Impl {
             }
             return;
         }
-        run_routed(plan, rank, t, index);
+        if (run_routed(plan, rank, t, index)) { return; }
         if (!plan.own_shared() || plan.fused_shared(t)) { return; }
         const auto h = static_cast<std::int32_t>(config.hidden_size);
         Tensor y(rank.y, DType::FP32, {h, t});
@@ -9472,7 +9481,7 @@ struct Executor::Impl {
 
     // The call's routing and routed experts into rank.y, with the shared expert unless the plan
     // runs its own (add_shared_expert).
-    void run_routed(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
+    bool run_routed(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
         const MoePlan& m     = plan.moe;
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
@@ -9527,19 +9536,19 @@ struct Executor::Impl {
                 m.native->shared_gate.view(), m.native->shared_up.view(),
                 m.native->shared_down.view(), m.native->experts};
             ops::moe_experts_native(mixed, ids, weights, with_shared, banks, nullptr, ws, y, s);
-            return;
+            return false;
         }
         if (m.native) {
             Tensor y(rank.y, DType::FP32, {h, t});
             if (hybrid) {
                 hybrid->run(hybrid_layers[layer], mixed, ids, weights, with_shared,
                             m.native->banks(), t == 1 || verifying, ws, y);
-                return;
+                return false;
             }
             auto scope = ws.scope();
             ops::moe_experts_native(mixed, ids, weights, with_shared, m.native->banks(), nullptr, ws,
                                     y, s);
-            return;
+            return false;
         }
         if (served_by_misses(t) && !stream_prefetched(index)) {
             // The cached pairs run at once; the missing experts arrive (or the CPU computes them)
@@ -9548,7 +9557,7 @@ struct Executor::Impl {
             auto scope      = ws.scope();
             if (m.latent) {
                 run_latent_misses(m, rank, t, layer, mixed, ids, weights, shared, y);
-                return;
+                return false;
             }
             // The CPU's experts read what the device's read.
             Tensor read = mixed;
@@ -9578,7 +9587,7 @@ struct Executor::Impl {
                                                        computed, weights, s);
                 }
                 ops::moe_experts_gguf_finish(stage, y, s);
-                return;
+                return false;
             }
             if (ops::moe_experts_gguf_decode_supported(m.banks(), t)) {
                 const auto state = ops::moe_experts_gguf_decode_begin(
@@ -9589,13 +9598,21 @@ struct Executor::Impl {
                 ops::moe_experts_gguf_decode_finish(state, call.cached_ids, &call.missing_ids,
                                                     weights, m.banks(), &call.missing_banks,
                                                     call.products, call.pairs, call.count, y, s);
-                return;
+                return false;
             }
             const auto stage = ops::moe_experts_gguf_begin(
                 mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block, m.banks().stq,
                 m.banks().exl3);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
+            // Overlap own_shared compute with in-flight H2D miss copies before misses->await()!
+            const bool overlap_shared = plan.own_shared() && !plan.fused_shared(t);
+            Tensor shared_out;
+            if (overlap_shared) {
+                shared_out = ws.alloc(DType::FP32, {h, t});
+                compute_shared_expert(plan, rank, Tensor(rank.mixed, DType::BF16, {h, t}),
+                                      shared_out);
+            }
             misses->await(layer, s);
             ops::moe_experts_gguf_add(stage, mixed, call.missing_ids, weights, nullptr,
                                       call.missing_banks, ws, s);
@@ -9604,13 +9621,17 @@ struct Executor::Impl {
                                                    call.max_products, weights, s);
             }
             ops::moe_experts_gguf_finish(stage, y, s);
-            return;
+            if (overlap_shared) {
+                ops::moe_experts_add_scaled(shared_out, shared, y, s);
+                return true;
+            }
+            return false;
         }
         // The slot pools are sized for the text layers' experts (the MTP block's calls, a draft
         // step's, take the vector products).
         if (t > kVectorTokens && !slot_pools.empty() && index < layers.size() &&
             run_through_slots(plan, rank, mixed, index, ids, weights, with_shared)) {
-            return;
+            return false;
         }
         // The stream has no entry for an MTP block that runs from its device banks.
         if (stream && (layer < text_experts() || mtp_expert_layer()) &&
@@ -9626,7 +9647,7 @@ struct Executor::Impl {
                 mixed, ids, shared, banks, ws, s, t <= kVectorTokens ? &rank.side : nullptr);
             ops::moe_latent_gguf_add(stage, ids, weights, banks, ws, s);
             ops::moe_latent_gguf_finish(stage, banks, ws, y, s);
-            return;
+            return false;
         }
         if (ops::moe_experts_gguf_decode_supported(m.banks(), t)) {
             // The shared expert on the side stream beside the routed pairs, as with staged misses.
@@ -9634,7 +9655,7 @@ struct Executor::Impl {
                 mixed, ids, with_shared, m.banks(), ws, s, &rank.side, open);
             ops::moe_experts_gguf_decode_finish(state, ids, nullptr, weights, m.banks(), nullptr,
                                                 nullptr, nullptr, nullptr, y, s);
-            return;
+            return false;
         }
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
         // decode kernels: calls of the wide form where the device takes it, else of up to
@@ -9673,9 +9694,10 @@ struct Executor::Impl {
                                                     m.banks(), nullptr, nullptr, nullptr, nullptr,
                                                     group_y, s);
             }
-            return;
+            return false;
         }
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
+        return false;
     }
 
     // Whether the running span's stream made text call `index`'s every expert resident ahead of
