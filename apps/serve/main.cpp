@@ -6,7 +6,6 @@
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
-#include "serve/dexter_server.h"
 #include "serve/model_catalog.h"
 #include "serve/model_registry.h"
 #include "serve/operational_log.h"
@@ -222,51 +221,6 @@ std::string binary_identity() {
 
 // An action model (DexterPolicy) answers observations, not prompts: it has an Engine and a server
 // of its own.
-int serve_actions(const ninfer::serve::ServeOptions& options,
-                  const std::shared_ptr<spdlog::logger>& logger,
-                  ninfer::product::StartupLogRenderer& startup_log,
-                  const ninfer::serve::OperationalLog& operational_log, StopControl& stop_control) {
-    bool serving = false;
-    try {
-        ninfer::serve::require_action_options(options);
-        ninfer::serve::DexterServer server(options, logger);
-        if (!server.bind()) {
-            operational_log.bind_failure(options.host, options.port);
-            return 1;
-        }
-        logger->info("build {} ({})", options.build_version, options.build_toolchain);
-        std::optional<ninfer::ActionEngine> engine;
-        try {
-            engine.emplace(ninfer::ActionEngineOptions{
-                .artifact_path       = options.artifact_path,
-                .device              = options.device,
-                .gpu_clock_floor_mhz = options.gpu_clock_floor_mhz,
-                .startup_observer    = startup_log.observer(),
-                .diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger)});
-        } catch (const std::exception& exception) {
-            startup_log.report_error(exception.what(), "--max-concurrency");
-            return 1;
-        }
-        startup_log.engine_ready(engine->load_summary());
-        const std::string model_id =
-            ninfer::serve::resolve_public_model_id(options, engine->load_summary().model_name);
-        const ServingScope serving_scope(stop_control, server);
-        serving = true;
-        operational_log.server_ready(options.host, options.port, model_id,
-                                     !options.api_key.empty());
-        logger->info("Dexter clients connect to ws://{}:{}/ws",
-                     options.host == "0.0.0.0" ? "127.0.0.1" : options.host, options.port);
-        if (!server.listen(*engine, model_id)) {
-            operational_log.listen_failure(options.host, options.port);
-            return 1;
-        }
-        operational_log.server_stopped();
-        return 0;
-    } catch (const std::exception& exception) {
-        operational_log.server_failure(serving, exception.what());
-        return 1;
-    }
-}
 
 // A models directory holds n-gram and Engram tables beside the models that name them. A file whose
 // header does not read counts as a model, whose load then says what is wrong with it.
@@ -380,9 +334,7 @@ int main(int argc, char** argv) {
                  std::_Exit(130);
              }});
     const StopEvents stop_events(stop_control);
-    if (!options.router() && ninfer::ActionEngine::accepts(options.artifact_path)) {
-        return serve_actions(options, logger, startup_log, operational_log, stop_control);
-    }
+
     if (options.memory_plan) {
         logger->info("build {} ({})", options.build_version, options.build_toolchain);
         try {

@@ -343,9 +343,4 @@ list(LENGTH _ninfer_small_t_i8_sm70_sources _ninfer_small_t_i8_volta)
 math(EXPR NINFER_SMALL_T_I8_INSTANTIATIONS
   "${_ninfer_small_t_i8_tiered} + ${_ninfer_small_t_i8_pascal} + ${_ninfer_small_t_i8_volta}")
 
-# The fast NVFP4 prompt kernel runs QK on block-scaled FP4 Tensor Cores (kind::mxf4nvf4), which
-# only Blackwell has: a build with 120a carries it, and only a card running the 120a code takes it.
-if(NINFER_ARCH_BLACKWELL)
-  target_sources(ninfer_ops PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/prompt_fast.cu")
-endif()
+# Blackwell-only NVFP4 fast prompt kernel removed on nbv-trunk (fleet targets sm_75/86/89).
