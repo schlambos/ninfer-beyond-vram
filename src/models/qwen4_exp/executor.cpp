@@ -10429,7 +10429,9 @@ struct Executor::Impl {
         // sequence replays its graphs while its experts take the vector products. Native host
         // experts coordinate with their supervisor through captured handshakes.
         // Staged misses keep disk experts' decode and verification free of host synchronization.
-        const bool host_free = !stream || misses;
+        // Misses the calling thread serves (ExpertMisses::host_driven) need an eager pass.
+        const bool host_free = (!stream || misses) && !(misses && misses->host_driven() &&
+                                                        served_by_misses(t));
         // A K/V-only pass runs eagerly: the decode graphs end in the head.
         const bool decode_graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
                                   branch_origin == nullptr && !kv_only_pass &&
