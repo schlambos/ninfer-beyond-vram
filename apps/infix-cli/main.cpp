@@ -131,6 +131,8 @@ void usage() {
         "  --expert-cache-mib N       device expert cache budget (host/disk)\n"
         "  --expert-host-mib N        pinned host expert cap\n"
         "  --expert-locked-mib N      locked host cap\n"
+        "  --expert-keep-free-mib N   device bytes left free beside the expert banks (default 256)\n"
+        "  --host-embedding           keep the token embedding in host memory, not VRAM\n"
         "  --logits-file PATH         write float32 logits of the prompt's last token\n"
         "  --out-tokens-file PATH     write generated token ids\n";
 }
@@ -140,6 +142,7 @@ void usage() {
 int main(int argc, char** argv) {
     std::string model_path, prompt_file, prompt_inline, experts = "device";
     std::string logits_file, tokens_file;
+    bool host_embedding = false;
     int max_new = 8;
     float temperature = 0.0f, top_p = 1.0f;
     int top_k          = 0;
@@ -147,7 +150,7 @@ int main(int argc, char** argv) {
     std::uint64_t seed = 1;
     std::uint32_t max_context   = 4096;
     std::uint32_t prefill_chunk = 256;
-    std::optional<std::uint64_t> cache_mib, host_mib, locked_mib;
+    std::optional<std::uint64_t> cache_mib, host_mib, locked_mib, keep_free_mib;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -171,6 +174,8 @@ int main(int argc, char** argv) {
             else if (arg == "--expert-cache-mib") { cache_mib = std::stoull(next()); }
             else if (arg == "--expert-host-mib") { host_mib = std::stoull(next()); }
             else if (arg == "--expert-locked-mib") { locked_mib = std::stoull(next()); }
+            else if (arg == "--expert-keep-free-mib") { keep_free_mib = std::stoull(next()); }
+            else if (arg == "--host-embedding") { host_embedding = true; }
             else if (arg == "--logits-file") { logits_file = next(); }
             else if (arg == "--out-tokens-file") { tokens_file = next(); }
             else { usage(); throw std::runtime_error("unknown option " + arg); }
@@ -202,6 +207,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--experts must be device, host or disk");
         }
         if (host_mib) { load.expert_host_bytes = *host_mib << 20; }
+        load.host_embedding = host_embedding;
         if (locked_mib) { load.expert_locked_bytes = *locked_mib << 20; }
         auto model = ninfer::models::infix_v1::load_model(model_path, device, load);
         device.synchronize();
@@ -213,6 +219,7 @@ int main(int argc, char** argv) {
         options.sequences      = 1;
         options.max_logit_rows = 2;
         if (cache_mib) { options.expert_cache_bytes = *cache_mib << 20; }
+        if (keep_free_mib) { options.expert_keep_free_bytes = *keep_free_mib << 20; }
         ninfer::models::infix_v1::Executor executor(*model, device, options);
         const auto memory  = executor.memory();
         const auto& config = model->config();

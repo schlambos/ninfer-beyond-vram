@@ -100,7 +100,14 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
         vector_slots.push_back({&slot, index});
     };
 
-    matrix(weights.token_embedding, "text/token_embedding", config.vocab_size, h);
+    int host_embedding_ref = -1;
+    if (options.host_embedding) {
+        host_embedding_ref = int(pending.size());
+        pending.push_back({binder.parameter("text/token_embedding", {config.vocab_size, h},
+                                            artifact::Residency::Host, QType::BF16), true});
+    } else {
+        matrix(weights.token_embedding, "text/token_embedding", config.vocab_size, h);
+    }
     matrix(weights.output_head, "text/output_head", config.vocab_size, h);
     vector(weights.final_norm, "text/final_norm", {h});
     weights.layers.resize(config.num_hidden_layers);
@@ -256,6 +263,14 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
                     file.path ? artifact.parent_path() / *file.path : artifact);
             }
         }
+    }
+    if (options.host_embedding) {
+        const auto object = pending[host_embedding_ref].ref.binding.parts.at(0).object;
+        const auto bytes  = backing.host_bytes(object);
+        if (bytes.size() != std::size_t(config.vocab_size) * h * 2) {
+            throw artifact::ArtifactError("token_embedding: host bytes differ from its shape");
+        }
+        model->host_embedding_ = bytes.data();
     }
     model->artifact_hex_ = hex_id(reader.artifact_id());
     model->backing_      = std::move(backing);

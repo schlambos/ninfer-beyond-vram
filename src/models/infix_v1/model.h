@@ -27,6 +27,7 @@ struct LoadOptions {
     std::optional<std::uint64_t> expert_host_bytes; // --expert-host-mib
     std::optional<std::uint64_t> expert_locked_bytes;
     std::optional<std::uint64_t> expert_cache_bytes;
+    bool host_embedding = false;
 };
 
 struct MatrixWeights {
@@ -81,6 +82,7 @@ public:
         return vectors_.at(index);
     }
     [[nodiscard]] std::string artifact_id_hex() const { return artifact_hex_; }
+    [[nodiscard]] const void* host_embedding_table() const noexcept { return host_embedding_; }
 
 private:
     friend std::unique_ptr<Model> load_model(const std::filesystem::path&, DeviceContext&,
@@ -95,6 +97,7 @@ private:
     std::vector<ExpertBanks> expert_banks_;
     std::vector<std::filesystem::path> expert_files_;
     artifact::MaterializedArtifact backing_;
+    const void* host_embedding_ = nullptr;
     std::string artifact_hex_;
 };
 

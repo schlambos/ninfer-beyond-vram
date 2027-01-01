@@ -292,8 +292,23 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
     const std::int64_t row_bytes_gu   = std::int64_t(hidden) / 32 * 17;
     const std::int64_t row_bytes_down = std::int64_t(moe_width) / 32 * 17;
     const std::uint64_t table_stride  = std::uint64_t(experts);
-    kernels::embed(static_cast<const __nv_bfloat16*>(model_.weights().token_embedding.qdata),
-                   d_tok, t, hidden, hbuf, stream_);
+    if (const void* host_embedding = model_.host_embedding_table()) {
+        std::vector<__nv_bfloat16> host_h(std::size_t(t) * std::size_t(h));
+        const auto* table = static_cast<const __nv_bfloat16*>(host_embedding);
+        for (int i = 0; i < t; ++i) {
+            const std::int32_t id = tokens[std::size_t(i)];
+            if (id < 0 || std::uint32_t(id) >= c.vocab_size) {
+                throw std::out_of_range("InfiX token id outside the vocabulary");
+            }
+            std::memcpy(host_h.data() + std::size_t(i) * h,
+                        table + std::size_t(id) * h, std::size_t(h) * 2);
+        }
+        cuda_check(cudaMemcpy(hbuf, host_h.data(), host_h.size() * 2,
+                              cudaMemcpyHostToDevice), "embedding copy");
+    } else {
+        kernels::embed(static_cast<const __nv_bfloat16*>(model_.weights().token_embedding.qdata),
+                       d_tok, t, hidden, hbuf, stream_);
+    }
     const auto W = [&](const Weight& w) {
         return static_cast<const __nv_bfloat16*>(w.qdata);
     };
