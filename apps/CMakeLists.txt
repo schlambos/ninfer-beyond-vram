@@ -60,6 +60,7 @@ ninfer_app(ninfer-infix ninfer_app_infix
           ../src/models/infix_v1/model.cpp
           ../src/models/infix_v1/executor.cpp
           ../src/models/infix_v1/kernels.cu
+          ../src/models/expert_banks.cpp
   LIBRARIES ninfer_artifact ${NINFER_CUBLAS_TARGET} ${NINFER_CUDART_TARGET})
 ninfer_app(ninfer-ngram-profile ninfer_app_ngram_profile
   SOURCES ngram_profile/main.cpp

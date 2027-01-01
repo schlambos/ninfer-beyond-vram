@@ -389,7 +389,8 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
         const void* const* tables = nullptr;
         if (delivery_) {
             const std::size_t layer = std::size_t(lw.delivery_layer);
-            delivery_->begin(layer, ids, std::uint32_t(pairs), stream_);
+            const auto call = delivery_->begin(layer, ids, std::uint32_t(pairs), stream_);
+            (void)call;
             delivery_->await(stream_);
             tables = delivery_->tables(layer);
         } else {
