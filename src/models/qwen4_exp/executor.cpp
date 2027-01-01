@@ -2046,6 +2046,9 @@ struct Executor::Impl {
     // the disk stream between prompts; 0 when the workspace has no such tail.
     std::size_t workspace_lend_from             = 0;
     std::int32_t workspace_lend_tokens          = 0;
+    std::size_t logits_lend_from                = 0;
+    std::size_t logits_lend_bytes               = 0;
+    std::uint32_t logits_lend_rows              = 0;
     bool workspace_lent_to_stream               = false;
     DeviceBuffer span_ids, span_weights, span_shared, span_y;
     // A disk span group's routes on the host, for the stream (stream_groups).
@@ -3953,8 +3956,19 @@ struct Executor::Impl {
                 {&rank.ple_value, rows_columns * h * 2},
             };
             if (r == model.head_rank()) {
-                planes.push_back(
-                    {&rank.logits, std::uint64_t(config.vocab_size) * max_logit_rows * 2});
+                const std::uint64_t lbytes = std::uint64_t(config.vocab_size) * max_logit_rows * 2;
+                planes.push_back({&rank.logits, lbytes});
+                if (!tensor() && r == 0) {
+                    const std::uint32_t keep_rows = std::max<std::uint32_t>(verify_columns, 1U);
+                    const std::size_t keep_bytes =
+                        round_up(std::uint64_t(config.vocab_size) * keep_rows * 2);
+                    const std::size_t full_bytes = round_up(lbytes);
+                    if (full_bytes > keep_bytes) {
+                        logits_lend_from  = keep_bytes;
+                        logits_lend_bytes = full_bytes - keep_bytes;
+                        logits_lend_rows  = keep_rows;
+                    }
+                }
             } else if (tensor()) {
                 // The rank's head rows of a gather's columns.
                 planes.push_back({&rank.logits, head_rows(r) * std::uint64_t(head_columns) * 2});
@@ -10462,7 +10476,8 @@ struct Executor::Impl {
         }
         if (pools) { back_pools(); }
         const bool wide = (t > kVectorTokens && !served_by_misses(t)) ||
-                          (workspace_lend_tokens > 0 && t > workspace_lend_tokens);
+                          (workspace_lend_tokens > 0 && t > workspace_lend_tokens) ||
+                          (logits_lend_rows > 0 && logit_rows > logits_lend_rows);
         place_pools(wide);
         if (stream) {
             stream->give_back(0);
@@ -12514,6 +12529,11 @@ struct Executor::Impl {
                                  .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
                                           workspace_lend_from,
                                  .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
+            }
+            if (logits_lend_bytes > 0 && ranks[0].logits != nullptr) {
+                loans.push_back({.rank  = 0,
+                                 .base  = static_cast<std::byte*>(ranks[0].logits) + logits_lend_from,
+                                 .bytes = logits_lend_bytes});
             }
             for (auto& loan : loans) {
                 auto& budget     = cache_budgets[loan.rank];
