@@ -46,7 +46,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
                           table_digest, table_source as gguf_table_source,
-                          with_stored_experts)
+                          with_stored_experts, stacked as _stacked)
 from .hy4_flash_dfly2 import add_dfly2, assign_dfly2, dfly2_config
 from .methods import cast_direct
 from .orbitquant import input_basis
