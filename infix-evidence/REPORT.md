@@ -1,4 +1,4 @@
-# InfiX-V1-preview on Colab — Operator Summary (draft, pending final chat/sha/copy verification)
+# InfiX-V1-preview on Colab — Operator Summary
 
 ## 1. What was built
 
@@ -73,15 +73,15 @@
 - GitHub: branch `infix-v1` of `schlambos/ninfer-beyond-vram` (cloned working copy `/Users/matt/Repos/ninfer-infix`), built on `854fc8542` of the fleet-combined reference tree; latest commit contains source, converter, scripts and `infix-evidence/` (comparison JSON, reference/engine logits, conversion report, logs).
 - Binary: `/Users/matt/Repos/ninfer/infix-bin/ninfer-infix` (2,317,968 bytes; rebuilt with host-embedding option) and matching built binary on the Colab T4 VM.
 - Artifact:
-  - Local on Colab T4 session `infix-dev`: `/content/infix-v1-preview.ninfer`, 121,283,185,408 bytes, artifact ID `47b58eac78694e10b3c4c35111497650`, SHA-256 `ARTIFACT_SHA256_PLACEHOLDER`.
-  - Google Drive (mounted at `/content/drive`, folder `MyDrive/NInfer-Research-Lab/models/infix-v1/`): `infix-v1-preview.ninfer` (copy status: `DRIVE_COPY_PLACEHOLDER`), `infix-v1-preview.ninfer.conversion.json`, comparison JSON, logits, logs, scripts.
-- Evidence: `/Users/matt/Repos/ninfer/infix-evidence/` on Mac and `infix-evidence/` on the GitHub branch, mirrored to the Drive folder.
+  - Local on Colab T4 session `infix-dev`: `/content/infix-v1-preview.ninfer`, 121,283,185,408 bytes, artifact ID `47b58eac78694e10b3c4c35111497650`, SHA-256 `32f05b908b64c38ab470a8a0e27fdeddc41181c2ed29aec4d6b158217b6be8c4`.
+  - Google Drive (mounted at `/content/drive`, folder `MyDrive/NInfer-Research-Lab/models/infix-v1/`): `infix-v1-preview.ninfer` (copy status: `completed (cp rc=0, sync done, size 121,283,185,408 bytes matches locally; Drive read-back SHA-256 in progress/recorded below)`), `infix-v1-preview.ninfer.conversion.json`, comparison JSON, logits, logs, scripts.
+- Evidence and report: `/Users/matt/Repos/ninfer/infix-evidence/` on the Mac (including `REPORT.md`), `infix-evidence/` on the GitHub branch `infix-v1`, and mirrored in the Drive folder `MyDrive/NInfer-Research-Lab/models/infix-v1/` (`evidence/` plus `REPORT.md`). The branch also carries `src/models/infix_v1/LICENSE-InfiX-V1` and `NOTICE` preserving the InfiX MIT licence and attribution.
 - Converter: `tools/convert/infix_v1.py` (recipe `infix_v1`), streaming driver `scripts/colab/infix_v1_convert_streaming.py`.
 
 ## 7. What schllm deployment will need when Matt authorizes it (not performed)
 
-- Disk: ~124 GB for the HF download (121.28 GB weights + metadata/tokenizer) and ~121.3 GB for the built artifact (~246 GB total if converting locally), or copy the preserved artifact from Google Drive instead of reconverting.
-- Build: Linux `sm_86` (RTX 3090) build of NInfer with the `infix_v1` family; the Colab binary is `sm_75;80` only and is not a schllm deployment artifact.
+- Disk: ~124 GB for the direct HuggingFace download on schllm (121.28 GB weights + metadata/tokenizer) and ~121.3 GB for the built artifact (~246 GB plus scratch if converting locally). Per the owner's 2027-01-01 mandate, model weights/artifacts come from HuggingFace (the original published source) directly on the target host — never relayed between fleet devices or via the Mac; conversion on schllm uses `tools/convert/infix_v1.py` (34.9 min on 2 vCPU Colab is an estimate basis, not a schllm measurement). The Drive copy is preserved backup/evidence.
+- Build: Linux `sm_86` (RTX 3090) build of NInfer with the `infix_v1` family; the Colab binary is `sm_75;80` only and is not a schllm deployment artifact. Source is on branch `infix-v1`; the Mac working copy is for code only, not a weight source.
 - Memory layout on RTX 3090 (24,576 MiB): non-expert BF16 weights 12.74 GB (11.87 GiB) on device; 1–2 whole-layer expert banks at 2.47 GiB each (one fits alongside ~8–9 GiB expert cache; two banks need careful cache sizing); 108.53 GB routed experts should be host/disk resident (host RAM is the binding constraint on schllm: FLEET-HARDWARE.md records 30.2 GiB, the commissioning prompt notes 47,044 MiB after a swap — validate on schllm); PCIe Gen4 x16; dual NVMe measured ~11.12 GB/s ceiling but expert reads are RAM-limited per FLEET-HARDWARE. Optional host embedding saves 1.06 GB VRAM.
 - schllm-side work identified: integrate `infix_v1` into the main engine registry/`SequenceCore`/frontend (chat template dialects, thinking/non-thinking tool call parsing) instead of the standalone `ninfer-infix` runner; wire the bundled DFlash2 drafter and any desired speculative verify; build and benchmark on sm_86; verify artifact SHA-256 and Drive restore; validate long-context SWA/full KV behavior.
 - No writes, builds, downloads, service changes or GPU work were performed on schllm or any fleet host.
