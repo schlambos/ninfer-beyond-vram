@@ -42,6 +42,10 @@ public:
     // `gpu_least` stay on the GPU whatever the times.
     [[nodiscard]] std::size_t cpu_count(std::span<const int> pairs, double megabytes,
                                         std::size_t gpu_least = 0);
+    // Mixed-width experts where PCIe copy bytes (gpu_mb) and CPU work (cpu_cost) vary per expert.
+    [[nodiscard]] std::size_t cpu_count_weighted(std::span<const double> gpu_mb,
+                                                 std::span<const double> cpu_cost,
+                                                 std::size_t gpu_least = 0);
     // A call's copies of `megabytes` took `microseconds`; its CPU products of `work` took theirs.
     void copied(double megabytes, double microseconds) { copy_.add(megabytes, microseconds); }
     void computed(double work, double microseconds) { cpu_.add(work, microseconds); }

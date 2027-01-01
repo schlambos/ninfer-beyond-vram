@@ -716,13 +716,22 @@ struct ExpertMisses::Impl {
             // products read the experts at memory speed and a core's two threads share its loads.
             // With every expert on disk they compute from bytes just read.
             const auto devices = std::uint32_t(ranks.size());
+            const bool any_stq_cpu = std::any_of(
+                layers.begin(), layers.end(), [](const MissLayer& l) { return l.stq.enabled(); });
             if (disk && !partly_pinned) {
                 place = file_pool_place(options.cpu_threads, 0, devices);
+            } else if (options.cpu_threads != 0) {
+                place.threads = options.cpu_threads;
+            } else if (any_stq_cpu && devices == 1) {
+                // STQ CPU decode is AVX2 ALU-latency bound (~4 GB/s vs 35 GB/s DDR4), so SMT
+                // threads hide pipeline stalls; leave 2 logical CPUs for OS/GPU driver.
+                const std::uint32_t hw = std::thread::hardware_concurrency();
+                const std::uint32_t smt = hw > 2 ? hw - 2 : hw;
+                place.threads = std::max(pool_cpu_count(devices), smt);
             } else {
-                place.threads =
-                    options.cpu_threads != 0 ? options.cpu_threads : pool_cpu_count(devices);
+                place.threads = pool_cpu_count(devices);
             }
-            pool        = std::make_unique<CpuSpinPool>(place.threads, true);
+            pool        = std::make_unique<CpuSpinPool>(place.threads, !any_stq_cpu);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
             cpu_threads = pool->threads();
         }
@@ -1486,6 +1495,16 @@ struct ExpertMisses::Impl {
     static std::size_t balance(ExpertSplit& split, const MissLayer& layer,
                                const std::vector<std::pair<int, std::int32_t>>& order,
                                std::size_t gpu_least = 0) {
+        if (layer.stq.enabled()) {
+            std::vector<double> gpu_mb, cpu_cost;
+            gpu_mb.reserve(order.size());
+            cpu_cost.reserve(order.size());
+            for (const auto& [uses, expert] : order) {
+                gpu_mb.push_back(expert_megabytes(layer, expert));
+                cpu_cost.push_back(ExpertSplit::cpu_work(1.0, uses));
+            }
+            return split.cpu_count_weighted(gpu_mb, cpu_cost, gpu_least);
+        }
         std::vector<int> pairs;
         pairs.reserve(order.size());
         for (const auto& [uses, expert] : order) { pairs.push_back(uses); }
@@ -1686,6 +1705,15 @@ struct ExpertMisses::Impl {
         RoutedExperts in_use{};
         auto order            = expert_demand({ids, pairs}, {list, missing},
                                               past_routes(layer_index, {list, missing}), in_use);
+        // Mixed-width STQ asymmetry: PCIe copy time scales linearly with expert bytes while CPU
+        // AVX2 compute time is nearly constant across bit-widths. Within equal pair counts, put
+        // smaller-byte experts first (GPU PCIe) and largest-byte experts last (CPU AVX2).
+        if (layer.stq.enabled() && cpu_capable(layer)) {
+            std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+                if (a.first != b.first) { return a.first > b.first; }
+                return expert_megabytes(layer, a.second) < expert_megabytes(layer, b.second);
+            });
+        }
         std::size_t cpu_count = 0;
         if (cpu_capable(layer)) {
             cpu_count = options.cpu_balance
@@ -1808,8 +1836,9 @@ struct ExpertMisses::Impl {
                     }
                 }
                 cpu_pairs += job.pairs.size();
-                cpu_work_done += ExpertSplit::cpu_work(expert_megabytes(layer, job.expert),
-                                                       int(job.pairs.size()));
+                const double unit_mb =
+                    layer.stq.enabled() ? 1.0 : expert_megabytes(layer, job.expert);
+                cpu_work_done += ExpertSplit::cpu_work(unit_mb, int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
                     if (layer.stq.enabled() && k == 1) { job.bytes[1] = nullptr; continue; }
                     const auto& proj = layer.projections[std::size_t(k)];

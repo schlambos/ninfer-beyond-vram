@@ -3761,7 +3761,7 @@ struct Executor::Impl {
                                    ? token_override
                                    : static_cast<std::int32_t>(options.prefill_chunk);
         const std::int32_t narrow_logit_cap =
-            std::max<std::int32_t>({kVectorTokens, static_cast<std::int32_t>(verify_width)});
+            std::max<std::int32_t>({kVectorTokens, static_cast<std::int32_t>(verify_columns)});
         const std::int32_t eff_logit_rows =
             token_override > 0
                 ? std::min<std::int32_t>(static_cast<std::int32_t>(max_logit_rows),
@@ -4169,8 +4169,7 @@ struct Executor::Impl {
             }
             if (r == 0) {
                 const std::int32_t narrow_t = std::max<std::int32_t>(
-                    {kVectorTokens, static_cast<std::int32_t>(verify_width),
-                     std::int32_t(255)});
+                    {kVectorTokens, static_cast<std::int32_t>(verify_columns)});
                 const std::size_t narrow_ws =
                     round_up(workspace_bytes(r, false, false, narrow_t));
                 if (rank.workspace->capacity() > narrow_ws) {

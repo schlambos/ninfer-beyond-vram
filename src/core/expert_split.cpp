@@ -67,4 +67,34 @@ std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
     return n - gpu;
 }
 
+std::size_t ExpertSplit::cpu_count_weighted(std::span<const double> gpu_mb,
+                                            std::span<const double> cpu_cost,
+                                            std::size_t gpu_least) {
+    constexpr std::uint32_t kProbe = 8;
+    const std::size_t n = gpu_mb.size();
+    if (n <= gpu_least) { return 0; }
+    std::vector<double> gpu_prefix(n + 1, 0.0);
+    for (std::size_t i = 0; i < n; ++i) { gpu_prefix[i + 1] = gpu_prefix[i] + gpu_mb[i]; }
+    std::vector<double> cpu_suffix(n + 1, 0.0);
+    for (std::size_t i = n; i-- > gpu_least;) { cpu_suffix[i] = cpu_suffix[i + 1] + cpu_cost[i]; }
+    std::size_t gpu = n;
+    double soonest  = copy_.at(gpu_prefix[n]);
+    for (std::size_t g = n; g-- > gpu_least;) {
+        const double copies = g == 0 ? 0.0 : copy_.at(gpu_prefix[g]);
+        const double end    = std::max(copies, cpu_.at(cpu_suffix[g]));
+        if (end < soonest) {
+            soonest = end;
+            gpu     = g;
+        }
+    }
+    if (gpu == n && without_cpu_ >= kProbe) {
+        gpu = n - 1;
+    } else if (gpu == 0 && without_copies_ >= kProbe) {
+        gpu = 1;
+    }
+    without_cpu_    = gpu < n ? 0 : without_cpu_ + 1;
+    without_copies_ = gpu > 0 ? 0 : without_copies_ + 1;
+    return n - gpu;
+}
+
 } // namespace ninfer
