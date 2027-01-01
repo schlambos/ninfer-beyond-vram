@@ -184,6 +184,31 @@ struct TextConfig {
     // A loop adapter (apply_loop). The layers above stay the stored ones.
     std::optional<LoopConfig> loop;
 
+    // --layer-alias (apply_layer_aliases): stored layer i runs the weights of stored layer
+    // layer_source[i]; empty where no alias names a layer.
+    std::vector<std::uint32_t> layer_source;
+    // The expert layer of each stored layer: its source's rank among the sources, which the
+    // expert tables, the cache, the stream and the misses index. Empty without an alias.
+    std::vector<std::uint32_t> expert_index;
+
+    // The stored layer whose weights layer `layer` runs.
+    [[nodiscard]] std::uint32_t source_layer(std::uint32_t layer) const noexcept {
+        return layer_source.empty() ? layer : layer_source[layer];
+    }
+    [[nodiscard]] bool aliased(std::uint32_t layer) const noexcept {
+        return source_layer(layer) != layer;
+    }
+    // The stored layers whose weights the model binds: the sources, which the expert tables,
+    // the expert cache and the routed experts' file runs follow.
+    [[nodiscard]] std::uint32_t expert_layers() const noexcept {
+        return expert_index.empty() ? num_hidden_layers
+                                    : *std::max_element(expert_index.begin(), expert_index.end()) + 1;
+    }
+    // The expert layer of stored layer `layer`.
+    [[nodiscard]] std::uint32_t expert_layer_of(std::uint32_t layer) const noexcept {
+        return expert_index.empty() ? layer : expert_index[layer];
+    }
+
     // The layers a pass runs: the loop's visits, or each stored layer once.
     [[nodiscard]] std::uint32_t visits() const noexcept {
         return loop ? static_cast<std::uint32_t>(loop->visits.size()) : num_hidden_layers;
@@ -228,6 +253,12 @@ using DFlash2Config = qwen3_5::DraftConfig;
 // The text config with the loop adapter `value` (a `loop` component's config) run as `options`
 // ask (passes, LoopCD's weight and reference; LoopCD-Hidden only), its visits in run order.
 void apply_loop(TextConfig& text, const artifact::Json& value, const LoopDepthOptions& options);
+// --layer-alias A:B,...: stored layer A runs stored layer B's weights, as a looped-depth model
+// stores a block of layers several times over. The source must read its own weights, and the two
+// layers must share their mixer kind and their PLE membership; a loop adapter does not combine
+// with it. Empty aliases leave the config as it is.
+void apply_layer_aliases(TextConfig& text,
+                         const std::vector<std::pair<std::uint32_t, std::uint32_t>>& aliases);
 // The artifact's text config, with its `loop` component when it has one (or an overlay gave it
 // one); loop options without an adapter are refused.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Directory& directory,

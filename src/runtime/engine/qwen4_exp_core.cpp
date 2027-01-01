@@ -284,7 +284,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const artifact::Reader reader(options.artifact_path, overlays, weight_source(options));
-    const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
+    auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
+    models::qwen4_exp::apply_layer_aliases(text, options.layer_aliases);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
     if (options.prefill_stall_budget_ms != 0) {
@@ -528,6 +529,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                                                 models::ProposalRowCheck::Every);
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
+    load.layer_aliases = options.layer_aliases;
     load.ada_fp8      = options.ada_fp8;
     if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }

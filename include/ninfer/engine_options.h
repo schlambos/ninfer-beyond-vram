@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer {
@@ -927,6 +928,11 @@ struct EngineOptions {
     // `loop` component): its passes and LoopCD-Hidden. Refused for any other artifact unless
     // defaulted.
     LoopDepthOptions loop_depth;
+    // Qwen4Exp and Flash-Next (--layer-alias A:B,...): stored layer A runs stored layer B's
+    // weights, as a looped-depth model stores a block of layers several times over. Every visit
+    // keeps its own recurrent, convolution, KV and indexer state; the weights, the expert tables,
+    // the cache pool and the routed experts' file runs are the source layer's.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> layer_aliases;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;

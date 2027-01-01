@@ -1784,6 +1784,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    apply_layer_aliases(config, options.layer_aliases);
     override_experts_per_token(config.num_experts_per_tok, config.num_experts,
                                options.experts_per_token);
     const std::string family = family_name(config);
@@ -1799,6 +1800,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // slots retain the stored E4M3 codes and BF16 scales on both A16 and A8 routes.
     const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
+    if (!options.layer_aliases.empty() && tensor_parallel) {
+        throw std::invalid_argument("--layer-alias does not combine with --tensor-parallel");
+    }
     if (tensor_parallel) {
         if (options.tensor_split.size() != options.ranks || options.ranks < 2) {
             throw std::invalid_argument(
@@ -1929,6 +1933,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                config.ple_layers.end();
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        // An aliased layer runs its source's weights: the same bound tensors, its own state.
+        if (config.aliased(i)) { weights.layers.push_back(weights.layers[config.source_layer(i)]); continue; }
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         LayerWeights layer{.attn_hc = bind_hc(b, config, p + "attn_hc/", true),
                            .mlp_hc  = bind_hc(b, config, p + "mlp_hc/", true),
@@ -1965,6 +1971,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             bind_hc_replica(b, config, "text/final_mixer/", false, rank));
         std::vector<LayerWeights> layers;
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.aliased(i)) { layers.push_back(layers[config.source_layer(i)]); continue; }
             const std::string p = "text/layers/" + std::to_string(i) + "/";
             const std::string m = p + "moe/", input = p + "ffn_input";
             LayerWeights layer{.attn_hc = bind_hc_replica(b, config, p + "attn_hc/", true, rank),

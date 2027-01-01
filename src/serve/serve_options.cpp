@@ -250,6 +250,12 @@ std::string serve_usage_text(const char* argv0) {
            "                                others generate (0: chunk / 64; 1 alternates)\n"
            "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
            "                                while a short peer prefills (0: off)\n"
+           "  --layer-alias A:B,...          Qwen4Exp: stored layer A runs stored layer B's\n"
+           "                                weights, as a looped-depth model stores a\n"
+           "                                block of layers several times over; every\n"
+           "                                visit keeps its own recurrent, convolution,\n"
+           "                                KV and indexer state, and the expert tables,\n"
+           "                                cache and file runs are the source layer's\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
@@ -1627,6 +1633,33 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::parse_loop_depth_option(arg, options.loop_depth,
                                              [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (arg == "--layer-alias") {
+            const std::string spec = require_value("--layer-alias");
+            std::size_t at = 0;
+            while (at <= spec.size()) {
+                const std::size_t comma = spec.find(',', at);
+                const std::string item =
+                    spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                const std::size_t colon = item.find(':');
+                char* end               = nullptr;
+                const unsigned long from =
+                    colon == std::string::npos ? 0UL : std::strtoul(item.c_str(), &end, 10);
+                const bool from_ok = colon != std::string::npos && end == item.c_str() + colon;
+                const unsigned long to =
+                    from_ok ? std::strtoul(item.c_str() + colon + 1, &end, 10) : 0UL;
+                const bool to_ok = from_ok && end == item.c_str() + item.size();
+                if (!from_ok || !to_ok || from > 0xFFFFFFFFUL || to > 0xFFFFFFFFUL) {
+                    throw std::invalid_argument(
+                        "--layer-alias takes A:B pairs, comma separated (layer A runs layer "
+                        "B's weights)");
+                }
+                options.layer_aliases.emplace_back(static_cast<std::uint32_t>(from),
+                                                   static_cast<std::uint32_t>(to));
+                if (comma == std::string::npos) { break; }
+                at = comma + 1;
+            }
             continue;
         }
         if (arg == "--stage-layers") {

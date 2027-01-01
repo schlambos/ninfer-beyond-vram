@@ -309,6 +309,8 @@ struct LoadOptions {
     std::vector<double> tensor_split;
     // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
     LoopDepthOptions loop_depth;
+    // --layer-alias A:B,...: stored layer A runs stored layer B's weights.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> layer_aliases;
     // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
     bool ada_fp8 = false;
 };

@@ -2885,6 +2885,13 @@ struct Executor::Impl {
         }
         std::vector<LayerPlan> stored;
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.aliased(i)) {
+                // The source's plan: its projections and its expert tables, which the cache and
+                // the stream fill for every visit that runs them.
+                stored.push_back(stored[config.source_layer(i)]);
+                finish_layer_plan(stored.back(), config.source_layer(i), 0);
+                continue;
+            }
             stored.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
                                              config.num_experts,
                                              tensor() ? &w.layers[i].moe : nullptr));
@@ -2895,6 +2902,11 @@ struct Executor::Impl {
             rank_embedding_tables.push_back(model.token_table(r));
             std::vector<LayerPlan> plans;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                if (config.aliased(i)) {
+                    plans.push_back(plans[config.source_layer(i)]);
+                    finish_layer_plan(plans.back(), config.source_layer(i), r);
+                    continue;
+                }
                 plans.push_back(make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
                                                 &w.layers[i].moe));
                 finish_layer_plan(plans.back(), i, r);
@@ -6138,7 +6150,7 @@ struct Executor::Impl {
     // adapter's visits of one layer read its experts through the same tables); the route records
     // and the slot pools' prefetches follow the calls.
     [[nodiscard]] std::size_t expert_of(std::size_t call) const {
-        return call < layers.size() ? layers[call].layer : text_experts();
+        return call < layers.size() ? config.expert_layer_of(layers[call].layer) : text_experts();
     }
 
     // Whether pinned memory holds only some of the host experts: the others are read from the
@@ -6152,7 +6164,7 @@ struct Executor::Impl {
     }
 
     // The text model's expert layers: its stored layers.
-    [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
+    [[nodiscard]] std::size_t text_experts() const noexcept { return config.expert_layers(); }
 
     // A device-resident MTP block has no entries for the disk stream. Native MTP
     // experts beside GGUF text experts also stay on the device under host placement.
@@ -6172,7 +6184,8 @@ struct Executor::Impl {
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
     expert_layers() const {
         std::vector<std::pair<const LayerPlan*, const MoeWeights*>> out;
-        for (std::uint32_t i = 0; i < text_experts(); ++i) {
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.aliased(i)) { continue; }
             const std::size_t visit = config.loop ? config.loop->first_visit_of(i) : i;
             out.emplace_back(&layers.at(visit), &model.weights().layers[i].moe);
         }
@@ -6644,7 +6657,9 @@ struct Executor::Impl {
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
         // Experts in the files: their copies follow their reads, after the pinned ones are queued.
-        const MoeWeights& stored                = model.weights().layers[layer].moe;
+        // The stored layer whose weights the call runs: its plan's, which an aliased layer shares
+        // with its source.
+        const MoeWeights& stored = model.weights().layers[layers[index].layer].moe;
         const std::vector<ExpertLocation>* files[3] = {&stored.located_gate, &stored.located_up,
                                                        &stored.located_down};
         std::array<std::vector<ExpertFiles::Item>, 3> items;

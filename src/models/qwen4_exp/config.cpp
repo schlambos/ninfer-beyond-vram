@@ -537,6 +537,56 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     text.loop = std::move(loop);
 }
 
+void apply_layer_aliases(TextConfig& text,
+                         const std::vector<std::pair<std::uint32_t, std::uint32_t>>& aliases) {
+    text.layer_source.clear();
+    if (aliases.empty()) { return; }
+    if (text.loop) {
+        throw artifact::ArtifactError("--layer-alias does not combine with a loop adapter");
+    }
+    std::vector<std::uint32_t> source(text.num_hidden_layers);
+    for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) { source[i] = i; }
+    for (const auto& [from, to] : aliases) {
+        if (from >= text.num_hidden_layers || to >= text.num_hidden_layers) {
+            throw artifact::ArtifactError("--layer-alias names a layer outside the model");
+        }
+        if (from == to) {
+            throw artifact::ArtifactError("--layer-alias aliases a layer to itself");
+        }
+        if (source[from] != from) {
+            throw artifact::ArtifactError("--layer-alias names a layer twice");
+        }
+        source[from] = to;
+    }
+    const auto ple = [&](std::uint32_t layer) {
+        return std::find(text.ple_layers.begin(), text.ple_layers.end(), layer) !=
+               text.ple_layers.end();
+    };
+    for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) {
+        const std::uint32_t to = source[i];
+        if (to == i) { continue; }
+        if (source[to] != to) {
+            throw artifact::ArtifactError(
+                "--layer-alias must name a layer that reads its own weights");
+        }
+        if (text.layer_types[i] != text.layer_types[to] || ple(i) != ple(to)) {
+            throw artifact::ArtifactError(
+                "--layer-alias names two layers of different kinds (mixer or PLE)");
+        }
+    }
+    text.layer_source = std::move(source);
+    // The expert layers are the sources, in stored order: a layer's is its source's rank.
+    std::vector<std::uint32_t> index(text.num_hidden_layers);
+    std::uint32_t next = 0;
+    for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) {
+        if (text.layer_source[i] == i) { index[i] = next++; }
+    }
+    for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) {
+        index[i] = text.layer_source[i] == i ? index[i] : index[text.layer_source[i]];
+    }
+    text.expert_index = std::move(index);
+}
+
 TextConfig parse_text_config(const artifact::Directory& directory,
                              const LoopDepthOptions& options) {
     TextConfig text = parse_text_config(directory.component("text").config);
