@@ -82,6 +82,8 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/stq_rows.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
 
@@ -2043,6 +2045,7 @@ struct Executor::Impl {
     // Vision item's window reaches (workspace_bytes without `lent`), lent to the expert cache or
     // the disk stream between prompts; 0 when the workspace has no such tail.
     std::size_t workspace_lend_from             = 0;
+    std::int32_t workspace_lend_tokens          = 0;
     bool workspace_lent_to_stream               = false;
     DeviceBuffer span_ids, span_weights, span_shared, span_y;
     // A disk span group's routes on the host, for the stream (stream_groups).
@@ -3599,8 +3602,16 @@ struct Executor::Impl {
     // has given back what it borrows (lent_workspace): a span's wide expert calls and a streamed
     // Vision item's window.
     [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true,
-                                               bool include_vision = true) const {
-        const std::int32_t t = static_cast<std::int32_t>(options.prefill_chunk);
+                                               bool include_vision = true,
+                                               std::int32_t tokens_override = 0) const {
+        const std::int32_t t =
+            tokens_override > 0
+                ? std::min(static_cast<std::int32_t>(options.prefill_chunk), tokens_override)
+                : static_cast<std::int32_t>(options.prefill_chunk);
+        const std::int32_t eff_logit_rows =
+            tokens_override > 0
+                ? std::min(static_cast<std::int32_t>(max_logit_rows), tokens_override)
+                : static_cast<std::int32_t>(max_logit_rows);
         const std::uint32_t chunks = lent && rank == 0 ? planned_group_chunks() : 1;
         std::size_t bytes    = ops::hyper_connection_read_workspace_bytes(
             static_cast<std::int32_t>(config.hc_count),
@@ -3648,7 +3659,7 @@ struct Executor::Impl {
                 {bytes, projection_workspace(mtp->fc_embedding, t),
                  projection_workspace(mtp->fc_hidden,
                                       t * static_cast<std::int32_t>(config.hc_count)),
-                 projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
+                 projection_workspace(mtp->head, eff_logit_rows),
                  mtp->proposal ? draft_logits_workspace(*mtp->proposal,
                                                         static_cast<std::int32_t>(max_logit_rows))
                                : 0,
@@ -3770,7 +3781,7 @@ struct Executor::Impl {
             }
         } else if (rank == model.head_rank()) {
             bytes = std::max(bytes,
-                             projection_workspace(head, static_cast<std::int32_t>(max_logit_rows)));
+                             projection_workspace(head, eff_logit_rows));
         }
         if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
             const dspine::Model& spine = *model.dspine();
@@ -3985,8 +3996,15 @@ struct Executor::Impl {
             } else {
                 rank.workspace = std::make_unique<DeviceArena>(workspace_bytes(r));
             }
-            if (r == 0 && rank.workspace->capacity() > round_up(workspace_bytes(r, false))) {
-                workspace_lend_from = round_up(workspace_bytes(r, false));
+            if (r == 0) {
+                const std::int32_t narrow_t = std::max<std::int32_t>(
+                    {kVectorTokens, static_cast<std::int32_t>(verify_width), std::int32_t(255)});
+                const std::size_t narrow_ws =
+                    round_up(workspace_bytes(r, false, false, narrow_t));
+                if (rank.workspace->capacity() > narrow_ws) {
+                    workspace_lend_from   = narrow_ws;
+                    workspace_lend_tokens = narrow_t;
+                }
             }
             std::size_t rows_bytes = 0;
             for (const LayerPlan& plan : layers) {
@@ -6315,6 +6333,15 @@ struct Executor::Impl {
 
     void allocate_misses() {
         std::vector<MissLayer> out;
+        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> stq_bases;
+        const auto stq_basis_of = [&](const RpbhInput& basis, int k) {
+            for (const auto& [key, ptr] : stq_bases) {
+                if (key == basis) { return ptr; }
+            }
+            std::shared_ptr<const ops::StqCpuBasis> ptr = std::make_shared<ops::StqCpuBasis>(basis, k);
+            stq_bases.emplace_back(basis, ptr);
+            return ptr;
+        };
         const auto expert = expert_layers();
         for (std::size_t i = 0; i < expert.size(); ++i) {
             const auto& [plan, moe] = expert[i];
@@ -6362,6 +6389,39 @@ struct Executor::Impl {
                                       layer.expert_scales.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost));
             }
+            if (plan->moe.stq) {
+                const auto& stq   = *plan->moe.stq;
+                const int hidden  = int(config.hidden_size);
+                const int width   = int(config.moe_intermediate_size);
+                const bool ok_in  = std::all_of(
+                    stq.gate_up_bank.formats.begin(), stq.gate_up_bank.formats.end(),
+                    [&](QType fmt) { return ops::stq_cpu_supported(fmt, hidden, stq.weights.input); });
+                const bool ok_mid = std::all_of(
+                    stq.down_bank.formats.begin(), stq.down_bank.formats.end(),
+                    [&](QType fmt) { return ops::stq_cpu_supported(fmt, width, stq.weights.middle); });
+                if (ok_in && ok_mid && !stq.gate_up_bank.formats.empty() &&
+                    !stq.down_bank.formats.empty()) {
+                    RankBinding bind(device, plan->rank);
+                    MissLayer::StqCpu cpu_stq;
+                    cpu_stq.gate_up_formats = stq.gate_up_bank.formats;
+                    cpu_stq.gate_up_norms   = stq.gate_up_bank.norms;
+                    cpu_stq.gate_up_factors.reserve(cpu_stq.gate_up_formats.size());
+                    for (const QType fmt : cpu_stq.gate_up_formats) {
+                        cpu_stq.gate_up_factors.push_back(
+                            ops::detail::orbit_factor(fmt, hidden, stq.weights.input.code_scale));
+                    }
+                    cpu_stq.down_formats = stq.down_bank.formats;
+                    cpu_stq.down_norms   = stq.down_bank.norms;
+                    cpu_stq.down_factors.reserve(cpu_stq.down_formats.size());
+                    for (const QType fmt : cpu_stq.down_formats) {
+                        cpu_stq.down_factors.push_back(
+                            ops::detail::orbit_factor(fmt, width, stq.weights.middle.code_scale));
+                    }
+                    cpu_stq.input_basis  = stq_basis_of(stq.weights.input, hidden);
+                    cpu_stq.middle_basis = stq_basis_of(stq.weights.middle, width);
+                    layer.stq            = std::move(cpu_stq);
+                }
+            }
             if (plan->moe.middle_signs.data != nullptr) {
                 RankBinding bind(device, plan->rank);
                 layer.middle_signs.resize(std::size_t(plan->moe.middle_signs.numel()));
@@ -6393,12 +6453,7 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
-        // The GPU copies every missing STQ expert.
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
-            miss.cpu_balance = false;
-            miss.cpu_share   = 0.0;
-        }
+        // STQ layers without CPU support fall back to GPU copies per-layer in ExpertMisses.
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
@@ -10406,7 +10461,8 @@ struct Executor::Impl {
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
         if (pools) { back_pools(); }
-        const bool wide = t > kVectorTokens && !served_by_misses(t);
+        const bool wide = (t > kVectorTokens && !served_by_misses(t)) ||
+                          (workspace_lend_tokens > 0 && t > workspace_lend_tokens);
         place_pools(wide);
         if (stream) {
             stream->give_back(0);

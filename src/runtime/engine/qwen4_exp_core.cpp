@@ -670,6 +670,14 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.kv_resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
         options.kv_cache);
+    // On single-GPU small-VRAM hosts (<=8 GiB) with host-resident experts, halve the default
+    // streamed KV device pool (32768 -> 16384 positions) so ~214 MiB stays in the expert cache.
+    if (!options.kv_resident_positions && !options.tensor_parallel &&
+        options.expert_residency == ExpertResidency::Host && device.size() == 1 &&
+        device.rank(0).props.totalGlobalMem <= (9ULL << 30) &&
+        executor.kv_resident == kDefaultKvResidentPositions) {
+        executor.kv_resident = kDefaultKvResidentPositions / 2;
+    }
     executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
@@ -848,6 +856,22 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         // still do not fit stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of
         // 2,048 positions had run out of memory in them (124 MiB a sequence) without saying why.
         std::uint64_t all_ranks = 0;
+        if (load.experts == ExpertResidency::Host && device.size() == 1 &&
+            !instance->executor->options().host_snapshots) {
+            const std::vector<std::uint64_t> snap_sz = instance->executor->snapshot_bytes();
+            const std::uint64_t need = snap_sz.empty() ? 0 : kept * executor.sequences * snap_sz[0];
+            std::optional<std::uint64_t> host = available_host_memory_bytes();
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                host = host ? std::min(*host, *pinnable) : *pinnable;
+            }
+            if (need > 0 && (!host || *host >= need + kGrowthMargin)) {
+                instance->executor->keep_snapshots_in_host();
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "%s: keeping sequence snapshots in pinned host memory (%llu MiB) "
+                                   "to expand GPU expert cache",
+                                   family.c_str(), static_cast<unsigned long long>(need >> 20U));
+            }
+        }
         for (;;) {
             const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
             const std::vector<std::uint64_t> room     = rank_free_bytes(device);

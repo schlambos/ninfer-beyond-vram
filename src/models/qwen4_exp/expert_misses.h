@@ -41,6 +41,7 @@
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
 
 #include <array>
 #include <chrono>
@@ -99,6 +100,17 @@ struct MissLayer {
     // before s_down (ops::moe_latent_gguf_add_products).
     std::int32_t latent_width = 0;
     std::vector<float> latent_scales;
+    struct StqCpu {
+        std::vector<QType> gate_up_formats;
+        std::vector<std::uint64_t> gate_up_norms;
+        std::vector<float> gate_up_factors;
+        std::vector<QType> down_formats;
+        std::vector<std::uint64_t> down_norms;
+        std::vector<float> down_factors;
+        std::shared_ptr<const ops::StqCpuBasis> input_basis;
+        std::shared_ptr<const ops::StqCpuBasis> middle_basis;
+    };
+    std::optional<StqCpu> stq;
 };
 
 // The widest narrow call: ops::moe_experts_gguf takes the vector products up to this width; past
