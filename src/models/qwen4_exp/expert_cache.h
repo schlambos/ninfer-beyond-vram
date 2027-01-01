@@ -1,5 +1,12 @@
 #pragma once
 
+// Ported from AW2 `~/ninfer-lab/src/ninfer-agnes` branch exp/agnes31-aw2 @
+// 3c1fc4c0fd8993e98d000042fef5b5984301a044, file src/models/qwen4_exp/expert_cache.{h,cpp};
+// the byte-size-class partition and per-class slot pools come from AW2 commit
+// 908401b9ac59c6bfb341bf06ac6571212fb18981 (feat(qwen4_exp): segregate ExpertCache slots
+// into optimal byte-size classes per layer, reusing ExpertTier). Adapted for G7's
+// exp/agnes31-g7 branch and its mixed-width Agnes 3.1 Flash STQ artifact.
+
 // A device cache of the routed experts of host-resident banks. Every expert of a layer is reached
 // through device tables of base pointers (one per projection) that the expert kernels read; a
 // cached expert's entries point at its copy in a device slot, every other entry at its bytes in the
@@ -79,6 +86,14 @@ struct ExpertCacheLayer {
     std::size_t rank    = 0;
     cudaStream_t stream = nullptr; // the rank's compute stream, which reads the tables
     ExpertBank gate, up, down;
+};
+
+struct ExpertCacheBgOptions {
+    bool enabled                      = false;
+    std::uint32_t fills_per_token     = 1;
+    std::uint64_t max_bytes_per_token = 8ULL << 20;
+    bool pace_rounds                  = false;
+    double min_slack_multiplier       = 1.5;
 };
 
 struct ExpertCacheStats {
@@ -191,7 +206,12 @@ public:
     // Between passes, before a decode pass: the compute stream waits for `transfer`'s writes, the
     // buffers are zeroed on it and become slots again. They take the most routed experts the cache
     // lacks (copies on the side stream, landing as a round's do); the rest are free.
+    void set_bg_options(ExpertCacheBgOptions options);
+    [[nodiscard]] ExpertCacheBgOptions bg_options() const noexcept;
+
     void give_back(std::size_t rank, cudaStream_t transfer);
+    // Continuation-aware prompt lifecycle hook (ported from capy-flash 9a871e94 qwen4_experts.h).
+    void prompt_phase(bool active, std::uint32_t reused = 0, std::uint32_t total = 0);
 
     // Slot admission by the expert misses, whose service thread calls it while the layer's call
     // runs: from now on the misses patch `layer`'s device tables of the experts they admit.
@@ -295,6 +315,16 @@ private:
     std::vector<unsigned char> holding_;
     std::vector<cudaEvent_t> handover_;
     std::vector<Loan> loans_;
+    ExpertCacheBgOptions bg_{};
+    // Continuation-aware prompt residency + MRU lent-slot restore + deferred new-prompt admission
+    // + post-prompt insertion boost (ported from capy-flash v0.21.0 9a871e94 qwen4_experts.h).
+    bool prompting_                          = false;
+    bool prompt_continuation_                = false;
+    bool saved_lent_captured_                = false;
+    bool pending_prompt_active_              = false;
+    std::uint32_t post_prompt_boost_passes_  = 0;
+    std::vector<std::vector<std::int32_t>> saved_lent_;
+    std::vector<std::vector<std::uint32_t>> pending_prompt_counts_;
 
     // By rank: an elastic cache's region, the layers in the order their slots come and how many
     // slots of that order are backed.
