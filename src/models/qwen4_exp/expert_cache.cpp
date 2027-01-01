@@ -252,7 +252,7 @@ struct ExpertCache::Layer {
         std::vector<std::int32_t> free_slots;
         std::vector<std::int32_t> base_slot_ids;
         std::vector<std::int32_t> extra_slot_ids;
-        std::array<std::vector<std::int32_t>, 4> lent_slot_ids;
+        std::array<std::vector<std::int32_t>, 6> lent_slot_ids;
         std::vector<std::size_t> members;
     };
 
@@ -265,7 +265,7 @@ struct ExpertCache::Layer {
     DeviceBuffer extra;
     std::byte* extra_base              = nullptr;
     std::uint64_t extra_region_bytes   = 0;
-    std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4> lent_span{};
+    std::array<std::pair<std::uintptr_t, std::uintptr_t>, 6> lent_span{};
     std::vector<std::byte*> slot_addr;
     std::vector<std::uint32_t> slot_class;
     std::vector<std::int32_t> slot_of;   // a held or pending expert's slot, kFixedSlot, or -1
@@ -1022,6 +1022,8 @@ ExpertCache::Ranges ExpertCache::storage(std::size_t index) const {
             layer.lent_span[1],
             layer.lent_span[2],
             layer.lent_span[3],
+            layer.lent_span[4],
+            layer.lent_span[5],
             layer.fixed_gates()};
 }
 
@@ -1125,7 +1127,9 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
                                   std::uint32_t(cls.lent_slot_ids[0].size() +
                                                 cls.lent_slot_ids[1].size() +
                                                 cls.lent_slot_ids[2].size() +
-                                                cls.lent_slot_ids[3].size());
+                                                cls.lent_slot_ids[3].size() +
+                                                cls.lent_slot_ids[4].size() +
+                                                cls.lent_slot_ids[5].size());
                 SlotGroup group{index, c, cls.slot_bytes, cls.movable, have, {}};
                 if (!profile_.empty()) {
                     group.counts.reserve(cls.members.size());

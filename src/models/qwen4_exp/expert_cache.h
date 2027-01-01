@@ -155,7 +155,7 @@ public:
     // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
     // lent buffers (empty until then), and the gate entries of its fixed experts. A gate entry
     // inside any of them is a cached expert.
-    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 7>;
+    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 9>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more slots for every layer that is not full, from
     // `bytes_by_rank`, as free slots, shared as at construction (a profile's ranking continues

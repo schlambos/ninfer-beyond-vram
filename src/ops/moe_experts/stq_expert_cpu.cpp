@@ -139,6 +139,31 @@ float StqCpuBasis::quantize(const std::uint16_t* column, std::int8_t* codes,
     const auto k                           = std::size_t(rounds.front().dim());
     space.resize(k);
     std::transform(column, column + k, space.begin(), bf16_to_float);
+#if defined(NINFER_CPU_EXPERT_X86)
+    static const bool use_avx2 =
+        gguf_cpu_backend_avx2(gguf_cpu_backend_selected(GgufCpuBackend::Automatic));
+    if (use_avx2 && (k % 8 == 0)) {
+        thread_local std::vector<float> tmp;
+        tmp.resize(k);
+        for (std::size_t round = 0; round < rounds.size(); ++round) {
+            if (round != 0) {
+                for (float& value : space) {
+                    value = bf16_to_float(gguf_cpu_detail::float_to_bf16(value));
+                }
+            }
+            const auto& rot = rounds[round];
+            const auto* perm = rot.permutation.data();
+            const auto* sgn  = rot.signs.data();
+            for (std::size_t i = 0; i < k; ++i) {
+                tmp[i] = space[std::size_t(perm[i])] * float(sgn[i]);
+            }
+            const float norm = float(1.0 / std::sqrt(double(rot.block)));
+            stq_cpu_detail::fwht_normalize_avx2(tmp.data(), int(k), int(rot.block), norm);
+            space.swap(tmp);
+        }
+        return stq_cpu_detail::quantize_i8_avx2(space.data(), int(k), codes);
+    }
+#endif
     for (std::size_t round = 0; round < rounds.size(); ++round) {
         // A column lies in BF16 between two rounds.
         if (round != 0) {
