@@ -203,6 +203,8 @@ public:
     // capturing), it waits on the host and wakes the service first: the device may post the
     // request long after begin() was enqueued.
     void await(std::size_t layer, cudaStream_t stream);
+    // Non-blocking pre-attention speculative H2D prefetch hint (CUDA-graph safe, 100% lossless).
+    void prefetch(std::size_t layer, const Tensor& hint_ids, std::int32_t tokens, cudaStream_t stream);
     // Wide calls, eager, after begin(): waits on the host for the split, then brings the missing
     // experts the GPU runs into device memory, straight into a cache slot when the tier admits it,
     // else into a half of the staging, a round of experts at a time, while CPU threads compute the

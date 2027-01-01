@@ -1415,6 +1415,9 @@ struct RankState {
     // (ops::weight_read_ahead_budget).
     std::array<cudaStream_t, 2> ahead{};
     cudaEvent_t ahead_fork = nullptr, ahead_join = nullptr;
+    cudaStream_t pf_stream = nullptr;
+    cudaEvent_t pf_fork = nullptr, pf_join = nullptr;
+    std::unique_ptr<WorkspaceArena> pf_ws;
     DeviceBuffer ahead_turn;
     unsigned ahead_launches   = 0;
     std::int64_t ahead_budget = 0;
@@ -2603,6 +2606,9 @@ struct Executor::Impl {
             if (rank.commit_done != nullptr) { cudaEventDestroy(rank.commit_done); }
             if (rank.commit_stream != nullptr) { cudaStreamDestroy(rank.commit_stream); }
             if (rank.ahead_fork != nullptr) { cudaEventDestroy(rank.ahead_fork); }
+            if (rank.pf_stream != nullptr) { cudaStreamDestroy(rank.pf_stream); }
+            if (rank.pf_fork != nullptr) { cudaEventDestroy(rank.pf_fork); }
+            if (rank.pf_join != nullptr) { cudaEventDestroy(rank.pf_join); }
             if (rank.ahead_join != nullptr) { cudaEventDestroy(rank.ahead_join); }
             for (const cudaStream_t lane : rank.ahead) {
                 if (lane != nullptr) { cudaStreamDestroy(lane); }
@@ -4181,6 +4187,10 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaGetDevice(&current));
                 rank.ahead_budget = ops::weight_read_ahead_budget(current);
             }
+            CUDA_CHECK(cudaStreamCreateWithFlags(&rank.pf_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.pf_fork, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.pf_join, cudaEventDisableTiming));
+            rank.pf_ws = std::make_unique<WorkspaceArena>(256ULL << 10);
             if (rank.ahead_budget > 0) {
                 for (cudaStream_t& lane : rank.ahead) {
                     CUDA_CHECK(cudaStreamCreateWithFlags(&lane, cudaStreamNonBlocking));
@@ -9894,10 +9904,33 @@ struct Executor::Impl {
                         rank.stream);
                 pending = false;
             }
+            bool pf_active = false;
+            if (misses && stream && rank.pf_stream && rank.pf_ws && !kv_only && !plan.dense &&
+                t <= kVectorTokens && served_by_misses(t) && !stream_prefetched(i) &&
+                !plan.update(LoopLoraRole::Router)) {
+                pf_active = true;
+                CUDA_CHECK(cudaEventRecord(rank.pf_fork, rank.stream));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.pf_stream, rank.pf_fork, 0));
+                const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
+                auto pf_scope  = rank.pf_ws->scope();
+                Tensor pf_ids  = rank.pf_ws->alloc(DType::I32, {top, t});
+                Tensor pf_w    = rank.pf_ws->alloc(DType::FP32, {top, t});
+                Tensor pf_sh   = rank.pf_ws->alloc(DType::FP32, {t});
+                ops::moe_route(Tensor(rank.mixed, DType::BF16, {h, t}), plan.moe.router,
+                               plan.moe.shared_gate, *rank.pf_ws, pf_ids, pf_w, pf_sh,
+                               rank.pf_stream, nullptr, {}, nullptr, false,
+                               options.normalization_top);
+                misses->prefetch(expert_of(i), pf_ids, t, rank.pf_stream);
+                CUDA_CHECK(cudaEventRecord(rank.pf_join, rank.pf_stream));
+            }
             run_mixer(
                 plan, i, rank, parts, t, state_slot(i, rank.rank),
                 [&](const Part& part) -> LayerState& { return part.sequence->layers[i]; }, nullptr,
                 kv_only);
+            if (pf_active) {
+                // Ensure pf_stream finished reading rank.mixed before hc_read(mlp_hc) overwrites it.
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.pf_join, 0));
+            }
             if (kv_only) { break; }
             {
                 auto scope = rank.workspace->scope();

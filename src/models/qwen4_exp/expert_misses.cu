@@ -203,6 +203,65 @@ __global__ void wait_kernel(Mailbox* box, const std::uint32_t* need, std::uint64
 // A device table entry change of an admission: `expert` now reads `at`.
 // Entry `expert` of a layer's gate, up and down tables: the admitted expert's slot, or a victim's
 // entries (a stream's victim may be another layer's).
+
+// Non-blocking pre-attention speculative prefetch split kernel: identifies uncached hint experts
+// and posts them to the rank's separate prefetch mailbox without touching any real-miss buffers.
+__global__ void __launch_bounds__(kSplitThreads)
+    prefetch_split_kernel(const std::int32_t* __restrict__ ids, int pairs, int experts,
+                          const void* const* __restrict__ gate,
+                          const std::uintptr_t* __restrict__ ranges,
+                          std::int32_t* __restrict__ pf_ids,
+                          std::int32_t* __restrict__ pf_missing, Mailbox* pf_box,
+                          std::uint32_t layer, int tokens) {
+    __shared__ unsigned char missing[kMaxExperts];
+    __shared__ int warp_total[kSplitThreads / 32];
+    __shared__ int count;
+    for (int e = threadIdx.x; e < kMaxExperts; e += blockDim.x) { missing[e] = 0; }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const int e = ids[p];
+        if (e >= 0 && e < experts && !in_ranges(reinterpret_cast<std::uintptr_t>(gate[e]), ranges)) {
+            missing[e] = 1;
+        }
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool first = missing[2 * threadIdx.x] != 0, second = missing[2 * threadIdx.x + 1] != 0;
+    const int own = int(first) + int(second);
+    int scan = own;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const int other = __shfl_up_sync(0xFFFFFFFFu, scan, offset);
+        if (lane >= offset) { scan += other; }
+    }
+    if (lane == 31) { warp_total[warp] = scan; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int total = 0;
+        for (int w = 0; w < kSplitThreads / 32; ++w) {
+            const int here = warp_total[w];
+            warp_total[w] = total;
+            total += here;
+        }
+        count = total;
+    }
+    __syncthreads();
+    if (count == 0) { return; }
+    const int at = warp_total[warp] + scan - own;
+    if (first) { pf_missing[at] = 2 * threadIdx.x; }
+    if (second) { pf_missing[at + int(first)] = 2 * threadIdx.x + 1; }
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) { pf_ids[p] = ids[p]; }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pf_box->layer   = layer;
+        pf_box->tokens  = std::uint32_t(tokens);
+        pf_box->missing = std::uint32_t(count);
+        __threadfence_system();
+        Atomic(pf_box->requested).fetch_add(1U, cuda::memory_order_release);
+    }
+}
+
 struct TablePatch {
     const void** table[3] = {};
     std::int32_t expert   = -1;
@@ -235,6 +294,10 @@ struct ExpertMisses::Impl {
         bool used = false;
         std::unique_ptr<PinnedHostBuffer> box_memory;
         Mailbox* box = nullptr;
+        std::unique_ptr<PinnedHostBuffer> pf_box_memory;
+        Mailbox* pf_box = nullptr;
+        std::unique_ptr<PinnedHostBuffer> pf_ids, pf_missing, pf_patches;
+        std::uint32_t pf_served = 0;
         // missing_device: a narrow call's missing pairs, or two halves of a wide call's rounds'.
         DeviceBuffer cached_ids, missing_device, staging;
         // [0]: the call's request, 0 without one; [1]: its missing experts.
@@ -511,6 +574,11 @@ struct ExpertMisses::Impl {
             RankBinding bind(device, r);
             rank.box_memory = std::make_unique<PinnedHostBuffer>(sizeof(Mailbox));
             rank.box        = ::new (rank.box_memory->data()) Mailbox();
+            rank.pf_box_memory = std::make_unique<PinnedHostBuffer>(sizeof(Mailbox));
+            rank.pf_box        = ::new (rank.pf_box_memory->data()) Mailbox();
+            rank.pf_ids        = std::make_unique<PinnedHostBuffer>(std::size_t(narrow_pairs) * 4);
+            rank.pf_missing    = std::make_unique<PinnedHostBuffer>(std::size_t(kMaxExperts) * 4);
+            rank.pf_patches    = std::make_unique<PinnedHostBuffer>(2 * kMaxExperts * sizeof(TablePatch));
             rank.cached_ids     = DeviceBuffer(std::size_t(pair_capacity) * 4);
             rank.missing_device = DeviceBuffer(2 * std::size_t(pair_capacity) * 4);
             rank.staging    = DeviceBuffer(2 * half_bytes);
@@ -1410,6 +1478,15 @@ struct ExpertMisses::Impl {
             for (std::size_t i = 0; i < gpu_count; ++i) {
                 const std::int32_t e   = order[i].second;
                 on_gpu[std::size_t(e)] = true;
+                std::array<const void*, 3> res_entry{};
+                if (stream && stream->resident_ptrs(layer_index, e, res_entry)) {
+                    // Already admitted & queued on rank.copies by pre-attention prefetch!
+                    for (int k = 0; k < 3; ++k) {
+                        tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = res_entry[std::size_t(k)];
+                    }
+                    copies = true;
+                    continue;
+                }
                 if (admit_expert(layer, layer_index, rank, kernel, e, in_use, tables, patches,
                                  patch_count, file_staging, file_used, 0, staged_bytes)) {
                     copies = true;
@@ -1554,8 +1631,78 @@ struct ExpertMisses::Impl {
             const std::uint32_t sequence =
                 Atomic(rank.box->requested).load(cuda::memory_order_acquire);
             if (sequence != rank.served) { return true; }
+            const std::uint32_t pf_seq =
+                Atomic(rank.pf_box->requested).load(cuda::memory_order_acquire);
+            if (pf_seq != rank.pf_served) { return true; }
         }
         return false;
+    }
+
+
+    void serve_prefetch(Rank& rank, std::uint32_t pf_seq) {
+        rank.pf_served = pf_seq;
+        if (!stream) { return; }
+        if (Atomic(rank.box->requested).load(cuda::memory_order_acquire) != rank.served) {
+            return;
+        }
+        const std::size_t layer_index = rank.pf_box->layer;
+        const std::uint32_t tokens    = rank.pf_box->tokens;
+        const std::uint32_t missing   = rank.pf_box->missing;
+        if (layer_index >= layers.size() || missing == 0 || tokens == 0 || tokens > narrow_tokens) {
+            return;
+        }
+        const MissLayer& layer = layers[layer_index];
+        if (!layer.admit) { return; }
+        const std::uint32_t pairs = tokens * layer.top;
+        const auto* ids  = static_cast<const std::int32_t*>(rank.pf_ids->data());
+        const auto* list = static_cast<const std::int32_t*>(rank.pf_missing->data());
+        RoutedExperts dummy_in_use{};
+        auto order = expert_demand({ids, pairs}, {list, missing},
+                                   past_routes(layer_index, {list, missing}), dummy_in_use);
+        std::array<unsigned char, kMaxExperts> protect_all{};
+        protect_all.fill(1);
+        constexpr std::size_t kMaxPrefetch = 2;
+        auto* patches = static_cast<TablePatch*>(rank.pf_patches->data());
+        int patch_count = 0;
+        const auto tables_of = [&](std::size_t idx) {
+            const auto t = stream->tables(idx);
+            return std::array<const void**, 3>{static_cast<const void**>(t[0]),
+                                               static_cast<const void**>(t[1]),
+                                               static_cast<const void**>(t[2])};
+        };
+        RankBinding bind(device, layer.rank);
+        std::size_t prefetched = 0;
+        for (std::size_t i = 0; i < order.size() && prefetched < kMaxPrefetch; ++i) {
+            const std::int32_t e = order[i].second;
+            ExpertStream::Admitted admitted;
+            if (!stream->admit(layer_index, e, {protect_all.data(), protect_all.size()}, admitted,
+                               rank.copies)) {
+                continue;
+            }
+            if (!admitted.promoted) {
+                std::array<std::int32_t, 1> rev{e};
+                stream->revoke(layer_index, rev);
+                continue;
+            }
+            std::array<const void*, 3> entry{};
+            for (int k = 0; k < 3; ++k) {
+                const auto& proj = layer.projections[std::size_t(k)];
+                entry[std::size_t(k)] = proj.p51.entry(admitted.slot[std::size_t(k)], std::size_t(e));
+            }
+            ++prefetched;
+            const auto own = tables_of(layer_index);
+            patches[patch_count++] =
+                TablePatch{{own[0], own[1], own[2]}, e, {entry[0], entry[1], entry[2]}};
+            if (admitted.victim >= 0) {
+                const auto of = tables_of(admitted.victim_layer);
+                patches[patch_count++] = TablePatch{
+                    {of[0], of[1], of[2]}, admitted.victim, {nullptr, nullptr, nullptr}};
+            }
+        }
+        if (patch_count > 0) {
+            patch_kernel<<<1, 128, 0, rank.copies>>>(patches, patch_count);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     void serve() {
@@ -1584,7 +1731,15 @@ struct ExpertMisses::Impl {
                 if (!rank.used) { continue; }
                 const std::uint32_t sequence =
                     Atomic(rank.box->requested).load(cuda::memory_order_acquire);
-                if (sequence == rank.served) { continue; }
+                if (sequence == rank.served) {
+                    const std::uint32_t pf_seq =
+                        Atomic(rank.pf_box->requested).load(cuda::memory_order_acquire);
+                    if (pf_seq != rank.pf_served) {
+                        try { serve_prefetch(rank, pf_seq); } catch (...) { rank.pf_served = pf_seq; }
+                        worked = true;
+                    }
+                    continue;
+                }
                 try {
                     serve_request(rank, sequence);
                 } catch (...) {
@@ -1993,6 +2148,26 @@ ExpertMisses::Call ExpertMisses::begin(std::size_t layer, const Tensor& ids, con
                                        cudaStream_t stream) {
     return impl_->begin(layer, ids, m, tokens, banks, stream);
 }
+void ExpertMisses::prefetch(std::size_t layer, const Tensor& hint_ids, std::int32_t tokens,
+                            cudaStream_t stream) {
+    if (!impl_ || !impl_->stream || layer >= impl_->layers.size() || tokens <= 0 ||
+        std::uint32_t(tokens) > impl_->narrow_tokens) {
+        return;
+    }
+    const auto& l = impl_->layers[layer];
+    if (!l.admit) { return; }
+    auto& rank = impl_->ranks[l.rank];
+    if (!rank.used) { return; }
+    const int pairs = tokens * int(l.top);
+    prefetch_split_kernel<<<1, kSplitThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(hint_ids.data), pairs, int(l.experts), l.gate_table,
+        static_cast<const std::uintptr_t*>(impl_->ranges.at(layer).p),
+        static_cast<std::int32_t*>(rank.pf_ids->data()),
+        static_cast<std::int32_t*>(rank.pf_missing->data()), rank.pf_box, std::uint32_t(layer),
+        tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ExpertMisses::await(std::size_t layer, cudaStream_t stream) { impl_->await(layer, stream); }
 std::int32_t ExpertMisses::stage_wide(std::size_t layer, cudaStream_t stream,
                                       const std::function<void(const Tensor& missing_ids)>& stage) {

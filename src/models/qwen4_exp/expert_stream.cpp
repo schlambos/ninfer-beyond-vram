@@ -1904,6 +1904,21 @@ void ExpertStream::learn(std::size_t layer, std::span<const std::int32_t> ids) {
     Impl::route(impl_->layers.at(layer), ids);
 }
 
+bool ExpertStream::resident_ptrs(std::size_t layer, std::int32_t expert,
+                                 std::array<const void*, 3>& out) const {
+    if (!impl_ || layer >= impl_->layers.size() || expert < 0) { return false; }
+    const auto& l = impl_->layers[layer];
+    if (std::size_t(expert) >= l.slot_of.size() || l.slot_of[std::size_t(expert)] < 0) {
+        return false;
+    }
+    const auto& pool = impl_->pools[l.pool];
+    auto* base = Impl::slot_base(pool, std::size_t(l.slot_of[std::size_t(expert)]));
+    for (int k = 0; k < 3; ++k) {
+        out[std::size_t(k)] = l.entry(k, std::size_t(expert), base + pool.offset[k]);
+    }
+    return true;
+}
+
 void ExpertStream::revoke(std::size_t layer, std::span<const std::int32_t> experts) {
     std::lock_guard lock(impl_->mutex);
     impl_->revoke(layer, experts);
