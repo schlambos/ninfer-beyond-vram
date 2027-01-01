@@ -9,16 +9,12 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// q8_a16_rows_block's register loads and exact INT8 conversion, with the
-// two-way K split, lane assignment, scaled FMAs and final reduction of
-// q8_a16_simt_kernel<SimtR4T4W2G16S2>. A full DFlash verification has four
-// columns. The Agnes projections have no partial 256-input phase per warp.
-template <int K, class Output>
+template <int K, int T, class Output>
 __global__ void q8_verify_rows(Q8LinearOperands a, Output output) {
     using Schedule = q8_instances::SimtR4T4W2G16S2;
-    constexpr int R = Schedule::kBlockRows, T = Schedule::kBlockTokens;
+    constexpr int R = Schedule::kBlockRows;
     constexpr int W = Schedule::kWarpsPerRow;
-    static_assert(W == 2 && K % (W * 256) == 0);
+    static_assert(W == 2 && K % (W * 256) == 0 && T >= 1 && T <= 4);
     __shared__ float partial[R][W][T];
     const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
     const int local_row = warp / W, split = warp % W;
@@ -67,8 +63,8 @@ __global__ void q8_verify_rows(Q8LinearOperands a, Output output) {
     }
 }
 
-template <class Output>
-void verify_or_simt(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
+template <int T, class Output>
+void verify_or_simt_t(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
     using Schedule = q8_instances::SimtR4T4W2G16S2;
     const auto a = q8_linear_operands(x, w);
     if (a.rows % Schedule::kBlockRows != 0 ||
@@ -77,22 +73,18 @@ void verify_or_simt(const Tensor& x, const Weight& w, Output output, cudaStream_
     }
     validate_q8_operands(a);
     pdl::launch_arch(dim3(a.rows / Schedule::kBlockRows), dim3(Schedule::kThreads), 0, stream,
-                     a.k == 2560 ? q8_verify_rows<2560, Output> : q8_verify_rows<6144, Output>,
+                     a.k == 2560 ? q8_verify_rows<2560, T, Output> : q8_verify_rows<6144, T, Output>,
                      a, output);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void verify_q8(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+template <int T>
+void verify_q8_t(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     if (out.dtype == DType::FP32) {
-        return verify_or_simt(x, w, LinearFp32Output{static_cast<float*>(out.data), w.n}, stream);
+        return verify_or_simt_t<T>(x, w, LinearFp32Output{static_cast<float*>(out.data), w.n}, stream);
     }
-    verify_or_simt(x, w, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n}, stream);
+    verify_or_simt_t<T>(x, w, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n}, stream);
 }
-
-// The runtime-shape routes of a product no shape table names, such as a tensor-parallel rank's
-// share of a projection: unified templates whose rows and K come from the operands. A BF16 result
-// takes the instances the shape tables use; an FP32 result (a rank's partial sum) the same
-// schedules writing FP32.
 
 template <class Schedule>
 void mma_fp32(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -116,7 +108,12 @@ void sliced_k_mma_fp32(const Tensor& x, const Weight& w, Tensor& out, cudaStream
 
 Q8Launch select_q8_general_launch(std::int32_t tokens, DType out) {
     using namespace q8_instances;
-    if (tokens == 4 && current_device_tier() == DeviceTier::Ampere) { return verify_q8; }
+    if (current_device_tier() == DeviceTier::Ampere) {
+        if (tokens == 1) return verify_q8_t<1>;
+        if (tokens == 2) return verify_q8_t<2>;
+        if (tokens == 3) return verify_q8_t<3>;
+        if (tokens == 4) return verify_q8_t<4>;
+    }
     if (out == DType::FP32) {
         if (tokens <= 4) return simt_fp32<SimtR4T4W2G16S2>;
         if (tokens <= 16) return sliced_k_mma_fp32<SlicedR16T16W4S2>;
@@ -125,10 +122,6 @@ Q8Launch select_q8_general_launch(std::int32_t tokens, DType out) {
         return mma_fp32<MmaR64T128>;
     }
     if (tokens <= 4) {
-        // A Blackwell card takes blocks of eight rows: the grid of a 2048-wide projection then
-        // fits the card at once, so the kernel after it reads its weights beside it
-        // (core/pdl_arch.cuh). Qwen4-35B-A3B on an RTX 5090: 0.6% a token at one column, 0.9-1.5%
-        // a drafted round; the sums differ from the four-row blocks' in their order.
         return current_device_tier() == DeviceTier::Blackwell ? launch_q8_a16_simt_r8_t4
                                                               : launch_q8_a16_simt_r4_t4_w2_g16_s2;
     }
