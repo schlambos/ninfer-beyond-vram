@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Append a DFlash2 drafter to a Qwen4Exp target (Qwen3.8-Flash-Next, Qwen4-35B-A3B) unchanged.
+"""Append a DFlash2 drafter to a Qwen4Exp target without altering its weights.
+
+For expanded Agnes 3.1 Pro, pass incoai/Qwen3.8-Flash-Next-DFlash2's original config
+and safetensors. The attachment maps its 48-layer taps to 56 visits, using stream means.
+Keep the drafter's Apache-2.0 and the base models' Qwen Community License notices
+beside the resulting artifact.
 
 From a llama.cpp GGUF (``--gguf``), every drafter matrix keeps its ggml blocks as stored
 (``gguf_blocks_v1``); the norms and the convolution bases, F32 words in the GGUF whose values are
@@ -261,10 +266,23 @@ def plan(base, encoded, raw_config, target_feature=None):
     if "dflash2" in base.components or any(k.startswith("dflash2/") for k in base.bindings):
         raise ValueError("target already contains DFlash2; refusing to replace it")
     text = base.components.get("text", {}).get("config", {})
-    if text.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("expected the Flash-Next architecture")
-    feature = target_feature or ("stream_mean" if isinstance(encoded, Encoded) else "attention_read")
     raw_config = json.loads(json.dumps(raw_config))
+    agnes = text.get("architectures") == ["AgnesProForCausalLM"]
+    if agnes:
+        # incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) on Agnes 3.1 Pro
+        # (Qwen Community License). As in d0p3's Basalt mapping, two extra
+        # visits to 20..23 move every subsequent stream-mean tap by eight.
+        draft = raw_config["dflash_config"]
+        if (text["num_hidden_layers"] != 56 or raw_config.get("num_target_layers") != 48
+                or draft["target_layer_ids"] != [5, 15, 25, 35, 45]):
+            raise ValueError("expected the 48-layer Flash-Next drafter and expanded Agnes Pro")
+        raw_config["num_target_layers"] = 56
+        draft["target_layer_ids"] = [5, 15, 33, 43, 53]
+        draft["target_feature"] = "stream_mean"
+    elif text.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        raise ValueError("expected Flash-Next or Agnes Pro")
+    feature = target_feature or ("stream_mean" if agnes or isinstance(encoded, Encoded)
+                                 else "attention_read")
     if feature != "stream_mean":
         raw_config.setdefault("dflash_config", {})["target_feature"] = feature
     config = draft_config(raw_config, text, "dflash2")
