@@ -84,6 +84,15 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const ek::RowsArgs& a) {
 } // namespace
 
 bool exl3_moe_type_supported(QType format) noexcept {
+    static const int cc_major = [] {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { return 0; }
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            return 0;
+        }
+        return major;
+    }();
+    if (cc_major < 8) { return false; }
     return format == QType::EXL3_3_ROW_FP16 || format == QType::EXL3_3_5_ROW_FP16 ||
            format == QType::EXL3_4_ROW_FP16;
 }
@@ -107,6 +116,13 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
                       const void* const* down_table, const int32_t* bounds, const int32_t* sorted,
                       const int32_t* active, const int32_t* active_count, int pairs,
                       const void* x_bf16, float* rows_out, void* scratch, cudaStream_t stream) {
+    // Also guard per call so a cached type check on one device cannot enable another sm_75 device.
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        major < 8) {
+        throw std::runtime_error("exl3_moe: EXL3 tensor-core kernels require sm_80 or newer (unsupported on sm_75)");
+    }
     if (!exl3_moe_type_supported(gate_type) || gate_type != up_type ||
         !exl3_moe_type_supported(down_type)) {
         throw std::invalid_argument("exl3_moe: unsupported EXL3 bank formats");
