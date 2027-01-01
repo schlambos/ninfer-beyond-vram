@@ -81,6 +81,8 @@ using Sums = void (*)(int width, const std::uint8_t* tiles, const StqCpuActivati
                       std::int32_t* sums);
 #if defined(NINFER_CPU_EXPERT_X86)
 [[nodiscard]] Sums sums_avx2(int width);
+void fwht_normalize_avx2(float* values, int dim, int block, float normalization);
+float quantize_i8_avx2(const float* values, int dim, std::int8_t* codes);
 #endif
 } // namespace stq_cpu_detail
 

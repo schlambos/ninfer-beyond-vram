@@ -365,7 +365,7 @@ struct AnyLoads {
     }
 };
 
-template <bool kTwo>
+template <bool kTwo, bool kExact>
 struct AnyTile {
     const AnyLoads& loads;
 
@@ -374,7 +374,7 @@ struct AnyTile {
     float factor() const { return loads.factor; }
 
     Codes slots(const std::uint8_t* tile, int o, __m256 factor) const {
-        return output_slots<kTwo, false>(loads.codebook, o, factor, [&](int group) {
+        return output_slots<kTwo, kExact>(loads.codebook, o, factor, [&](int group) {
             const AnyLoads::Group& at = loads.groups[std::size_t(group)];
             const __m128i lo =
                 (group == 0 && at.from[0] < 0)
@@ -395,10 +395,13 @@ void own_width(int, const std::uint8_t* tiles, const StqCpuActivation& x, std::i
 
 void any_width(int width, const std::uint8_t* tiles, const StqCpuActivation& x, std::int32_t* out) {
     const AnyLoads& loads = AnyLoads::of(width);
+    const bool exact      = orbit::exact_sums(width);
     if (loads.format.values_per_window == 2) {
-        run(AnyTile<true>{loads}, tiles, x, out);
+        if (exact) { run(AnyTile<true, true>{loads}, tiles, x, out); }
+        else { run(AnyTile<true, false>{loads}, tiles, x, out); }
     } else {
-        run(AnyTile<false>{loads}, tiles, x, out);
+        if (exact) { run(AnyTile<false, true>{loads}, tiles, x, out); }
+        else { run(AnyTile<false, false>{loads}, tiles, x, out); }
     }
 }
 
@@ -429,6 +432,91 @@ Sums sums_avx2(int width) {
     default:
         return any_width;
     }
+}
+
+void fwht_normalize_avx2(float* values, int dim, int block, float normalization) {
+    // Stages width=1, 2, 4 in registers (8 floats per YMM), bit-for-bit identical to scalar FWHT.
+    if (block >= 8) {
+        for (int first = 0; first < dim; first += 8) {
+            __m256 v = _mm256_loadu_ps(values + first);
+            // width = 1: pairs (0,1), (2,3), (4,5), (6,7)
+            {
+                const __m256 even = _mm256_moveldup_ps(v);
+                const __m256 odd  = _mm256_movehdup_ps(v);
+                const __m256 sum  = _mm256_add_ps(even, odd);
+                const __m256 diff = _mm256_sub_ps(even, odd);
+                v                 = _mm256_blend_ps(sum, diff, 0xAA);
+            }
+            // width = 2: pairs (0,2),(1,3) and (4,6),(5,7)
+            {
+                const __m256 lo   = _mm256_shuffle_ps(v, v, 0x44); // [0,1,0,1 | 4,5,4,5]
+                const __m256 hi   = _mm256_shuffle_ps(v, v, 0xEE); // [2,3,2,3 | 6,7,6,7]
+                const __m256 sum  = _mm256_add_ps(lo, hi);
+                const __m256 diff = _mm256_sub_ps(lo, hi);
+                v                 = _mm256_blend_ps(sum, diff, 0xCC);
+            }
+            // width = 4: pairs (0..3, 4..7)
+            {
+                const __m256 lo   = _mm256_permute2f128_ps(v, v, 0x00);
+                const __m256 hi   = _mm256_permute2f128_ps(v, v, 0x11);
+                const __m256 sum  = _mm256_add_ps(lo, hi);
+                const __m256 diff = _mm256_sub_ps(lo, hi);
+                v                 = _mm256_blend_ps(sum, diff, 0xF0);
+            }
+            _mm256_storeu_ps(values + first, v);
+        }
+        for (int width = 8; width < block; width *= 2) {
+            for (int first = 0; first < dim; first += 2 * width) {
+                for (int i = first; i < first + width; i += 8) {
+                    const __m256 l = _mm256_loadu_ps(values + i);
+                    const __m256 r = _mm256_loadu_ps(values + i + width);
+                    _mm256_storeu_ps(values + i, _mm256_add_ps(l, r));
+                    _mm256_storeu_ps(values + i + width, _mm256_sub_ps(l, r));
+                }
+            }
+        }
+    } else {
+        for (int width = 1; width < block; width *= 2) {
+            for (int first = 0; first < dim; first += 2 * width) {
+                for (int i = first; i < first + width; ++i) {
+                    const float l = values[i], r = values[i + width];
+                    values[i]         = l + r;
+                    values[i + width] = l - r;
+                }
+            }
+        }
+    }
+    const __m256 norm = _mm256_set1_ps(normalization);
+    for (int i = 0; i < dim; i += 8) {
+        _mm256_storeu_ps(values + i, _mm256_mul_ps(_mm256_loadu_ps(values + i), norm));
+    }
+}
+
+float quantize_i8_avx2(const float* values, int dim, std::int8_t* codes) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    __m256 vpeak           = _mm256_setzero_ps();
+    for (int i = 0; i < dim; i += 8) {
+        const __m256 v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(values + i));
+        vpeak          = _mm256_max_ps(vpeak, v);
+    }
+    const __m128 hi4 = _mm256_extractf128_ps(vpeak, 1);
+    __m128 m4        = _mm_max_ps(_mm256_castps256_ps128(vpeak), hi4);
+    m4               = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4               = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float peak = _mm_cvtss_f32(m4);
+    const float scale = std::max(peak, 1e-12F) / 127.0F;
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 vlo    = _mm256_set1_ps(-127.0F);
+    const __m256 vhi    = _mm256_set1_ps(127.0F);
+    alignas(32) std::int32_t tmp[8];
+    for (int i = 0; i < dim; i += 8) {
+        const __m256 q = _mm256_div_ps(_mm256_loadu_ps(values + i), vscale);
+        const __m256 r = _mm256_round_ps(q, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256 c = _mm256_min_ps(_mm256_max_ps(r, vlo), vhi);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), _mm256_cvttps_epi32(c));
+        for (int j = 0; j < 8; ++j) { codes[i + j] = static_cast<std::int8_t>(tmp[j]); }
+    }
+    return scale;
 }
 
 } // namespace ninfer::ops::stq_cpu_detail
