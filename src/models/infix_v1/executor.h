@@ -7,6 +7,7 @@
 // the model keeps them off the GPU.
 
 #include "core/device.h"
+#include <cuda_bf16.h>
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/tensor.h"

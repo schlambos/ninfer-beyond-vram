@@ -40,7 +40,7 @@ Model::~Model() = default;
 
 namespace {
 
-std::string hex_id(const ArtifactId& id) {
+std::string hex_id(const artifact::ArtifactId& id) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string out;
     out.reserve(id.size() * 2);
@@ -182,7 +182,7 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     model->weights_         = std::move(weights);
     model->expert_residency_ = options.experts;
     if (offload) {
-        model->expert_banks_ = std::move(stored)->resolve(reader, backing);
+        model->expert_banks_ = std::move(*stored).resolve(reader, backing);
         if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
             for (const auto& file : reader.directory().files) {
                 model->expert_files_.push_back(

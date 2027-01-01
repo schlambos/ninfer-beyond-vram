@@ -53,14 +53,14 @@ std::vector<std::int32_t> read_ids(const std::string& path) {
 std::vector<float> last_logits(const ninfer::models::infix_v1::Executor& executor) {
     const std::uint32_t vocab = executor.vocab();
     if (executor.logit_rows() == 0) { throw std::runtime_error("no logits produced"); }
-    std::vector<__nv_bfloat16> host(std::size_t(vocab));
+    std::vector<__nv_bfloat16> host(static_cast<std::size_t>(vocab), __float2bfloat16(0.0f));
     const auto* src = executor.logits_data() +
                       std::size_t(executor.logit_rows() - 1) * std::size_t(vocab);
     if (cudaMemcpy(host.data(), src, std::size_t(vocab) * 2, cudaMemcpyDeviceToHost) !=
         cudaSuccess) {
         throw std::runtime_error("logits copy failed");
     }
-    std::vector<float> out(std::size_t(vocab));
+    std::vector<float> out(static_cast<std::size_t>(vocab), 0.0f);
     for (std::uint32_t i = 0; i < vocab; ++i) { out[i] = __bfloat162float(host[i]); }
     return out;
 }
@@ -75,7 +75,7 @@ int sample_token(const std::vector<float>& logits, float temperature, int top_k,
         }
         return best;
     }
-    std::vector<std::pair<float, int>> scored(std::size_t(vocab));
+    std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(vocab), {0.0f, 0});
     for (int i = 0; i < vocab; ++i) { scored[std::size_t(i)] = {logits[std::size_t(i)] / temperature, i}; }
     const int keep = top_k > 0 ? std::min(top_k, vocab) : vocab;
     std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
