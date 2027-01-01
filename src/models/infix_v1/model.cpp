@@ -81,11 +81,15 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     std::vector<std::pair<Weight*, int>> matrix_slots;
     std::vector<std::pair<int*, int>> vector_slots;
     const auto matrix = [&](Weight& slot, const std::string& name, std::uint64_t rows,
-                            std::uint64_t cols) {
+                            std::uint64_t cols, QType format = QType::BF16) {
         const int index = int(pending.size());
         pending.push_back(
-            {binder.parameter(name, {rows, cols}, artifact::Residency::Device, QType::BF16), true});
+            {binder.parameter(name, {rows, cols}, artifact::Residency::Device, format), true});
         matrix_slots.push_back({&slot, index});
+    };
+    const auto expert_matrix = [&](Weight& slot, const std::string& name, std::uint64_t rows,
+                                   std::uint64_t cols) {
+        matrix(slot, name, rows, cols, QType::GGUF_MXFP4);
     };
     const auto vector = [&](int& slot, const std::string& name,
                             std::vector<std::uint64_t> shape) {
@@ -160,8 +164,8 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
             offload_layers.push_back({std::move(gu), std::move(dn)});
         } else {
             layer.resident_experts = true;
-            matrix(layer.gate_up, m + "gate_up", e * 2 * w, h);
-            matrix(layer.down, m + "down", e * h, w);
+            expert_matrix(layer.gate_up, m + "gate_up", e * 2 * w, h);
+            expert_matrix(layer.down, m + "down", e * h, w);
         }
     }
 
