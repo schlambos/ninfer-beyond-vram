@@ -51,7 +51,7 @@ def main():
     config._attn_implementation = "eager"
     torch.manual_seed(0)
     model = InfixV1ForCausalLM(config)
-    model = model.to(torch.bfloat16)
+    model = model.to(device="cuda", dtype=torch.bfloat16)
     state = load_file(str(args.hf_dir / "model.safetensors"))
     new_state = {}
     consumed = set()
