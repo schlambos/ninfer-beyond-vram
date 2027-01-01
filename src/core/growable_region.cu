@@ -107,18 +107,26 @@ GrowableRegion& GrowableRegion::operator=(GrowableRegion&& other) noexcept {
 
 void GrowableRegion::reset() noexcept {
     if (base_ == 0) { return; }
-    for (std::size_t index = 0; index < handles_.size(); ++index) { unmap_granule(index); }
+    unmap_range(0, handles_.size(), false);
     (void)cuMemAddressFree(base_, bytes_);
     base_ = 0;
 }
 
-bool GrowableRegion::map_granule(std::size_t index) {
+bool GrowableRegion::map_granule(std::size_t index, bool apply_access) {
     if (handles_[index] != 0) { return true; }
+    const auto do_map = [&](CUmemGenericAllocationHandle h) {
+        if (apply_access) {
+            vmm::map(base_ + index * granule_, granule_, h, access_);
+        } else {
+            vmm::check_device_allocation(
+                cuMemMap(base_ + index * granule_, granule_, 0, h, 0), "cuMemMap");
+        }
+    };
     if (options_.pool != nullptr) {
         const auto handle = options_.pool->take();
         if (handle == 0) { return false; }
         try {
-            vmm::map(base_ + index * granule_, granule_, handle, access_);
+            do_map(handle);
         } catch (const DeviceMemoryExhausted&) {
             options_.pool->give(handle);
             return false;
@@ -134,7 +142,7 @@ bool GrowableRegion::map_granule(std::size_t index) {
     try {
         handle = options_.granule != 0 ? vmm::create(granule_, options_.device)
                                        : vmm::create_granule(granule_, options_.device);
-        vmm::map(base_ + index * granule_, granule_, handle, access_);
+        do_map(handle);
     } catch (const DeviceMemoryExhausted&) {
         if (handle != 0) { (void)cuMemRelease(handle); }
         return false;
@@ -162,6 +170,40 @@ void GrowableRegion::unmap_granule(std::size_t index) noexcept {
     --mapped_;
 }
 
+void GrowableRegion::unmap_range(std::size_t first, std::size_t end, bool clear_wanted) noexcept {
+    if (clear_wanted) {
+        for (std::size_t idx = first; idx < end; ++idx) { wanted_[idx] = false; }
+    }
+    // Coalesce contiguous mapped granules into a single cuMemUnmap call per run to avoid
+    // paying a synchronous GPU TLB shootdown per 2 MiB granule.
+    for (std::size_t i = first; i < end;) {
+        if (handles_[i] == 0) {
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < end && handles_[j] != 0) { ++j; }
+        if (j - i == 1) {
+            unmap_granule(i);
+        } else if (vmm::unmap(base_ + i * granule_, (j - i) * granule_) == CUDA_SUCCESS) {
+            for (std::size_t k = i; k < j; ++k) {
+                if (options_.granule != 0) {
+                    (void)cuMemRelease(handles_[k]);
+                } else if (options_.pool != nullptr) {
+                    options_.pool->give(handles_[k]);
+                } else {
+                    vmm::release_granule(handles_[k], options_.device);
+                }
+                handles_[k] = 0;
+            }
+            mapped_ -= (j - i);
+        } else {
+            for (std::size_t k = i; k < j; ++k) { unmap_granule(k); }
+        }
+        i = j;
+    }
+}
+
 bool GrowableRegion::map(std::size_t offset, std::size_t bytes, cudaStream_t zero) {
     if (bytes == 0) { return true; }
     if (offset > bytes_ || bytes > bytes_ - offset) {
@@ -171,20 +213,44 @@ bool GrowableRegion::map(std::size_t offset, std::size_t bytes, cudaStream_t zer
     const std::size_t first = offset / granule_;
     const std::size_t end   = (offset + bytes + granule_ - 1) / granule_;
     std::vector<std::size_t> created;
+    const auto undo_created = [&]() noexcept {
+        for (std::size_t i = 0; i < created.size();) {
+            std::size_t j = i + 1;
+            while (j < created.size() && created[j] == created[j - 1] + 1) { ++j; }
+            unmap_range(created[i], created[j - 1] + 1, false);
+            i = j;
+        }
+    };
     for (std::size_t index = first; index < end; ++index) {
         if (handles_[index] != 0) { continue; }
         bool ok = false;
         try {
-            ok = map_granule(index);
+            ok = map_granule(index, false);
         } catch (...) {
-            for (const std::size_t undo : created) { unmap_granule(undo); }
+            undo_created();
             throw;
         }
         if (!ok) {
-            for (const std::size_t undo : created) { unmap_granule(undo); }
+            undo_created();
             return false;
         }
         created.push_back(index);
+    }
+    // Grant device access once per contiguous run of newly mapped granules (instead of one
+    // synchronous cuMemSetAccess per 2 MiB granule).
+    try {
+        for (std::size_t i = 0; i < created.size();) {
+            std::size_t j = i + 1;
+            while (j < created.size() && created[j] == created[j - 1] + 1) { ++j; }
+            vmm::set_access(base_ + created[i] * granule_, (j - i) * granule_, access_);
+            i = j;
+        }
+    } catch (const DeviceMemoryExhausted&) {
+        undo_created();
+        return false;
+    } catch (...) {
+        undo_created();
+        throw;
     }
     for (const std::size_t index : created) { wanted_[index] = true; }
     if (zero != nullptr) {
@@ -205,10 +271,7 @@ void GrowableRegion::unmap(std::size_t offset, std::size_t bytes) {
     bytes                   = std::min(bytes, bytes_ - offset);
     const std::size_t first = (offset + granule_ - 1) / granule_;
     const std::size_t end   = (offset + bytes) / granule_;
-    for (std::size_t index = first; index < end; ++index) {
-        unmap_granule(index);
-        wanted_[index] = false;
-    }
+    unmap_range(first, end, true);
 }
 
 bool GrowableRegion::mapped(std::size_t offset, std::size_t bytes) const noexcept {
@@ -234,7 +297,7 @@ std::size_t GrowableRegion::unmapped_bytes(std::size_t offset, std::size_t bytes
 
 void GrowableRegion::release_backing() {
     if (released_) { return; }
-    for (std::size_t index = 0; index < handles_.size(); ++index) { unmap_granule(index); }
+    unmap_range(0, handles_.size(), false);
     released_ = true;
 }
 

@@ -220,12 +220,48 @@ struct ExpertStream::Impl {
     std::vector<std::size_t> next_visit;
     // Adapted from ExpertDelivery::evict_with_demote. A uniform STQ pool can
     // exchange a whole slot in one DMA, including its already-zeroed tail.
-    // Separate HostExpertCache allocations let the growing KV reclaim RAM.
-    static constexpr std::uint64_t shard_bytes = 1ULL << 30;
+    // Separate 256 MiB HostExpertCache shards let growing KV reclaim RAM cleanly
+    // while avoiding empty over-pinning that starves the OS page cache (n-gram mmap).
+    static constexpr std::uint64_t shard_bytes = 256ULL << 20;
+    static constexpr std::size_t kSpanHeadroomSlots = 1800; // ~2.65 GiB GPU span shrink buffer
     std::vector<std::unique_ptr<HostExpertCache>> host;
     std::vector<std::vector<int>> host_owner;
-    cudaEvent_t host_ready = nullptr;
-    std::size_t free_shard = 0;
+    cudaEvent_t host_ready        = nullptr;
+    std::size_t evict_shard       = 0;
+    std::uint64_t host_budget_cap = 0;
+    std::size_t baseline_host_shards = 0;
+    bool host_prewarmed           = false;
+
+    [[nodiscard]] std::size_t total_movable_experts() const noexcept {
+        std::size_t n = 0;
+        for (const auto& layer : layers) { n += layer.movable(); }
+        return n;
+    }
+
+    [[nodiscard]] std::size_t slots_per_shard() const noexcept {
+        if (!host.empty() && host.front()->capacity() > 0) { return host.front()->capacity(); }
+        if (pools.empty() || pools.front().slot_bytes == 0) { return 0; }
+        const auto stride = ((pools.front().slot_bytes + 4095) / 4096) * 4096;
+        return static_cast<std::size_t>(shard_bytes / stride);
+    }
+
+    [[nodiscard]] std::size_t desired_host_shards(std::size_t extra_slots = 0) const noexcept {
+        const std::size_t budget_shards = static_cast<std::size_t>(host_budget_cap / shard_bytes);
+        if (budget_shards == 0 || pools.size() != 1) { return 0; }
+        if (!host_prewarmed) { return std::min<std::size_t>(budget_shards, 4); }
+        const std::size_t sps = slots_per_shard();
+        if (sps == 0) { return 0; }
+        const std::size_t movable = total_movable_experts();
+        const std::size_t gpu_slots = pools.front().slots.size();
+        const std::size_t unresident = movable > gpu_slots ? (movable - gpu_slots) : 0;
+        const std::size_t need_slots = std::min(movable, unresident + kSpanHeadroomSlots + extra_slots);
+        const std::size_t need_shards = (need_slots + sps - 1) / sps;
+        return std::min(budget_shards, need_shards);
+    }
+
+    void advance_host_epochs() noexcept {
+        for (auto& tier : host) { tier->begin_epoch(); }
+    }
 
     void resize_host(std::size_t count) {
         if (pools.size() != 1 || device.size() != 1 || !windows.empty() || layers.empty()) {
@@ -238,22 +274,51 @@ struct ExpertStream::Impl {
             host_owner.assign(layers.size(), std::vector<int>(layers.front().slot_of.size(), -1));
         }
         if (host.size() > count) {
+            // Relocate occupied experts from discarded tail shards into free slots of lower shards
+            // before dropping those shards, avoiding unnecessary evictions when KV grows.
+            const std::array<std::uint32_t, 1> zeros{};
+            const std::size_t slot_sz = pools.front().slot_bytes;
+            for (std::size_t si = count; si < host.size(); ++si) {
+                const auto entries = host[si]->resident_entries();
+                for (const auto& e : entries) {
+                    if (e.expert < 0 || host_owner[e.layer][std::size_t(e.expert)] != int(si)) {
+                        continue;
+                    }
+                    bool moved = false;
+                    for (std::size_t dst = 0; dst < count; ++dst) {
+                        if (!host[dst]->has_free(e.layer)) { continue; }
+                        const auto hs = host[dst]->stage_begin(e.layer, e.expert, zeros, true);
+                        if (hs >= 0) {
+                            std::memcpy(host[dst]->stage_buf(hs, 0), e.data, slot_sz);
+                            host[dst]->stage_commit(hs, true);
+                            host_owner[e.layer][std::size_t(e.expert)] = int(dst);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved) {
+                        host_owner[e.layer][std::size_t(e.expert)] = -1;
+                        if (stats.host.slots_used > 0) { --stats.host.slots_used; }
+                        ++stats.host.evictions;
+                    }
+                }
+            }
             for (auto& row : host_owner) {
                 for (auto& owner : row) {
                     if (owner >= int(count)) {
                         owner = -1;
-                        --stats.host.slots_used;
+                        if (stats.host.slots_used > 0) { --stats.host.slots_used; }
                         ++stats.host.evictions;
                     }
                 }
             }
             host.resize(count);
-            free_shard = 0;
+            if (count > 0) { evict_shard %= count; } else { evict_shard = 0; }
         }
         const std::array<std::uint64_t, 1> blob{pools.front().slot_bytes};
         while (host.size() < count) {
             auto tier = std::make_unique<HostExpertCache>(
-                shard_bytes, layers.size(), layers.front().slot_of.size(), blob);
+                shard_bytes, layers.size(), layers.front().slot_of.size(), blob, false);
             if (!tier->capacity()) { break; }
             host.push_back(std::move(tier));
         }
@@ -267,49 +332,123 @@ struct ExpertStream::Impl {
         }
     }
 
-    // Only free host slots are taken: host_owner remains valid until promotion
-    // or resize. An evicted slot is copied before any overwrite on this stream.
-    // Each service request waits for rank.copied before the next request; a
-    // wide call records host_ready for the next consumer across streams.
+    // Grow host shards lazily up to host_budget_cap when GPU shrinks (e.g. during wide spans)
+    // and existing host shards lack room for the incoming evicted GPU slots.
+    void ensure_host_room(std::size_t incoming) {
+        if (!host_prewarmed || host_budget_cap == 0) { return; }
+        const std::size_t free_slots =
+            stats.host.slots_total > stats.host.slots_used
+                ? (stats.host.slots_total - stats.host.slots_used)
+                : 0;
+        if (free_slots >= incoming) { return; }
+        const std::size_t budget_shards = static_cast<std::size_t>(host_budget_cap / shard_bytes);
+        if (host.size() >= budget_shards) { return; }
+        const std::size_t sps = slots_per_shard();
+        if (sps == 0) { return; }
+        const std::size_t add = ((incoming - free_slots) + sps - 1) / sps;
+        const std::size_t target = std::min(budget_shards, host.size() + add);
+        if (target > host.size()) { resize_host(target); }
+    }
+
+    // Exclusive VRAM <-> HostTier exchange adapted from ExpertDelivery::evict_with_demote:
+    // 1. Pin any promoted expert first so demoting the GPU victim cannot evict it.
+    // 2. First-fit into the lowest-index shard with a free slot (keeps high shards empty for
+    //    clean KV reclamation); if all shards are full, evict via HostExpertCache S3-FIFO/SLRU
+    //    instead of dropping the GPU victim on the floor.
+    // 3. Queue D2H before H2D on the same CUDA stream; record host_ready across streams.
     bool exchange_slot(Pool& pool, const Slot& slot, std::byte* base, std::size_t layer,
-                       std::int32_t expert, cudaStream_t stream) {
+                       std::int32_t expert, cudaStream_t stream, bool scan_bypass = false) {
         if (host.empty() || !stream) { return false; }
-        if (slot.expert >= 0 && host_owner[slot.layer][slot.expert] < 0) {
-            const auto old = std::size_t(slot.layer);
-            for (std::size_t i = 0; i < host.size(); ++i) {
-                auto& tier = *host[free_shard];
-                if (tier.has_free(old)) {
-                    const std::array<std::uint32_t, 1> zeros{};
-                    const auto hs = tier.stage_begin(old, slot.expert, zeros, true);
-                    if (hs >= 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(tier.stage_buf(hs, 0), base, pool.slot_bytes,
-                                                   cudaMemcpyDeviceToHost, stream));
-                        tier.stage_commit(hs);
-                        host_owner[old][slot.expert] = int(free_shard);
-                        ++stats.host.inserts;
-                        ++stats.host.slots_used;
-                    }
-                    break;
-                }
-                free_shard = (free_shard + 1) % host.size();
+
+        int src_shard = -1;
+        std::int32_t src_hs = -1;
+        if (expert >= 0 && host_owner[layer][std::size_t(expert)] >= 0) {
+            src_shard = host_owner[layer][std::size_t(expert)];
+            src_hs = host[std::size_t(src_shard)]->lookup(layer, expert);
+            if (src_hs >= 0) {
+                host[std::size_t(src_shard)]->pin_pref(src_hs);
+            } else {
+                host_owner[layer][std::size_t(expert)] = -1;
+                src_shard = -1;
             }
         }
+
+        // During full-layer cyclic prompt scans (scan_bypass), keep 1 free slot for 1-for-1
+        // exclusive swaps on HostTier hits and bypass HostTier eviction on disk misses to prevent
+        // Belady cyclic-scan thrashing when GPU+Host < total movable experts.
+        const bool skip_scan_evict = scan_bypass && src_hs < 0;
+        const bool allow_demote =
+            slot.expert >= 0 &&
+            host_owner[std::size_t(slot.layer)][std::size_t(slot.expert)] < 0 &&
+            (!skip_scan_evict || stats.host.slots_used + 1 < stats.host.slots_total);
+        if (allow_demote) {
+            const auto old = std::size_t(slot.layer);
+            const std::array<std::uint32_t, 1> zeros{};
+            std::size_t dst_shard = host.size();
+            std::int32_t dst_hs = -1;
+            std::pair<std::size_t, std::int32_t> evicted{0, -1};
+
+            // First-fit low shard with free slot so tail shards stay empty whenever possible.
+            for (std::size_t si = 0; si < host.size(); ++si) {
+                if (host[si]->has_free(old)) {
+                    dst_hs = host[si]->stage_begin(old, slot.expert, zeros, true, &evicted);
+                    if (dst_hs >= 0) {
+                        dst_shard = si;
+                        break;
+                    }
+                }
+            }
+            // All shards full: evict a cold S3-FIFO/SLRU victim (except on cyclic-scan disk misses).
+            if (dst_hs < 0 && !skip_scan_evict) {
+                for (std::size_t attempt = 0; attempt < host.size(); ++attempt) {
+                    const std::size_t si = (evict_shard + attempt) % host.size();
+                    dst_hs = host[si]->stage_begin(old, slot.expert, zeros, true, &evicted);
+                    if (dst_hs >= 0) {
+                        dst_shard = si;
+                        evict_shard = (si + 1) % host.size();
+                        break;
+                    }
+                }
+                if (dst_hs < 0) {
+                    // All entries stamped with cur_epoch in a huge batch; advance epoch and retry.
+                    const std::size_t si = evict_shard;
+                    host[si]->begin_epoch();
+                    dst_hs = host[si]->stage_begin(old, slot.expert, zeros, true, &evicted);
+                    if (dst_hs >= 0) {
+                        dst_shard = si;
+                        evict_shard = (si + 1) % host.size();
+                    }
+                }
+            }
+            if (dst_hs >= 0) {
+                if (evicted.second >= 0 &&
+                    host_owner[evicted.first][std::size_t(evicted.second)] == int(dst_shard)) {
+                    host_owner[evicted.first][std::size_t(evicted.second)] = -1;
+                    if (stats.host.slots_used > 0) { --stats.host.slots_used; }
+                    ++stats.host.evictions;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(host[dst_shard]->stage_buf(dst_hs, 0), base,
+                                           pool.slot_bytes, cudaMemcpyDeviceToHost, stream));
+                host[dst_shard]->stage_commit(dst_hs, true);
+                host_owner[old][std::size_t(slot.expert)] = int(dst_shard);
+                ++stats.host.inserts;
+                ++stats.host.slots_used;
+            }
+        }
+
         if (expert < 0) { return false; } // context or workspace reclamation
-        auto& owner = host_owner[layer][expert];
-        if (owner < 0) {
+        if (src_hs < 0) {
             ++stats.host.misses;
             return false;
         }
-        auto& tier = *host[owner];
-        free_shard = std::size_t(owner);
-        owner = -1;
-        const auto hs = tier.lookup(layer, expert);
-        if (hs < 0) { return false; }
-        CUDA_CHECK(cudaMemcpyAsync(base, tier.blob_data(hs, 0), pool.slot_bytes,
+        auto& tier = *host[std::size_t(src_shard)];
+        CUDA_CHECK(cudaMemcpyAsync(base, tier.blob_data(src_hs, 0), pool.slot_bytes,
                                    cudaMemcpyHostToDevice, stream));
+        tier.unpin_pref(src_hs);
         tier.release_to_vram(layer, expert);
+        host_owner[layer][std::size_t(expert)] = -1;
         ++stats.host.hits;
-        --stats.host.slots_used;
+        if (stats.host.slots_used > 0) { --stats.host.slots_used; }
         stats.promoted_bytes += pool.slot_bytes;
         return true;
     }
@@ -613,13 +752,21 @@ struct ExpertStream::Impl {
             if (less == 0) { continue; }
             const std::size_t count = pool.storage.bytes / pool.slot_bytes + pool.lent_count +
                                       (backed - less) / pool.slot_bytes;
+            if (!host.empty() && count < pool.slots.size()) {
+                ensure_host_room(pool.slots.size() - count);
+                advance_host_epochs();
+                if (host_ready) { CUDA_CHECK(cudaStreamWaitEvent(pool_stream(pool), host_ready, 0)); }
+            }
             for (std::size_t s = count; s < pool.slots.size(); ++s) {
                 if (!host.empty()) {
-                    exchange_slot(pool, pool.slots[s], slot_base(pool, s), 0, -1, pool_stream(pool));
+                    exchange_slot(pool, pool.slots[s], slot_base(pool, s), 0, -1, pool_stream(pool), true);
                 }
                 leave(pool.slots[s]);
             }
-            if (!host.empty()) { CUDA_CHECK(ninfer::wait_for_stream(pool_stream(pool))); }
+            if (!host.empty()) {
+                if (host_ready) { CUDA_CHECK(cudaEventRecord(host_ready, pool_stream(pool))); }
+                CUDA_CHECK(ninfer::wait_for_stream(pool_stream(pool)));
+            }
             std::erase_if(pool.empty, [&](std::uint32_t s) { return s >= count; });
             forget_coldest(pool);
             upload_stale();
@@ -682,11 +829,16 @@ struct ExpertStream::Impl {
         const auto is_lent = [&](std::uint32_t s) {
             return s >= pool->lent_first && s < pool->lent_first + pool->lent_count;
         };
+        if (!host.empty() && pool->lent_count > 0) {
+            ensure_host_room(pool->lent_count);
+            advance_host_epochs();
+            if (host_ready) { CUDA_CHECK(cudaStreamWaitEvent(pool_stream(*pool), host_ready, 0)); }
+        }
         for (std::size_t i = 0; i < pool->lent_count; ++i) {
             Slot& slot = pool->slots[pool->lent_first + i];
             if (!host.empty()) {
                 exchange_slot(*pool, slot, slot_base(*pool, pool->lent_first + i), 0, -1,
-                              pool_stream(*pool));
+                              pool_stream(*pool), true);
             }
             leave(slot);
             slot = {};
@@ -1116,6 +1268,7 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         RankBinding bind(device, layer.spec.rank);
         const auto start = std::chrono::steady_clock::now();
+        if (!host.empty()) { advance_host_epochs(); }
         if (host_ready) { CUDA_CHECK(cudaStreamWaitEvent(stream, host_ready, 0)); }
         for (const std::int32_t expert : missing) {
             // The size check above leaves a slot the call does not hold for each miss.
@@ -1124,7 +1277,7 @@ struct ExpertStream::Impl {
             const std::size_t s = *taken;
             Slot& slot          = pool.slots[s];
             auto* base = slot_base(pool, s);
-            const bool promoted = exchange_slot(pool, slot, base, index, expert, stream);
+            const bool promoted = exchange_slot(pool, slot, base, index, expert, stream, span != SpanCall::None);
             leave(slot);
             for (int k = 0; k < 3; ++k) {
                 const ExpertLocation& location = layer.spec.experts[k][expert];
@@ -1272,8 +1425,10 @@ struct ExpertStream::Impl {
         }
         auto* base = slot_base(pool, *taken);
         if (copies && host_ready) {
+            advance_host_epochs();
             CUDA_CHECK(cudaStreamWaitEvent(copies, host_ready, 0));
             out.promoted = exchange_slot(pool, slot, base, index, expert, copies);
+            CUDA_CHECK(cudaEventRecord(host_ready, copies));
         }
         for (int k = 0; k < 3; ++k) {
             std::byte* target = base + pool.offset[k];
@@ -1341,42 +1496,83 @@ ExpertStream::ExpertStream(DeviceContext& device, const std::vector<std::filesys
 ExpertStream::~ExpertStream() = default;
 
 void ExpertStream::host_budget(std::uint64_t bytes) {
-    const auto count = bytes / Impl::shard_bytes;
-    if (count == impl_->host.size()) { return; }
-    // The service thread takes the same mutex as admissions. Drain queued
-    // passes outside it before returning any of their host storage to KV.
-    if (count < impl_->host.size()) { impl_->device.synchronize(); }
+    // Only shrink when the hard RAM budget drops below current shards, and only regrow up to
+    // baseline_host_shards when KV trims back down (temporary GPU span shrinks are absorbed by
+    // headroom or ensure_host_room() without churning pinned shards on every settle_reach).
+    const auto compute_target = [&]() -> std::size_t {
+        const std::size_t budget_shards =
+            static_cast<std::size_t>(impl_->host_budget_cap / Impl::shard_bytes);
+        if (!impl_->host_prewarmed) { return std::min<std::size_t>(budget_shards, 4); }
+        if (impl_->host.size() > budget_shards) { return budget_shards; }
+        const std::size_t floor_shards = std::min(budget_shards, impl_->baseline_host_shards);
+        if (impl_->host.size() < floor_shards) { return floor_shards; }
+        return impl_->host.size();
+    };
+    std::size_t target = 0;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->host_budget_cap = bytes;
+        target = compute_target();
+    }
+    if (target < impl_->host.size()) { impl_->device.synchronize(); }
     std::lock_guard lock(impl_->mutex);
-    impl_->resize_host(count);
+    const auto count = compute_target();
+    if (count != impl_->host.size()) { impl_->resize_host(count); }
 }
 
-// ExpertDelivery::prewarm_host_tier (schllm STQ): skip what warm-up already
-// loaded. Fill the new elastic GPU slots through the normal projection loader;
-// once those fill, exchange_slot moves their victims to free host slots. This
-// also handles split extents and preserves the slot's down-projection padding.
+// ExpertDelivery::prewarm_host_tier (schllm STQ): size host shards to the actual
+// post-grow GPU slot count + span headroom (avoiding empty pinned RAM that starves
+// Linux page cache), then prewarm round-robin across layers so every layer gets
+// equal coverage even when GPU+host < total_movable.
 void ExpertStream::prewarm_host_tier() {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->host_budget_cap == 0 || impl_->pools.size() != 1) { return; }
+    impl_->host_prewarmed = true;
+    impl_->baseline_host_shards = impl_->desired_host_shards();
+    impl_->resize_host(impl_->baseline_host_shards);
     if (impl_->host.empty()) { return; }
     auto& pool = impl_->pools.front();
     const auto stream = impl_->pool_stream(pool);
-    for (const auto li : pool.members) {
-        const auto& layer = impl_->layers[li];
-        impl_->missing.clear();
-        const auto room = pool.empty.size() + impl_->stats.host.slots_total -
-                          impl_->stats.host.slots_used;
-        if (!room) { break; }
-        for (std::size_t e = 0; e < layer.slot_of.size() && impl_->missing.size() < room; ++e) {
-            if (layer.slot_of[e] >= 0 || layer.fixed(e) || impl_->host_owner[li][e] >= 0) {
-                continue;
+    const std::size_t max_e = impl_->layers.front().slot_of.size();
+    constexpr std::size_t kStripe = 32;
+    for (std::size_t base_e = 0; base_e < max_e; base_e += kStripe) {
+        for (const auto li : pool.members) {
+            const auto& layer = impl_->layers[li];
+            impl_->missing.clear();
+            const std::size_t host_free =
+                impl_->stats.host.slots_total > impl_->stats.host.slots_used
+                    ? (impl_->stats.host.slots_total - impl_->stats.host.slots_used)
+                    : 0;
+            const auto room = pool.empty.size() + host_free;
+            if (!room) { break; }
+            const std::size_t end_e = std::min(max_e, base_e + kStripe);
+            for (std::size_t e = base_e; e < end_e && impl_->missing.size() < room; ++e) {
+                if (layer.slot_of[e] >= 0 || layer.fixed(e) || impl_->host_owner[li][e] >= 0) {
+                    continue;
+                }
+                impl_->missing.push_back(static_cast<std::int32_t>(e));
             }
-            impl_->missing.push_back(static_cast<std::int32_t>(e));
+            if (!impl_->missing.empty()) {
+                ++impl_->call;
+                impl_->load_missing(li, SpanCall::None, stream);
+            }
         }
-        if (!impl_->missing.empty()) {
-            ++impl_->call;
-            impl_->load_missing(li, SpanCall::None, stream);
-        }
+        const std::size_t host_free =
+            impl_->stats.host.slots_total > impl_->stats.host.slots_used
+                ? (impl_->stats.host.slots_total - impl_->stats.host.slots_used)
+                : 0;
+        if (pool.empty.size() + host_free == 0) { break; }
     }
     CUDA_CHECK(ninfer::wait_for_stream(stream));
+    std::fprintf(stderr,
+                 "expert stream: HostTier ready | %zu shards (%zu slots, %.1f MiB pinned, "
+                 "budget %.1f MiB) | prewarmed %zu GPU + %llu host = %llu/%zu movable experts\n",
+                 impl_->host.size(), static_cast<std::size_t>(impl_->stats.host.slots_total),
+                 double(impl_->stats.host.pinned_bytes) / 1048576.0,
+                 double(impl_->host_budget_cap) / 1048576.0, pool.slots.size(),
+                 static_cast<unsigned long long>(impl_->stats.host.slots_used),
+                 static_cast<unsigned long long>(pool.slots.size() + impl_->stats.host.slots_used),
+                 impl_->total_movable_experts());
 }
 
 void ExpertStream::span_remaining(std::span<const std::size_t> visits) {

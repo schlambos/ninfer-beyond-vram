@@ -4789,6 +4789,7 @@ struct Executor::Impl {
                 }
             }
             reached.assign(sequences.size(), options.max_context);
+            stage_reach = options.max_context;
             pool_limits.assign(sequences.size(), static_cast<std::int32_t>(stream_slots));
         }
     }
@@ -4819,6 +4820,18 @@ struct Executor::Impl {
             if (plane.first < slot_pools[plane.rank].used) { mark(0, plane.buffer->bytes); }
             return;
         }
+        if (plane.slot == kStagePlane) {
+            // Staging is only needed during wide prompt passes, never during decode.
+            const auto stage_count = std::min<std::uint64_t>(
+                (std::uint64_t(stage_reach) + kPagedKVPageSize - 1) / kPagedKVPageSize, pages);
+            if (stage_count != 0) {
+                mark(0, stage_count == pages ? plane.buffer->bytes : stage_count * plane.page_bytes);
+            }
+            if (group_uses_stage && group_arena && span_reach > span_kept) {
+                mark(0, group_arena->capacity());
+            }
+            return;
+        }
         const auto count = std::min<std::uint64_t>(
             (std::uint64_t(end) + kPagedKVPageSize - 1) / kPagedKVPageSize, pages);
         if (count == 0) { return; }
@@ -4828,7 +4841,7 @@ struct Executor::Impl {
                 const auto at = std::uint64_t(row[page]) * plane.page_bytes;
                 mark(at, at + plane.page_bytes);
             }
-        } else if (plane.slot == kStagePlane || plane.slot == std::int32_t(sequences[s].slot)) {
+        } else if (plane.slot == std::int32_t(sequences[s].slot)) {
             // The last page's slot past it (pooled_slots) goes with it.
             mark(0, count == pages ? plane.buffer->bytes : count * plane.page_bytes);
         }
@@ -5056,15 +5069,35 @@ struct Executor::Impl {
         prompt_miss_tokens = options.prefill_chunk;
     }
 
+    std::uint32_t stage_reach = 0;
+
+    // Back kStagePlane for wide prompt calls that stage host KV on device; released on
+    // settle_reach() before decode so decode reclaims up to 2 GiB of VRAM for experts.
+    void ensure_stage(std::uint32_t end) {
+        if (growing.empty() || !growth_started || stream_slots == 0) { return; }
+        const std::uint32_t want = reach_for(end);
+        if (want <= stage_reach) { return; }
+        stage_reach = want;
+        reach_stale = true;
+        std::vector<std::vector<char>> marks(growing.size());
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            const GrowableRegion& region = growing[i].buffer->region();
+            marks[i].assign(region.bytes() / region.granule(), 0);
+            if (growing[i].slot == kStagePlane) { mark_reach(growing[i], 0, 0, marks[i]); }
+        }
+        back_marks(marks);
+    }
+
 #if defined(__linux__)
     std::vector<KvPlane*> growing_host;
-    std::uint32_t host_reach = 0;
-    std::uint64_t host_limit = 0;
-    bool host_tier = false;
+    std::uint64_t fixed_host_kv_bytes = 0;
+    std::uint32_t host_reach          = 0;
+    std::uint64_t host_limit          = 0;
+    bool host_tier                    = false;
 
     void size_host_kv(std::uint32_t reach, bool trim) {
         const auto count = (std::uint64_t(reach) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        std::uint64_t budget = host_limit;
+        std::uint64_t budget = host_limit > fixed_host_kv_bytes ? (host_limit - fixed_host_kv_bytes) : 0;
         if (host_tier && stream) {
             for (const auto* plane : growing_host) {
                 const auto part = KvPlane::part;
@@ -5133,7 +5166,10 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < growing.size(); ++i) {
             const GrowableRegion& region = growing[i].buffer->region();
             marks[i].assign(region.bytes() / region.granule(), 0);
-            if (growing[i].slot == kSpanPlane) { mark_reach(growing[i], 0, 0, marks[i]); }
+            if (growing[i].slot == kSpanPlane ||
+                (group_uses_stage && group_arena && growing[i].slot == kStagePlane)) {
+                mark_reach(growing[i], 0, 0, marks[i]);
+            }
         }
         back_marks(marks);
     }
@@ -5158,10 +5194,20 @@ struct Executor::Impl {
     // Between passes, at the first narrow pass after a reset: the pages no sequence reaches leave
     // the device and the expert cache takes the memory, its new slots the most routed experts it
     // lacks (the profile's at startup), a disk stream's the experts later calls read.
-    void settle_reach(bool startup = false, bool refill = true) {
-        if (growing.empty() || !growth_started || !reach_stale) { return; }
+    void settle_reach(bool startup = false, bool refill = true, bool keep_stage = false) {
+        if (growing.empty() || !growth_started ||
+            (!reach_stale && (keep_stage || stage_reach == 0))) {
+            return;
+        }
         reach_stale = false;
         span_reach  = span_kept;
+        if (!keep_stage) {
+            stage_reach = 0;
+            for (auto& rank : ranks) {
+                rank.kv_staged     = nullptr;
+                rank.kv_staged_end = 0;
+            }
+        }
         drop_pools();
         std::vector<std::uint32_t> target(sequences.size(), 0);
         for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -5208,20 +5254,37 @@ struct Executor::Impl {
         });
         // Less than this is not worth the wait for the device.
         constexpr std::uint64_t kLeast = 64ULL << 20;
+#if defined(__linux__)
+        const bool host_shrinks = !growing_host.empty() && target.front() < host_reach;
+#else
+        const bool host_shrinks = false;
+#endif
         for (std::size_t r = 0; r < device.size(); ++r) {
-            if (!startup && spare[r] < kLeast) { continue; }
+            const bool do_host = (r == 0 && host_shrinks);
+            if (!startup && spare[r] < kLeast && !do_host) { continue; }
             pool_spare[r] = 0;
+            const auto sr_t0 = std::chrono::steady_clock::now();
             RankBinding bind(device, r);
             const vmm::GranuleExchange exchange(device.rank(r).device);
             CUDA_CHECK(ninfer::wait_for_device());
 #if defined(__linux__)
-            if (!growing_host.empty()) { size_host_kv(target.front(), true); }
+            if (r == 0 && !growing_host.empty() && target.front() < host_reach) {
+                size_host_kv(target.front(), true);
+            }
 #endif
             for (std::size_t i = 0; i < growing.size(); ++i) {
                 if (growing[i].rank != r) { continue; }
                 GrowableRegion& region = growing[i].buffer->region();
-                for (std::size_t g = 0; g < keep[i].size(); ++g) {
-                    if (!keep[i][g]) { region.unmap(g * region.granule(), region.granule()); }
+                const std::size_t gran = region.granule();
+                for (std::size_t g = 0; g < keep[i].size();) {
+                    if (keep[i][g]) {
+                        ++g;
+                        continue;
+                    }
+                    std::size_t end = g + 1;
+                    while (end < keep[i].size() && !keep[i][end]) { ++end; }
+                    region.unmap(g * gran, (end - g) * gran);
+                    g = end;
                 }
             }
             for (const auto& kept : empty) {
@@ -5241,6 +5304,39 @@ struct Executor::Impl {
             }
             // WDDM can change the budget or charge more than the mapped bytes.
             if (!startup && room.local) { (void)make_room(r, growth_margin); }
+            if (r == 0 && std::getenv("NINFER_DEBUG_REACH")) {
+                std::uint64_t m_stage = 0, m_pool = 0, m_seq = 0, m_gdn = 0, m_span = 0, m_snap = 0;
+                for (const auto& p : growing) {
+                    if (p.rank != 0) { continue; }
+                    const auto mb = p.buffer->region().mapped_bytes();
+                    if (p.slot == kStagePlane) { m_stage += mb; }
+                    else if (p.pool) { m_pool += mb; }
+                    else if (p.slot == kRecurrentPlane) { m_gdn += mb; }
+                    else if (p.slot == kSpanPlane) { m_span += mb; }
+                    else if (p.slot >= 0) { m_seq += mb; }
+                }
+                for (const auto& kept : snapshot_regions) {
+                    if (const auto reg = kept.lock(); reg && reg->rank == 0) {
+                        m_snap += reg->buffer.region().mapped_bytes();
+                    }
+                }
+                const double sr_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sr_t0)
+                        .count();
+                std::fprintf(stderr,
+                    "settle_reach: %.1fms startup=%d keep_stage=%d target=%u host_reach=%u stage_reach=%u "
+                    "spare=%.1fM expand=%.1fM mapped[stage=%.1f pool=%.1f seq=%.1f gdn=%.1f span=%.1f snap=%.1f]M\n",
+                    sr_ms, int(startup), int(keep_stage), target.front(),
+#if defined(__linux__)
+                    host_reach,
+#else
+                    0u,
+#endif
+                    stage_reach, double(spare[0]) / 1048576.0, double(bytes) / 1048576.0,
+                    double(m_stage) / 1048576.0, double(m_pool) / 1048576.0,
+                    double(m_seq) / 1048576.0, double(m_gdn) / 1048576.0,
+                    double(m_span) / 1048576.0, double(m_snap) / 1048576.0);
+            }
         }
         // A device that kept its pages keeps more than `reached` says.
         for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -5357,14 +5453,26 @@ struct Executor::Impl {
         }
         // With a shared pool (shared_pool()) the first sequence's states hold it.
 #if defined(__linux__)
-        // On a single disk-backed Agnes sequence, leave a quarter of RAM for
-        // process state, expert staging and the file cache. Whole layers beyond
-        // that budget use the ordinary device KV path. Their unused pages
-        // participate in the same expert loans as the index and staging buffers.
+        // On a single disk-backed Agnes sequence, reserve fixed OS + process + embedding +
+        // staging headroom (capped at 5 GiB on >32 GiB hosts, overridable via
+        // NINFER_HOST_RESERVE_MIB) so extra RAM reaches KV and the host expert tier.
         if (stream_slots && config.agnes && sequences.size() == 1 && device.size() == 1 &&
             !mtp && !store_pages && model.options().experts == ExpertResidency::Disk &&
             context_grows() && std::getenv("NINFER_GROW_HOST_KV")) {
-            host_limit = total_host_memory_bytes().value_or(0) / 4 * 3;
+            const auto total = total_host_memory_bytes().value_or(0);
+            std::uint64_t reserve = total / 4;
+            if (total > (32ULL << 30)) {
+                reserve = std::min<std::uint64_t>(reserve, 6656ULL << 20);
+            }
+            if (const char* env = std::getenv("NINFER_HOST_RESERVE_MIB"); env && env[0]) {
+                char* end = nullptr;
+                const long mib = std::strtol(env, &end, 10);
+                if (end != env && mib >= 2048) {
+                    reserve = std::min<std::uint64_t>(total / 2, static_cast<std::uint64_t>(mib) << 20);
+                }
+            }
+            const std::uint64_t ngram_ram = options.ngram_read.budget_bytes;
+            host_limit = total > reserve + ngram_ram ? (total - reserve - ngram_ram) : 0;
             host_tier = std::getenv("NINFER_AGNES_EXCLUSIVE") != nullptr;
         }
 #endif
@@ -5477,6 +5585,10 @@ struct Executor::Impl {
 #if defined(__linux__)
                 if (host_limit && bytes_needed > KvPlane::part) {
                     plane.reservation = std::make_unique<HostPages>(bytes_needed);
+                    // Avoid synchronous THP direct-compaction stalls inside cudaHostRegister
+                    // when HostExpertCache and page cache fragment 2 MiB frames.
+                    (void)::madvise(plane.reservation->data(), plane.reservation->size(),
+                                    MADV_NOHUGEPAGE);
                     plane.p = plane.reservation->data();
                     plane.grow_host(KvPlane::part);
                     growing_host.push_back(&plane);
@@ -5485,6 +5597,9 @@ struct Executor::Impl {
                 {
                     plane.host = std::make_unique<PinnedHostBuffer>(bytes_needed);
                     plane.p = plane.host->data();
+#if defined(__linux__)
+                    if (host_limit) { fixed_host_kv_bytes += bytes_needed; }
+#endif
                 }
             } else {
                 plane.device = context_buffer(bytes_needed, rank);
@@ -7122,14 +7237,16 @@ struct Executor::Impl {
 
     // A sequence's streamed layers: every block leaves their pools, and no rank's staging copy
     // stands for them, after a reset or a loaded image rewrote what their positions hold.
-    void forget_streamed_kv(SequenceState& sequence) {
+    void forget_streamed_kv(SequenceState& sequence, std::uint32_t new_reach = 0) {
         if (stream_slots == 0) { return; }
         // Its pools' slots that are backed stay the ones its resolves take.
         std::int32_t limit = 0;
         if (growth_started && !shared_pool()) {
             auto& taken = pool_limits[sequence.slot];
-            taken       = std::max(1, std::min(taken, pool_limit(reached[sequence.slot])));
-            limit       = taken;
+            const std::uint32_t effective =
+                new_reach != 0 ? std::min(reached[sequence.slot], new_reach) : reached[sequence.slot];
+            taken = std::max(1, std::min(taken, pool_limit(effective)));
+            limit = taken;
         }
         const auto forget = [&](LayerState& state, std::size_t rank) {
             if (state.map.table == nullptr) { return; }
@@ -10714,14 +10831,18 @@ struct Executor::Impl {
                           (workspace_lend_from > 0 && workspace_lend_tokens > 0 &&
                            (t > workspace_lend_tokens ||
                             static_cast<std::int32_t>(logit_rows) > narrow_logit_cap));
+        const bool needs_stage = stream_slots != 0 && t > static_cast<std::int32_t>(stream_width);
         if (pools ? pools_away() : !wide) {
             // The pools take most of what it frees: no copies into slots that go at once.
-            settle_reach(false, !pools);
+            settle_reach(false, !pools, needs_stage);
         }
+        std::uint32_t max_part_end = 0;
         for (const Part& part : parts) {
-            ensure_reach(part.sequence->slot,
-                         part.sequence->position + part.offset + std::uint32_t(part.count));
+            const auto end = part.sequence->position + part.offset + std::uint32_t(part.count);
+            ensure_reach(part.sequence->slot, end);
+            max_part_end = std::max(max_part_end, end);
         }
+        if (needs_stage) { ensure_stage(max_part_end); }
         if (pools) { back_pools(); }
         ensure_logits_capacity(logit_rows);
         place_pools(wide);
@@ -11665,9 +11786,13 @@ struct Executor::Impl {
         } else {
             ensure_logits_capacity(logit_rows * static_cast<std::uint32_t>(lasts.size()));
         }
+        std::uint32_t max_chunk_end = 0;
         for (const SpanChunk& chunk : chunks) {
-            ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
+            const auto end = chunk.first + std::uint32_t(chunk.count);
+            ensure_reach(chunk.sequence->slot, end);
+            max_chunk_end = std::max(max_chunk_end, end);
         }
+        if (stream_slots != 0) { ensure_stage(max_chunk_end); }
         if (pools) { back_pools(); }
         place_pools(true);
         if (stream) {
@@ -15031,6 +15156,7 @@ struct Executor::Impl {
         const auto stable = immutable_kv(from.position);
         remap_kv(s, stable / kPagedKVPageSize, nullptr, stable % kPagedKVPageSize != 0 ||
                                                            stable != from.position);
+        if (from.position < sequence.position) { reach_stale = true; }
         sequence.position = from.position;
         sequence.context  = from.context;
         image_floors.lower(s, from.position);
@@ -15327,7 +15453,8 @@ struct Executor::Impl {
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
             pages, page_bytes, false);
         image.prefix = kv_pages.capture(s, immutable_kv(image.position) / kPagedKVPageSize);
-        forget_streamed_kv(sequence);
+        if (image.position < sequence.position) { reach_stale = true; }
+        forget_streamed_kv(sequence, reach_for(image.position));
         sequence.position    = image.position;
         image_floors.loaded(s);
         sequence.context     = image.context;
@@ -15618,7 +15745,14 @@ std::vector<std::uint64_t> Executor::chunk_growth_bytes(std::uint32_t tokens) co
     return impl_->chunk_growth_bytes(tokens);
 }
 
-void Executor::keep_snapshots_in_host() noexcept { impl_->options.host_snapshots = true; }
+void Executor::keep_snapshots_in_host(std::uint64_t reserved_host_bytes) noexcept {
+    impl_->options.host_snapshots = true;
+#if defined(__linux__)
+    if (impl_->host_limit) { impl_->fixed_host_kv_bytes += reserved_host_bytes; }
+#else
+    (void)reserved_host_bytes;
+#endif
+}
 
 std::vector<std::uint64_t> Executor::sequence_bytes() const { return impl_->sequence_bytes(); }
 

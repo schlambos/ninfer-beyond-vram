@@ -410,7 +410,7 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> chunk_growth_bytes(std::uint32_t tokens) const;
     // Snapshots sized from now on take pinned host memory (ExecutorOptions::host_snapshots). The
     // Engine calls it before it sizes the sequences' snapshots, where a device lacks their room.
-    void keep_snapshots_in_host() noexcept;
+    void keep_snapshots_in_host(std::uint64_t reserved_host_bytes = 0) noexcept;
     // The device bytes of one sequence's own state (recurrent state, indexer keys, KV or its
     // streamed pool, MTP state), by device rank: what one sequence fewer gives back.
     [[nodiscard]] std::vector<std::uint64_t> sequence_bytes() const;

@@ -169,7 +169,7 @@ struct HostExpertCache::Pool {
 
     Pool(std::uint64_t budget_bytes, std::size_t n_layers, std::size_t max_exp,
          std::span<const std::uint64_t> blob_bytes, bool use_score_policy, bool use_slru_policy,
-         bool prefer_thp, std::size_t max_slots_cap = 0)
+         bool prefer_thp, std::size_t max_slots_cap = 0, bool direct_io = true)
         : num_layers(n_layers), max_experts(max_exp), blob_count(blob_bytes.size()),
           score_policy(use_score_policy), slru_policy(use_slru_policy) {
         score_decay     = parse_env_float("NINFER_HOST_DECAY", 0.994F, 0.90F, 0.9999F);
@@ -190,7 +190,9 @@ struct HostExpertCache::Pool {
         std::size_t off = 0;
         for (std::size_t b = 0; b < blob_count; ++b) {
             // Exact O_DIRECT cover: prefix in [0, 4095], total bytes <= bytes + 4095 rounded up to 4096.
-            const std::size_t cap = round_up_4k(std::size_t(blob_bytes[b]) + kDirectAlign - 1);
+            // GPU-DMA-only shards (direct_io=false) copy aligned GPU slots with zero prefix.
+            const std::size_t pad = direct_io ? (kDirectAlign - 1) : 0;
+            const std::size_t cap = round_up_4k(std::size_t(blob_bytes[b]) + pad);
             blob_off[b] = off;
             blob_cap[b] = cap;
             off += cap;
@@ -276,17 +278,19 @@ struct HostExpertCache::Pool {
         while (gsize < gtarget) { gsize <<= 1; }
         ghost.assign(gsize, GhostEntry{});
         clear();
-        if (slru_policy) {
-            std::fprintf(stderr,
-                         "expert delivery: HostTier SLRU pool slots=%zu prot=%zu (%.0f%%) "
-                         "demote_to_main=%d\n",
-                         allocated_slots, prot_target, double(prot_pct), int(demote_to_main));
-        } else if (!score_policy) {
-            std::fprintf(stderr,
-                         "expert delivery: HostTier S3-FIFO pool slots=%zu small=%zu (%.0f%%) "
-                         "ghost=%zu (div=%zu) demote_to_main=%d\n",
-                         allocated_slots, small_target, double(small_pct), gsize, ghost_div,
-                         int(demote_to_main));
+        if (direct_io) {
+            if (slru_policy) {
+                std::fprintf(stderr,
+                             "expert delivery: HostTier SLRU pool slots=%zu prot=%zu (%.0f%%) "
+                             "demote_to_main=%d\n",
+                             allocated_slots, prot_target, double(prot_pct), int(demote_to_main));
+            } else if (!score_policy) {
+                std::fprintf(stderr,
+                             "expert delivery: HostTier S3-FIFO pool slots=%zu small=%zu (%.0f%%) "
+                             "ghost=%zu (div=%zu) demote_to_main=%d\n",
+                             allocated_slots, small_target, double(small_pct), gsize, ghost_div,
+                             int(demote_to_main));
+            }
         }
     }
 
@@ -405,7 +409,9 @@ struct HostExpertCache::Pool {
         std::sort(cold_buf.begin(), cold_buf.end());
     }
 
-    std::int32_t pick_victim_score(std::int32_t cand_key, bool bypass_gate) noexcept {
+    std::int32_t pick_victim_score(std::int32_t cand_key, bool bypass_gate,
+                                   std::int32_t* evicted_key = nullptr) noexcept {
+        if (evicted_key) { *evicted_key = -1; }
         if (head[kQueueFree] >= 0) {
             const std::int32_t s = head[kQueueFree];
             q_unlink(s);
@@ -437,7 +443,11 @@ struct HostExpertCache::Pool {
                 ++cold_cursor;
                 auto& mut = slots[static_cast<std::size_t>(s)];
                 q_unlink(s);
-                if (mut.valid && mut.key >= 0) { index[static_cast<std::size_t>(mut.key)] = -1; present_bits[static_cast<std::size_t>(mut.key)].store(0, std::memory_order_relaxed); }
+                if (mut.valid && mut.key >= 0) {
+                    if (evicted_key) { *evicted_key = mut.key; }
+                    index[static_cast<std::size_t>(mut.key)] = -1;
+                    present_bits[static_cast<std::size_t>(mut.key)].store(0, std::memory_order_relaxed);
+                }
                 mut.valid = false;
                 mut.key = -1;
                 ++evictions;
@@ -449,7 +459,8 @@ struct HostExpertCache::Pool {
         return -1;
     }
 
-    std::int32_t evict_s3fifo() noexcept {
+    std::int32_t evict_s3fifo(std::int32_t* evicted_key = nullptr) noexcept {
+        if (evicted_key) { *evicted_key = -1; }
         if (head[kQueueFree] >= 0) {
             const std::int32_t s = head[kQueueFree];
             q_unlink(s);
@@ -470,6 +481,7 @@ struct HostExpertCache::Pool {
                     q_push_tail(kQueueMain, s);
                 } else {
                     if (sl.valid && sl.key >= 0) {
+                        if (evicted_key) { *evicted_key = sl.key; }
                         index[static_cast<std::size_t>(sl.key)] = -1;
                         present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                         ghost_insert(sl.key);
@@ -493,6 +505,7 @@ struct HostExpertCache::Pool {
                     q_push_tail(kQueueMain, s);
                 } else {
                     if (sl.valid && sl.key >= 0) {
+                        if (evicted_key) { *evicted_key = sl.key; }
                         index[static_cast<std::size_t>(sl.key)] = -1;
                         present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                     }
@@ -511,6 +524,7 @@ struct HostExpertCache::Pool {
                 q_unlink(s);
                 if (!can_evict(sl)) { q_push_tail(kQueueSmall, s); continue; }
                 if (sl.valid && sl.key >= 0) {
+                    if (evicted_key) { *evicted_key = sl.key; }
                     index[static_cast<std::size_t>(sl.key)] = -1;
                     present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                     ghost_insert(sl.key);
@@ -534,7 +548,8 @@ struct HostExpertCache::Pool {
 
     // 2-segment SLRU eviction: LRU probationary (kQueueSmall) first, then LRU protected
     // (kQueueMain). Matches sys-profiler #58 causal tournament #1 zero-D2H winner (prot=70%).
-    std::int32_t evict_slru() noexcept {
+    std::int32_t evict_slru(std::int32_t* evicted_key = nullptr) noexcept {
+        if (evicted_key) { *evicted_key = -1; }
         if (head[kQueueFree] >= 0) {
             const std::int32_t s = head[kQueueFree];
             q_unlink(s);
@@ -549,6 +564,7 @@ struct HostExpertCache::Pool {
                 if (!can_evict(sl)) { continue; }
                 q_unlink(s);
                 if (sl.valid && sl.key >= 0) {
+                    if (evicted_key) { *evicted_key = sl.key; }
                     index[static_cast<std::size_t>(sl.key)] = -1;
                     present_bits[static_cast<std::size_t>(sl.key)].store(0, std::memory_order_relaxed);
                 }
@@ -663,10 +679,23 @@ HostExpertCache::HostExpertCache(std::uint64_t budget_bytes, std::size_t max_exp
 
 HostExpertCache::HostExpertCache(std::uint64_t budget_bytes, std::size_t num_layers,
                                  std::size_t max_experts,
-                                 std::span<const std::uint64_t> blob_bytes)
-    : HostExpertCache(budget_bytes, max_experts,
-                      std::vector<std::vector<std::uint64_t>>(
-                          num_layers, std::vector<std::uint64_t>(blob_bytes.begin(), blob_bytes.end()))) {}
+                                 std::span<const std::uint64_t> blob_bytes, bool direct_io) {
+    if (num_layers == 0 || max_experts == 0 || budget_bytes == 0 || blob_bytes.empty()) { return; }
+    const char* pol = std::getenv("NINFER_HOST_TIER_POLICY");
+    score_policy_ = (pol && (std::strcmp(pol, "score") == 0 || std::strcmp(pol, "SCORE") == 0));
+    const bool slru_policy =
+        (pol && (std::strcmp(pol, "slru") == 0 || std::strcmp(pol, "SLRU") == 0));
+    const bool prefer_thp = parse_env_bool("NINFER_HOST_TIER_THP", true);
+    layer_pool_.assign(num_layers, 0);
+    num_layers_  = num_layers;
+    max_experts_ = max_experts;
+    auto pool = std::make_unique<Pool>(budget_bytes, num_layers, max_experts, blob_bytes,
+                                       score_policy_, slru_policy, prefer_thp, 0, direct_io);
+    total_capacity_ = pool->slots.size();
+    pinned_bytes_   = pool->pinned_bytes;
+    using_thp_      = pool->using_thp;
+    pools_.push_back(std::move(pool));
+}
 
 HostExpertCache::HostExpertCache(std::uint64_t budget_bytes, std::size_t num_layers,
                                  std::size_t max_experts,
@@ -961,9 +990,25 @@ std::uint8_t* HostExpertCache::stage_buf(std::int32_t slot, std::size_t blob_idx
                                            p.blob_off[blob_idx]);
 }
 
+std::vector<HostExpertCache::ResidentEntry> HostExpertCache::resident_entries() const {
+    std::vector<ResidentEntry> out;
+    for (const auto& p : pools_) {
+        std::lock_guard lk(p->mu);
+        for (const auto& sl : p->slots) {
+            if (!sl.valid || sl.staging || sl.key < 0) { continue; }
+            const auto k = static_cast<std::size_t>(sl.key);
+            out.push_back({k / p->max_experts, static_cast<std::int32_t>(k % p->max_experts),
+                           sl.base + p->blob_off[0] + sl.prefix[0]});
+        }
+    }
+    return out;
+}
+
 std::int32_t HostExpertCache::stage_begin(std::size_t layer, std::int32_t expert,
                                           std::span<const std::uint32_t> prefixes,
-                                          bool bypass_gate) {
+                                          bool bypass_gate,
+                                          std::pair<std::size_t, std::int32_t>* evicted) {
+    if (evicted) { *evicted = {0, -1}; }
     const std::size_t pi = pool_index(layer, expert);
     if (pi >= pools_.size()) { return -1; }
     auto& p = *pools_[pi];
@@ -974,10 +1019,15 @@ std::int32_t HostExpertCache::stage_begin(std::size_t layer, std::int32_t expert
     }
     const std::int32_t key = p.make_key(layer, expert);
     if (p.index[static_cast<std::size_t>(key)] >= 0) { return -1; }
-    const std::int32_t ls = p.score_policy ? p.pick_victim_score(key, bypass_gate)
-                            : p.slru_policy ? p.evict_slru()
-                                            : p.evict_s3fifo();
+    std::int32_t evicted_key = -1;
+    const std::int32_t ls = p.score_policy ? p.pick_victim_score(key, bypass_gate, &evicted_key)
+                            : p.slru_policy ? p.evict_slru(&evicted_key)
+                                            : p.evict_s3fifo(&evicted_key);
     if (ls < 0) { return -1; }
+    if (evicted && evicted_key >= 0) {
+        const auto ek = static_cast<std::size_t>(evicted_key);
+        *evicted = {ek / p.max_experts, static_cast<std::int32_t>(ek % p.max_experts)};
+    }
     auto& sl = p.slots[static_cast<std::size_t>(ls)];
     sl.key = key;
     sl.epoch = p.cur_epoch;

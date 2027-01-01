@@ -42,8 +42,9 @@ public:
                     std::span<const std::vector<std::uint64_t>> layer_blob_bytes);
 
     // Uniform constructor (single size class across all layers).
+    // direct_io=false omits the 4 KiB O_DIRECT prefix bounce padding for GPU-DMA-only tiers.
     HostExpertCache(std::uint64_t budget_bytes, std::size_t num_layers, std::size_t max_experts,
-                    std::span<const std::uint64_t> blob_bytes);
+                    std::span<const std::uint64_t> blob_bytes, bool direct_io = true);
 
     // Per-expert multi-size-class constructor (for STQ mixed bit-width experts within a layer):
     // expert_pool[layer * max_experts + expert] gives the pool index in pool_blob_bytes.
@@ -82,11 +83,23 @@ public:
     [[nodiscard]] const std::byte* blob_data(std::int32_t slot,
                                              std::size_t blob_idx) const noexcept;
 
+    struct ResidentEntry {
+        std::size_t layer     = 0;
+        std::int32_t expert   = -1;
+        const std::byte* data = nullptr;
+    };
+
+    // Snapshot of currently resident (layer, expert, blob0) entries for shard relocation.
+    [[nodiscard]] std::vector<ResidentEntry> resident_entries() const;
+
     // Returns -1 if already cached, no victim available, or rejected by admission gate
     // (caller then streams through zero-copy staging without evicting a hot HostTier slot).
+    // When `evicted` is non-null and a resident entry is evicted to make room, writes its
+    // (layer, expert); otherwise writes {0, -1}.
     [[nodiscard]] std::int32_t stage_begin(std::size_t layer, std::int32_t expert,
                                            std::span<const std::uint32_t> prefixes,
-                                           bool bypass_gate = false);
+                                           bool bypass_gate = false,
+                                           std::pair<std::size_t, std::int32_t>* evicted = nullptr);
     [[nodiscard]] std::uint8_t* stage_buf(std::int32_t slot, std::size_t blob_idx) noexcept;
     void stage_commit(std::int32_t slot, bool force_main = false) noexcept;
     // Commit a staged slot and atomically hold 1 prefetch pin on it (thread-safe for zero-copy

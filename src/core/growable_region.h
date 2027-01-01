@@ -93,8 +93,9 @@ public:
 
 private:
     void reset() noexcept;
-    bool map_granule(std::size_t index);
+    bool map_granule(std::size_t index, bool apply_access = true);
     void unmap_granule(std::size_t index) noexcept;
+    void unmap_range(std::size_t first, std::size_t end, bool clear_wanted) noexcept;
 
     CUdeviceptr base_    = 0;
     std::size_t bytes_   = 0;

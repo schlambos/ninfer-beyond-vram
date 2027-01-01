@@ -851,6 +851,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const std::uint64_t kept = holds ? 2 : 1;
     std::uint64_t snapshot_bytes      = 0;
     std::uint64_t host_snapshot_bytes = 0;
+    std::uint64_t cache_margin        = kGrowthMargin;
     {
         // The first request would otherwise load every kernel it reaches, and requests would take
         // device memory for them and for the CUDA Graphs the warm-up captures.
@@ -865,8 +866,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         // still do not fit stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of
         // 2,048 positions had run out of memory in them (124 MiB a sequence) without saying why.
         std::uint64_t all_ranks = 0;
-        if (load.experts == ExpertResidency::Host && device.size() == 1 &&
-            !instance->executor->options().host_snapshots) {
+        if ((load.experts == ExpertResidency::Host || load.experts == ExpertResidency::Disk) &&
+            device.size() == 1 && !instance->executor->options().host_snapshots) {
             const std::vector<std::uint64_t> snap_sz = instance->executor->snapshot_bytes();
             const std::uint64_t need = snap_sz.empty() ? 0 : kept * executor.sequences * snap_sz[0];
             std::optional<std::uint64_t> host = available_host_memory_bytes();
@@ -874,7 +875,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                 host = host ? std::min(*host, *pinnable) : *pinnable;
             }
             if (need > 0 && (!host || *host >= need + kGrowthMargin)) {
-                instance->executor->keep_snapshots_in_host();
+                instance->executor->keep_snapshots_in_host(need);
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                    "%s: keeping sequence snapshots in pinned host memory (%llu MiB) "
                                    "to expand GPU expert cache",
@@ -906,7 +907,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                 host = host ? std::min(*host, *pinnable) : *pinnable;
             }
             if (!host || *host >= all_ranks + kGrowthMargin) {
-                instance->executor->keep_snapshots_in_host();
+                instance->executor->keep_snapshots_in_host(all_ranks);
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                    "%s; they stay in pinned host memory (%llu MiB)", what,
                                    static_cast<unsigned long long>(all_ranks >> 20U));
@@ -946,9 +947,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             instance->holds.resize(executor.sequences);
             for (auto& hold : instance->holds) { instance->executor->size_snapshot(hold); }
         }
-        const std::uint64_t cache_margin =
-            (load.experts == ExpertResidency::Host && device.size() == 1) ? (128ULL << 20)
-                                                                          : kGrowthMargin;
+        cache_margin =
+            (load.experts == ExpertResidency::Host && device.size() == 1)   ? (128ULL << 20)
+            : (load.experts == ExpertResidency::Disk && device.size() == 1) ? (160ULL << 20)
+                                                                            : kGrowthMargin;
         instance->executor->grow_expert_cache(cache_margin);
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
@@ -1043,7 +1045,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                            limit.c_str(), double(rank.elastic_bytes) / 1048576.0,
                            double(rank.lent_bytes) / 1048576.0, double(rank.free_bytes) / 1048576.0,
                            rank.local_budget ? "CUDA and WDDM" : "CUDA",
-                           double(kGrowthMargin) / 1048576.0);
+                           double(cache_margin) / 1048576.0);
     }
     if (model->vision_overlay()) {
         publish_diagnostic(
