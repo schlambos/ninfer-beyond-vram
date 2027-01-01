@@ -72,6 +72,10 @@ struct FrontendOptions {
     // The model's loop adapter contrasts its last pass (LoopCD-Hidden): a chat prompt with
     // thinking off runs without it (PreparedPromptData::loop_cd_off).
     bool loop_cd = false;
+    // Hidden-state reasoning-effort steering (Raon-1 Mini): resolves per-request alpha from
+    // (reasoning_effort, starts_in_reasoning) and encodes it into PreparedPromptData::lora_scales/key.
+    std::function<float(std::optional<ReasoningEffort>, bool)> effort_alpha_fn;
+    std::optional<float> effort_default_alpha;
 };
 
 struct FrontendResources;

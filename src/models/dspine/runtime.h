@@ -167,6 +167,10 @@ public:
                std::span<const std::uint32_t> positions, std::uint32_t k,
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
                std::span<const ops::SamplingConfig> samplers = {}, ProposalTree* tree = nullptr);
+    // Moves disjoint feature columns [from, from+count) to [to, to+count) without host sync.
+    // Ported from Raon-1 donor (2fa97b162 / exp/raon-opt2-integrate).
+    void move_features(std::uint32_t from, std::uint32_t to, std::uint32_t count,
+                       cudaStream_t stream);
     void compact_features(std::span<const std::int32_t> path, cudaStream_t stream);
     // Copies one lane's whole rings, and its input row, into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
@@ -204,9 +208,13 @@ public:
     // What the runtime needs of its drafter: the features' and ring's geometry, and the
     // drafter's workspace and table sizes at these options.
     struct Geometry {
-        std::uint32_t hidden = 0, vocab = 0, layers = 0, block_size = 0, num_target_layers = 0;
+        std::uint32_t hidden = 0, tap_width = 0, vocab = 0, layers = 0, block_size = 0,
+                      num_target_layers = 0;
         std::int32_t kv_heads = 0, head_dim = 0;
         std::vector<std::uint32_t> target_layer_ids;
+        [[nodiscard]] std::uint32_t tap_stride() const noexcept {
+            return tap_width != 0 ? tap_width : hidden;
+        }
     };
     struct Plan {
         Geometry geometry;

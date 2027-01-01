@@ -158,8 +158,8 @@ detail::KVCacheAppendPrefixPlan validate_inputs(const Tensor& k, const Tensor& v
         throw std::invalid_argument("kv_cache_append_prefix: B must be 1..8");
     }
     const std::int32_t heads = k.ne[1];
-    if (heads != 2 && heads != 4 && heads != 8) {
-        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4 or 8");
+    if (heads != 2 && heads != 4 && heads != 5 && heads != 8) {
+        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4, 5 or 8");
     }
     require_shape(k, kHeadDim, heads, tokens, batch, kPrefixAppendOp, "k");
     require_shape(v, kHeadDim, heads, tokens, batch, kPrefixAppendOp, "v");

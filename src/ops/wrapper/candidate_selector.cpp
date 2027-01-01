@@ -113,7 +113,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
     require_tensor(unary_scores, DType::FP32, kCandidates, kSteps, batch_size, 1, "unary_scores");
     const std::int32_t rank = projected_hidden.ne[0];
-    if (rank < 1 || rank > kRank || (codebooks.q4 && rank != kRank)) {
+    if (rank < 1 || rank > kRank || ((codebooks.q4 || codebooks.q8) && rank != kRank)) {
         throw std::invalid_argument("candidate_selector_path: invalid projected_hidden rank");
     }
     require_tensor(projected_hidden, DType::BF16, rank, kSteps, batch_size, 1, "projected_hidden");
@@ -145,9 +145,15 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
         edge_softcap, coupled, workspace, stream, edges);
 }
 
+std::uint64_t quantized_codebook_row_bytes(QType qtype) {
+    if (qtype == QType::GGUF_Q4_0) { return kRank / 32 * 18; }
+    if (qtype == QType::GGUF_Q8_0) { return kRank / 32 * 34; }
+    return 0;
+}
+
 void require_q4_codebook(const Weight& codebook, const char* label) {
-    constexpr std::uint64_t kRowBytes = kRank / 32 * 18;
-    if (codebook.qtype != QType::GGUF_Q4_0 || codebook.n < kCandidates || codebook.k != kRank ||
+    const std::uint64_t kRowBytes = quantized_codebook_row_bytes(codebook.qtype);
+    if (kRowBytes == 0 || codebook.n < kCandidates || codebook.k != kRank ||
         codebook.qdata == nullptr || codebook.payload_bytes < kRowBytes * codebook.n ||
         codebook.input_columns != nullptr || !aligned_to(codebook.qdata, 2)) {
         throw std::invalid_argument(std::string("candidate_selector_path: invalid ") + label);
@@ -189,13 +195,16 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              bool coupled) {
     require_q4_codebook(predecessor_codebook, "predecessor_codebook");
     require_q4_codebook(successor_codebook, "successor_codebook");
-    if (predecessor_codebook.n != successor_codebook.n) {
-        throw std::invalid_argument("candidate_selector_path: codebooks differ in rows");
+    if (predecessor_codebook.n != successor_codebook.n ||
+        predecessor_codebook.qtype != successor_codebook.qtype) {
+        throw std::invalid_argument("candidate_selector_path: codebooks differ in shape or type");
     }
-    const detail::SelectorCodebooks codebooks{predecessor_codebook.qdata,
-                                              successor_codebook.qdata,
-                                              std::size_t(kRank / 32 * 18) * predecessor_codebook.n,
-                                              true};
+    const std::size_t row_bytes = quantized_codebook_row_bytes(predecessor_codebook.qtype);
+    detail::SelectorCodebooks codebooks{predecessor_codebook.qdata,
+                                        successor_codebook.qdata,
+                                        row_bytes * std::size_t(predecessor_codebook.n),
+                                        predecessor_codebook.qtype == QType::GGUF_Q4_0};
+    codebooks.q8 = predecessor_codebook.qtype == QType::GGUF_Q8_0;
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream);
 }

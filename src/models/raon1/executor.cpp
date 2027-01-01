@@ -933,53 +933,28 @@ struct Executor::Impl {
             dopts.residents       = expert_residents(model.storage_stats().device_bytes(0), 0, ws_bytes);
             // The CPU/copy split's prices and the idle poll: NINFER_RAON_SPLIT="key=value,..."
             // (core/expert_split.h); "legacy" is the balanced split and 20 us poll as they were.
-            const ExpertSplitPolicy split_policy =
-                expert_split_policy_from_env("NINFER_RAON_SPLIT", cfg.top_k_experts);
-            dopts.idle = split_policy.idle;
-            std::fprintf(stderr, "raon1: expert split policy: %s\n",
-                         describe_expert_split_policy(split_policy).c_str());
+            // Trunk's ExpertDelivery fits its own copy/CPU split lines (core/expert_split.h).
+            std::fprintf(stderr, "raon1: expert delivery uses trunk balanced copy/CPU split\n");
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 short_cfg = short_prompt_options_from_env();
                 short_width = short_cfg.enabled ? std::min<int>(short_cfg.width, max_T) : 0;
                 if (short_width <= 8) { short_width = 0; }
-                cpu_experts = std::make_unique<inkling2::CpuExperts>(
-                    std::move(cpu_layers), std::move(empty_scales), H, W_moe, K, cfg.situ_beta,
-                    cfg.situ_linear_beta,
-                    std::max(inkling2::CpuExperts::kMaxTokens, short_width));
-                dopts.cpu.products           = cpu_experts.get();
-                dopts.cpu.input_bytes        = cpu_experts->input_bytes();
-                dopts.cpu.product_bytes      = cpu_experts->product_bytes();
-                dopts.cpu.threads            = options.expert_cpu_threads;
-                dopts.cpu.promote_misses     = options.expert_promote_misses;
-                dopts.cpu.bg_fills_per_token = options.expert_bg_fills_per_token;
-                dopts.cpu.pace_rounds        = options.expert_pace_rounds;
-                if (!options.expert_cache_bytes &&
-                    model.expert_residency() == ExpertResidency::Host && options.sequences == 1) {
-                    // Auto mode's expert-cache policy. The AW1 / inkling2 block this replaces (cost-
-                    // aware GreedyDual tier, CPU-miss promotion, rounds dripped between layers) is
-                    // the NINFER_RAON_TIER=legacy preset: on this host it churned 12.5-14 swaps a
-                    // pass for no hits (core/expert_tier.h, ExpertAutoPolicy). The default is the
-                    // quiet policy; NINFER_RAON_TIER="key=value,..." overrides it for a sweep.
-                    const ExpertAutoPolicy policy = expert_auto_policy_from_env("NINFER_RAON_TIER");
-                    dopts.tier                    = policy.tier;
-                    dopts.cpu.promote_misses      = policy.promote_misses;
-                    dopts.cpu.bg_fills_per_token  = policy.bg_fills_per_token;
-                    dopts.cpu.bg_fill_max_bytes   = policy.bg_fill_max_bytes;
-                    dopts.cpu.pace_rounds         = policy.pace_rounds;
-                    dopts.cpu.eot_only_rounds     = policy.eot_only;
-                    dopts.cpu.eot_round_bytes     = policy.eot_round_bytes;
-                    dopts.cpu.eot_gap_fraction    = double(policy.eot_gap_fraction);
-                    dopts.cpu.round_queue_max     = policy.round_queue_max;
-                    std::fprintf(stderr, "raon1: expert cache auto policy: %s\n",
-                                 describe_expert_auto_policy(policy).c_str());
+                if (short_width > inkling2::CpuExperts::kMaxTokens) {
+                    short_width = inkling2::CpuExperts::kMaxTokens;
                 }
+                cpu_experts = std::make_unique<inkling2::CpuExperts>(
+                    std::move(cpu_layers), std::move(empty_scales), H, W_moe, K,
+                    cfg.situ_beta, cfg.situ_linear_beta);
+                dopts.cpu.products       = cpu_experts.get();
+                dopts.cpu.input_bytes    = cpu_experts->input_bytes();
+                dopts.cpu.product_bytes  = cpu_experts->product_bytes();
+                dopts.cpu.threads        = options.expert_cpu_threads;
                 if (options.expert_dma_share) {
                     dopts.cpu.share   = 1.0 - double(*options.expert_dma_share);
                     dopts.cpu.balance = false;
                 } else {
                     dopts.cpu.balance = true;
                 }
-                dopts.cpu.split = split_policy.split;
                 d_cpu_input_buf = alloc_ws(std::max(cpu_experts->input_bytes(),
                                                     gguf::vector_activation_bytes(H, max_verify_w * options.sequences)));
             }
@@ -989,9 +964,7 @@ struct Executor::Impl {
             for (const auto& bank : model.expert_banks()) {
                 for (const auto& exp_blobs : bank.delivery.experts) {
                     if (exp_blobs.size() < 2 || exp_blobs[0].pinned == nullptr ||
-                        exp_blobs[1].pinned == nullptr || exp_blobs[0].stored_bytes != 0 ||
-                        exp_blobs[1].stored_bytes != 0 || exp_blobs[0].pal2_bytes != 0 ||
-                        exp_blobs[1].pal2_bytes != 0) {
+                        exp_blobs[1].pinned == nullptr || exp_blobs[0].bytes == 0 || exp_blobs[1].bytes == 0) {
                         all_experts_pinned = false;
                         break;
                     }
@@ -1946,7 +1919,7 @@ struct Executor::Impl {
                     std::array<ExpertDelivery::Input, 2> cpu_arr{};
                     std::span<const ExpertDelivery::Input> cpu_in;
                     if (cpu_experts != nullptr && use_cpu_q8 &&
-                        T <= cpu_experts->max_tokens() &&
+                        T <= inkling2::CpuExperts::kMaxTokens &&
                         cpu_experts->supports(std::size_t(pl.moe_idx))) {
                         cpu_arr[0] = {prequant_act, cpu_experts->activation_bytes(T)};
                         cpu_arr[1] = {e_wt, cpu_experts->weight_bytes(T)};
@@ -2585,7 +2558,10 @@ struct Executor::Impl {
         const bool pf_on = cv.meta && cv.pool_slots >= tun.min_slots;
         span::PoolGeometry pool_geo{};
         if (pf_on) {
-            pool_geo = {bank_base + cv.pool_off, gu_pad, dn_pad, cv.pool_slots};
+            pool_geo.base = static_cast<std::uint8_t*>(bank_base) + cv.pool_off;
+            pool_geo.gu_pad = gu_pad;
+            pool_geo.dn_pad = dn_pad;
+            pool_geo.slots  = int(cv.pool_slots);
         }
 
         // Zero the 512-byte safety tails of all 4 expert ring slots once (and of every pool slot).
@@ -2928,7 +2904,7 @@ struct Executor::Impl {
                 const int e = h_ids[p];
                 if (e >= 0 && e < E) { exp_cnt[std::size_t(e)]++; }
             }
-            if (delivery) { delivery->record_prompt_hits(std::size_t(pl.moe_idx), exp_cnt); }
+            // Trunk's ExpertDelivery updates its own hit statistics from delivery calls.
             exp_off[0] = 0;
             for (int e = 0; e < E; ++e) {
                 exp_off[std::size_t(e + 1)] = exp_off[std::size_t(e)] + exp_cnt[std::size_t(e)];
@@ -3988,11 +3964,12 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t sequence) const {
 }
 
 void Executor::idle_rebalance() {
-    if (impl_->delivery) { (void)impl_->delivery->idle_rebalance(); }
+    // Trunk's ExpertDelivery runs cache admission and tier balancing in its own service loop.
 }
 
 void Executor::prompt_phase(bool active, std::uint32_t reused, std::uint32_t total) {
-    if (impl_->delivery) { impl_->delivery->prompt_phase(active, reused, total); }
+    // Trunk's ExpertDelivery manages lent banks automatically inside begin()/sweep calls.
+    (void)active; (void)reused; (void)total;
 }
 
 std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
@@ -4376,9 +4353,8 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
 }
 
 Executor::ProposalPlanes Executor::proposal_planes() const noexcept {
-    if (!impl_->spine) { return {}; }
-    const auto planes = impl_->spine->proposal_planes(0);
-    return {.ids = planes.ids, .q = planes.q, .steps = planes.steps, .serial = planes.serial};
+    // Trunk's SequenceCore does not consume device proposal planes for sparse verification.
+    return {};
 }
 
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }

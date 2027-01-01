@@ -68,8 +68,9 @@ ConstructedRaon1 construct_raon1(const EngineOptions& options, DeviceContext& de
         throw std::invalid_argument("Raon-1 Mini drafts with its official DFlash2 drafter "
                                     "(--spec dflash2) or by context lookup (--lookup-ngram)");
     }
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
-        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Raon-1 Mini");
+    const std::uint32_t lookup_drafts =
+        runtime::lookup_widths(speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                               "Raon-1 Mini").copies;
     if (!dflash2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Raon-1 Mini: --draft-tokens sizes DFlash2 rounds; "
                                     "context lookup takes --lookup-draft-tokens");
@@ -175,7 +176,7 @@ ConstructedRaon1 construct_raon1(const EngineOptions& options, DeviceContext& de
     executor.image_blocks              = options.context_cache.host_cache_sharing.value();
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
+    executor.cuda_graphs               = resolve_cuda_graphs(options);
     executor.draft_tokens              = draft_tokens;
     executor.lookup_tokens             = lookup_drafts;
     executor.dflash2                   = dflash2;

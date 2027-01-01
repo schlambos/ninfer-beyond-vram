@@ -5928,6 +5928,66 @@ void ExpertDelivery::settle() { impl_->settle(); }
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
     return static_cast<const void* const*>(impl_->layers.at(layer).tables.p);
 }
+ExpertDelivery::PromptBankLoan ExpertDelivery::borrow_prompt_bank() {
+    auto& p = *impl_;
+    if (p.released || p.banks.empty()) { return {}; }
+    drain();
+    DeviceBinding bind(p.rank.device);
+    ExpertDeliveryStats delta;
+    if (p.ahead.bank == 0) { p.leave_ahead(); }
+    if (!p.bank_lent.empty() && p.bank_lent[0]) { p.reclaim_bank(0, delta); }
+    for (std::size_t li = 0; li < p.layers.size(); ++li) {
+        auto& bl = p.layers[li];
+        for (std::size_t e = 0; e < bl.bank_of.size(); ++e) {
+            if (bl.bank_of[e] == 0 || bl.lent_of[e] >= 0 &&
+                                      std::size_t(bl.lent_of[e]) < p.per_bank) {
+                p.leave(li, std::int32_t(e));
+                if (bl.slot_of[e] < 0) { p.point_nowhere(li, std::int32_t(e)); }
+            }
+        }
+    }
+    p.bank_state[0].layer = -1;
+    std::fill(p.bank_state[0].valid.begin(), p.bank_state[0].valid.end(), 0);
+    p.quiet_passes = 0;
+    p.upload_tables();
+    p.upload_ranges();
+    p.finish(p.copies);
+    p.add(delta);
+    return {p.banks[0].p, p.banks[0].bytes};
+}
+
+void ExpertDelivery::release_prompt_bank() {
+    // Bank 0's layer/lent entries were invalidated on borrow; later delivery calls refill or re-lend it.
+}
+
+void ExpertDelivery::resident_expert_ptrs(std::size_t layer,
+                                          std::span<const void*> gate_up_out,
+                                          std::span<const void*> down_out) const {
+    const auto& p = *impl_;
+    std::lock_guard lock(p.mutex);
+    if (layer >= p.layers.size()) { return; }
+    const auto& bl = p.layers[layer];
+    const std::size_t n = std::min({bl.slot_of.size(), gate_up_out.size(), down_out.size()});
+    std::size_t gu_b = 0, dn_b = 1;
+    if (bl.source.experts.size() > 0 && !bl.source.experts[0].empty()) {
+        const std::size_t blobs = bl.source.experts[0].size();
+        if (blobs < 2) { dn_b = gu_b; }
+        for (std::size_t b = 0; b < blobs && b < bl.blob_is_down.size(); ++b) {
+            if (bl.blob_is_down[b]) { dn_b = b; } else { gu_b = b; }
+        }
+    }
+    for (std::size_t e = 0; e < n; ++e) {
+        const std::int32_t s = bl.slot_of[e];
+        if (s >= 0 && !p.slots[std::size_t(s)].pending) {
+            gate_up_out[e] = p.slot_blob(s, gu_b);
+            down_out[e]    = p.slot_blob(s, dn_b);
+        } else {
+            gate_up_out[e] = nullptr;
+            down_out[e]    = nullptr;
+        }
+    }
+}
+
 ExpertRouteBias ExpertDelivery::route_bias(std::size_t layer, float bias) const {
     const auto low = reinterpret_cast<std::uintptr_t>(impl_->cache.p);
     return {.tables = tables(layer),

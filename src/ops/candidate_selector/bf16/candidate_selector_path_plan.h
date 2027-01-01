@@ -18,6 +18,7 @@ struct SelectorCodebooks {
     const void* successor   = nullptr;
     std::size_t bytes       = 0; // each codebook's
     bool q4                 = false;
+    bool q8                 = false;
 };
 
 SelectorRoute candidate_selector_path_route(int steps, int batch);

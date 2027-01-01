@@ -379,6 +379,19 @@ public:
     void settle();
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
+
+    // Loans whole-layer bank 0's raw device memory while drained, with its layer/lent entries
+    // invalidated; persistent cache slots stay intact. For a family's custom prompt-span pool
+    // (raon1 run_prompt_span). Ported from Raon-1 donor (2fa97b162) onto trunk's Impl.
+    struct PromptBankLoan {
+        void* data = nullptr;
+        std::uint64_t bytes = 0;
+    };
+    PromptBankLoan borrow_prompt_bank();
+    void release_prompt_bank();
+    void resident_expert_ptrs(std::size_t layer,
+                                            std::span<const void*> gate_up_out,
+                                            std::span<const void*> down_out) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of
     // tables(layer)). A narrow call reads a lent expert as cached; a wide one copies it again.
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;

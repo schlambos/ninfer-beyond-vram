@@ -163,6 +163,7 @@ Runtime::Plan dflash2_plan(const dflash2::Config& c, const dflash2::Operands& p,
     require_options(o, c.block_size);
     Runtime::Plan plan;
     plan.geometry = {.hidden            = c.hidden_size,
+                     .tap_width         = c.tap_width(),
                      .vocab             = c.vocab_size,
                      .layers            = c.num_hidden_layers,
                      .block_size        = c.block_size,
@@ -292,19 +293,20 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
         s.ring += builder.finish(kAlign, "drafter context ring");
     }
     if (plan.lane_inputs) { s.inputs = aligned(std::size_t(s.lanes) * g.hidden * sizeof(float)); }
-    s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
+    const std::size_t tap_w = g.tap_stride();
+    s.features = aligned(g.target_layer_ids.size() * tap_w * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
     if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
     const Shapes shape        = shapes(o, plan.window, narrowest(plan));
     const std::uint32_t piece = shape.piece;
     const std::size_t store =
-        aligned(std::size_t(g.hidden) * std::min(o.piece_columns, o.feature_columns) * 2);
+        aligned(tap_w * std::min(o.piece_columns, o.feature_columns) * 2);
     const std::size_t commit =
         std::max(aligned(std::size_t(piece) * 4) + plan.context_piece, plan.context_rows);
     const std::size_t round =
         shape.round == 0
             ? 0
-            : round_feature_bytes(g.target_layer_ids.size(), g.hidden, shape.round, o.commit_rows) +
+            : round_feature_bytes(g.target_layer_ids.size(), tap_w, shape.round, o.commit_rows) +
                   aligned(round_operand_words(shape.round, o.commit_rows) * 4) + plan.context_round;
     s.workspace = std::max({store, commit, round, plan.proposal, plan.prepare}) + (1U << 20);
     return s;
@@ -474,7 +476,7 @@ void Runtime::prepare(cudaStream_t stream) {
 
 void Runtime::store_tap(std::uint32_t tap, const Tensor& rows, std::uint32_t column,
                         cudaStream_t stream) {
-    const std::int32_t h  = static_cast<std::int32_t>(geometry_.hidden);
+    const std::int32_t h  = static_cast<std::int32_t>(geometry_.tap_stride());
     const std::int32_t n  = rows.ne[1];
     require(tap < taps() && rows.ne[0] == h && n >= 1 && rows.ne[2] == 1 && rows.ne[3] == 1 &&
                 (rows.dtype == DType::FP32 || rows.dtype == DType::BF16) &&
@@ -508,7 +510,7 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
                 std::uint64_t(position) + count <= options_.max_context,
             "a commit names a lane, feature columns and positions in range");
     const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
-    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.tap_stride());
     if (count > window_) {
         // No later block sees a position before the last window.
         column += count - window_;
@@ -601,7 +603,7 @@ void Runtime::commit_round(std::span<const Kept> rows, cudaStream_t stream) {
     CUDA_CHECK(
         cudaMemcpyAsync(operands.data, host, operands.bytes(), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaEventRecord(round_staged_, stream));
-    const auto taps_rows   = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const auto taps_rows   = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.tap_stride());
     const std::size_t line = std::size_t(taps_rows) * 2;
     // Each row's kept columns at the head of `width` ones, whose others stay inert.
     Tensor features = work_->alloc(DType::BF16, {taps_rows, w, n});
@@ -630,7 +632,7 @@ void Runtime::commit_rows(const Tensor& lanes, const Tensor& positions, std::uin
                 std::uint64_t(column) + std::uint64_t(n) <= options_.feature_columns,
             "a row commit names up to commit_rows lanes and positions within the features");
     const OperandLayout o = operand_layout(options_.draft_tokens, options_.draft_rows);
-    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const auto rows       = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.tap_stride());
     const Tensor features(static_cast<std::uint8_t*>(features_.p) +
                               std::size_t(column) * std::size_t(rows) * 2,
                           DType::BF16, {rows, 1, n});
@@ -837,9 +839,24 @@ void Runtime::chain(const ProposalCall& call, std::uint32_t key, std::span<std::
     }
 }
 
+void Runtime::move_features(std::uint32_t from, std::uint32_t to, std::uint32_t count,
+                            cudaStream_t stream) {
+    if (count == 0 || from == to) { return; }
+    require(std::uint64_t(from) + count <= options_.feature_columns &&
+                std::uint64_t(to) + count <= options_.feature_columns &&
+                (from + count <= to || to + count <= from),
+            "a feature move names disjoint columns within the features");
+    const std::size_t column_bytes = std::size_t(taps()) * geometry_.tap_stride() * 2;
+    auto* base                     = static_cast<std::uint8_t*>(features_.p);
+    CUDA_CHECK(cudaMemcpyAsync(base + std::size_t(to) * column_bytes,
+                               base + std::size_t(from) * column_bytes,
+                               std::size_t(count) * column_bytes, cudaMemcpyDeviceToDevice,
+                               stream));
+}
+
 void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
     auto* base = static_cast<std::uint8_t*>(features_.p);
-    const auto stride = std::size_t(geometry_.hidden) * taps() * 2;
+    const auto stride = std::size_t(geometry_.tap_stride()) * taps() * 2;
     // The parent precedes its children. Each source is still intact at its turn.
     for (std::size_t i = 0; i < path.size(); ++i) {
         require(path[i] >= 0 && std::size_t(path[i]) < options_.feature_columns &&

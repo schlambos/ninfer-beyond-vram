@@ -32,6 +32,7 @@ struct DeviceArgs {
     int rank;      // 1..kRank (256 uses cp.async path, <256 uses general BF16 path)
     float softcap; // > 0: each edge becomes softcap * tanh(edge / softcap)
     bool coupled;  // a Gumbel row draws at the decode key of the position its draft fills
+    bool q8 = false; // Q8_0 codebook rows (34 bytes per 32 values)
 };
 
 // Whether row `batch` draws by Gumbel-max at the decode key (DeviceArgs::coupled).
@@ -41,6 +42,7 @@ __device__ __forceinline__ bool coupled_row(const DeviceArgs& a, int batch) {
 }
 
 constexpr int kQ4BlockBytes = 18, kQ4RowBytes = kRank / 32 * kQ4BlockBytes;
+constexpr int kQ8BlockBytes = 34, kQ8RowBytes = kRank / 32 * kQ8BlockBytes;
 
 // A Gumbel row's truncation of its candidates, the target's filters (SamplingConfig): top_k <= 0
 // keeps every candidate.
@@ -162,13 +164,21 @@ __device__ __forceinline__ float q4_value(const unsigned char* row, int r) {
     return d * static_cast<float>(code - 8);
 }
 
+// Value r of a Q8_0 codebook row (34 bytes per 32-value block: fp16 d + 32 int8 qs), exact in FP32.
+__device__ __forceinline__ float q8_value(const unsigned char* row, int r) {
+    const unsigned char* block = row + (r >> 5) * kQ8BlockBytes;
+    const float d              = __half2float(*reinterpret_cast<const __half*>(block));
+    const int q                = static_cast<signed char>(block[2 + (r & 31)]);
+    return d * static_cast<float>(q);
+}
+
 __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& shared) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int token = lane == 0 ? a.ids[column * kCandidates + warp] : 0;
     token     = __shfl_sync(kFullWarpMask, token, 0);
     const int R = a.rank;
-    const bool full_bf16 = !a.q4 && R == kRank;
-    if (a.q4) {
+    const bool full_bf16 = !a.q4 && !a.q8 && R == kRank;
+    if (a.q4 || a.q8) {
         // Lane l decodes values [8 (l % 4), 8 (l % 4) + 8) of block l / 4 of its warp's candidate.
         const auto* row = static_cast<const unsigned char*>(a.successor) +
                           static_cast<std::int64_t>(token) * kQ4RowBytes;
@@ -176,6 +186,13 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
 #pragma unroll
         for (int k = 0; k < 8; ++k)
             shared.decoded[warp * kRank + first + k] = q4_value(row, first + k);
+    } else if (a.q8) {
+        const auto* row = static_cast<const unsigned char*>(a.successor) +
+                          static_cast<std::int64_t>(token) * kQ8RowBytes;
+        const int first = (lane >> 2) * 32 + (lane & 3) * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            shared.decoded[warp * kRank + first + k] = q8_value(row, first + k);
     } else if (full_bf16) {
         cp_async<16, Cache::cg>(&shared.successors[warp * kRank + lane * 8],
                                 static_cast<const __nv_bfloat16*>(a.successor) +
@@ -192,12 +209,19 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
     __syncthreads();
     if (tid < R) {
         const std::int64_t predecessor = shared.predecessor;
-        const float value =
-            a.q4 ? q4_value(static_cast<const unsigned char*>(a.predecessor) +
-                                predecessor * kQ4RowBytes,
-                            tid)
-                 : __bfloat162float(static_cast<const __nv_bfloat16*>(
-                       a.predecessor)[predecessor * R + tid]);
+        float value = 0.0F;
+        if (a.q4) {
+            value = q4_value(static_cast<const unsigned char*>(a.predecessor) +
+                                 predecessor * kQ4RowBytes,
+                             tid);
+        } else if (a.q8) {
+            value = q8_value(static_cast<const unsigned char*>(a.predecessor) +
+                                 predecessor * kQ8RowBytes,
+                             tid);
+        } else {
+            value = __bfloat162float(static_cast<const __nv_bfloat16*>(
+                a.predecessor)[predecessor * R + tid]);
+        }
         shared.product[tid] =
             value * __bfloat162float(a.hidden[static_cast<std::int64_t>(column) * R + tid]);
     }
@@ -210,7 +234,7 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
 #pragma unroll
             for (int r = lane; r < kRank; r += 32)
                 sum = fmaf(shared.product[r],
-                           a.q4 ? shared.decoded[c * kRank + r]
+                           (a.q4 || a.q8) ? shared.decoded[c * kRank + r]
                                 : __bfloat162float(shared.successors[c * kRank + r]),
                            sum);
         } else {
@@ -313,7 +337,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     Tensor& proposal_q, float* confidence, float edge_softcap,
                                     bool coupled, const SelectorWorkspace& workspace,
                                     cudaStream_t stream) {
-    const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
+    DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
                           static_cast<const std::int32_t*>(anchors.data),
@@ -329,6 +353,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           projected_hidden.ne[0],
                           edge_softcap,
                           coupled};
+    args.q8 = codebooks.q8;
     if (route == SelectorRoute::Direct) {
         CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(512), 0, stream},
                                         selector_walk_kernel, args));

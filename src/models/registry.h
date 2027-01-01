@@ -22,7 +22,8 @@ enum class Architecture {
     Xing4_1Flash,
     AgnesPro,
     Mistral5,
-    MuseGlimmer
+    MuseGlimmer,
+    Raon1
 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,

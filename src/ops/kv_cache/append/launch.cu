@@ -145,11 +145,14 @@ void with_prefix_heads(std::int64_t heads, Body&& body) {
     case 4:
         body.template operator()<4>();
         return;
+    case 5:
+        body.template operator()<5>();
+        return;
     case 8:
         body.template operator()<8>();
         return;
     default:
-        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4 or 8");
+        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4, 5 or 8");
     }
 }
 
@@ -177,8 +180,11 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
     const auto* tables  = static_cast<const std::int32_t*>(cache.block_tables.data);
 
     with_prefix_heads(k.ne[1], [&]<int Heads>() {
-        constexpr int TokensPerBlock = kBlock / (Heads * 8);
-        const dim3 grid(1 + (plan.max_count - 1) / TokensPerBlock, k.ne[3], 1);
+        constexpr int UnitsPerToken = Heads * 8;
+        const int blocks = (kBlock % UnitsPerToken == 0)
+                               ? (1 + (plan.max_count - 1) / (kBlock / UnitsPerToken))
+                               : ((plan.max_count * UnitsPerToken + kBlock - 1) / kBlock);
+        const dim3 grid(blocks, k.ne[3], 1);
         kv_cache_append_prefix_paged_kernel<Heads><<<grid, kBlock, 0, stream>>>(
             input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
             cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);

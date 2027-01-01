@@ -498,13 +498,9 @@ __global__ void kv_cache_append_prefix_paged_kernel(
     const std::int32_t* __restrict__ table_rows, __nv_bfloat16* __restrict__ cache_k,
     __nv_bfloat16* __restrict__ cache_v, const std::int32_t* __restrict__ block_tables,
     int physical_pages, int logical_pages, int min_count, int max_count, int width) {
-    constexpr int UnitsPerToken  = Heads * 8;
-    constexpr int TokensPerBlock = 256 / UnitsPerToken;
-    static_assert(TokensPerBlock * UnitsPerToken == 256);
-    // The lanes of one token: a whole warp, or a part of one when a token has fewer units.
-    constexpr int Group = UnitsPerToken < 32 ? UnitsPerToken : 32;
-    const int batch = static_cast<int>(blockIdx.y);
-    const int count = counts[batch];
+    constexpr int UnitsPerToken = Heads * 8;
+    const int batch             = static_cast<int>(blockIdx.y);
+    const int count             = counts[batch];
     if (count < min_count || count > max_count) return;
 
     constexpr std::int64_t ElementsPerToken = kKVCacheAppendPrefixHeadDim * Heads;
@@ -515,24 +511,39 @@ __global__ void kv_cache_append_prefix_paged_kernel(
     const std::int32_t* block_table =
         block_tables + static_cast<std::int64_t>(logical_pages) * table_rows[batch];
 
-    const int local         = static_cast<int>(threadIdx.x);
-    const int local_token   = local / UnitsPerToken;
-    const int unit_in_token = local - local_token * UnitsPerToken;
-    const int lane          = local & 31;
-    const int token         = static_cast<int>(blockIdx.x) * TokensPerBlock + local_token;
-    int position            = 0;
-    int physical_page       = 0;
-    if ((lane & (Group - 1)) == 0 && token < count) {
-        position      = positions[token];
-        physical_page = block_table[position >> 6];
-    }
-    const int leader = lane & ~(Group - 1);
-    position         = __shfl_sync(0xffffffffu, position, leader);
-    physical_page    = __shfl_sync(0xffffffffu, physical_page, leader);
-    if (token < count) {
-        kv_cache_append_prefix_copy_paged_unit<Heads>(k, v, cache_k, cache_v, token, unit_in_token,
-                                                      position & (kKVCacheAppendPrefixPage - 1),
-                                                      physical_page, physical_pages);
+    if constexpr (256 % UnitsPerToken == 0) {
+        constexpr int TokensPerBlock = 256 / UnitsPerToken;
+        constexpr int Group          = UnitsPerToken < 32 ? UnitsPerToken : 32;
+        const int local              = static_cast<int>(threadIdx.x);
+        const int local_token        = local / UnitsPerToken;
+        const int unit_in_token      = local - local_token * UnitsPerToken;
+        const int lane               = local & 31;
+        const int token              = static_cast<int>(blockIdx.x) * TokensPerBlock + local_token;
+        int position                 = 0;
+        int physical_page            = 0;
+        if ((lane & (Group - 1)) == 0 && token < count) {
+            position      = positions[token];
+            physical_page = block_table[position >> 6];
+        }
+        const int leader = lane & ~(Group - 1);
+        position         = __shfl_sync(0xffffffffu, position, leader);
+        physical_page    = __shfl_sync(0xffffffffu, physical_page, leader);
+        if (token < count) {
+            kv_cache_append_prefix_copy_paged_unit<Heads>(
+                k, v, cache_k, cache_v, token, unit_in_token,
+                position & (kKVCacheAppendPrefixPage - 1), physical_page, physical_pages);
+        }
+    } else {
+        const int unit          = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+        const int token         = unit / UnitsPerToken;
+        const int unit_in_token = unit % UnitsPerToken;
+        if (token < count) {
+            const int position      = positions[token];
+            const int physical_page = block_table[position >> 6];
+            kv_cache_append_prefix_copy_paged_unit<Heads>(
+                k, v, cache_k, cache_v, token, unit_in_token,
+                position & (kKVCacheAppendPrefixPage - 1), physical_page, physical_pages);
+        }
     }
 }
 
