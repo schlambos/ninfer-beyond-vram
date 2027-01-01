@@ -60,12 +60,31 @@ class RemoteSafetensorsSource:
         self.small_read_bytes = small_read_bytes
         self.bytes_read = 0
         self.bytes_downloaded = 0
+        self.downloaded_by_file: dict[str, int] = {}
         self._headers: dict[str, dict[str, TensorInfo]] = {}
         self._sizes: dict[str, int] = {}
         self._cache: OrderedDict[str, Path] = OrderedDict()
         self._cache_bytes = 0
         self._lock = threading.Lock()
         self._file_locks: dict[str, threading.Lock] = {}
+        self._local = threading.local()
+        # Describe must never cost a round trip during preparation. The inspection pass already
+        # saved every header and byte offset; use it when it names this exact revision.
+        tensor_map = self.root / "tensor_map.json"
+        if tensor_map.is_file():
+            saved = json.loads(tensor_map.read_text())
+            if saved.get("repo") == self.repo and saved.get("revision") == self.revision:
+                for name, entry in saved["tensors"].items():
+                    filename = entry["file"]
+                    self._headers.setdefault(filename, {})[name] = TensorInfo(
+                        Path(filename), tuple(entry["shape"]), entry["dtype"],
+                        entry["offset"], entry["bytes"])
+                for filename, info in saved["files"].items():
+                    self._sizes[filename] = info["size"]
+            else:
+                self.warm_headers()
+        else:
+            self.warm_headers()
 
     # --- hub access ---------------------------------------------------------------------------
     def _open(self, url: str, byte_range: tuple[int, int] | None = None, method: str = "GET",
@@ -75,7 +94,11 @@ class RemoteSafetensorsSource:
             request.add_header("Range", f"bytes={byte_range[0]}-{byte_range[1] - 1}")
         if os.environ.get("HF_TOKEN") and urllib.parse.urlsplit(url).hostname == "huggingface.co":
             request.add_header("Authorization", f"Bearer {os.environ['HF_TOKEN']}")
-        return urllib.request.build_opener(_NoAuthOnRedirect).open(request, timeout=timeout)
+        # One opener per worker thread; urllib handlers are not shared across threads.
+        opener = getattr(self._local, "opener", None)
+        if opener is None:
+            opener = self._local.opener = urllib.request.build_opener(_NoAuthOnRedirect)
+        return opener.open(request, timeout=timeout)
 
     def _url(self, filename: str) -> str:
         return f"{self.base_url}/{urllib.parse.quote(filename)}"
@@ -98,6 +121,8 @@ class RemoteSafetensorsSource:
                         raise OSError(f"{filename} [{a}:{b}]: got {len(buf)}/{want}")
                     out[pos:pos + want] = buf
                     self.bytes_downloaded += want
+                    with self._lock:
+                        self.downloaded_by_file[filename] = self.downloaded_by_file.get(filename, 0) + want
                     break
                 except Exception:
                     if attempt + 1 == retries:
@@ -136,6 +161,15 @@ class RemoteSafetensorsSource:
         self._headers[filename] = result
         self._sizes[filename] = total
         return result
+
+    def warm_headers(self) -> None:
+        """Fetch every shard's header once, in parallel, so describe() reads memory."""
+        import concurrent.futures
+
+        files = sorted({path.name for path in self.weight_map.values()})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            for _ in pool.map(self._header, files):
+                pass
 
     def file_size(self, filename: str) -> int:
         self._header(filename)
@@ -193,6 +227,8 @@ class RemoteSafetensorsSource:
             if got != expected:
                 raise OSError(f"{filename}: got {got} != {expected}")
             self.bytes_downloaded += got
+            with self._lock:
+                self.downloaded_by_file[filename] = self.downloaded_by_file.get(filename, 0) + got
             os.fdatasync(fd)
         finally:
             os.close(fd)

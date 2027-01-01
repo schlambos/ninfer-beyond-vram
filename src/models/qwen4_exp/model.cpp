@@ -6,6 +6,7 @@
 #include "artifact/views.h"
 #include "core/qtype.h"
 #include "core/tensor_split.h"
+#include "core/weight.h"
 #include "models/expert_parallel.h"
 #include "models/expert_pinning.h"
 #include "models/proposal_rows.h"
@@ -491,20 +492,55 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
         return out;
     };
     if (is_stq(geometry.format)) {
-        // The tiles and, from the next multiple of 256 bytes on, the rows' BF16 norms.
+        // The tiles and, from the next multiple of 256 bytes on, the rows' BF16 norms. A whole
+        // object keeps its original contiguous layout. A banked object stores each expert's codes
+        // at its row offset and its norms in the parent's scale plane; the two runs are staged
+        // consecutively, with the norms immediately behind that expert's codes.
         if (geometry.layout != QuantLayout::TrellisTiles || geometry.shape.size() != 2 ||
-            geometry.shape[0] != rows || geometry.shape[1] != k || part.begin != 0 ||
-            part.end != rows * k) {
-            throw artifact::ArtifactError(name + ": an STQ expert's matrix is one whole object");
+            geometry.shape[1] != k || part.begin % k != 0 || part.end % k != 0 ||
+            part.end - part.begin != rows * k || part.end > geometry.elements) {
+            throw artifact::ArtifactError(name + ": an STQ expert's rows do not tile its stored region");
         }
-        const std::uint64_t row_bytes = k * std::uint64_t(stq_rate(geometry.format)) / 128;
-        const std::uint64_t norms     = (rows * row_bytes + 255) / 256 * 256;
-        return segments_of(reader.directory().tensor(part.object).offset,
-                           {.bytes     = norms + rows * 2,
-                            .format    = geometry.format,
-                            .row_bytes = static_cast<std::int64_t>(row_bytes),
-                            .rows      = static_cast<std::int32_t>(rows),
-                            .norms     = norms});
+        const std::uint64_t row_bytes = geometry.code_bytes_per_row;
+        const std::uint64_t object_offset = reader.directory().tensor(part.object).offset;
+        if (geometry.shape[0] == rows && part.begin == 0 && part.end == rows * k) {
+            const std::uint64_t norms = (rows * row_bytes + 255) / 256 * 256;
+            return segments_of(object_offset,
+                               {.bytes     = norms + rows * 2,
+                                .format    = geometry.format,
+                                .row_bytes = static_cast<std::int64_t>(row_bytes),
+                                .rows      = static_cast<std::int32_t>(rows),
+                                .norms     = norms});
+        }
+        const std::uint64_t first_row = part.begin / k;
+        const std::uint64_t code_bytes = rows * row_bytes;
+        if (first_row % kTrellisTileRows != 0 || rows % kTrellisTileRows != 0 ||
+            first_row + rows > geometry.shape[0] || geometry.scale_bytes_per_row != 2 ||
+            code_bytes % 256 != 0) {
+            throw artifact::ArtifactError(
+                name + ": a banked STQ expert needs whole 16-row tiles and a 256-aligned code plane");
+        }
+        const auto codes = reader.segments(object_offset + first_row * row_bytes, code_bytes);
+        const auto scales = reader.segments(
+            object_offset + geometry.scale_offset + first_row * geometry.scale_bytes_per_row,
+            rows * geometry.scale_bytes_per_row);
+        if (codes.empty() || scales.empty() || codes.size() + scales.size() > 2) {
+            throw artifact::ArtifactError(
+                name + ": a banked STQ expert's codes and norms span more than two runs");
+        }
+        ExpertLocation out{.bytes     = code_bytes + rows * 2,
+                           .format    = geometry.format,
+                           .row_bytes = static_cast<std::int64_t>(row_bytes),
+                           .rows      = static_cast<std::int32_t>(rows),
+                           .norms     = code_bytes};
+        std::size_t at = 0;
+        for (const auto& run : codes) {
+            out.runs[at++] = {run.file_index, run.file_offset, run.bytes};
+        }
+        for (const auto& run : scales) {
+            out.runs[at++] = {run.file_index, run.file_offset, run.bytes};
+        }
+        return out;
     }
     if (!is_gguf(geometry.format) || geometry.layout != QuantLayout::GgufBlocks ||
         geometry.shape.size() != 2 || geometry.shape[1] != k ||

@@ -52,20 +52,27 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def bank_source(store, hf_name: str, shape, offsets: list[int], per_expert: int):
-    """The rows of `offsets`' experts, in that order, read from one checkpoint tensor."""
+def bank_source(store, hf_name: str, shape, offsets: list[int], per_expert: int, k: int):
+    """The rows of `offsets`' experts, in that order, read from one checkpoint tensor. Whole
+    rows at a time: a row never crosses an expert, so a probe reads one row, not one element
+    times the row width."""
     from tools.convert.sources.logical import LogicalSource
 
     def read(begin: int, end: int) -> torch.Tensor:
-        parts, pos = [], begin
-        while pos < end:
-            index = pos // per_expert
-            offset = pos % per_expert
-            take = min(end - pos, per_expert - offset)
-            parts.append(store.read_flat(hf_name, offsets[index] + offset,
-                                         offsets[index] + offset + take))
-            pos += take
-        return torch.cat(parts) if len(parts) > 1 else parts[0]
+        first, last = begin // per_expert, (end - 1) // per_expert
+        first_offset = offsets[first] + begin % per_expert
+        last_end = offsets[last] + (end - 1) % per_expert + 1
+        if first == last:
+            return store.read_flat(hf_name, first_offset, last_end)
+        whole = store.read_flat(hf_name, first_offset, last_end)
+        # Cut the experts back out in their bank order.
+        pieces, pos = [], 0
+        for index in range(first, last + 1):
+            start = 0 if index == first else offsets[index] - offsets[first]
+            stop = (len(whole) if index == last
+                    else offsets[index + 1] - offsets[first])
+            pieces.append(whole[start:stop])
+        return torch.cat(pieces)
 
     return LogicalSource(tuple(shape), f"{hf_name}:bank", read)
 
@@ -99,7 +106,7 @@ def bank_experts(model, store, layers, plan) -> dict:
                 model.add(Parameter(
                     name, (len(experts) * rows, k),
                     bank_source(store, f"model.language_model.layers.{stored}.{hf}",
-                                (len(experts) * rows, k), offsets, per_expert),
+                                (len(experts) * rows, k), offsets, per_expert, k),
                     None, (f"text/layers/{local}/ffn_input",), "bf16", residency="text"))
                 banks[(local, bank, width_key(width))] = {
                     "parameter": name, "experts": experts, "rows": rows, "k": k}
@@ -145,6 +152,14 @@ def main(argv=None) -> int:
         if width not in bases:
             bases[width] = input_basis(basis_config, width)
         return bases[width]
+
+    # One measure per input width: the methods themselves quantize in blocks, so the STQ search
+    # runs against the whole bank in one job rather than a job per expert matrix.
+    from tools.convert.methods import import_encoded
+    from tools.convert.orbitquant import _rotated
+
+    import numpy as np
+    from orbitquant.trellis import encode_stq
 
     for (local, bank, key), entry in banks.items():
         width = int(key) / 16
