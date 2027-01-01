@@ -145,6 +145,8 @@ public:
     // the caller did not patch: their slots are empty, and the pool's tables go up at the next
     // publish().
     void revoke(std::size_t layer, std::span<const std::int32_t> experts);
+    // If (layer, expert) is already assigned a GPU slot (e.g. from an in-flight prefetch), writes its 3 device table entries.
+    bool resident_ptrs(std::size_t layer, std::int32_t expert, std::array<const void*, 3>& out) const;
     // The routes of a call the misses serve, counted in the order the device runs the calls and
     // before the call's admissions: they join the layer's shares, and its distinct experts the
     // counts (stats()), as prepare() counts a call's; `missing` of them the device did not hold.
