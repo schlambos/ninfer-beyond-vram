@@ -55,6 +55,7 @@ struct ExpertStreamLayer {
     // The MTP block, whose experts may be stored wider than the text layers': with slots of their
     // own, the text layers' slots are not sized for them.
     bool own_pool = false;
+    std::uint32_t visits = 1;
 };
 
 // Where a call of prepare() stands: outside the prompt spans, or one of its layer's calls in a

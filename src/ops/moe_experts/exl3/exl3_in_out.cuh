@@ -6,6 +6,7 @@
 #pragma once
 
 #include "exl3_common.cuh"
+#include "ops/common/fixed_point.cuh"
 
 #include "pdl.hpp"
 
@@ -174,6 +175,26 @@ __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_down, grp_start, n_groups, ent_dst, dn, out,
                    down_vec, n_embd, n_ff);
+}
+
+// Fused weighted 2^-32 fixed-point accumulation directly into stage.fixed[tok][hidden],
+// bit-identical to expert_sum_kernel, eliminating rows_out global memory traffic and launch_expert_sum.
+__global__ void __launch_bounds__(kHad) exl3_out_fixed_kernel(
+    const unsigned long long* __restrict__ grp_down, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const int32_t* __restrict__ ent_tok, const float* __restrict__ weights,
+    const float* __restrict__ dn, unsigned long long* __restrict__ fixed_out,
+    size_t down_vec, int n_embd, int n_ff) {
+    __shared__ float sm[kHad];
+    pdl_wait();
+    const int e = blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int i = blockIdx.x * kHad + threadIdx.x;
+    const __half* svh = (const __half*) (grp_down[g] + down_vec) + n_ff;
+    const float val = fwht128(dn[(size_t) e * n_embd + i], sm, threadIdx.x) * __half2float(svh[i]);
+    const float w   = weights[ent_dst[e]];
+    const long long fp = ninfer::ops::fixed_product(val, w);
+    atomicAdd(&fixed_out[(size_t) ent_tok[e] * n_embd + i], static_cast<unsigned long long>(fp));
 }
 
 }  // namespace

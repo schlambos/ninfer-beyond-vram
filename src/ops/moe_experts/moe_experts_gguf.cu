@@ -854,29 +854,46 @@ void exl3_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weight
         const auto routing = gguf::moe_sort_routes(
             own, pairs, banks.experts,
             workspace.alloc_bytes(gguf::moe_routing_bytes(banks.experts, pairs)).data, stream);
-        auto* const rows = static_cast<float*>(workspace.alloc(DType::FP32, {g.hidden, pairs}).data);
         void* scratch = workspace.alloc_bytes(
             exl3_moe_scratch_bytes(pairs, banks.experts, g.hidden, g.width)).data;
-        exl3_moe_grouped(g.hidden, g.width, g.top, banks.experts, banks.gate.format,
-                         banks.up.format, banks.down.format,
-                         reinterpret_cast<const void* const*>(banks.gate.experts),
-                         reinterpret_cast<const void* const*>(banks.up.experts),
-                         reinterpret_cast<const void* const*>(banks.down.experts),
-                         routing.bounds, routing.sorted, routing.active, routing.active_count,
-                         pairs, x + std::int64_t(first) * g.hidden, rows, scratch, stream);
-        const std::size_t value =
-            to == detail::SumTo::Values ? sizeof(float) : sizeof(std::int64_t);
-        detail::launch_expert_sum(
-            {.products  = rows,
-             .weights   = static_cast<const float*>(weights.data) + std::int64_t(first) * g.top,
-             .ids       = own,
-             .per_token = g.top,
-             .rows      = g.hidden,
-             .tokens    = tokens,
-             .out =
-                 static_cast<std::byte*>(out) + std::size_t(first) * std::size_t(g.hidden) * value,
-             .to = to},
-            stream);
+        const auto* w_ptr = static_cast<const float*>(weights.data) + std::int64_t(first) * g.top;
+        if (to == detail::SumTo::AddFixed) {
+            auto* fixed_dst = reinterpret_cast<unsigned long long*>(
+                static_cast<std::byte*>(out) +
+                std::size_t(first) * std::size_t(g.hidden) * sizeof(std::int64_t));
+            exl3_moe_grouped(g.hidden, g.width, g.top, banks.experts, banks.gate.format,
+                             banks.up.format, banks.down.format,
+                             reinterpret_cast<const void* const*>(banks.gate.experts),
+                             reinterpret_cast<const void* const*>(banks.up.experts),
+                             reinterpret_cast<const void* const*>(banks.down.experts),
+                             routing.bounds, routing.sorted, routing.active, routing.active_count,
+                             pairs, x + std::int64_t(first) * g.hidden, nullptr, fixed_dst, w_ptr,
+                             scratch, stream);
+        } else {
+            auto* const rows =
+                static_cast<float*>(workspace.alloc(DType::FP32, {g.hidden, pairs}).data);
+            exl3_moe_grouped(g.hidden, g.width, g.top, banks.experts, banks.gate.format,
+                             banks.up.format, banks.down.format,
+                             reinterpret_cast<const void* const*>(banks.gate.experts),
+                             reinterpret_cast<const void* const*>(banks.up.experts),
+                             reinterpret_cast<const void* const*>(banks.down.experts),
+                             routing.bounds, routing.sorted, routing.active, routing.active_count,
+                             pairs, x + std::int64_t(first) * g.hidden, rows, nullptr, nullptr,
+                             scratch, stream);
+            const std::size_t value =
+                to == detail::SumTo::Values ? sizeof(float) : sizeof(std::int64_t);
+            detail::launch_expert_sum(
+                {.products  = rows,
+                 .weights   = w_ptr,
+                 .ids       = own,
+                 .per_token = g.top,
+                 .rows      = g.hidden,
+                 .tokens    = tokens,
+                 .out       = static_cast<std::byte*>(out) +
+                              std::size_t(first) * std::size_t(g.hidden) * value,
+                 .to = to},
+                stream);
+        }
     }
 }
 
@@ -893,6 +910,9 @@ std::size_t moe_experts_exl3_workspace_bytes(std::int32_t hidden, std::int32_t e
     (void)layout.alloc_bytes(gguf::moe_routing_bytes(experts, pairs));
     (void)layout.alloc(DType::FP32, {g.hidden, pairs});
     (void)layout.alloc_bytes(exl3_moe_scratch_bytes(pairs, experts, g.hidden, g.width));
+    if (tokens <= kVectorTokens) {
+        (void)layout.alloc_bytes(moe_experts_gguf_shared_workspace_bytes(tokens));
+    }
     return layout.peak_bytes(1);
 }
 
