@@ -1,4 +1,10 @@
 #include "models/mistral5/model.h"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
 #include "artifact/views.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
@@ -610,6 +616,88 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     if (table_format) { out.table = native_weight(artifact::bind_view(table, out.backing)); }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
     out.banks = std::move(stored).resolve(reader, out.backing);
+    // Permute host-resident Nano MXFP4 w2 experts in-place from row-major to ColumnTiles
+    // (QuantLayout::ColumnTiles, 64-row tiles) so both GPU narrow_tiled_kernel and CPU
+    // cpu_tiles_avx2 skip ~85% zero ReLU^2 activations. Same byte size, 100% bit-exact,
+    // zero disk/artifact modification.
+    if (!out.flash && !out.tiled && out.placement == ExpertResidency::Host &&
+        !std::getenv("NINFER_NO_RUNTIME_TILE_W2")) {
+        std::vector<std::size_t> to_tile;
+        for (const auto& l : out.layers) {
+            if (l.bank >= 0 && !l.stq() && !l.gguf() && !l.tiled &&
+                std::size_t(l.bank) < out.banks.size() &&
+                !out.banks[std::size_t(l.bank)].delivery.experts.empty() &&
+                out.banks[std::size_t(l.bank)].delivery.experts[0].size() >= 2 &&
+                out.banks[std::size_t(l.bank)].delivery.experts[0][1].pinned != nullptr) {
+                to_tile.push_back(std::size_t(l.bank));
+            }
+        }
+        if (!to_tile.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            constexpr int kLatent = Nano::latent; // 768
+            constexpr int kWidth  = Nano::width;  // 4096
+            constexpr int kBlocks = kWidth / 32;  // 128
+            constexpr int kBlkB   = 17;
+            constexpr int kTiles  = kLatent / kDownTile; // 12
+            constexpr std::size_t kRowBytes  = std::size_t(kBlocks) * kBlkB;
+            constexpr std::size_t kTileBytes = std::size_t(kDownTile) * kRowBytes;
+            const std::size_t total_jobs = to_tile.size() * std::size_t(experts);
+            std::atomic<std::size_t> next{0};
+            const unsigned nthreads = std::max(1U, std::min(24U, std::thread::hardware_concurrency()));
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads);
+            for (unsigned t = 0; t < nthreads; ++t) {
+                workers.emplace_back([&] {
+                    std::vector<std::uint8_t> tmp(kTileBytes);
+                    for (;;) {
+                        const std::size_t job = next.fetch_add(1, std::memory_order_relaxed);
+                        if (job >= total_jobs) { break; }
+                        const std::size_t bi = to_tile[job / std::size_t(experts)];
+                        const std::size_t ei = job % std::size_t(experts);
+                        auto* base = static_cast<std::uint8_t*>(
+                            const_cast<void*>(out.banks[bi].delivery.experts[ei][1].pinned));
+                        for (int tile = 0; tile < kTiles; ++tile) {
+                            std::uint8_t* src_tile = base + std::size_t(tile) * kTileBytes;
+                            for (int b = 0; b < kBlocks; ++b) {
+                                std::uint8_t* dst = tmp.data() + std::size_t(b) * kDownTile * kBlkB;
+                                for (int r = 0; r < kDownTile; ++r) {
+                                    dst[r] = src_tile[std::size_t(r) * kRowBytes + std::size_t(b) * kBlkB];
+                                }
+                                for (int g = 0; g < 8; ++g) {
+                                    for (int i = 0; i < 4; ++i) {
+                                        const int r_lo = 8 * g + i;
+                                        const int r_hi = 8 * g + 4 + i;
+                                        const std::uint8_t* s_lo =
+                                            src_tile + std::size_t(r_lo) * kRowBytes + std::size_t(b) * kBlkB + 1;
+                                        const std::uint8_t* s_hi =
+                                            src_tile + std::size_t(r_hi) * kRowBytes + std::size_t(b) * kBlkB + 1;
+                                        const int off = 4 * g + i;
+                                        for (int j = 0; j < 16; ++j) {
+                                            const std::uint8_t bl = s_lo[j], bh = s_hi[j];
+                                            dst[kDownTile + j * (kDownTile / 2) + off] =
+                                                static_cast<std::uint8_t>((bl & 0x0FU) | ((bh & 0x0FU) << 4));
+                                            dst[kDownTile + (j + 16) * (kDownTile / 2) + off] =
+                                                static_cast<std::uint8_t>((bl >> 4) | (bh & 0xF0U));
+                                        }
+                                    }
+                                }
+                            }
+                            std::memcpy(src_tile, tmp.data(), kTileBytes);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) { w.join(); }
+            for (auto& l : out.layers) {
+                if (l.bank >= 0 && !l.stq() && !l.gguf()) { l.tiled = true; }
+            }
+            for (const std::size_t bi : to_tile) { out.banks[bi].down_tiles = true; }
+            out.tiled = true;
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "Mistral 5: permuted %zu MXFP4 w2 banks to ColumnTiles in %.2fs (sparse ReLU2 active)\n",
+                         to_tile.size(), sec);
+        }
+    }
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
