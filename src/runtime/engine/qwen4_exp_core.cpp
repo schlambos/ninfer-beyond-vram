@@ -90,7 +90,7 @@ using Clock = std::chrono::steady_clock;
 
 // Device memory the expert cache aims to leave free when it takes the rest after startup, for
 // what requests still allocate: kernels the warm-up did not reach and library workspaces.
-constexpr std::uint64_t kGrowthMargin = 384ULL << 20;
+constexpr std::uint64_t kGrowthMargin = 64ULL << 20;
 
 // The same for a streamed-KV prompt span beside device experts (Executor::add_history_span). On an
 // RTX 3090, Qwen4-35B-A3B with MTP ran a 1,048,098-token prompt and its decode with 79 MiB free.
