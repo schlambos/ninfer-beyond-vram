@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/host_expert_cache.h"
+
 // A device cache of the routed experts of host-resident banks. Every expert of a layer is reached
 // through device tables of base pointers (one per projection) that the expert kernels read; a
 // cached expert's entries point at its copy in a device slot, every other entry at its bytes in the
@@ -106,6 +108,8 @@ struct ExpertCacheStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+    HostExpertCacheStats host;
+    std::uint64_t promoted_bytes = 0;
 };
 
 class ExpertCache {

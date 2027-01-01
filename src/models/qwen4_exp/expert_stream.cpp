@@ -115,6 +115,7 @@ struct ExpertStream::Impl {
         float score         = 0.0F;
         std::size_t held    = 0; // the layer's residents
         bool known          = false;
+        bool current        = false;
     };
 
     struct Layer {
@@ -130,6 +131,7 @@ struct ExpertStream::Impl {
         std::vector<std::uint32_t> last; // the call that last routed to each expert
         std::vector<float> cost;         // of a miss on each, by where its bytes lie
         std::uint32_t calls = 0;
+        std::uint32_t before_decode = 0;
 
         [[nodiscard]] float weight(std::size_t expert) const {
             return share[expert] * cost[expert];
@@ -213,6 +215,104 @@ struct ExpertStream::Impl {
     cudaStream_t half_stream = nullptr;
     std::uint64_t call       = 0;
     bool grew                = false;
+    bool prompting           = false;
+    bool decoding            = false;
+    std::vector<std::size_t> next_visit;
+    // Adapted from ExpertDelivery::evict_with_demote. A uniform STQ pool can
+    // exchange a whole slot in one DMA, including its already-zeroed tail.
+    // Separate HostExpertCache allocations let the growing KV reclaim RAM.
+    static constexpr std::uint64_t shard_bytes = 1ULL << 30;
+    std::vector<std::unique_ptr<HostExpertCache>> host;
+    std::vector<std::vector<int>> host_owner;
+    cudaEvent_t host_ready = nullptr;
+    std::size_t free_shard = 0;
+
+    void resize_host(std::size_t count) {
+        if (pools.size() != 1 || device.size() != 1 || !windows.empty() || layers.empty()) {
+            return;
+        }
+        if (host_owner.empty()) {
+            for (const auto& layer : layers) {
+                if (layer.fp8 || layer.slot_of.size() != layers.front().slot_of.size()) { return; }
+            }
+            host_owner.assign(layers.size(), std::vector<int>(layers.front().slot_of.size(), -1));
+        }
+        if (host.size() > count) {
+            for (auto& row : host_owner) {
+                for (auto& owner : row) {
+                    if (owner >= int(count)) {
+                        owner = -1;
+                        --stats.host.slots_used;
+                        ++stats.host.evictions;
+                    }
+                }
+            }
+            host.resize(count);
+            free_shard = 0;
+        }
+        const std::array<std::uint64_t, 1> blob{pools.front().slot_bytes};
+        while (host.size() < count) {
+            auto tier = std::make_unique<HostExpertCache>(
+                shard_bytes, layers.size(), layers.front().slot_of.size(), blob);
+            if (!tier->capacity()) { break; }
+            host.push_back(std::move(tier));
+        }
+        if (!host.empty() && !host_ready) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&host_ready, cudaEventDisableTiming));
+        }
+        stats.host.slots_total = stats.host.pinned_bytes = 0;
+        for (const auto& tier : host) {
+            stats.host.slots_total += tier->capacity();
+            stats.host.pinned_bytes += tier->pinned_bytes();
+        }
+    }
+
+    // Only free host slots are taken: host_owner remains valid until promotion
+    // or resize. An evicted slot is copied before any overwrite on this stream.
+    // Each service request waits for rank.copied before the next request; a
+    // wide call records host_ready for the next consumer across streams.
+    bool exchange_slot(Pool& pool, const Slot& slot, std::byte* base, std::size_t layer,
+                       std::int32_t expert, cudaStream_t stream) {
+        if (host.empty() || !stream) { return false; }
+        if (slot.expert >= 0 && host_owner[slot.layer][slot.expert] < 0) {
+            const auto old = std::size_t(slot.layer);
+            for (std::size_t i = 0; i < host.size(); ++i) {
+                auto& tier = *host[free_shard];
+                if (tier.has_free(old)) {
+                    const std::array<std::uint32_t, 1> zeros{};
+                    const auto hs = tier.stage_begin(old, slot.expert, zeros, true);
+                    if (hs >= 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(tier.stage_buf(hs, 0), base, pool.slot_bytes,
+                                                   cudaMemcpyDeviceToHost, stream));
+                        tier.stage_commit(hs);
+                        host_owner[old][slot.expert] = int(free_shard);
+                        ++stats.host.inserts;
+                        ++stats.host.slots_used;
+                    }
+                    break;
+                }
+                free_shard = (free_shard + 1) % host.size();
+            }
+        }
+        if (expert < 0) { return false; } // context or workspace reclamation
+        auto& owner = host_owner[layer][expert];
+        if (owner < 0) {
+            ++stats.host.misses;
+            return false;
+        }
+        auto& tier = *host[owner];
+        free_shard = std::size_t(owner);
+        owner = -1;
+        const auto hs = tier.lookup(layer, expert);
+        if (hs < 0) { return false; }
+        CUDA_CHECK(cudaMemcpyAsync(base, tier.blob_data(hs, 0), pool.slot_bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        tier.release_to_vram(layer, expert);
+        ++stats.host.hits;
+        --stats.host.slots_used;
+        stats.promoted_bytes += pool.slot_bytes;
+        return true;
+    }
     ExpertStreamStats stats;
 
     // One layer at a time. Reuse its routing scratch across calls.
@@ -225,6 +325,7 @@ struct ExpertStream::Impl {
         void* target            = nullptr;
         const std::byte* source = nullptr;
         std::size_t bytes       = 0;
+        std::size_t ready       = 0;
     };
 
     std::vector<FileRead> batch_reads;
@@ -512,7 +613,13 @@ struct ExpertStream::Impl {
             if (less == 0) { continue; }
             const std::size_t count = pool.storage.bytes / pool.slot_bytes + pool.lent_count +
                                       (backed - less) / pool.slot_bytes;
-            for (std::size_t s = count; s < pool.slots.size(); ++s) { leave(pool.slots[s]); }
+            for (std::size_t s = count; s < pool.slots.size(); ++s) {
+                if (!host.empty()) {
+                    exchange_slot(pool, pool.slots[s], slot_base(pool, s), 0, -1, pool_stream(pool));
+                }
+                leave(pool.slots[s]);
+            }
+            if (!host.empty()) { CUDA_CHECK(ninfer::wait_for_stream(pool_stream(pool))); }
             std::erase_if(pool.empty, [&](std::uint32_t s) { return s >= count; });
             forget_coldest(pool);
             upload_stale();
@@ -577,9 +684,14 @@ struct ExpertStream::Impl {
         };
         for (std::size_t i = 0; i < pool->lent_count; ++i) {
             Slot& slot = pool->slots[pool->lent_first + i];
+            if (!host.empty()) {
+                exchange_slot(*pool, slot, slot_base(*pool, pool->lent_first + i), 0, -1,
+                              pool_stream(*pool));
+            }
             leave(slot);
             slot = {};
         }
+        if (host_ready) { CUDA_CHECK(cudaEventRecord(host_ready, pool_stream(*pool))); }
         std::erase_if(pool->empty, is_lent);
         forget_coldest(*pool);
         upload_stale();
@@ -622,6 +734,7 @@ struct ExpertStream::Impl {
     }
 
     ~Impl() {
+        if (host_ready) { cudaEventDestroy(host_ready); }
         for (const Layer& layer : layers) {
             if (layer.uploaded == nullptr) { continue; }
             RankBinding bind(device, layer.spec.rank);
@@ -689,17 +802,8 @@ struct ExpertStream::Impl {
 
     // Reads the staged batch in parallel and queues its copies on `stream`.
     void flush(cudaStream_t stream) {
-        try {
-            if (!windows.empty()) {
-                if (!direct_batch.empty()) { windows.at(half_rank[half])->read(direct_batch); }
-            } else {
-                reads.read(batch_reads);
-            }
-        } catch (const FileReadError&) {
-            forget_residents();
-            throw;
-        }
-        for (const Copy& copy : batch_copies) {
+        std::size_t next = 0;
+        const auto transfer = [&](const Copy& copy) {
             if (copy.source == nullptr) {
                 CUDA_CHECK(cudaMemsetAsync(copy.target, 0, copy.bytes, stream));
             } else {
@@ -707,7 +811,25 @@ struct ExpertStream::Impl {
                     copy.target, copy.source, copy.bytes,
                     windows.empty() ? cudaMemcpyHostToDevice : cudaMemcpyDefault, stream));
             }
+        };
+        try {
+            if (!windows.empty()) {
+                if (!direct_batch.empty()) { windows.at(half_rank[half])->read(direct_batch); }
+            } else {
+                // As in ExpertDelivery::land_reads: a projection leaves on its
+                // last completed extent. The ring half stays held until switch_half.
+                reads.read(batch_reads, [&](std::size_t i) {
+                    while (next < batch_copies.size() && batch_copies[next].ready <= i + 1) {
+                        transfer(batch_copies[next++]);
+                    }
+                });
+            }
+        } catch (...) {
+            if (next) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+            forget_residents();
+            throw;
         }
+        while (next < batch_copies.size()) { transfer(batch_copies[next++]); }
         batch_reads.clear();
         direct_batch.clear();
         batch_copies.clear();
@@ -802,8 +924,12 @@ struct ExpertStream::Impl {
             if (slot < 0) { continue; }
             ++out.held;
             if (pool.slots[slot].call == call) { continue; }
+            // Prefer a slot outside this turn's decode working set. Once the set
+            // fills the pool, the normal frequency/recency order decides again.
+            const bool current = decoding && layer.last[id] > layer.before_decode;
             const float score = layer.score(id);
-            if (out.expert < 0 || score < out.score) {
+            if (out.expert < 0 || std::pair{current, score} < std::pair{out.current, out.score}) {
+                out.current = current;
                 out.expert = static_cast<std::int32_t>(id);
                 out.score  = score;
             }
@@ -837,9 +963,13 @@ struct ExpertStream::Impl {
             }
             const Coldest& coldest = m == index ? own : layer.coldest;
             if (coldest.expert < 0) { continue; }
-            std::pair<int, float> key{0, coldest.score};
+            std::pair<int, float> key{int(coldest.current), coldest.score};
             if (span != SpanCall::None) {
-                if (m > index) {
+                // A stored layer behind the cursor may be next again in a loop.
+                // Retain these slots just like the upcoming non-aliased layers.
+                if (!next_visit.empty() && next_visit[m]) {
+                    key = {2, -static_cast<float>(next_visit[m])};
+                } else if (next_visit.empty() && m > index) {
                     key = {2, -static_cast<float>(m)};
                 } else if (m == index && span == SpanCall::Inner) {
                     key = {2, 0.0F};
@@ -986,18 +1116,22 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         RankBinding bind(device, layer.spec.rank);
         const auto start = std::chrono::steady_clock::now();
+        if (host_ready) { CUDA_CHECK(cudaStreamWaitEvent(stream, host_ready, 0)); }
         for (const std::int32_t expert : missing) {
             // The size check above leaves a slot the call does not hold for each miss.
             const auto taken = victim(pool, index, span);
             if (!taken) { throw std::logic_error("expert stream: no eligible slot for a miss"); }
             const std::size_t s = *taken;
             Slot& slot          = pool.slots[s];
-            leave(slot);
             auto* base = slot_base(pool, s);
+            const bool promoted = exchange_slot(pool, slot, base, index, expert, stream);
+            leave(slot);
             for (int k = 0; k < 3; ++k) {
                 const ExpertLocation& location = layer.spec.experts[k][expert];
                 std::byte* target              = base + pool.offset[k];
-                if (location.pinned != nullptr) {
+                if (promoted) {
+                    // The slot already includes every projection and the down tail.
+                } else if (location.pinned != nullptr) {
                     batch_copies.push_back(
                         {target, location.pinned, static_cast<std::size_t>(location.bytes)});
                     if (location.scale_bytes != 0) {
@@ -1067,14 +1201,14 @@ struct ExpertStream::Impl {
                             {file_of(run), run.offset, bytes_at(buffer + scale_at, run.bytes)});
                         scale_at += run.bytes;
                     }
-                    batch_copies.push_back({target, buffer, region});
+                    if (region) { batch_copies.push_back({target, buffer, region, batch_reads.size()}); }
                 }
                 if (k == 2 && !layer.fp8) {
                     // The GGUF matrix kernel reads past a down row's end into the slot's tail, so a
                     // smaller down's tail is zeroed again. A row-scaled FP8 expert's kernel reads
                     // no further than its scales -- and the bytes past its codes are the scale
                     // plane, which must stay -- so its tail is never read and needs no zeroing.
-                    if (slot.down_written > location.bytes) {
+                    if (!promoted && slot.down_written > location.bytes) {
                         batch_copies.push_back({target + location.bytes, nullptr,
                                                 static_cast<std::size_t>(std::min(
                                                     slot.down_written - location.bytes, kTail))});
@@ -1098,6 +1232,7 @@ struct ExpertStream::Impl {
             layer.slot_of[expert] = static_cast<std::int32_t>(s);
         }
         flush(stream);
+        if (host_ready) { CUDA_CHECK(cudaEventRecord(host_ready, stream)); }
         // This layer's tables, and those of the layers whose experts gave their slots, before any
         // later call reads them (one the misses serve splits by them).
         upload(layer);
@@ -1107,7 +1242,7 @@ struct ExpertStream::Impl {
     }
 
     bool admit(std::size_t index, std::int32_t expert, std::span<const unsigned char> in_use,
-               Admitted& out) {
+               Admitted& out, cudaStream_t copies) {
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
         const std::size_t experts = layer.slot_of.size();
@@ -1136,6 +1271,10 @@ struct ExpertStream::Impl {
             forget_entries(layers[std::size_t(slot.layer)], slot.expert);
         }
         auto* base = slot_base(pool, *taken);
+        if (copies && host_ready) {
+            CUDA_CHECK(cudaStreamWaitEvent(copies, host_ready, 0));
+            out.promoted = exchange_slot(pool, slot, base, index, expert, copies);
+        }
         for (int k = 0; k < 3; ++k) {
             std::byte* target = base + pool.offset[k];
             out.slot[std::size_t(k)] = target;
@@ -1144,7 +1283,7 @@ struct ExpertStream::Impl {
                         sizeof(void*));
         }
         const std::uint64_t down = layer.spec.experts[2][std::size_t(expert)].bytes;
-        if (slot.down_written > down) {
+        if (!out.promoted && slot.down_written > down) {
             out.zero       = base + pool.offset[2] + down;
             out.zero_bytes = std::min(slot.down_written - down, kTail);
         }
@@ -1201,6 +1340,66 @@ ExpertStream::ExpertStream(DeviceContext& device, const std::vector<std::filesys
 
 ExpertStream::~ExpertStream() = default;
 
+void ExpertStream::host_budget(std::uint64_t bytes) {
+    const auto count = bytes / Impl::shard_bytes;
+    if (count == impl_->host.size()) { return; }
+    // The service thread takes the same mutex as admissions. Drain queued
+    // passes outside it before returning any of their host storage to KV.
+    if (count < impl_->host.size()) { impl_->device.synchronize(); }
+    std::lock_guard lock(impl_->mutex);
+    impl_->resize_host(count);
+}
+
+// ExpertDelivery::prewarm_host_tier (schllm STQ): skip what warm-up already
+// loaded. Fill the new elastic GPU slots through the normal projection loader;
+// once those fill, exchange_slot moves their victims to free host slots. This
+// also handles split extents and preserves the slot's down-projection padding.
+void ExpertStream::prewarm_host_tier() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->host.empty()) { return; }
+    auto& pool = impl_->pools.front();
+    const auto stream = impl_->pool_stream(pool);
+    for (const auto li : pool.members) {
+        const auto& layer = impl_->layers[li];
+        impl_->missing.clear();
+        const auto room = pool.empty.size() + impl_->stats.host.slots_total -
+                          impl_->stats.host.slots_used;
+        if (!room) { break; }
+        for (std::size_t e = 0; e < layer.slot_of.size() && impl_->missing.size() < room; ++e) {
+            if (layer.slot_of[e] >= 0 || layer.fixed(e) || impl_->host_owner[li][e] >= 0) {
+                continue;
+            }
+            impl_->missing.push_back(static_cast<std::int32_t>(e));
+        }
+        if (!impl_->missing.empty()) {
+            ++impl_->call;
+            impl_->load_missing(li, SpanCall::None, stream);
+        }
+    }
+    CUDA_CHECK(ninfer::wait_for_stream(stream));
+}
+
+void ExpertStream::span_remaining(std::span<const std::size_t> visits) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->next_visit.assign(impl_->layers.size(), 0);
+    for (auto i = visits.size(); i > 0; --i) {
+        impl_->next_visit.at(visits[i - 1]) = i;
+    }
+}
+
+// Adapted from the capy-flash ExpertCache::prompt_phase. The stream's slots
+// are shared across layers, so record the boundary in each layer's own clock.
+void ExpertStream::prompt_phase(bool active) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->prompting == active) { return; }
+    impl_->prompting = active;
+    impl_->decoding = !active;
+    for (auto& layer : impl_->layers) {
+        layer.before_decode = layer.calls;
+        layer.coldest.known = false;
+    }
+}
+
 void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
                            SpanCall span) {
     std::lock_guard lock(impl_->mutex);
@@ -1208,9 +1407,9 @@ void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
 }
 
 bool ExpertStream::admit(std::size_t layer, std::int32_t expert,
-                         std::span<const unsigned char> in_use, Admitted& out) {
+                         std::span<const unsigned char> in_use, Admitted& out, cudaStream_t copies) {
     std::lock_guard lock(impl_->mutex);
-    return impl_->admit(layer, expert, in_use, out);
+    return impl_->admit(layer, expert, in_use, out, copies);
 }
 
 void ExpertStream::counts(std::size_t layer, std::span<const std::int32_t> experts,

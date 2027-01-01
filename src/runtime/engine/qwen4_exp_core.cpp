@@ -1108,7 +1108,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
+                           "%s: sparse-attention KV in pinned host memory (%.0f MiB capacity), %.0f MiB "
                            "of its blocks on the device (%u positions a layer%s)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
                            double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions,
@@ -1974,7 +1974,17 @@ struct Qwen4ExpCore::Impl {
                                            .cache_read_bytes     = cache.cache_read_bytes,
                                            .cache_grown_bytes    = cache.cache_grown_bytes,
                                            .cache_released_bytes = cache.cache_released_bytes,
-                                           .physical_read_bytes  = cache.miss_read_bytes + cache.cache_read_bytes};
+                                           .physical_read_bytes  = cache.miss_read_bytes + cache.cache_read_bytes,
+                                           .promoted_bytes       = cache.promoted_bytes,
+                                           .ram_miss_count       = cache.host.hits,
+                                           .ram_miss_bytes       = cache.promoted_bytes,
+                                           .host_cache_hits      = cache.host.hits,
+                                           .host_cache_misses    = cache.host.misses,
+                                           .host_cache_inserts   = cache.host.inserts,
+                                           .host_cache_evictions = cache.host.evictions,
+                                           .host_cache_slots_used = cache.host.slots_used,
+                                           .host_cache_slots_total = cache.host.slots_total,
+                                           .host_cache_pinned_bytes = cache.host.pinned_bytes};
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
@@ -2124,6 +2134,15 @@ struct Qwen4ExpCore::Impl {
         }
         const auto grain = stable_chunk ? stable_chunk : MessageCheckpoint::kGrain;
         std::uint32_t at = r.departs / grain * grain;
+        // A cold chat has no earlier turn to infer a departure from. Keep the first
+        // complete grain of its template immediately. Later turns still have to match
+        // every token and the ordinary image identity before they can reuse this cut.
+        if (!at && !from && !r.departs && !stable_chunk && reuse_prefixes && r.reusable &&
+            !r.branches && r.media.empty() && store.enabled() && store.images().empty() &&
+            instance.model->config().agnes && instance.model->options().experts == ExpertResidency::Disk &&
+            r.anchor_at > grain && r.anchor_at < MessageCheckpoint::kLong) {
+            at = grain;
+        }
         for (const MediaMark& mark : r.media) {
             if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
         }

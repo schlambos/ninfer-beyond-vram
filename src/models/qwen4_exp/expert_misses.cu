@@ -320,6 +320,7 @@ struct ExpertMisses::Impl {
         void* target       = nullptr;
         const void* source = nullptr;
         std::uint64_t bytes = 0;
+        std::size_t ready = 0; // last FileRead of the projection, one-based
     };
 
     std::unique_ptr<ExpertReader> own_reader;
@@ -718,7 +719,7 @@ struct ExpertMisses::Impl {
     // copy a narrow call's from the page cache. The read pool takes those of a drive, which wants
     // more requests than there may be workers, and a wide call's, which overlap the workers'
     // products. A failed read leaves the request's admissions out of the cache.
-    void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
+    void read_files(std::uint32_t layer, Rank& rank, bool wide = false, bool overlap = false) {
         if (file_reads.empty()) { return; }
         const auto started = now_ns();
         try {
@@ -737,10 +738,23 @@ struct ExpertMisses::Impl {
                     reads.fetch_add(1, std::memory_order_relaxed);
                 });
                 read_pool->note(bytes.load(), reads.load(), busy.load());
+            } else if (overlap && file_copies.size() > 1) {
+                // ExpertDelivery::land_reads adapted to multi-run projections. The
+                // service owns the copy stream; later reads can run during this DMA.
+                std::size_t next = 0;
+                read_pool->read(file_reads, [&](std::size_t i) {
+                    while (next < file_copies.size() && file_copies[next].ready <= i + 1) {
+                        const auto& copy = file_copies[next++];
+                        queue_copy(rank, false, copy.target, copy.source, copy.bytes,
+                                   cudaMemcpyHostToDevice);
+                    }
+                });
+                file_copies.clear();
             } else {
                 read_pool->read(file_reads);
             }
         } catch (...) {
+            if (overlap) { CUDA_CHECK(ninfer::wait_for_stream(rank.copies)); }
             if (!file_admissions.empty()) {
                 CUDA_CHECK(ninfer::wait_for_stream(rank.copies)); // a wide call's patches
                 if (cache) {
@@ -1237,6 +1251,7 @@ struct ExpertMisses::Impl {
         std::array<void*, 3> slot{};
         std::int32_t victim = -1;
         std::size_t victim_layer = layer_index;
+        bool promoted = false;
         std::array<const void*, 3> victim_entry{};
         if (cache) {
             ExpertCache::Admitted admitted;
@@ -1248,9 +1263,11 @@ struct ExpertMisses::Impl {
             victim_entry = admitted.victim_entry;
         } else {
             ExpertStream::Admitted admitted;
-            if (!stream->admit(layer_index, e, {in_use.data(), in_use.size()}, admitted)) {
+            if (!stream->admit(layer_index, e, {in_use.data(), in_use.size()}, admitted,
+                               kernel || reserve ? nullptr : rank.copies)) {
                 return false;
             }
+            promoted = admitted.promoted;
             slot         = admitted.slot;
             victim       = admitted.victim;
             victim_layer = admitted.victim_layer;
@@ -1269,12 +1286,15 @@ struct ExpertMisses::Impl {
         for (int k = 0; k < 3; ++k) {
             const auto& p     = layer.projections[std::size_t(k)];
             const auto matrix = std::uint64_t(p.bytes_of(e));
-            if (pinned) {
+            if (promoted) {
+                // The entire slot was queued on rank.copies by the disk stream.
+            } else if (pinned) {
                 queue_copy(rank, kernel, slot[std::size_t(k)], pinned_source(p, e, kernel), matrix,
                            cudaMemcpyHostToDevice);
-            } else {
+            } else if (matrix != 0) {
                 file_copies.push_back(
-                    {slot[std::size_t(k)], fetch(p, e, file_staging, file_used), matrix});
+                    {slot[std::size_t(k)], fetch(p, e, file_staging, file_used), matrix,
+                     file_reads.size()});
             }
             entry[std::size_t(k)] = p.p51.entry(slot[std::size_t(k)], std::size_t(e));
             tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = entry[std::size_t(k)];
@@ -1309,7 +1329,10 @@ struct ExpertMisses::Impl {
                        !fetch_direct(rank, kernel, p, e, at)) {
                 // A request that filled the window reads the rest of its experts into the file
                 // staging, and one the locked block holds is copied there.
-                file_copies.push_back({at, fetch(p, e, file_staging, file_used), matrix});
+                if (matrix != 0) {
+                    file_copies.push_back({at, fetch(p, e, file_staging, file_used), matrix,
+                                           file_reads.size()});
+                }
             }
             if (k == 2) {
                 queue_copy(rank, kernel, at + matrix, nullptr, kTail, cudaMemcpyHostToDevice);
@@ -1492,7 +1515,7 @@ struct ExpertMisses::Impl {
         } else {
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
             choose();
-            read_files(layer_index, rank);
+            read_files(layer_index, rank, false, stream && !kernel);
             publish();
         }
         if (!kernel && copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }

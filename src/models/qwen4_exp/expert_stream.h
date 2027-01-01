@@ -27,6 +27,7 @@
 // streams, and in publish(), which waits for them.
 
 #include "core/device.h"
+#include "core/host_expert_cache.h"
 #include "core/expert_disk.h"
 #include "models/qwen4_exp/expert_location.h"
 
@@ -67,6 +68,8 @@ struct ExpertStreamStats {
     std::uint64_t read_bytes = 0;
     std::uint32_t slots      = 0;
     double read_seconds      = 0.0;
+    HostExpertCacheStats host;
+    std::uint64_t promoted_bytes = 0;
 };
 
 class ExpertStream {
@@ -83,6 +86,14 @@ public:
     ~ExpertStream();
     ExpertStream(const ExpertStream&)            = delete;
     ExpertStream& operator=(const ExpertStream&) = delete;
+
+    // Single-sequence serving: mark a turn's decode working set for cache replacement.
+    void prompt_phase(bool active);
+    // Stored expert layers in upcoming visit order (including repeated blocks).
+    void span_remaining(std::span<const std::size_t> visits);
+    // On one device, lend unused host KV to an exclusive cache of evacuated GPU slots.
+    void host_budget(std::uint64_t bytes);
+    void prewarm_host_tier();
 
     // Makes every expert in `ids` resident for `layer` and its tables point at them, on the
     // layer's stream. Returns once the copies are queued; the staging ring is reused only after
@@ -107,6 +118,7 @@ public:
     void learn(std::size_t layer, std::span<const std::int32_t> ids);
 
     struct Admitted {
+        bool promoted = false; // the slot's contents were queued on the supplied copy stream
         std::array<void*, 3> slot{};   // the expert's projections in its slot
         std::int32_t victim      = -1; // the expert that left the slot, or -1
         std::size_t victim_layer = 0;  // its layer: any of the pool's
@@ -123,7 +135,7 @@ public:
     // the expert in and points the device tables of both layers at the change before the layer's
     // next call (tables()).
     bool admit(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
-               Admitted& out);
+               Admitted& out, cudaStream_t copies = nullptr);
     // The share of its layer's routes of each of `experts` by its miss's cost, by expert.
     void counts(std::size_t layer, std::span<const std::int32_t> experts,
                 std::span<float> out) const;

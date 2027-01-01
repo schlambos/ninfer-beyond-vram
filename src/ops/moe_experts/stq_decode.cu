@@ -387,6 +387,16 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
     const int slot = int(blockIdx.y), lane = int(threadIdx.x) % 32;
     const bool shared = slot >= c.pairs;
     const int e       = shared ? 0 : c.ids[slot];
+    // The split writes -1 for pairs served by the other stage. All warps
+    // see the same slot. Only the first stage owns record initialization;
+    // the missing stage must leave a resident pair's record intact.
+    if (e < 0) {
+        if (!c.missing && c.records && blockIdx.x == 0 && threadIdx.x == 0) {
+            c.records[slot].n = 0;
+            c.records[slot].expert = -1;
+        }
+        return;
+    }
     int n             = 0;
     if constexpr (kC == 1) {
         n = shared || e >= 0 ? 1 : 0;

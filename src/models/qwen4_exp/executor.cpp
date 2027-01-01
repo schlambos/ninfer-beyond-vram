@@ -13,6 +13,8 @@
 #include "core/elastic_buffer.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_copy.h"
+#include "core/host_memory.h"
+#include "core/host_pages.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
 #include "core/layout.h"
@@ -93,6 +95,9 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1170,6 +1175,33 @@ struct KvPlane {
     std::unique_ptr<PinnedHostBuffer> host;
     void* p             = nullptr;
     std::uint64_t bytes = 0;
+
+#if defined(__linux__)
+    // HostPages::pin_prefix, extended in place: captured graphs keep the base address.
+    // One private BF16 plane has whole, page-aligned rows of KV pages. Register only
+    // the prefix in use, leaving the rest of host RAM for the expert files.
+    std::unique_ptr<HostPages> reservation;
+    std::vector<std::unique_ptr<HostMemoryRegistration>> pins;
+    static constexpr std::size_t part = 16ULL << 20;
+
+    void grow_host(std::size_t needed) {
+        while (pins.size() * part < needed) {
+            const auto at = pins.size() * part;
+            pins.push_back(std::make_unique<HostMemoryRegistration>(
+                reservation->data() + at, std::min(part, reservation->size() - at), true));
+        }
+    }
+
+    // Only after the device is idle. As in settle_reach, drop unneeded whole parts.
+    void trim_host(std::size_t needed) {
+        while (pins.size() > 1 && (pins.size() - 1) * part >= needed) {
+            pins.pop_back();
+            const auto at = pins.size() * part;
+            (void)::madvise(reservation->data() + at, std::min(part, reservation->size() - at),
+                            MADV_DONTNEED);
+        }
+    }
+#endif
 };
 
 // One sequence's mutable state of one layer, on that layer's device.
@@ -5024,8 +5056,45 @@ struct Executor::Impl {
         prompt_miss_tokens = options.prefill_chunk;
     }
 
+#if defined(__linux__)
+    std::vector<KvPlane*> growing_host;
+    std::uint32_t host_reach = 0;
+    std::uint64_t host_limit = 0;
+    bool host_tier = false;
+
+    void size_host_kv(std::uint32_t reach, bool trim) {
+        const auto count = (std::uint64_t(reach) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        std::uint64_t budget = host_limit;
+        if (host_tier && stream) {
+            for (const auto* plane : growing_host) {
+                const auto part = KvPlane::part;
+                const auto used = count * (plane->bytes / pages);
+                const auto held = std::max<std::uint64_t>(1, (used + part - 1) / part) * part;
+                budget -= std::min(budget, held);
+            }
+            if (!trim) { stream->host_budget(budget); }
+        }
+        for (auto* plane : growing_host) {
+            const auto bytes = count * (plane->bytes / pages);
+            if (trim) {
+                plane->trim_host(bytes);
+            } else {
+                plane->grow_host(bytes);
+            }
+        }
+        host_reach = trim ? std::min(host_reach, reach) : reach;
+        if (trim && host_tier && stream) { stream->host_budget(budget); }
+    }
+#endif
+
     // Before a pass over the positions below `end` of sequence `s`, between passes.
     void ensure_reach(std::uint32_t s, std::uint32_t end) {
+#if defined(__linux__)
+        if (!growing_host.empty() && std::uint64_t(end) + kReachMargin / 2 > host_reach &&
+            host_reach < options.max_context) {
+            size_host_kv(reach_for(end), false);
+        }
+#endif
         if (growing.empty() || std::min<std::uint64_t>(std::uint64_t(end) + kReachMargin / 2,
                                                        options.max_context) <= reached[s]) {
             return;
@@ -5145,6 +5214,9 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             const vmm::GranuleExchange exchange(device.rank(r).device);
             CUDA_CHECK(ninfer::wait_for_device());
+#if defined(__linux__)
+            if (!growing_host.empty()) { size_host_kv(target.front(), true); }
+#endif
             for (std::size_t i = 0; i < growing.size(); ++i) {
                 if (growing[i].rank != r) { continue; }
                 GrowableRegion& region = growing[i].buffer->region();
@@ -5284,6 +5356,18 @@ struct Executor::Impl {
             }
         }
         // With a shared pool (shared_pool()) the first sequence's states hold it.
+#if defined(__linux__)
+        // On a single disk-backed Agnes sequence, leave a quarter of RAM for
+        // process state, expert staging and the file cache. Whole layers beyond
+        // that budget use the ordinary device KV path. Their unused pages
+        // participate in the same expert loans as the index and staging buffers.
+        if (stream_slots && config.agnes && sequences.size() == 1 && device.size() == 1 &&
+            !mtp && !store_pages && model.options().experts == ExpertResidency::Disk &&
+            context_grows() && std::getenv("NINFER_GROW_HOST_KV")) {
+            host_limit = total_host_memory_bytes().value_or(0) / 4 * 3;
+            host_tier = std::getenv("NINFER_AGNES_EXCLUSIVE") != nullptr;
+        }
+#endif
         std::vector<const LayerState*> owners;
         each_attention_state_of(
             sequences.front(),
@@ -5369,6 +5453,18 @@ struct Executor::Impl {
                                const LayerState* pool_owner = nullptr, std::int32_t index = 0) {
         std::uint64_t device_kv = 0, bytes = 0;
         const auto planes = kv_planes(state.draft);
+        bool streamed = stream_slots != 0;
+#if defined(__linux__)
+        if (host_limit) {
+            std::uint64_t layer_bytes = 0;
+            for (std::size_t i = 0; i < planes.size(); ++i) {
+                if (planes[i].first) {
+                    layer_bytes += kv_plane_bytes(i, kPagedKVPageSize, pages, heads, state.draft);
+                }
+            }
+            streamed = memory.host_kv_bytes + layer_bytes <= host_limit;
+        }
+#endif
         for (std::size_t i = 0; i < planes.size(); ++i) {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
@@ -5377,9 +5473,19 @@ struct Executor::Impl {
                 state.backing ? plane.bytes / pages * kv_physical_pages() : plane.bytes;
             if (state.backing && state.slot != 0) {
                 plane.p = state.backing->kv[i].p;
-            } else if (stream_slots != 0) {
-                plane.host = std::make_unique<PinnedHostBuffer>(bytes_needed);
-                plane.p = plane.host->data();
+            } else if (streamed) {
+#if defined(__linux__)
+                if (host_limit && bytes_needed > KvPlane::part) {
+                    plane.reservation = std::make_unique<HostPages>(bytes_needed);
+                    plane.p = plane.reservation->data();
+                    plane.grow_host(KvPlane::part);
+                    growing_host.push_back(&plane);
+                } else
+#endif
+                {
+                    plane.host = std::make_unique<PinnedHostBuffer>(bytes_needed);
+                    plane.p = plane.host->data();
+                }
             } else {
                 plane.device = context_buffer(bytes_needed, rank);
                 plane.p = plane.device.p;
@@ -5388,7 +5494,7 @@ struct Executor::Impl {
             const auto counted = store_pages == 0  ? plane.bytes
                                  : state.slot == 0 ? bytes_needed
                                                    : 0;
-            if (stream_slots != 0) {
+            if (streamed) {
                 if (pool_owner != nullptr && pool_owner != &state) {
                     state.pool_at[i] = pool_owner->pool_at[i];
                 } else {
@@ -5405,7 +5511,7 @@ struct Executor::Impl {
                 device_kv += counted;
             }
         }
-        if (stream_slots != 0) {
+        if (streamed) {
             const auto blocks = static_cast<std::int32_t>(
                 std::uint64_t(pages) * (kPagedKVPageSize / ops::kKvStreamPageTokens));
             const auto slots  = static_cast<std::int32_t>(stream_slots);
@@ -5658,9 +5764,25 @@ struct Executor::Impl {
             page_runs(state, 0, used, [&](auto logical, auto physical, auto count) {
                 auto* dst = static_cast<std::byte*>(rank.stage_planes[i]) + logical * size;
                 auto* src = static_cast<std::byte*>(plane.p) + physical * size;
-                queue_host_copy(rank.stream, [&] {
-                    return cudaMemcpyAsync(dst, src, count * size, cudaMemcpyDefault, rank.stream);
-                });
+                std::size_t bytes   = count * size;
+                std::size_t host_at = physical * size;
+                while (bytes != 0) {
+                    std::size_t chunk = bytes;
+#if defined(__linux__)
+                    // A growing host plane is registered in independent parts; a
+                    // transfer may not cross from one registration into the next.
+                    if (plane.reservation) {
+                        chunk = std::min(chunk, KvPlane::part - host_at % KvPlane::part);
+                    }
+#endif
+                    queue_host_copy(rank.stream, [&] {
+                        return cudaMemcpyAsync(dst, src, chunk, cudaMemcpyDefault, rank.stream);
+                    });
+                    dst += chunk;
+                    src += chunk;
+                    host_at += chunk;
+                    bytes -= chunk;
+                }
             });
         }
         rank.kv_staged = &state;
@@ -5692,13 +5814,31 @@ struct Executor::Impl {
                     auto* dst = static_cast<std::byte*>(plane.p) + physical * page + from * row;
                     auto* src =
                         static_cast<std::byte*>(rank.stage_planes[i]) + logical * page + from * row;
-                    queue_host_copy(rank.stream, [&] {
-                        return past - from == kPagedKVPageSize
-                                   ? cudaMemcpyAsync(dst, src, run * page, cudaMemcpyDefault,
-                                                     rank.stream)
-                                   : cudaMemcpy2DAsync(dst, head, src, head, (past - from) * row,
-                                                       run * std::size_t(heads), cudaMemcpyDefault,
+                    if (past - from == kPagedKVPageSize) {
+                        std::size_t bytes   = run * page;
+                        std::size_t host_at = physical * page + from * row;
+                        while (bytes != 0) {
+                            std::size_t chunk = bytes;
+#if defined(__linux__)
+                            if (plane.reservation) {
+                                chunk = std::min(chunk, KvPlane::part - host_at % KvPlane::part);
+                            }
+#endif
+                            queue_host_copy(rank.stream, [&] {
+                                return cudaMemcpyAsync(dst, src, chunk, cudaMemcpyDefault,
                                                        rank.stream);
+                            });
+                            dst += chunk;
+                            src += chunk;
+                            host_at += chunk;
+                            bytes -= chunk;
+                        }
+                        return;
+                    }
+                    queue_host_copy(rank.stream, [&] {
+                        return cudaMemcpy2DAsync(dst, head, src, head, (past - from) * row,
+                                                 run * std::size_t(heads), cudaMemcpyDefault,
+                                                 rank.stream);
                     });
                 });
             };
@@ -6322,6 +6462,9 @@ struct Executor::Impl {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
             if (staged) { allocate_misses(); }
+#if defined(__linux__)
+            if (host_tier && !growing_host.empty()) { size_host_kv(0, false); }
+#endif
             return;
         }
         for (auto& b : bytes) { b /= 2; }
@@ -9344,6 +9487,9 @@ struct Executor::Impl {
     // cannot hold both layers leaves the call to prepare().
     void prefetch_stream_layer(std::size_t index) {
         const std::size_t keep = expert_of(index == 0 ? 0 : index - 1);
+        if (config.agnes && visit_stored_layers.size() == layers.size()) {
+            stream->span_remaining(std::span(visit_stored_layers).subspan(index + 1));
+        }
         span_prefetched[index] = stream->prefetch(expert_of(index), keep,
                                                   device.rank(0).transfer_stream,
                                                   stream_done[index % 2], stream_ready[index % 2]);
@@ -11730,7 +11876,11 @@ struct Executor::Impl {
                                                   std::size_t(chunks[call.last - 1].count) -
                                                   chunks[call.first].at));
                 }
-                if (widest >= kPrefetchTokens) {
+                // A short span exists only to capture an interior checkpoint.
+                // It is still a sparse chat: route its two sides together instead
+                // of reading every expert just because the first side is wide.
+                const bool short_cut = config.agnes && cut.state && n <= options.prefill_chunk;
+                if (!short_cut && widest >= kPrefetchTokens) {
                     for (cudaEvent_t* event : {&stream_ready[0], &stream_ready[1], &stream_done[0],
                                                &stream_done[1]}) {
                         if (*event == nullptr) {
@@ -11827,6 +11977,10 @@ struct Executor::Impl {
                     }
                 }
                 owed                 = {};
+                if (stream && !span_prefetch && config.agnes &&
+                    visit_stored_layers.size() == layers.size()) {
+                    stream->span_remaining(std::span(visit_stored_layers).subspan(i + 1));
+                }
                 const bool completes = i + 1 == layers.size() || layers[i + 1].ple ||
                                        loop_enters(layers[i + 1]) || loop_exits(plan) ||
                                        (drafter && tap_of[i] >= 0);
@@ -12739,6 +12893,7 @@ struct Executor::Impl {
             memory.ranks[r].expert_cache_bytes += added[r];
             memory.expert_cache_bytes += added[r];
         }
+        if (stream) { stream->prewarm_host_tier(); }
         if (cache) {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.
@@ -14847,7 +15002,7 @@ struct Executor::Impl {
                                               : state.pooled.bytes) +
                            state.map_memory.bytes;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
-                bytes.at(r) += (stream_slots ? 0 : state.kv[i].bytes) + state.pool[i].bytes;
+                bytes.at(r) += (state.map.table ? 0 : state.kv[i].bytes) + state.pool[i].bytes;
             }
         };
         const SequenceState& sequence = sequences.at(0);
@@ -14923,8 +15078,19 @@ struct Executor::Impl {
                 state.backing && skip > page ? std::min<std::uint64_t>(skip - page, used) : 0;
             if (shared) { out.push_back({nullptr, std::size_t(shared * page_bytes), rank}); }
             page_runs(state, page + shared, page + used, [&](auto, auto physical, auto count) {
-                out.push_back({static_cast<std::byte*>(plane.p) + page_bytes * physical,
-                               std::size_t(page_bytes * count), rank});
+                std::size_t offset = page_bytes * physical;
+                std::size_t bytes  = page_bytes * count;
+                while (bytes != 0) {
+                    std::size_t chunk = bytes;
+#if defined(__linux__)
+                    if (plane.reservation) {
+                        chunk = std::min(chunk, KvPlane::part - offset % KvPlane::part);
+                    }
+#endif
+                    out.push_back({static_cast<std::byte*>(plane.p) + offset, chunk, rank});
+                    offset += chunk;
+                    bytes -= chunk;
+                }
             });
         }
         const std::uint32_t ratio = config.indexer_compress_ratio;
@@ -15581,7 +15747,9 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
                              .copied_bytes         = stream.read_bytes,
                              .slots                = stream.slots,
                              .cache_grown_bytes    = impl_->cache_grown,
-                             .cache_released_bytes = impl_->cache_released};
+                             .cache_released_bytes = impl_->cache_released,
+                             .host                 = stream.host,
+                             .promoted_bytes       = stream.promoted_bytes};
         // The calls the misses served: their admissions into the stream's slots and staged copies.
         if (impl_->misses) {
             const auto staged = impl_->misses->stats();
@@ -15675,6 +15843,9 @@ void Executor::prompt_phase(bool active, std::uint32_t reused, std::uint32_t tot
         impl_->prompt_is_continuation = (total > 0U && double(reused) >= 0.5 * double(total));
     }
     if (impl_->cache) { impl_->cache->prompt_phase(active, reused, total); }
+    if (impl_->stream && impl_->config.agnes && impl_->sequences.size() == 1) {
+        impl_->stream->prompt_phase(active);
+    }
 }
 
 void Executor::raise_service_failure() {
