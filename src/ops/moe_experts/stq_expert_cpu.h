@@ -54,10 +54,22 @@ public:
     [[nodiscard]] const std::int16_t* codes(int token) const noexcept {
         return codes_.data() + std::size_t(token) * 2 * std::size_t(k_);
     }
+    [[nodiscard]] const std::int8_t* codes_i8(int token) const noexcept {
+        return codes_i8_.data() + std::size_t(token) * 2 * std::size_t(k_);
+    }
+    [[nodiscard]] std::int32_t bias_lo(int token) const noexcept {
+        return bias_lo_[std::size_t(token)];
+    }
+    [[nodiscard]] std::int32_t bias_hi(int token) const noexcept {
+        return bias_hi_[std::size_t(token)];
+    }
 
 private:
     int tokens_ = 0, k_ = 0;
     std::vector<std::int16_t> codes_;
+    std::vector<std::int8_t> codes_i8_;
+    std::vector<std::int32_t> bias_lo_;
+    std::vector<std::int32_t> bias_hi_;
     std::vector<float> scales_;
 };
 
@@ -79,8 +91,12 @@ namespace stq_cpu_detail {
 // (stq_width), start at `tiles`.
 using Sums = void (*)(int width, const std::uint8_t* tiles, const StqCpuActivation& x,
                       std::int32_t* sums);
+[[nodiscard]] const std::uint8_t* window_u8_lut(int width);
 #if defined(NINFER_CPU_EXPERT_X86)
 [[nodiscard]] Sums sums_avx2(int width);
+#if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
+[[nodiscard]] Sums sums_avx_vnni(int width);
+#endif
 #endif
 } // namespace stq_cpu_detail
 

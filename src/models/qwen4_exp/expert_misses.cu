@@ -13,11 +13,13 @@
 #include "core/expert_split.h"
 #include "core/file_read_pool.h"
 #include "core/mapped_host_copy.h"
+#include "core/memcpy_batch.h"
 #include "core/pinned_memory.h"
 #include "models/qwen4_exp/expert_files.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 #include "ops/moe_experts/stq_expert_cpu.h"
 
+#include <cuda.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 
@@ -63,6 +65,8 @@ struct Mailbox {
     alignas(64) std::uint32_t requested = 0; // device: the last posted request
     std::uint32_t layer = 0, tokens = 0, missing = 0;
     alignas(64) std::uint32_t prepared = 0; // host: the last request ready
+    // 0 from split_kernel posting until serve_call finishes, then 1 (cuStreamWaitValue32).
+    alignas(64) std::uint32_t ready = 1;
 };
 
 // [ranges[2i], ranges[2i + 1]) for i < kRanges: a layer's cached blocks.
@@ -165,6 +169,7 @@ __global__ void __launch_bounds__(kSplitThreads)
             *product_count = 0;
             need[0]        = 0;
             need[1]        = 0;
+            Atomic(box->ready).store(1, cuda::memory_order_release);
         }
         return;
     }
@@ -183,6 +188,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         need[1] = std::uint32_t(count);
         if (!post) {
             need[0] = 0;
+            Atomic(box->ready).store(1, cuda::memory_order_release);
             return;
         }
         const std::uint32_t sequence = Atomic(box->requested).load(cuda::memory_order_relaxed) + 1;
@@ -190,6 +196,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         box->tokens  = std::uint32_t(tokens);
         box->missing = std::uint32_t(count);
         need[0]      = sequence;
+        Atomic(box->ready).store(0, cuda::memory_order_relaxed);
         Atomic(box->requested).store(sequence, cuda::memory_order_release);
     }
 }
@@ -198,7 +205,7 @@ __global__ void wait_kernel(Mailbox* box, const std::uint32_t* need, std::uint64
     const std::uint32_t sequence = *need;
     if (sequence == 0) { return; }
     core::HostAnswerWait wait(limit_ns);
-    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { wait.pause(128); }
+    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { wait.pause(1024); }
 }
 
 // A device table entry change of an admission: `expert` now reads `at`.
@@ -234,8 +241,13 @@ bool capturing(cudaStream_t stream) {
 struct ExpertMisses::Impl {
     struct Rank {
         bool used = false;
-        std::unique_ptr<PinnedHostBuffer> box_memory;
+        void* box_raw = nullptr;
         Mailbox* box = nullptr;
+        Mailbox* device_box = nullptr;
+        CUdeviceptr device_ready = 0;
+        std::vector<void*> batch_dsts;
+        std::vector<const void*> batch_srcs;
+        std::vector<std::size_t> batch_lens;
         // missing_device: a narrow call's missing pairs, or two halves of a wide call's rounds'.
         DeviceBuffer cached_ids, missing_device, staging;
         // [0]: the call's request, 0 without one; [1]: its missing experts.
@@ -321,6 +333,9 @@ struct ExpertMisses::Impl {
     std::size_t segment_capacity = 0; // a request's copy kernel segments
     // Eager narrow calls are served by the calling thread (MissOptions::host_driven).
     bool host_driven = false;
+    // Captured narrow waits park the stream front end with cuStreamWaitValue32 instead of
+    // spinning an SM in wait_kernel (ported from 89f212b2b cuda_host_handshake.cu).
+    bool stream_wait = false;
 
     // The files of experts that no pinned block holds, and the request's reads of them and the
     // copies that wait for those reads (read_files()).
@@ -409,7 +424,21 @@ struct ExpertMisses::Impl {
                    v != nullptr && (v[0] == '0' || v[0] == '1') && v[1] == '\0') {
             host_driven = v[0] == '1';
         } else {
-            host_driven = !serialized_copy_queue();
+            // Host-driven disables CUDA graphs and copy_kernel; only beneficial on pre-Ampere
+            // (e.g. Turing sm_75) where wait_kernel contends with copy-engine DMA.
+            host_driven = !serialized_copy_queue() && device.rank(0).compute_capability() < 80;
+        }
+        {
+            int mem_ops = 0;
+            if (cuDeviceGetAttribute(&mem_ops, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
+                                     device.rank(0).device) == CUDA_SUCCESS &&
+                mem_ops != 0) {
+                stream_wait = true;
+            }
+            if (const char* sw = std::getenv("NINFER_MISS_STREAM_WAIT");
+                sw != nullptr && (sw[0] == '0' || sw[0] == '1') && sw[1] == '\0') {
+                stream_wait = sw[0] == '1';
+            }
         }
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         kernel_tokens = !copy_kernel ? 0
@@ -530,8 +559,13 @@ struct ExpertMisses::Impl {
             Rank& rank = ranks[r];
             if (!rank.used) { continue; }
             RankBinding bind(device, r);
-            rank.box_memory = std::make_unique<PinnedHostBuffer>(sizeof(Mailbox));
-            rank.box        = ::new (rank.box_memory->data()) Mailbox();
+            CUDA_CHECK(cudaHostAlloc(&rank.box_raw, sizeof(Mailbox),
+                                     cudaHostAllocMapped | cudaHostAllocPortable));
+            rank.box = ::new (rank.box_raw) Mailbox();
+            void* dev_box = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&dev_box, rank.box_raw, 0));
+            rank.device_box   = static_cast<Mailbox*>(dev_box);
+            rank.device_ready = reinterpret_cast<CUdeviceptr>(&rank.device_box->ready);
             rank.cached_ids     = DeviceBuffer(std::size_t(pair_capacity) * 4);
             rank.missing_device = DeviceBuffer(2 * std::size_t(pair_capacity) * 4);
             rank.staging    = DeviceBuffer(2 * half_bytes);
@@ -599,7 +633,7 @@ struct ExpertMisses::Impl {
             // copy kernel loaded with its queue.
             patch_kernel<<<1, 32, 0, rank.copies>>>(nullptr, 0);
             wait_kernel<<<1, 1, 0, rank.copies>>>(
-                rank.box, static_cast<const std::uint32_t*>(rank.need->data()),
+                rank.device_box, static_cast<const std::uint32_t*>(rank.need->data()),
                 host_answer_limit_ns());
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(ninfer::wait_for_stream(rank.copies));
@@ -641,6 +675,7 @@ struct ExpertMisses::Impl {
         wake.notify_all();
         if (service.joinable()) { service.join(); }
         for (auto& rank : ranks) {
+            if (rank.box_raw) { cudaFreeHost(rank.box_raw); }
             if (rank.copies) { cudaStreamDestroy(rank.copies); }
             if (rank.copying) { cudaEventDestroy(rank.copying); }
             if (rank.copied) { cudaEventDestroy(rank.copied); }
@@ -669,6 +704,11 @@ struct ExpertMisses::Impl {
     void remember_failure() noexcept {
         std::lock_guard lock(failure_mutex);
         if (!failure) { failure = std::current_exception(); }
+        for (auto& rank : ranks) {
+            if (rank.box != nullptr) {
+                Atomic(rank.box->ready).store(1, cuda::memory_order_release);
+            }
+        }
     }
 
     // A disk expert's projection in the pinned block (host experts it holds,
@@ -832,13 +872,36 @@ struct ExpertMisses::Impl {
 
     // Queues `bytes` from `source` (or zeros without one) to `target` on the rank's copy stream: a
     // copy-engine copy, or with `kernel` a segment of the request's next copy kernel launch.
+    void flush_copy_batch(Rank& rank) {
+        if (rank.batch_dsts.empty()) { return; }
+        if (!ninfer::memcpy_batch_async(rank.batch_dsts, rank.batch_srcs, rank.batch_lens,
+                                        rank.copies)) {
+            for (std::size_t i = 0; i < rank.batch_dsts.size(); ++i) {
+                CUDA_CHECK(cudaMemcpyAsync(rank.batch_dsts[i], rank.batch_srcs[i],
+                                           rank.batch_lens[i], cudaMemcpyHostToDevice,
+                                           rank.copies));
+            }
+        }
+        rank.batch_dsts.clear();
+        rank.batch_srcs.clear();
+        rank.batch_lens.clear();
+    }
+
     void queue_copy(Rank& rank, bool kernel, void* target, const void* source, std::uint64_t bytes,
                     cudaMemcpyKind kind) {
         if (bytes == 0) { return; } // the up bank of STQ experts
         if (!kernel) {
             if (source != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(target, source, std::size_t(bytes), kind, rank.copies));
+                if (kind == cudaMemcpyHostToDevice) {
+                    rank.batch_dsts.push_back(target);
+                    rank.batch_srcs.push_back(source);
+                    rank.batch_lens.push_back(std::size_t(bytes));
+                } else {
+                    flush_copy_batch(rank);
+                    CUDA_CHECK(cudaMemcpyAsync(target, source, std::size_t(bytes), kind, rank.copies));
+                }
             } else {
+                flush_copy_batch(rank);
                 CUDA_CHECK(cudaMemsetAsync(target, 0, std::size_t(bytes), rank.copies));
             }
             return;
@@ -857,6 +920,7 @@ struct ExpertMisses::Impl {
         for (const auto& run : location.runs) { cover += direct_cover(run.offset, run.bytes); }
         if (rank.window_used + cover > rank.window->bytes()) {
             if (kernel) { return false; }
+            flush_copy_batch(rank);
             CUDA_CHECK(cudaEventRecord(rank.window_free, rank.copies));
             CUDA_CHECK(ninfer::wait_for_event(rank.window_free));
             rank.window_used = 0;
@@ -981,7 +1045,8 @@ struct ExpertMisses::Impl {
                 parts.push_back({width, cost});
                 parts.push_back({width, cost});
             }
-            tasks = row_tasks(parts, pool->threads(), kRowQuantum);
+            const std::uint32_t stq_per_thread = pool->threads() >= 16 ? 6U : 3U;
+            tasks = row_tasks(parts, pool->threads(), kRowQuantum, stq_per_thread);
             pool->run(
                 tasks.size(),
                 [&](std::size_t index) {
@@ -1036,7 +1101,7 @@ struct ExpertMisses::Impl {
             for (const auto& job : cpu_experts) {
                 parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
             }
-            tasks = row_tasks(parts, pool->threads(), kRowQuantum);
+            tasks = row_tasks(parts, pool->threads(), kRowQuantum, stq_per_thread);
             pool->run(
                 tasks.size(),
                 [&](std::size_t index) {
@@ -1347,13 +1412,16 @@ struct ExpertMisses::Impl {
         return order.empty() ? 0.0 : megabytes / double(order.size());
     }
 
-    // The CPU's count of a request's missing experts, the last of `order` (most pairs first).
+    // The CPU's count of a request's missing experts, the last of `order` (most pairs first),
+    // leaving at least `gpu_least` leading experts on the GPU side for admission.
     static std::size_t balance(ExpertSplit& split, const MissLayer& layer,
-                               const std::vector<std::pair<int, std::int32_t>>& order) {
+                               const std::vector<std::pair<int, std::int32_t>>& order,
+                               std::size_t gpu_least = 0) {
         std::vector<int> pairs;
         pairs.reserve(order.size());
         for (const auto& [uses, expert] : order) { pairs.push_back(uses); }
-        return split.cpu_count(pairs, mean_megabytes(layer, order));
+        const std::size_t want = split.cpu_count(pairs, mean_megabytes(layer, order));
+        return std::min(want, order.size() > gpu_least ? order.size() - gpu_least : std::size_t(0));
     }
 
     // The staging one expert of `layer` takes: its projections at 256-byte boundaries and the
@@ -1605,6 +1673,7 @@ struct ExpertMisses::Impl {
                         }
                     }
                 } else {
+                    flush_copy_batch(rank);
                     patch_kernel<<<1, 128, 0, rank.copies>>>(patches, patch_count);
                     CUDA_CHECK(cudaGetLastError());
                 }
@@ -1627,6 +1696,7 @@ struct ExpertMisses::Impl {
                 rank.segments->publish(sequence);
                 rank.published = sequence;
             } else if (copies) {
+                flush_copy_batch(rank);
                 CUDA_CHECK(cudaEventRecord(rank.copied, rank.copies));
             }
         };
@@ -1691,7 +1761,10 @@ struct ExpertMisses::Impl {
                 split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
             }
         }
-        if (waiting == nullptr) { Atomic(box.prepared).store(sequence, cuda::memory_order_release); }
+        if (waiting == nullptr) {
+            Atomic(box.prepared).store(sequence, cuda::memory_order_release);
+            Atomic(box.ready).store(1, cuda::memory_order_release);
+        }
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::lock_guard lock(stats_mutex);
@@ -1832,7 +1905,7 @@ struct ExpertMisses::Impl {
             static_cast<std::int32_t*>(rank.product_count->data()),
             static_cast<const uint4*>(m.data),
             cpu_input ? static_cast<uint4*>(rank.host_m->data()) : nullptr,
-            int(input_bytes / 16), rank.box, std::uint32_t(index), tokens, top,
+            int(input_bytes / 16), rank.device_box, std::uint32_t(index), tokens, top,
             int(options.tail_skip_rank),
             !wide && !host_call, static_cast<std::uint32_t*>(rank.need->data()),
             rank.route_entries ? RouteRing{static_cast<std::int32_t*>(rank.route_entries->data()),
@@ -2018,8 +2091,9 @@ struct ExpertMisses::Impl {
                 }
                 auto* round_device =
                     static_cast<std::int32_t*>(rank.missing_device.p) + h * pair_capacity;
-                CUDA_CHECK(cudaMemcpyAsync(round_device, host_round, std::size_t(pairs) * 4,
-                                           cudaMemcpyHostToDevice, rank.copies));
+                queue_copy(rank, false, round_device, host_round, std::uint64_t(pairs) * 4,
+                           cudaMemcpyHostToDevice);
+                flush_copy_batch(rank);
                 CUDA_CHECK(cudaEventRecord(rank.round_copied[h], rank.copies));
                 if (timed && r == std::min<std::size_t>(1, rounds.size() - 1)) {
                     CUDA_CHECK(cudaEventRecord(rank.wide_copied, rank.copies));
@@ -2123,8 +2197,16 @@ struct ExpertMisses::Impl {
         // Without CPU products the service publishes the copies once everything else is written:
         // the copy kernel's wait is the call's.
         if (rank.kernel_call && !rank.cpu_input) { return; }
-        wait_kernel<<<1, 1, 0, stream>>>(rank.box, need, host_answer_limit_ns());
-        CUDA_CHECK(cudaGetLastError());
+        if (stream_wait) {
+            const CUresult r = cuStreamWaitValue32(stream, rank.device_ready, 1,
+                                                   CU_STREAM_WAIT_VALUE_EQ);
+            if (r != CUDA_SUCCESS) {
+                throw std::runtime_error("expert misses: cuStreamWaitValue32 failed");
+            }
+        } else {
+            wait_kernel<<<1, 1, 0, stream>>>(rank.device_box, need, host_answer_limit_ns());
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     void raise_failure() {

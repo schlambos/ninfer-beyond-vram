@@ -11288,11 +11288,28 @@ struct Executor::Impl {
             options.max_context <= kSpanChunks * options.prefill_chunk) {
             return;
         }
-        // With host experts and an automatic expert cache, the memory a longer span would take
-        // serves the slot pools instead: keep the 8-chunk span and let the cache have it.
+        // With host experts and an automatic expert cache, span_loan_backing is coalesced and
+        // lent back to the expert cache between prefills (zero decode VRAM cost). Size the span
+        // up to 32 chunks (32,768 tokens) when free VRAM fits it cleanly (<= 1/3 of free VRAM),
+        // falling back to 16 or 4 chunks on tighter 6 GB cards.
         if (model.options().experts == ExpertResidency::Host &&
             options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache) {
-            span_chunks = 4; // a short prompt span; the rest of the planes serve the expert cache
+            const std::uint64_t row_bytes =
+                table ? std::uint64_t(config.ngram_heads()) * options.ngram->layout.staged_row_bytes()
+                      : 0;
+            const std::uint64_t tok_bytes =
+                std::uint64_t(config.hc_count) * config.hidden_size * 4 +
+                config.hidden_size * 2 + row_bytes + config.hidden_size * 4;
+            span_chunks = 4;
+            for (const std::uint32_t cand : {16U, 8U}) {
+                const std::uint64_t cand_tokens =
+                    std::min<std::uint64_t>(std::uint64_t(cand) * options.prefill_chunk,
+                                            options.max_context);
+                if (cand_tokens * tok_bytes <= start_free_bytes / 4) {
+                    span_chunks = cand;
+                    break;
+                }
+            }
             return;
         }
         // A token's stack, MoE input and injection, and a loop adapter's pass states: nearly all

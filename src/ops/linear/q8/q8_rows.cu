@@ -11,7 +11,7 @@ namespace {
 // Four warps of four rows each, one phase of a row in flight: the fastest of the six schedules
 // compared on an RTX 5090 over Qwen4-35B-A3B's projections (warps x rows 8x4, 4x4, 4x8, 4x2, 8x2,
 // and 4x4 with two phases in flight).
-using Schedule = Q8A16RowsSchedule<4, 4, 1>;
+using Schedule = Q8A16RowsSchedule<4, 2, 2, 2>;
 static_assert(Schedule::kMaxTokens == kQ8RowsColumns);
 
 } // namespace

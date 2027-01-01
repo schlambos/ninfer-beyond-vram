@@ -173,6 +173,9 @@ int main() {
     target_sources(ninfer_ops PRIVATE "${cpu_expert_dir}/gguf_expert_cpu_avx_vnni.cpp")
     set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx_vnni.cpp"
       PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx_vnni_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+    target_sources(ninfer_ops PRIVATE "${cpu_expert_dir}/stq_expert_cpu_avx_vnni.cpp")
+    set_source_files_properties("${cpu_expert_dir}/stq_expert_cpu_avx_vnni.cpp"
+      PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx_vnni_flags};-O3" COMPILE_DEFINITIONS "NINFER_CPU_EXPERT_X86=1;NINFER_GGUF_CPU_AVX_VNNI_BUILT=1")
     list(APPEND gguf_cpu_definitions NINFER_GGUF_CPU_AVX_VNNI_BUILT=1)
   endif()
   set_source_files_properties("${cpu_expert_dir}/moe_expert_cpu.cpp"
@@ -184,7 +187,7 @@ int main() {
   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx2_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
   set_source_files_properties("${cpu_expert_dir}/stq_expert_cpu.cpp"
-    PROPERTIES COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+    PROPERTIES COMPILE_DEFINITIONS "${gguf_cpu_definitions}")
   set_source_files_properties("${cpu_expert_dir}/stq_expert_cpu_avx2.cpp"
     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx2_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp"
