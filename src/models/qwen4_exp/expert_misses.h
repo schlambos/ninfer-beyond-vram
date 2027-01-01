@@ -161,6 +161,14 @@ struct MissOptions {
     // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue() or
     // `read_ahead` (copy_kernel_default). Wide calls copy with the copy engine.
     std::optional<bool> copy_kernel;
+    // An eager narrow call is served as a wide call's rounds are (stage_wide): the calling thread
+    // waits on the host for its split, issues its copies on the rank's copy stream and has the
+    // call's stream wait for them, instead of posting a request that the service thread answers
+    // while the call's stream spins on the device (wait_kernel). Captured calls keep the mailbox.
+    // Unset: NINFER_MISS_HOST_DRIVEN=0|1 for A/B runs and diagnosis, else on where the copy
+    // engine serves narrow calls (no serialized copy queue). The executor then runs the passes
+    // the misses serve eagerly (host_driven()).
+    std::optional<bool> host_driven;
     // The graphs of narrow calls up to kReadAheadMissTokens tokens read weights ahead on a lane
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
@@ -212,8 +220,10 @@ public:
                              cudaStream_t stream);
     // Narrow calls, enqueued after the cached stage: waits until the request's experts are staged
     // (with the copy kernel, copies them) and its CPU products written. Eager (the stream not
-    // capturing), it waits on the host and wakes the service first: the device may post the
-    // request long after begin() was enqueued.
+    // capturing) and host-driven, it waits on the host for the split and serves the call itself,
+    // the call's stream waiting on the device for its copies; eager otherwise, it waits on the
+    // host and wakes the service first: the device may post the request long after begin() was
+    // enqueued.
     void await(std::size_t layer, cudaStream_t stream);
     // Wide calls, eager, after begin(): waits on the host for the split, then brings the missing
     // experts the GPU runs into device memory, straight into a cache slot when the tier admits it,
@@ -252,6 +262,9 @@ public:
     // (copies and the table patch on the rank's copy stream) while the call waits on the device;
     // false where the copy kernel serves the call (MissOptions::copy_kernel).
     [[nodiscard]] bool service_submits(std::int32_t tokens) const noexcept;
+    // Whether eager narrow calls are served by the calling thread (MissOptions::host_driven): the
+    // executor runs the passes the misses serve without graphs.
+    [[nodiscard]] bool host_driven() const noexcept;
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else
     // empty.
     [[nodiscard]] std::string cpu_description() const;

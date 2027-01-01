@@ -270,6 +270,11 @@ struct ExpertMisses::Impl {
         bool cpu_input = false;
         // Whether the last narrow call copies with the copy kernel (begin; kernel_tokens).
         bool kernel_call = false;
+        // Whether the calling thread serves the last narrow call (host_driven, begin), its layer
+        // and tokens, and the calls so served (their parity picks the staging half).
+        bool host_call            = false;
+        std::uint32_t host_layer  = 0, host_tokens = 0;
+        std::uint32_t host_calls  = 0;
         // The copy kernel's megabytes of the last request the balance times, read at the next.
         double timed_megabytes = 0;
         cudaEvent_t copying    = nullptr; // balance only: before a request's copies
@@ -314,6 +319,8 @@ struct ExpertMisses::Impl {
     // copies a wider one with the copy engine.
     std::uint32_t kernel_tokens  = 0;
     std::size_t segment_capacity = 0; // a request's copy kernel segments
+    // Eager narrow calls are served by the calling thread (MissOptions::host_driven).
+    bool host_driven = false;
 
     // The files of experts that no pinned block holds, and the request's reads of them and the
     // copies that wait for those reads (read_files()).
@@ -396,6 +403,14 @@ struct ExpertMisses::Impl {
         }
         std::uint32_t max_top = 0;
         copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true, options.read_ahead));
+        if (options.host_driven) {
+            host_driven = *options.host_driven;
+        } else if (const char* v = std::getenv("NINFER_MISS_HOST_DRIVEN");
+                   v != nullptr && (v[0] == '0' || v[0] == '1') && v[1] == '\0') {
+            host_driven = v[0] == '1';
+        } else {
+            host_driven = !serialized_copy_queue();
+        }
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         kernel_tokens = !copy_kernel ? 0
                         : options.copy_kernel.value_or(copy_kernel_default(true, false))
@@ -541,10 +556,10 @@ struct ExpertMisses::Impl {
                 rank.route_next = DeviceBuffer(4);
                 rank.route_next.fill(0);
             }
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.split_done, cudaEventDisableTiming));
             if (max_rounds > 0) {
                 rank.round_ids = std::make_unique<PinnedHostBuffer>(std::size_t(max_rounds) *
                                                                     pair_capacity * 4);
-                CUDA_CHECK(cudaEventCreateWithFlags(&rank.split_done, cudaEventDisableTiming));
                 for (int h = 0; h < 2; ++h) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&rank.round_copied[std::size_t(h)],
                                                         cudaEventDisableTiming));
@@ -568,7 +583,7 @@ struct ExpertMisses::Impl {
             if (copy_kernel) {
                 rank.segments = std::make_unique<SegmentCopies>(rank.copies, segment_capacity);
             }
-            if (kernel_tokens < narrow_tokens) {
+            if (kernel_tokens < narrow_tokens || host_driven) {
                 // Timed only for the balance, which reads the copies' durations.
                 const unsigned timing =
                     options.cpu_balance ? cudaEventDefault : cudaEventDisableTiming;
@@ -1478,11 +1493,17 @@ struct ExpertMisses::Impl {
     }
 
     void serve_request(Rank& rank, std::uint32_t sequence) {
+        Mailbox& box = *rank.box;
+        serve_call(rank, sequence, box.layer, box.tokens, box.missing, nullptr);
+    }
+
+    // A narrow call's missing experts: the service's answer to a posted request (`waiting` null),
+    // or with `waiting` the calling thread's own, whose stream waits on the device for its copies
+    // (host_driven). `sequence` picks the staging half.
+    void serve_call(Rank& rank, std::uint32_t sequence, std::uint32_t layer_index,
+                    std::uint32_t tokens, std::uint32_t missing, cudaStream_t waiting) {
         const auto started = std::chrono::steady_clock::now();
         Mailbox& box       = *rank.box;
-        const std::uint32_t layer_index = box.layer;
-        const std::uint32_t tokens      = box.tokens;
-        const std::uint32_t missing     = box.missing;
         const MissLayer& layer          = layers.at(layer_index);
         RankBinding bind(device, layer.rank);
         count_routes(rank);
@@ -1497,7 +1518,7 @@ struct ExpertMisses::Impl {
         const std::uint32_t half = sequence & 1U;
         auto* staging = static_cast<std::byte*>(rank.staging.p) + half * half_bytes;
         // This request's copies: the copy kernel of its call, or the copy engine.
-        const bool kernel = copy_kernel && tokens <= kernel_tokens;
+        const bool kernel = waiting == nullptr && copy_kernel && tokens <= kernel_tokens;
         if (rank.timed_megabytes > 0) {
             // The device copied the last copy-kernel request (its call's stream ran past the copy
             // kernel): its times are in.
@@ -1653,8 +1674,15 @@ struct ExpertMisses::Impl {
             read_files(layer_index, rank, false, stream && !kernel);
             publish();
         }
-        if (!kernel && copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }
-        if (options.cpu_balance && gpu_count > 0 && staged_bytes > 0 && mapped == 0) {
+        if (!kernel && copies) {
+            if (waiting != nullptr) {
+                CUDA_CHECK(cudaStreamWaitEvent(waiting, rank.copied, 0));
+            } else {
+                CUDA_CHECK(ninfer::wait_for_event(rank.copied));
+            }
+        }
+        if (waiting == nullptr && options.cpu_balance && gpu_count > 0 && staged_bytes > 0 &&
+            mapped == 0) {
             if (kernel) {
                 rank.timed_megabytes = double(staged_bytes) / 1e6; // read at the next request
             } else {
@@ -1663,7 +1691,7 @@ struct ExpertMisses::Impl {
                 split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
             }
         }
-        Atomic(box.prepared).store(sequence, cuda::memory_order_release);
+        if (waiting == nullptr) { Atomic(box.prepared).store(sequence, cuda::memory_order_release); }
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::lock_guard lock(stats_mutex);
@@ -1766,8 +1794,10 @@ struct ExpertMisses::Impl {
             throw std::invalid_argument("expert misses: tokens exceed the call capacity");
         }
         const bool wide = std::uint32_t(tokens) > kNarrowMissTokens;
+        // An eager narrow call this thread serves itself (await) posts no request.
+        const bool host_call = !wide && host_driven && !capturing(stream);
         // Only a narrow call needs the service.
-        if (wide) {
+        if (wide || host_call) {
             raise_failure();
         } else {
             keep_alive();
@@ -1804,7 +1834,7 @@ struct ExpertMisses::Impl {
             cpu_input ? static_cast<uint4*>(rank.host_m->data()) : nullptr,
             int(input_bytes / 16), rank.box, std::uint32_t(index), tokens, top,
             int(options.tail_skip_rank),
-            !wide, static_cast<std::uint32_t*>(rank.need->data()),
+            !wide && !host_call, static_cast<std::uint32_t*>(rank.need->data()),
             rank.route_entries ? RouteRing{static_cast<std::int32_t*>(rank.route_entries->data()),
                                static_cast<std::uint32_t*>(rank.route_stamps->data()),
                                static_cast<std::uint32_t*>(rank.route_next.p),
@@ -1816,7 +1846,13 @@ struct ExpertMisses::Impl {
             rank.wide_tokens = std::uint32_t(tokens);
         } else {
             rank.cpu_input   = cpu_input;
-            rank.kernel_call = copy_kernel && std::uint32_t(tokens) <= kernel_tokens;
+            rank.host_call   = host_call;
+            rank.kernel_call = !host_call && copy_kernel && std::uint32_t(tokens) <= kernel_tokens;
+            if (host_call) {
+                CUDA_CHECK(cudaEventRecord(rank.split_done, stream));
+                rank.host_layer  = std::uint32_t(index);
+                rank.host_tokens = std::uint32_t(tokens);
+            }
         }
         Call call;
         call.cached_ids  = Tensor(rank.cached_ids.p, DType::I32, {top, tokens});
@@ -2041,6 +2077,23 @@ struct ExpertMisses::Impl {
     void await(std::size_t index, cudaStream_t stream) {
         Rank& rank = ranks.at(layers.at(index).rank);
         const auto* need = static_cast<const std::uint32_t*>(rank.need->data());
+        if (rank.host_call) {
+            // As a wide call's rounds: the split's lists on the host, then this thread's copies on
+            // the copy stream, which the call's stream waits for on the device. Everything the
+            // stream ran before the split, the last call's second stage included, is done, so
+            // both staging halves and the host tables are free.
+            rank.host_call = false;
+            if (rank.host_layer != std::uint32_t(index)) {
+                throw std::logic_error("expert misses: await for another layer's call");
+            }
+            RankBinding bind(device, layers.at(index).rank);
+            CUDA_CHECK(ninfer::wait_for_event(rank.split_done));
+            raise_failure();
+            const std::uint32_t missing = static_cast<const volatile std::uint32_t*>(need)[1];
+            if (missing == 0) { return; }
+            serve_call(rank, ++rank.host_calls, rank.host_layer, rank.host_tokens, missing, stream);
+            return;
+        }
         if (rank.kernel_call) {
             // The copy kernel runs on the call's stream after the cached stage, and copies the
             // request's experts once the service publishes them: the service submits no device
@@ -2160,6 +2213,7 @@ MissStats ExpertMisses::stats() const {
     return impl_->counters;
 }
 bool ExpertMisses::cpu_enabled() const noexcept { return impl_->pool != nullptr; }
+bool ExpertMisses::host_driven() const noexcept { return impl_->host_driven; }
 bool ExpertMisses::service_submits(std::int32_t tokens) const noexcept {
     return !(impl_->copy_kernel && tokens > 0 && std::uint32_t(tokens) <= impl_->kernel_tokens);
 }
