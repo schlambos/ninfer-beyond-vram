@@ -3,7 +3,10 @@
 // the byte-size-class partition and per-class slot pools come from AW2 commit
 // 908401b9ac59c6bfb341bf06ac6571212fb18981 (feat(qwen4_exp): segregate ExpertCache slots
 // into optimal byte-size classes per layer, reusing ExpertTier). Adapted for G7's
-// exp/agnes31-g7 branch and its mixed-width Agnes 3.1 Flash STQ artifact.
+// exp/agnes31-g7 branch and its mixed-width Agnes 3.1 Flash STQ artifact. G7 adaptations:
+// profile-ranked lending for the 4-chunk span loans, ExpertTier counts seeded from the
+// profile alongside the slots, and elastic slot addresses ordered by own.order so each
+// layer keeps its live slots in one contiguous byte prefix instead of one per class.
 #include "models/qwen4_exp/expert_cache.h"
 
 #include "core/device_buffer.h"
@@ -18,6 +21,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::models::qwen4_exp {
@@ -891,6 +895,9 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
         for (const auto& cls : layer.classes) {
             tier_->set_free(cls.pool_id, std::uint32_t(cls.free_slots.size()));
         }
+        // Seed the tier counts from the same profile: the profile-filled slots keep their hot
+        // experts instead of being evicted as zero-count entries by the first misses.
+        tier_->seed(index, counts[index], 8.0F);
     }
 }
 
@@ -1119,9 +1126,18 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
                                                 cls.lent_slot_ids[1].size() +
                                                 cls.lent_slot_ids[2].size() +
                                                 cls.lent_slot_ids[3].size());
-                groups.push_back({index, c, cls.slot_bytes, cls.movable, have, {}});
+                SlotGroup group{index, c, cls.slot_bytes, cls.movable, have, {}};
+                if (!profile_.empty()) {
+                    group.counts.reserve(cls.members.size());
+                    for (const std::size_t e : cls.members) {
+                        group.counts.push_back(profile_[index][e]);
+                    }
+                }
+                groups.push_back(std::move(group));
             }
         }
+        // G7's four-chunk prompt span keeps these lent slots in the cache through decode: rank
+        // them with the routing profile like the cache's own slots instead of even coverage.
         const auto more = share_group_slots(loan.bytes, groups, ~std::size_t{0});
         RankBinding bind(device_, loan.rank);
         CUDA_CHECK(ninfer::fill_and_wait(loan.base, 0, loan.bytes));
@@ -1268,15 +1284,17 @@ void ExpertCache::make_elastic() {
         std::vector<std::uint64_t> layer_first(layers_.size(), 0);
         std::vector<std::uint64_t> layer_end(layers_.size(), 0);
         for (const auto index : members) {
-            Layer& layer        = layers_[index];
-            layer_first[index]  = region_size;
+            Layer& layer              = layers_[index];
+            layer_first[index]        = region_size;
+            std::uint64_t layer_bytes = 0;
             for (auto& cls : layer.classes) {
                 if (cls.base_slots >= cls.movable) { continue; }
                 cls.extra_slots = std::uint32_t(cls.movable) - cls.base_slots;
-                cls.extra_at    = region_size;
-                region_size += (std::uint64_t(cls.extra_slots) * cls.slot_bytes + g - 1) / g * g;
+                cls.extra_at    = region_size + layer_bytes;
+                layer_bytes += std::uint64_t(cls.extra_slots) * cls.slot_bytes;
                 layer.extra_slots += cls.extra_slots;
             }
+            region_size += (layer_bytes + g - 1) / g * g;
             layer_end[index] = region_size;
         }
         Elastic& own = elastic_[rank];
@@ -1285,19 +1303,8 @@ void ExpertCache::make_elastic() {
             Layer& layer             = layers_[index];
             layer.extra_base         = static_cast<std::byte*>(own.region.data()) + layer_first[index];
             layer.extra_region_bytes = layer_end[index] - layer_first[index];
-            for (std::size_t c = 0; c < layer.classes.size(); ++c) {
-                auto& cls = layer.classes[c];
-                if (cls.extra_slots == 0) { continue; }
-                cls.extra_base = static_cast<std::byte*>(own.region.data()) + cls.extra_at;
-                cls.extra_slot_ids.reserve(cls.extra_slots);
-                for (std::uint32_t s = 0; s < cls.extra_slots; ++s) {
-                    const auto id = layer.add_slot(std::uint32_t(c),
-                                                   cls.extra_base + std::size_t(s) * cls.slot_bytes);
-                    cls.extra_slot_ids.push_back(id);
-                }
-            }
+            for (auto& cls : layer.classes) { cls.extra_slot_ids.reserve(cls.extra_slots); }
         }
-        // Store encoded (layer, class) packed into uint32_t? Wait: own.order is uint32_t!
         // Encode (layer << 4) | cls (kMaxClasses == 4 <= 16).
         std::vector<std::uint32_t> left(layers_.size() * kMaxClasses, 0);
         auto left_at = [&](std::size_t l, std::size_t c) -> std::uint32_t& {
@@ -1378,6 +1385,20 @@ void ExpertCache::make_elastic() {
             }
         }
         own.order.insert(own.order.end(), mtp_codes.begin() + std::ptrdiff_t(mi), mtp_codes.end());
+        // Slot addresses in each layer follow the order that layer's slots appear in own.order.
+        // Expanding a prefix of own.order therefore backs a contiguous byte prefix inside every
+        // layer's elastic region: mapped granules are not stranded after each class's prefix.
+        std::vector<std::uint64_t> layer_cursor(layers_.size(), 0);
+        for (const auto code : own.order) {
+            const std::size_t l = std::size_t(code >> 4);
+            const std::size_t c = std::size_t(code & 15U);
+            Layer& layer        = layers_[l];
+            auto& cls           = layer.classes[c];
+            const auto id       = layer.add_slot(std::uint32_t(c),
+                                                 layer.extra_base + layer_cursor[l]);
+            cls.extra_slot_ids.push_back(id);
+            layer_cursor[l] += cls.slot_bytes;
+        }
     }
 }
 
@@ -1399,65 +1420,87 @@ std::uint64_t ExpertCache::expand(std::size_t rank, std::uint64_t bytes, bool re
     if (rank >= elastic_.size() || !elastic_[rank].region) { return 0; }
     Elastic& own          = elastic_[rank];
     const std::uint64_t g = own.region.granule();
-    const auto granules   = [&](const Layer::Class& cls, std::uint32_t live) {
-        return (std::uint64_t(live) * cls.slot_bytes + g - 1) / g;
-    };
     RankBinding bind(device_, rank);
+    const auto* region_base = static_cast<const std::byte*>(own.region.data());
     const std::uint64_t before = own.region.mapped_bytes();
     const std::size_t stride   = kMaxClasses;
+    // Granules already mapped are those touched by live slots. Each layer's live elastic slots
+    // form a contiguous byte prefix of its region, in own.order occurrence order.
+    std::unordered_set<std::uint64_t> mapped;
+    for (const Layer& layer : layers_) {
+        for (const auto& cls : layer.classes) {
+            if (cls.extra_live == 0) { continue; }
+            for (std::uint32_t i = 0; i < cls.extra_live; ++i) {
+                const std::byte* base = layer.slot_base(cls.extra_slot_ids[i]);
+                const auto offset     = std::uint64_t(base - region_base);
+                const auto end        = offset + std::uint64_t(cls.slot_bytes);
+                for (auto gi = offset / g; gi <= (end - 1) / g; ++gi) { mapped.insert(gi); }
+            }
+        }
+    }
     std::vector<std::uint32_t> more;
+    std::vector<std::uint64_t> newly;
     for (std::uint64_t budget = bytes;; budget /= 2) {
         more.assign(layers_.size() * stride, 0);
+        newly.clear();
+        std::unordered_set<std::uint64_t> planned = mapped;
         std::size_t at     = own.taken;
         std::uint64_t left = budget;
         for (; at < own.order.size(); ++at) {
             const auto code          = own.order[at];
-            const auto index         = std::size_t(code >> 4);
-            const auto c             = std::size_t(code & 15U);
-            const auto& cls          = layers_[index].classes[c];
+            const std::size_t index  = std::size_t(code >> 4);
+            const std::size_t c      = std::size_t(code & 15U);
+            const Layer& layer       = layers_[index];
+            const auto& cls          = layer.classes[c];
             const std::uint32_t live = cls.extra_live + more[index * stride + c];
-            const std::uint64_t need = (granules(cls, live + 1) - granules(cls, live)) * g;
-            if (need > left) { break; }
-            left -= need;
+            const std::byte* base    = layer.slot_base(cls.extra_slot_ids[live]);
+            const auto offset        = std::uint64_t(base - region_base);
+            const auto end           = offset + std::uint64_t(cls.slot_bytes);
+            std::uint64_t cost = 0;
+            std::vector<std::uint64_t> add_granules;
+            for (auto gi = offset / g; gi <= (end - 1) / g; ++gi) {
+                if (planned.insert(gi).second) {
+                    cost += g;
+                    add_granules.push_back(gi);
+                }
+            }
+            if (cost > left) { break; }
+            left -= cost;
+            for (const auto gi : add_granules) { newly.push_back(gi); }
             ++more[index * stride + c];
         }
         if (at == own.taken) { return 0; }
         bool backed = true;
-        for (std::size_t index = 0; index < layers_.size() && backed; ++index) {
-            const Layer& layer = layers_[index];
-            for (std::size_t c = 0; c < layer.classes.size() && backed; ++c) {
-                const auto add = more[index * stride + c];
-                if (add == 0) { continue; }
-                const auto& cls = layer.classes[c];
-                backed = own.region.map(cls.extra_at + std::uint64_t(cls.extra_live) * cls.slot_bytes,
-                                        std::uint64_t(add) * cls.slot_bytes);
+        for (const auto gi : newly) {
+            if (!own.region.map(std::size_t(gi * g), std::size_t(g))) {
+                backed = false;
+                break;
             }
         }
         if (backed) {
             own.taken = at;
             break;
         }
-        for (std::size_t index = 0; index < layers_.size(); ++index) {
-            const Layer& layer = layers_[index];
-            for (std::size_t c = 0; c < layer.classes.size(); ++c) {
-                if (more[index * stride + c] == 0) { continue; }
-                const auto& cls          = layer.classes[c];
-                const std::uint64_t used = granules(cls, cls.extra_live) * g;
-                own.region.unmap(cls.extra_at + used, granules(cls, cls.extra_slots) * g - used);
-            }
-        }
+        for (const auto gi : newly) { own.region.unmap(std::size_t(gi * g), std::size_t(g)); }
+        if (budget == 0) { return 0; }
     }
     cudaStream_t compute = nullptr;
+    std::vector<std::uint64_t> old_live(layers_.size(), 0);
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         const Layer& layer = layers_[index];
-        for (std::size_t c = 0; c < layer.classes.size(); ++c) {
-            const auto add = more[index * stride + c];
-            if (add == 0) { continue; }
-            compute         = layer.banks.stream;
-            const auto& cls = layer.classes[c];
-            CUDA_CHECK(cudaMemsetAsync(cls.extra_base + std::uint64_t(cls.extra_live) * cls.slot_bytes,
-                                       0, std::uint64_t(add) * cls.slot_bytes, compute));
+        for (const auto& cls : layer.classes) {
+            old_live[index] += std::uint64_t(cls.extra_live) * cls.slot_bytes;
         }
+    }
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        Layer& layer = layers_[index];
+        std::uint64_t grow_bytes = 0;
+        for (std::size_t c = 0; c < layer.classes.size(); ++c) {
+            grow_bytes += std::uint64_t(more[index * stride + c]) * layer.classes[c].slot_bytes;
+        }
+        if (grow_bytes == 0) { continue; }
+        compute = layer.banks.stream;
+        CUDA_CHECK(cudaMemsetAsync(layer.extra_base + old_live[index], 0, grow_bytes, compute));
     }
     CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
     CUDA_CHECK(cudaStreamWaitEvent(side_[rank], handover_[rank], 0));
@@ -1553,19 +1596,42 @@ std::uint64_t ExpertCache::shrink(std::size_t rank, std::uint64_t bytes) {
     if (rank >= elastic_.size() || elastic_[rank].taken == 0 || bytes == 0) { return 0; }
     Elastic& own             = elastic_[rank];
     const std::uint64_t g    = own.region.granule();
-    const auto granules      = [&](const Layer::Class& cls, std::uint32_t live) {
-        return (std::uint64_t(live) * cls.slot_bytes + g - 1) / g;
-    };
+    const auto* region_base  = static_cast<const std::byte*>(own.region.data());
     const std::size_t stride = kMaxClasses;
+    std::unordered_map<std::uint64_t, std::uint32_t> refs;
+    for (const Layer& layer : layers_) {
+        for (const auto& cls : layer.classes) {
+            for (std::uint32_t i = 0; i < cls.extra_live; ++i) {
+                const std::byte* base = layer.slot_base(cls.extra_slot_ids[i]);
+                const auto offset     = std::uint64_t(base - region_base);
+                const auto end        = offset + std::uint64_t(cls.slot_bytes);
+                for (auto gi = offset / g; gi <= (end - 1) / g; ++gi) { ++refs[gi]; }
+            }
+        }
+    }
     std::vector<std::uint32_t> less(layers_.size() * stride, 0);
     std::uint64_t freed = 0;
+    std::vector<std::uint64_t> freed_granules;
     while (own.taken > 0 && freed < bytes) {
         const auto code          = own.order[--own.taken];
-        const auto index         = std::size_t(code >> 4);
-        const auto c             = std::size_t(code & 15U);
-        const auto& cls          = layers_[index].classes[c];
+        const std::size_t index  = std::size_t(code >> 4);
+        const std::size_t c      = std::size_t(code & 15U);
+        const auto& layer        = layers_[index];
+        const auto& cls          = layer.classes[c];
         const std::uint32_t live = cls.extra_live - less[index * stride + c];
-        freed += (granules(cls, live) - granules(cls, live - 1)) * g;
+        const std::byte* base    = layer.slot_base(cls.extra_slot_ids[live - 1]);
+        const auto offset        = std::uint64_t(base - region_base);
+        const auto end           = offset + std::uint64_t(cls.slot_bytes);
+        for (auto gi = offset / g; gi <= (end - 1) / g; ++gi) {
+            const auto it = refs.find(gi);
+            if (it != refs.end()) {
+                if (--it->second == 0) {
+                    freed += g;
+                    freed_granules.push_back(gi);
+                    refs.erase(it);
+                }
+            }
+        }
         ++less[index * stride + c];
     }
     RankBinding bind(device_, rank);
@@ -1601,14 +1667,8 @@ std::uint64_t ExpertCache::shrink(std::size_t rank, std::uint64_t bytes) {
         }
     }
     CUDA_CHECK(ninfer::wait_for_stream(compute));
-    for (std::size_t index = 0; index < layers_.size(); ++index) {
-        const Layer& layer = layers_[index];
-        for (std::size_t c = 0; c < layer.classes.size(); ++c) {
-            if (less[index * stride + c] == 0) { continue; }
-            const auto& cls          = layer.classes[c];
-            const std::uint64_t used = granules(cls, cls.extra_live) * g;
-            own.region.unmap(cls.extra_at + used, granules(cls, cls.extra_slots) * g - used);
-        }
+    for (const auto gi : freed_granules) {
+        own.region.unmap(std::size_t(gi * g), std::size_t(g));
     }
     return before - own.region.mapped_bytes();
 }
