@@ -5,6 +5,7 @@
 #include "artifact/views.h"
 #include "core/qtype.h"
 #include "core/weight_view.h"
+#include "models/expert_pinning.h"
 
 #include <stdexcept>
 #include <string>
@@ -98,7 +99,11 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     vector(weights.final_norm, "text/final_norm", h);
     weights.layers.resize(config.num_hidden_layers);
 
-    std::vector<ExpertBankReferences> expert_references;
+    struct OffloadLayer {
+        artifact::ParameterReference gate_up;
+        artifact::ParameterReference down;
+    };
+    std::vector<OffloadLayer> offload_layers;
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         const std::string a = p + "attention/";
@@ -137,8 +142,20 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
                                        ? artifact::Residency::PinnedOrFiles
                                        : artifact::Residency::Values;
             layer.delivery_layer = int(i - config.dense_layers);
-            expert_references.push_back(expert_bank_references(
-                binder, m, m + "input", m + "product", e, w, h, residency));
+            auto gu = binder.parameter(m + "gate_up", {e * 2 * w, h}, residency,
+                                       QType::GGUF_MXFP4);
+            const auto& gu_use = binder.use(m + "gate_up", m + "input");
+            if (!gu_use.activation_policy || !gu_use.auxiliaries.empty()) {
+                throw artifact::ArtifactError(m + "gate_up: streamed GGUF experts require an "
+                                                  "activation policy and no auxiliaries");
+            }
+            auto dn = binder.parameter(m + "down", {e * h, w}, residency, QType::GGUF_MXFP4);
+            const auto& dn_use = binder.use(m + "down", m + "product");
+            if (!dn_use.activation_policy || !dn_use.auxiliaries.empty()) {
+                throw artifact::ArtifactError(m + "down: streamed GGUF experts require an "
+                                                  "activation policy and no auxiliaries");
+            }
+            offload_layers.push_back({std::move(gu), std::move(dn)});
         } else {
             layer.resident_experts = true;
             matrix(layer.gate_up, m + "gate_up", e * 2 * w, h);
@@ -147,13 +164,6 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     }
 
     auto materialization = std::move(binder).finish();
-    std::optional<StoredExpertBanks> stored;
-    if (offload) {
-        stored.emplace(reader, expert_references,
-                       models::ExpertBankShape{.experts = config.num_experts,
-                                               .width   = config.moe_intermediate_size,
-                                               .input   = config.hidden_size});
-    }
     auto backing = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes  = options.expert_host_bytes,
@@ -182,7 +192,57 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     model->weights_         = std::move(weights);
     model->expert_residency_ = options.experts;
     if (offload) {
-        model->expert_banks_ = std::move(*stored).resolve(reader, backing);
+        // The two banks of each MoE layer as ExpertDelivery blobs: expert e's [gate; up] rows and
+        // its down rows, from the pinned block or the artifact's files (expert_banks.cpp's
+        // StoredExpertBanks logic specialized for this family's one gate_up bank and MXFP4 rows).
+        const auto blob = [&](const artifact::ParameterReference& ref, std::uint64_t begin,
+                              std::uint64_t bytes, std::uint64_t zero_tail) {
+            ExpertBlob out;
+            out.bytes     = bytes;
+            out.zero_tail = zero_tail;
+            const auto object = ref.binding.parts.at(0).object;
+            if (const std::byte* pinned = backing.pinned_bytes(object, begin, bytes)) {
+                out.pinned        = pinned;
+                out.pinned_device = backing.pinned_device_alias(pinned, std::size_t(bytes));
+                out.pinned_region =
+                    reinterpret_cast<std::uintptr_t>(backing.pinned_registration(pinned));
+                return out;
+            }
+            const std::uint64_t offset =
+                artifact::object_offset(reader.directory().object(object));
+            const std::byte* memory = backing.locked_bytes(object, begin, bytes);
+            for (const auto& segment : reader.segments(offset + begin, bytes)) {
+                out.extents.push_back(
+                    {segment.file_index, segment.file_offset, segment.bytes, memory});
+                if (memory) { memory += segment.bytes; }
+            }
+            return out;
+        };
+        const std::uint64_t e = config.num_experts;
+        const std::uint64_t w = config.moe_intermediate_size;
+        const std::uint64_t hh = config.hidden_size;
+        const std::uint64_t rb_gu   = hh / 32 * 17;
+        const std::uint64_t rb_down = w / 32 * 17;
+        for (auto& layer : offload_layers) {
+            ExpertBanks bank;
+            bank.gate_up_type       = QType::GGUF_MXFP4;
+            bank.up_type            = QType::GGUF_MXFP4;
+            bank.down_type          = QType::GGUF_MXFP4;
+            bank.gate_up_row_bytes  = rb_gu;
+            bank.up_row_bytes       = rb_gu;
+            bank.down_row_bytes     = rb_down;
+            bank.split              = false;
+            bank.down_tiles         = false;
+            bank.delivery.aliases   = {{0, 0}, {0, w * rb_gu}, {0, 0}, {1, 0}};
+            bank.delivery.experts.resize(std::size_t(e));
+            for (std::uint64_t x = 0; x < e; ++x) {
+                bank.delivery.experts[std::size_t(x)].push_back(
+                    blob(layer.gate_up, x * 2 * w * rb_gu, 2 * w * rb_gu, 512));
+                bank.delivery.experts[std::size_t(x)].push_back(
+                    blob(layer.down, x * hh * rb_down, hh * rb_down, 512));
+            }
+            model->expert_banks_.push_back(std::move(bank));
+        }
         if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
             for (const auto& file : reader.directory().files) {
                 model->expert_files_.push_back(
