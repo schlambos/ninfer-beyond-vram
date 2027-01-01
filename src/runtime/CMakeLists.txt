@@ -29,9 +29,16 @@ ninfer_stamp_build_id(ninfer_runtime_support)
 add_library(ninfer_engine STATIC
   engine/model_instance.cpp
   engine/qwen4_exp_core.cpp
+  engine/gemma4_core.cpp
   engine/sequence_core.cpp
+  engine/mistral5_core.cpp
   engine/muse_glimmer_core.cpp
+  engine/inkling2_core.cpp
+  engine/hy4_flash_core.cpp
+  engine/xing4_1_flash_core.cpp
+  engine/raon1_core.cpp
   contract/sampling.cpp
+  contract/draft_policy.cpp
   engine/engine.cpp
 )
 ninfer_internal_includes(ninfer_engine)
