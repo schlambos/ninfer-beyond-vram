@@ -87,16 +87,18 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
             {binder.parameter(name, {rows, cols}, artifact::Residency::Device, QType::BF16), true});
         matrix_slots.push_back({&slot, index});
     };
-    const auto vector = [&](int& slot, const std::string& name, std::uint64_t count) {
+    const auto vector = [&](int& slot, const std::string& name,
+                            std::vector<std::uint64_t> shape) {
         const int index = int(pending.size());
         pending.push_back(
-            {binder.parameter(name, {count}, artifact::Residency::Device, QType::FP32), false});
+            {binder.parameter(name, std::move(shape), artifact::Residency::Device, QType::FP32),
+             false});
         vector_slots.push_back({&slot, index});
     };
 
     matrix(weights.token_embedding, "text/token_embedding", config.vocab_size, h);
     matrix(weights.output_head, "text/output_head", config.vocab_size, h);
-    vector(weights.final_norm, "text/final_norm", h);
+    vector(weights.final_norm, "text/final_norm", {h});
     weights.layers.resize(config.num_hidden_layers);
 
     struct OffloadLayer {
@@ -112,15 +114,15 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
         const std::uint64_t d     = config.layer_qk_dim(i);
         const std::uint64_t vd    = config.layer_v_dim(i);
         LayerWeights& layer       = weights.layers[i];
-        vector(layer.input_norm, p + "input_norm", h);
-        vector(layer.ffn_norm, p + "ffn_norm", h);
+        vector(layer.input_norm, p + "input_norm", {h});
+        vector(layer.ffn_norm, p + "ffn_norm", {h});
         matrix(layer.attention.query, a + "query", heads * d, h);
         matrix(layer.attention.key, a + "key", kv * d, h);
         matrix(layer.attention.value, a + "value", kv * vd, h);
         matrix(layer.attention.output, a + "output", h, heads * vd);
-        vector(layer.attention.query_norm, a + "query_norm", d);
-        vector(layer.attention.key_norm, a + "key_norm", d);
-        vector(layer.attention.sinks, a + "sinks", heads);
+        vector(layer.attention.query_norm, a + "query_norm", {d});
+        vector(layer.attention.key_norm, a + "key_norm", {d});
+        vector(layer.attention.sinks, a + "sinks", {heads});
         if (!config.moe(i)) {
             const std::uint64_t w = config.intermediate_size;
             matrix(layer.dense_gate, p + "mlp/gate", w, h);
@@ -132,8 +134,8 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
         const std::uint64_t w = config.moe_intermediate_size;
         const std::uint64_t s = config.shared_intermediate_size;
         const std::string m   = p + "moe/";
-        vector(layer.router, m + "router", e * h);
-        vector(layer.router_bias, m + "router_bias", e);
+        vector(layer.router, m + "router", {e, h});
+        vector(layer.router_bias, m + "router_bias", {e});
         matrix(layer.shared_gate, m + "shared_gate", s, h);
         matrix(layer.shared_up, m + "shared_up", s, h);
         matrix(layer.shared_down, m + "shared_down", h, s);
@@ -181,8 +183,9 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
         if (pending[i].matrix) {
             model->matrices_[i] = native_weight(view);
         } else {
-            const Tensor tensor =
-                weight_tensor(view, {static_cast<std::int32_t>(ref.shape.at(0))});
+            std::uint64_t count = 1;
+            for (const auto dim : ref.shape) { count *= dim; }
+            const Tensor tensor = weight_tensor(view, {static_cast<std::int32_t>(count)});
             model->vectors_[i] = static_cast<const float*>(tensor.data);
         }
     }
