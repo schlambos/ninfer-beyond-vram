@@ -376,12 +376,13 @@ struct AnyTile {
     Codes slots(const std::uint8_t* tile, int o, __m256 factor) const {
         return output_slots<kTwo, false>(loads.codebook, o, factor, [&](int group) {
             const AnyLoads::Group& at = loads.groups[std::size_t(group)];
-            const auto load           = [&](int from) {
-                return from < 0 ? first_bytes(tile, tile_bytes())
-                                : _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + from));
-            };
-            const __m256i window =
-                windows_of(_mm256_set_m128i(load(at.from[1]), load(at.from[0])), at.windows);
+            const __m128i lo =
+                (group == 0 && at.from[0] < 0)
+                    ? first_bytes(tile, tile_bytes())
+                    : _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + at.from[0]));
+            const __m128i hi =
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + at.from[1]));
+            const __m256i window = windows_of(_mm256_set_m128i(hi, lo), at.windows);
             return kTwo ? window : _mm256_and_si256(window, _mm256_set1_epi16(0x7FFF));
         });
     }
@@ -415,10 +416,16 @@ Sums sums_avx2(int width) {
         return own_width<40>;
     case 3:
         return own_width<3>;
+    case 56:
+        return own_width<56>;
     case 4:
         return own_width<4>;
+    case 72:
+        return own_width<72>;
     case 5:
         return own_width<5>;
+    case 6:
+        return own_width<6>;
     default:
         return any_width;
     }
