@@ -68,7 +68,7 @@
   - expert requests 164, routes 4899, pair requests 7995, pair hits 100, misses 4799, read/copied 44,109,643,776 bytes (~44.1 GB), admissions 0, evictions 0.
   - These runs shared the VM disk with a concurrent 121 GB Drive upload and SHA-256 read for much of the time; numbers are dominated by disk expert streaming (108.5 GB expert tier) and on T4 are development evidence only.
 - Drafter acceptance: **not measured** — bundled DFlash2 is not wired into the engine in this sprint.
-- Colab CCU: starting balance 2200.00; final readings recorded below in section 8.
+- Colab CCU: starting reading 2200.00 compute units (rate 1.32/hr for T4); final reading recorded in section 8.
 
 ## 6. Artifact and source identities, where preserved
 
@@ -76,7 +76,7 @@
 - Binary: `/Users/matt/Repos/ninfer/infix-bin/ninfer-infix` (2,317,968 bytes; rebuilt with host-embedding option) and matching built binary on the Colab T4 VM.
 - Artifact:
   - Local on Colab T4 session `infix-dev`: `/content/infix-v1-preview.ninfer`, 121,283,185,408 bytes, artifact ID `47b58eac78694e10b3c4c35111497650`, SHA-256 `32f05b908b64c38ab470a8a0e27fdeddc41181c2ed29aec4d6b158217b6be8c4`.
-  - Google Drive (mounted at `/content/drive`, folder `MyDrive/NInfer-Research-Lab/models/infix-v1/`): `infix-v1-preview.ninfer` (copy status: `completed (cp rc=0, sync done, size 121,283,185,408 bytes matches locally; Drive read-back SHA-256 in progress/recorded below)`), `infix-v1-preview.ninfer.conversion.json`, comparison JSON, logits, logs, scripts.
+  - Google Drive (mounted at `/content/drive`, folder `MyDrive/NInfer-Research-Lab/models/infix-v1/`): `infix-v1-preview.ninfer` (copy completed: `COPY_RC=0`, `SYNC_DONE`, size 121,283,185,408 bytes; Drive read-back SHA-256 `32f05b908b64c38ab470a8a0e27fdeddc41181c2ed29aec4d6b158217b6be8c4`, matching the local artifact), `infix-v1-preview.ninfer.conversion.json`, comparison JSON, logits, logs, scripts.
 - Evidence and report: `/Users/matt/Repos/ninfer/infix-evidence/` on the Mac (including `REPORT.md`), `infix-evidence/` on the GitHub branch `infix-v1`, and mirrored in the Drive folder `MyDrive/NInfer-Research-Lab/models/infix-v1/` (`evidence/` plus `REPORT.md`). The branch also carries `src/models/infix_v1/LICENSE-InfiX-V1` and `NOTICE` preserving the InfiX MIT licence and attribution.
 - Converter: `tools/convert/infix_v1.py` (recipe `infix_v1`), streaming driver `scripts/colab/infix_v1_convert_streaming.py`.
 
@@ -95,4 +95,4 @@
 - Bundled DFlash2 drafter not wired; no acceptance measurement; DFlash2 weights not converted into the artifact.
 - Single-sequence only; no concurrency, no CUDA graphs, no CPU expert share; KV cache tested only with max_context 128 (native 262,144 untested); quantized KV formats untested.
 - Expert cache was deliberately disabled (`--expert-cache-mib 0`) to fit T4 VRAM; cache hit/miss behavior of a larger device cache was not measured. No knob tuning was performed.
-- Colab consumption: COLAB_CONSUMPTION_PLACEHOLDER.
+- Colab consumption: starting reading 2200.00 compute units; last reading before shutdown 2196.30 compute units at ~20:15 UTC on the T4 rate of 1.32/hr, so ~3.70 compute units were consumed during this commission (failed A100/L4 allocation attempts consumed 0). The T4 session `infix-dev` was stopped after preservation and verification completed.
