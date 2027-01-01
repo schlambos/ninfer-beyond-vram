@@ -353,7 +353,7 @@ void exl3_moe_grouped(int hidden, int width, int top, int experts, QType gate_ty
     ek::RowsArgs rd{gd, nullptr, gs, ng, ha, dn_out, 0, 0, (long long)cap, 1, nf, ne};
 
     // Dedicated NARROW 2-band kernel is exact whenever every expert has <= 4 pairs (guaranteed when tokens <= 4).
-    const bool narrow_decode = (pairs <= 4 * top);
+    const bool narrow_decode = (pairs <= 16 * top);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     ek::exl3_in_kernel<<<grid_in, ek::kHad, 0, stream>>>(gg, gu, gs, ng, et, x, xa, vec_off_g,
                                                          vec_off_g, ne, nf, (long long)cap);
