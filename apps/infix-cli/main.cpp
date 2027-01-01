@@ -83,7 +83,7 @@ int sample_token(const std::vector<float>& logits, float temperature, int top_k,
                           return a.first > b.first ||
                                  (a.first == b.first && a.second < b.second);
                       });
-    std::vector<double> probs(std::size_t(keep));
+    std::vector<double> probs(static_cast<std::size_t>(keep), 0.0);
     double total = 0.0;
     const double max_logit = double(scored[0].first);
     for (int i = 0; i < keep; ++i) {
