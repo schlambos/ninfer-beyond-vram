@@ -1,12 +1,13 @@
-> **NInfer - Beyond VRAM (NBV) · branch `exp/qwen4-g7-opt`: Qwen4-35B-A3B on an RTX 2060 Mobile (6 GB, Turing `sm_75`).**
-> Implementation `22bca9292` (Q6_K heads, proposal-only proxy head, Turing kernels, continuation-aware
-> expert cache). Deployment, conversion and evaluation files are in
-> [`scripts/g7-qwen4/`](scripts/g7-qwen4/README.md), with donor credits in
-> [`QWEN4-INTEL-SPEED-ATTRIBUTION.md`](scripts/g7-qwen4/QWEN4-INTEL-SPEED-ATTRIBUTION.md).
-> This branch is experimental. The RTX 3090 NemoChonk text below is inherited from the default branch
-> at the time this branch was cut and does not describe Qwen4.
+> **NInfer - Beyond VRAM (NBV) contribution · branch `exp/qwen-precision`: Qwen4-35B-A3B on a Quadro RTX 3000 Mobile (6 GB, Turing `sm_75`).**
+> Extends NBV's `exp/qwen4-g7-opt` (`aa1c160c1` / `22bca9292`) with Turing `sm_75` `Strip4` `T=8`
+> MoE down-projection strip-mining (3 waves/SM), `T=1..3` `{4,4}` Q6_K staged head scheduling,
+> dynamic batch-aware `round_columns=8` MTP verification for host/disk experts (`+32.4%` 2-stream
+> lossless, `123.3 tok/s` 4-stream lossless, `134.3 tok/s` 4-stream top-6), opt-in `Q6KProxyHead`
+> MTP verify rescoring, and configurable miss staging (`32 MiB`). Deployment profiles and calibrated
+> Quadro RTX 3000 device profile are in [`scripts/precision-qwen4/`](scripts/precision-qwen4/run-qwen4.sh);
+> original G7 scripts and donor attribution remain in [`scripts/g7-qwen4/`](scripts/g7-qwen4/README.md).
 >
-> [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [Getting started](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/getting-started.md) · [Model guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/qwen4.md#rtx-2060-mobile) · [Benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
+> [Quadro RTX 3000 guide & benchmarks](docs/beyond-vram/qwen4-quadro-rtx3000.md) · [NBV overview](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090) · [NBV Qwen4 guide](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/models/qwen4.md#rtx-2060-mobile) · [NBV benchmarks](https://github.com/schlambos/ninfer-beyond-vram/blob/nemochonk-3090/docs/beyond-vram/benchmarks.md) · [All NBV branches](https://github.com/schlambos/ninfer-beyond-vram/tree/nemochonk-3090#models-hardware-and-status)
 
 # NInfer · NemoChonk-3090
 
