@@ -126,14 +126,4 @@ The tested launch patterns for each proven model are in the model guides. For th
 and start-up flags see [HTTP serving](../serving.md), [Server endpoints](../server-endpoints.md) and
 [Server options](../server-options.md).
 
-## Coming from the old repository name
-
-The repository was renamed from `ninfer-nemochonk-3090` to `ninfer-beyond-vram`; GitHub redirects
-the old URL. Point existing clones at the new one:
-
-```bash
-git remote set-url origin https://github.com/schlambos/ninfer-beyond-vram.git
-git fetch origin
-```
-
 [Back to the NBV overview](../../README.md)
