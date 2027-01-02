@@ -979,6 +979,7 @@ void parse_output_limit(const Json& body, const RequestLimits& limits, OpenAICha
         output.output_tokens_explicit = true;
     } else {
         apply_default_output_limit(output.generation, limits);
+        output.generation.implicit_chat_limit = output.generation.derive_output_budget;
     }
 }
 

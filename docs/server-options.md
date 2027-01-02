@@ -945,6 +945,14 @@ Output limit when omitted by a request; see [default output limit](https://iamwa
 
 Positive thinking cap inherited by thinking-enabled requests.
 
+With `--reasoning-loop conclude`, Qwen4Exp and AgnesPro Chat Completions close an
+open thinking block after 8,192 model thinking tokens when both output and thinking
+limits are implicit and no reasoning effort is selected. The model can then use the
+remaining lane capacity for its answer. An explicit output limit (including `-1`),
+thinking budget, or reasoning effort, or a configured server default for any of
+these, bypasses this fallback. The usual answer reserve and repetition guard can
+still close thinking earlier.
+
 #### `--thinking-answer-reserve`
 
 `--thinking-answer-reserve N` · **Default** `512`

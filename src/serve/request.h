@@ -267,6 +267,9 @@ struct GenerationRequest {
     // The request omitted its limit and the server has no fixed default: GenerationService replaces
     // max_tokens (then the --max-context upper bound) with Engine::concurrent_output_budget().
     bool derive_output_budget = false;
+    // Chat Completions: distinguish a missing limit from an explicit -1. Both use the
+    // concurrent lane capacity, but only the former inherits an automatic thinking close.
+    bool implicit_chat_limit = false;
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> reasoning_effort;

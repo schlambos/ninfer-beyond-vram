@@ -824,6 +824,24 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
         if (request.derive_output_budget) {
             request_options.execution.requested_output_tokens =
                 engine_->concurrent_output_budget(prompt);
+            // A long-context lane can leave nearly the entire window for a single thought.
+            // Repetition detection alone misses reasoning that keeps changing without ever
+            // reaching the answer. Adapt cascade-sm86 (1f8c3db, tools/cascade_server.py):
+            // apply its omitted-limit fallback only to the reasoning phase. Keep the lane
+            // for the answer and let the normal control path account for the close and
+            // answer reserve, including when an MTP round crosses the boundary.
+            auto& thinking = request_options.execution.thinking;
+            if (request.implicit_chat_limit && prepared.enable_thinking && !thinking.budget &&
+                thinking.loop == ReasoningLoopAction::Conclude && !semantics.reasoning_effort) {
+                const auto architecture = engine_->load_summary().architecture;
+                if (architecture == "Qwen4ExpForCausalLM" || architecture == "AgnesProForCausalLM") {
+                    constexpr std::uint32_t kImplicitThinkingBudget = 8192;
+                    if (request_options.execution.requested_output_tokens > kImplicitThinkingBudget) {
+                        thinking.budget          = kImplicitThinkingBudget;
+                        prepared.thinking_budget = thinking.budget;
+                    }
+                }
+            }
         }
         prepared.requested_output_tokens =
             static_cast<int>(request_options.execution.requested_output_tokens);
