@@ -189,6 +189,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     models::inkling2::LoadOptions load{.artifact            = options.artifact_path,
                                        .experts_per_token   = hybrid.experts_per_token,
                                        .experts             = options.expert_residency,
+                                       .embedding_residency = options.embedding_residency,
                                        .expert_host_bytes   = options.hybrid_experts.host_bytes,
                                        .expert_locked_bytes = options.hybrid_experts.locked_bytes,
                                        .expert_pinning      = models::expert_pinning(options),

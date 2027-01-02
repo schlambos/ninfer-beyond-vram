@@ -374,6 +374,7 @@ struct ExpertDelivery::Impl {
         std::uint64_t slot_bytes = 0, base = 0, span = 0;
         std::int32_t first     = 0;
         std::uint32_t capacity = 0, count = 0; // capacity: the experts that fit
+        std::uint64_t visit_weight = 0;
         std::vector<std::int32_t> free; // popped lowest first
     };
     // The next layer's bank, which post work fills in batches on a stream of its own while the call's
@@ -1435,6 +1436,9 @@ struct ExpertDelivery::Impl {
                     found     = pools.end() - 1;
                 }
                 ++found->capacity;
+                found->visit_weight += (index < options.layer_visits.size() && options.layer_visits[index] > 0)
+                                           ? std::uint64_t(options.layer_visits[index])
+                                           : 1ULL;
                 layer.pool.push_back(std::uint32_t(found - pools.begin()));
             }
             const auto count = spec.experts.size();
@@ -2147,8 +2151,8 @@ struct ExpertDelivery::Impl {
     // lower pool first among equals).
     [[nodiscard]] bool fewer(std::size_t a, std::uint32_t na, std::size_t b,
                              std::uint32_t nb) const {
-        const auto x = std::uint64_t(na) * pools[b].capacity,
-                   y = std::uint64_t(nb) * pools[a].capacity;
+        const auto x = std::uint64_t(na) * pools[b].visit_weight,
+                   y = std::uint64_t(nb) * pools[a].visit_weight;
         return x != y ? x < y : a < b;
     }
 
@@ -4956,7 +4960,9 @@ struct ExpertDelivery::Impl {
             }
         }
         delta.routes = routes;
-        const bool wide = 2 * routes >= std::uint32_t(experts);
+        const bool cpu_operands_early = layer.cpu && (request.flags & kCpuCall);
+        const bool wide = 2 * routes >= std::uint32_t(experts) &&
+                          !(decode_scratch_mode && cpu_operands_early);
         release_host_round_state(false);
         step("serving a replayed call: querying earlier copies' events",
              "serving: querying earlier copies' events");

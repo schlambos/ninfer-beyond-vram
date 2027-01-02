@@ -139,7 +139,8 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     // The BF16 middle, as kernels::situ_rows stores it before quantizing it for the down rows, a
     // pair a task.
     const std::vector<float>& scales = gate_up_scales_.at(work.layer);
-    std::vector<std::pair<std::uint32_t, int>> columns;
+    columns_.clear();
+    auto& columns = columns_;
     for (std::size_t i = 0; i < count; ++i) {
         for (int j = 0; j < int(jobs_[i].pairs.size()); ++j) { columns.emplace_back(i, j); }
     }

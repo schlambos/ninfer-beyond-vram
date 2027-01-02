@@ -70,6 +70,7 @@ private:
     float gate_cap_ = 0, up_cap_ = 0;
     ops::GgufCpuBackend backend_;
     std::vector<Job> jobs_;
+    std::vector<std::pair<std::uint32_t, int>> columns_;
 };
 
 } // namespace ninfer::models::inkling2
