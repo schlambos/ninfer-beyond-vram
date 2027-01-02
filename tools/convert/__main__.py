@@ -42,6 +42,9 @@ from .gemma4 import build_model as build_gemma4
 from .flint import ARCHITECTURES as FLINT_ARCHITECTURES
 from .flint import RECIPES as FLINT_RECIPES
 from .flint import build_model as build_flint
+from .infix_v1 import ARCHITECTURES as INFIX_ARCHITECTURES
+from .infix_v1 import RECIPES as INFIX_RECIPES
+from .infix_v1 import build_model as build_infix_v1
 from .deepseek_v41 import ARCHITECTURES as DEEPSEEK_V41_ARCHITECTURES
 from .deepseek_v41 import RECIPES as DEEPSEEK_V41_RECIPES
 from .deepseek_v41 import GGUFShards
@@ -211,7 +214,7 @@ def _function(value: str):
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
                **INKLING2_RECIPES, **NEUTRINO2_RECIPES, **MUSE_GLIMMER_RECIPES,
                **HY4_FLASH_RECIPES, **HY4_FLASH_ORBITQUANT_RECIPES, **DSPINE_RECIPES,
-               **DEXTER_RECIPES}
+               **DEXTER_RECIPES, **INFIX_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -731,6 +734,15 @@ def main(argv=None):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             write(model, recipe, source_paths)
+            return
+        if architectures[0] in INFIX_ARCHITECTURES:
+            if "gguf" in paths or args.layers or (args.components or "text") != "text":
+                raise ValueError("InfiX converts its text component from --model FOLDER (its "
+                                 "safetensors checkpoint), with no other source")
+            model = build_infix_v1(base, resource_overrides=overrides)
+            recipe = Recipe(model)
+            configure(model, recipe, {"base": base})
+            write(model, recipe, {"base": {"path": str(args.model)}})
             return
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":

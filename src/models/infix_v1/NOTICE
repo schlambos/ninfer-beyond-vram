@@ -1,0 +1,15 @@
+InfiX-V1 model family implementation in NInfer
+=============================================
+
+The architecture, tensor names, model math and the MXFP4 expert layout implemented in
+this directory and in tools/convert/infix_v1.py are ported from the reference release:
+
+  InfiX-ai/InfiX-V1-preview
+  revision f6914710a20bd8da433d60efad49eff5e97efff1
+  https://huggingface.co/InfiX-ai/InfiX-V1-preview/tree/f6914710a20bd8da433d60efad49eff5e97efff1
+
+Portions of the reference implementation (configuration_infix_v1.py, modeling_infix_v1.py,
+tokenizer/chat template, DFlash2 configuration and the technical report) are
+Copyright (c) 2026 InfiX and licensed under the MIT License reproduced in
+LICENSE-InfiX-V1. No model weights are redistributed in this repository; conversion
+reads a user-supplied copy of the checkpoint without re-quantising stored values.

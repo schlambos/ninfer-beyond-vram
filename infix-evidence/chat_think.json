@@ -1,0 +1,56 @@
+{
+  "mode": "chat-think",
+  "prompt": "How many r's are in strawberry?",
+  "prompt_tokens": 12,
+  "generated_tokens": [
+    2581,
+    1309
+  ],
+  "generated_text": "We need",
+  "events": [
+    {
+      "event": "loaded",
+      "artifact_id": "47b58eac78694e10b3c4c35111497650",
+      "load_seconds": 56.6389,
+      "experts": "disk",
+      "weight_formats": "bf16+gguf_mxfp4",
+      "device_weights_bytes": 11685280000,
+      "kv_bytes": 91643904,
+      "workspace_bytes": 12865536,
+      "expert_cache_bytes": 0,
+      "expert_bank_bytes": 2647131136,
+      "expert_cache_slots": 0,
+      "expert_banks": 1,
+      "expert_pinned_bytes": 0,
+      "expert_file_bytes": 108532334592,
+      "hidden_size": 4096,
+      "layers": 42
+    },
+    {
+      "event": "generated",
+      "prompt_tokens": 12,
+      "prefill_seconds": 180.448,
+      "prefill_tokens_per_second": 0.0665013,
+      "generated": 2,
+      "decode_steps": 1,
+      "decode_seconds": 28.0937,
+      "decode_tokens_per_second": 0.0355951,
+      "wall_seconds": 208.543,
+      "expert_requests": 82,
+      "expert_routes": 3884,
+      "expert_hits": 0,
+      "expert_misses": 3884,
+      "expert_pair_hits": 0,
+      "expert_pairs": 6929,
+      "expert_read_bytes": 35699490816,
+      "expert_copied_bytes": 35699490816,
+      "expert_admissions": 0,
+      "expert_evictions": 0,
+      "tokens": [
+        2581,
+        1309
+      ]
+    }
+  ],
+  "stderr": ""
+}
