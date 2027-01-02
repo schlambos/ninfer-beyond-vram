@@ -524,7 +524,8 @@ struct SequenceCore<Instance>::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
-        if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
+        if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive &&
+            !std::is_same_v<Instance, InfixV1Instance>) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
             mtp_controller->reset(model_drafts);
@@ -532,9 +533,14 @@ struct SequenceCore<Instance>::Impl {
                 mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
             }
         }
-        if constexpr (std::is_same_v<Instance, Hy4FlashInstance>) {
+        if constexpr (std::is_same_v<Instance, Hy4FlashInstance> ||
+                      std::is_same_v<Instance, InfixV1Instance>) {
             const char* enabled = std::getenv("NINFER_HY4_T5_WIDTH");
-            use_t5_width        = enabled && enabled[0] == '1';
+            // Score the trained mask block first, then spend target rows according
+            // to per-position confidence and measured RAM/file delivery cost.
+            use_t5_width = std::is_same_v<Instance, InfixV1Instance>
+                ? model_drafts && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive
+                : enabled && enabled[0] == '1';
             if (use_t5_width) {
                 auto cfg = models::hy4_flash::t5_controller_config_from_env();
                 cfg.analytical_expert_mb = 2.106;
@@ -552,7 +558,7 @@ struct SequenceCore<Instance>::Impl {
                 cfg.analytical_moe_layers =
                     std::clamp<int>(int(i.model->expert_banks().size()), 1, 256);
                 std::fprintf(stderr,
-                             "Hy4 T5 expert prior: experts=%llu bytes=%llu average_mb=%.6f "
+                             "T5 expert prior: experts=%llu bytes=%llu average_mb=%.6f "
                              "moe_layers=%d\n",
                              static_cast<unsigned long long>(experts),
                              static_cast<unsigned long long>(bytes),

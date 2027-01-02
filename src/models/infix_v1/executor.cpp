@@ -1,6 +1,7 @@
 #include "models/infix_v1/executor.h"
 
 #include "models/infix_v1/kernels.h"
+#include "models/hy4_flash/kernels.h"
 #include "core/host_copy.h"
 
 #include <cublas_v2.h>
@@ -171,7 +172,7 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
         options.disk             = options_.expert_disk;
         delivery_ = std::make_unique<ExpertDelivery>(device_.rank(0), model.expert_files(),
                                                      std::move(layers), options);
-        delivery_->prime(nullptr);
+        delivery_->prime(options_.expert_profile ? &*options_.expert_profile : nullptr);
         startup_stats_ = delivery_->stats();
         for (auto& event : bank_done_) {
             CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
@@ -369,6 +370,18 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
         const int qk_dim       = int(c.layer_qk_dim(li));
         const int v_dim        = int(c.layer_v_dim(li));
         const int rotary_dim   = int(c.layer_rotary_dim(li));
+        if (delivery_ && !sweep && c.moe(li) && delivery_->lookahead_enabled()) {
+            // HY4's post-residual lookahead. These scores are hints for the delivery
+            // worker only; reroute from the actual post-attention state below.
+            kernels::rmsnorm_bf16(hbuf, model_.vector(lw.ffn_norm), hidden, t, eps, x, stream_);
+            kernels::router_topk(x, model_.vector(lw.router), model_.vector(lw.router_bias),
+                                 t, hidden, experts, top_k, c.routed_scaling_factor, ids, route_w,
+                                 static_cast<float*>(probabilities_.p), stream_);
+            hy4_flash::kernels::publish_expert_lookahead(
+                ids, t, top_k, lw.delivery_layer, kLookaheadPostL1,
+                delivery_->lookahead_seq_device(), delivery_->lookahead_ring_device(),
+                stream_, route_w);
+        }
         kernels::rmsnorm_bf16(hbuf, model_.vector(lw.input_norm), hidden, t, eps, x, stream_);
         kernels::linear_bf16(x, W(lw.attention.query), qbuf, t, heads * qk_dim, hidden, cublas_,
                              stream_);

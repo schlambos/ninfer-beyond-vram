@@ -41,6 +41,7 @@ struct ExecutorOptions {
     std::filesystem::path draft_model;
     bool cuda_graphs = false;
     ExpertDiskReads expert_disk{};
+    std::optional<ExpertRouteCounts> expert_profile;
 };
 
 struct PromptPiece {

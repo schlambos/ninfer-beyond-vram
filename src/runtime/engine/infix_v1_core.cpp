@@ -49,7 +49,7 @@ ConstructedInfixV1 construct_infix_v1(const EngineOptions& options, DeviceContex
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.experts_per_token || hybrid.route_bias || hybrid.mapped_misses ||
         hybrid.tail_skip_rank || hybrid.dma_share || hybrid.cpu_threads || hybrid.prefill_buffers ||
-        hybrid.adaptive_cache || !hybrid.routing_profile.empty()) {
+        hybrid.adaptive_cache) {
         throw std::invalid_argument("InfiX-V1 requires native routing and staged GPU experts");
     }
 
@@ -99,6 +99,11 @@ ConstructedInfixV1 construct_infix_v1(const EngineOptions& options, DeviceContex
     exec.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     exec.expert_cache_bytes = options.expert_cache_bytes;
     exec.expert_disk = {hybrid.mirror, hybrid.direct};
+    if (options.expert_residency != ExpertResidency::Device) {
+        const std::vector<std::size_t> widths(model->expert_banks().size(), config.num_experts);
+        exec.expert_profile = models::expert_profile(hybrid.routing_profile,
+            model->info().base_artifact_id, "infix_v1", widths, model->info().expert_counts);
+    }
     auto executor = std::make_unique<ix::Executor>(*model, device, exec);
     device.synchronize();
     program.complete();
