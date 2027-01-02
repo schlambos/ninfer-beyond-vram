@@ -52,7 +52,7 @@ from .methods import cast_direct
 from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
-from .sources.logical import LogicalSource
+from .sources.logical import EncodedRows, LogicalSource
 from .sources.orbitquant import ExpertPack
 from .ternary import rows
 
@@ -325,6 +325,38 @@ def validate(gguf: Hy4GGUFShards, config: dict) -> dict:
         if not np.isclose(actual, config[field], rtol=1e-5, atol=1e-9):
             raise ValueError(f"{gguf.path}: {P}{key} is {actual}, expected {config[field]}")
     return extract_engram_constants(gguf, config)
+
+
+def _stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
+    # Restored verbatim from upstream iamwavecut/ninfer-all cc00e1786 (hy4_flash.py) because
+    # nbv-trunk tools/convert/raon1.py imports it; the lean trim dropped it and broke the
+    # converter import chain. Unused by the inkling2 recipe.
+    k = parts[0].shape[1]
+    if any(len(p.shape) != 2 or p.shape[1] != k for p in parts):
+        raise ValueError(f"{label}: stacked parts must be matrices of one width")
+    starts = np.cumsum([0] + [p.shape[0] for p in parts]).tolist()
+
+    def pieces(begin: int, end: int):
+        for part, low, high in zip(parts, starts, starts[1:]):
+            a, b = max(begin, low), min(end, high)
+            if a < b:
+                yield part, a - low, b - low
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        flat = torch.cat([p.values(a * k, b * k) for p, a, b in pieces(first, last)])
+        return flat[begin - first * k:end - first * k]
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        blocks = [p.read_encoded(a, b) for p, a, b in pieces(begin, end)]
+        if len({b.format for b in blocks}) != 1:
+            raise ValueError(f"{label}: stacked parts are stored in different formats")
+        if len(blocks) == 1:
+            return blocks[0]
+        return EncodedRows(blocks[0].format, torch.cat([b.codes for b in blocks]),
+                           torch.cat([b.scales for b in blocks]))
+
+    return LogicalSource((starts[-1], k), label, values, encoded)
 
 
 def _load_resources(root: Path, vocab: int, overrides: dict):
