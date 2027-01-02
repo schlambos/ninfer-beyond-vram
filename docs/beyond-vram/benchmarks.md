@@ -123,6 +123,12 @@ NVMe traffic is a major cost on this configuration. GPU memory usage was 23,868 
 and the server's resident memory peaked at 49.47 GiB. An incremental build ran
 alongside the tool and retrieval requests.
 
+On the deployed build `eb5cb64c8`, the default arithmetic prompt matched the published
+template and tokenizer exactly and returned `408`. Repeating the probability question with
+a 512-token output budget produced the correct `3/10` in 309 tokens, including reasoning
+(3.90 tok/s prefill, 2.72 tok/s decode). It added an explanation despite the fraction-only
+instruction. Both follow-up requests are excluded from the aggregates above.
+
 ## Contributor-tested — Desktop RTX 3070 8 GB
 
 Contributor-tested on a desktop RTX 3070 8 GB (`sm_86`), AMD Ryzen 7 7800X3D (Zen 4 AVX-512),
