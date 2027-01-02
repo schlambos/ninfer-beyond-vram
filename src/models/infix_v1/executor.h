@@ -12,6 +12,8 @@
 #include "core/expert_delivery.h"
 #include "core/tensor.h"
 #include "models/infix_v1/model.h"
+#include "models/score_rows.h"
+#include "models/expert_profile.h"
 
 #include <cuda_runtime.h>
 
@@ -30,9 +32,23 @@ struct ExecutorOptions {
     std::uint32_t max_logit_rows = 4;
     std::optional<std::uint64_t> expert_cache_bytes;
     std::uint64_t expert_keep_free_bytes = 256ULL << 20;
+    bool checkpoints = false;
+    std::uint32_t lookup_tokens = 0;
+    ExpertDiskReads expert_disk{};
+};
+
+struct PromptPiece {
+    std::uint32_t sequence;
+    std::span<const std::int32_t> tokens;
+    bool logits;
+};
+struct SequenceSnapshot {
+    std::uint32_t position = 0;
 };
 
 struct ExecutorMemory {
+    std::uint64_t kv_backed_bytes = 0, drafter_bytes = 0;
+    std::uint32_t kv_pages = 0, kv_page_positions = 0;
     std::uint64_t kv_bytes         = 0;
     std::uint64_t workspace_bytes  = 0;
     std::uint64_t logits_bytes     = 0;
@@ -51,8 +67,43 @@ public:
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     [[nodiscard]] const Model& model() const noexcept { return model_; }
 
-    void reset(std::uint32_t sequence);
+    static constexpr std::uint32_t kMaxLogitRows = 256;
+    void reset(std::uint32_t sequence, bool keep_pages = false);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t) const { return memory(); }
+    [[nodiscard]] bool paged_kv() const { return false; }
+    [[nodiscard]] std::uint32_t kv_pool_pages() const { return 0; }
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t, std::uint32_t) const { return 0; }
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t) const { return 0; }
+    bool reserve_pages(std::uint32_t, std::uint32_t) { return true; }
+    void trim_pages(std::uint32_t, std::uint32_t) {}
+    [[nodiscard]] cudaStream_t head_stream() const { return stream_; }
+    [[nodiscard]] std::uint32_t prompt_step() const { return options_.prefill_chunk; }
+    [[nodiscard]] std::uint32_t draft_tokens() const { return 0; }
+    [[nodiscard]] std::uint32_t verify_tokens() const { return 0; }
+    [[nodiscard]] Tensor logits(std::uint32_t rows) const;
+    [[nodiscard]] ExpertRouteCounts expert_totals() const;
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    void forward_pieces(std::span<const PromptPiece> pieces);
+    void forward_branches(std::uint32_t, std::span<const std::int32_t>,
+                          std::span<const std::uint32_t>);
+    void verify(std::span<const std::uint32_t>, std::span<const std::int32_t>,
+                std::span<const std::uint32_t>);
+    void commit(std::span<const std::uint32_t>, std::span<const std::uint32_t>);
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+               std::size_t first_row, const LogitRows& take);
+    void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
+    void restore(std::uint32_t sequence, const SequenceSnapshot& snap);
+    bool rewind(std::uint32_t sequence, std::uint32_t tokens);
+    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t from) const;
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t) const { return 0; }
+    std::uint32_t take_image_floor(std::uint32_t) { return 0; }
+    SequenceSnapshot save_image(std::uint32_t sequence, const SequenceSnapshot* at,
+                                std::span<std::byte* const> pages, std::size_t page_bytes,
+                                std::size_t first_page);
+    void load_image(std::uint32_t sequence, const SequenceSnapshot& image,
+                    std::span<std::byte* const> pages, std::size_t page_bytes);
 
     // Runs up to prefill_chunk tokens (longer spans in chunks) at the sequence's next positions and
     // leaves the logits of the last `logit_rows` tokens in logits_data() (BF16 [logit_rows][vocab]).
@@ -73,6 +124,8 @@ public:
     [[nodiscard]] const ExpertDelivery* delivery() const noexcept { return delivery_.get(); }
 
 private:
+    void copy_image(std::uint32_t sequence, std::uint32_t position,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, bool save);
     struct LayerCache {
         DeviceBuffer k, v;
         int slots = 0, ring = 0, window = 0;

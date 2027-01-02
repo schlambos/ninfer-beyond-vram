@@ -27,6 +27,7 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/raon1_core.h"
+#include "runtime/engine/infix_v1_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/xing4_1_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
@@ -61,6 +62,7 @@ namespace {
 // families with a core of their own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_raon1_artifact(path) ||
+           runtime::is_infix_v1_artifact(path) ||
            runtime::is_mistral5_artifact(path) || runtime::is_muse_glimmer_artifact(path) ||
            runtime::is_hy4_flash_artifact(path) ||
            runtime::is_xing4_1_flash_artifact(path) || runtime::is_inkling2_artifact(path) ||
@@ -100,7 +102,12 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     }
     options.suspend.enabled    = false;
     options.context_cache.mode = ContextCacheMode::Legacy;
-    if (!options.context_cache.host_cache_sharing) {
+    if (runtime::is_infix_v1_artifact(options.artifact_path)) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw std::invalid_argument("InfiX-V1 stores whole context images");
+        }
+        options.context_cache.host_cache_sharing = false;
+    } else if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
     }
     return options;
@@ -123,15 +130,19 @@ EngineOptions with_family_embedding(EngineOptions options) {
     const bool hy4        = runtime::is_hy4_flash_artifact(options.artifact_path);
     const bool xing41     = runtime::is_xing4_1_flash_artifact(options.artifact_path);
     const bool raon1      = runtime::is_raon1_artifact(options.artifact_path);
+    const bool infix      = runtime::is_infix_v1_artifact(options.artifact_path);
     const bool inkling2   = runtime::is_inkling2_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5 || muse || hy4 || xing41 || raon1 || inkling2) { return options; }
+        if (flash_next || mistral5 || muse || hy4 || xing41 || raon1 || inkling2 || infix) {
+            return options;
+        }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash and Xing4.1-Flash");
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
-                      ((mistral5 || hy4 || xing41 || inkling2) && options.expert_residency != ExpertResidency::Device) ||
+                      ((mistral5 || hy4 || xing41 || inkling2 || infix) &&
+                       options.expert_residency != ExpertResidency::Device) ||
                       ((hy4 || xing41) && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path)) ||
                       (raon1 && runtime::raon1_host_embedding(options.artifact_path));
@@ -489,6 +500,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         options.purpose != EnginePurpose::Generation) {
         return options;
     }
+    if (runtime::is_infix_v1_artifact(options.artifact_path)) { return options; }
     if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
         // Hy4-Flash drafts with the DFly2 draft model where its artifact carries one, and by a
         // context lookup without it, as Flint does. Beside the draft model the lookup proposes the
@@ -1207,6 +1219,7 @@ public:
     using Mistral5Core = runtime::Mistral5Core;
     using MuseGlimmerCore = runtime::MuseGlimmerCore;
     using Raon1Core       = runtime::Raon1Core;
+    using InfixV1Core     = runtime::InfixV1Core;
     using Hy4FlashCore     = runtime::Hy4FlashCore;
     using Xing4_1FlashCore = runtime::Xing4_1FlashCore;
     using Inkling2Core     = runtime::Inkling2Core;
@@ -1215,7 +1228,7 @@ public:
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<Mistral5Core>,
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Xing4_1FlashCore>,
-                              std::unique_ptr<Inkling2Core>,
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<InfixV1Core>,
                               std::unique_ptr<MuseGlimmerCore>, std::unique_ptr<Raon1Core>>;
 
     explicit Impl(EngineOptions engine_options)
@@ -1588,6 +1601,7 @@ public:
         muse.reset();
         hy4.reset();
         xing41.reset();
+        infix.reset();
         inkling.reset();
         return settled();
     }
@@ -1639,6 +1653,21 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Mistral5Core>(*mistral5, device, options);
+            finalize_phase.complete();
+            return;
+        }
+        if (runtime::is_infix_v1_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "InfiX-V1", 1);
+            auto constructed    = runtime::construct_infix_v1(options, device);
+            infix               = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = infix->frontend.sampling_defaults();
+            options.cuda_graph_mode = runtime::resolved_cuda_graph_mode(false);
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            core = std::make_unique<InfixV1Core>(*infix, device, options);
             finalize_phase.complete();
             return;
         }
@@ -1910,6 +1939,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<Mistral5Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Raon1Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<InfixV1Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Xing4_1FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
@@ -1944,6 +1974,7 @@ public:
                : mistral5 ? mistral5->frontend
                : muse     ? muse->frontend
                : raon1    ? raon1->frontend
+               : infix    ? infix->frontend
                : hy4      ? hy4->frontend
                : xing41   ? xing41->frontend
                : inkling  ? inkling->frontend
@@ -1956,6 +1987,7 @@ public:
                : mistral5 ? mistral5->capacity
                : muse     ? muse->capacity
                : raon1    ? raon1->capacity
+               : infix    ? infix->capacity
                : hy4      ? hy4->capacity
                : xing41   ? xing41->capacity
                : inkling  ? inkling->capacity
@@ -1981,6 +2013,7 @@ public:
     std::unique_ptr<runtime::Mistral5Instance> mistral5;
     std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     std::unique_ptr<runtime::Raon1Instance> raon1;
+    std::unique_ptr<runtime::InfixV1Instance> infix;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Xing4_1FlashInstance> xing41;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
@@ -2246,6 +2279,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Mistral5Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Raon1Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::InfixV1Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Xing4_1FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
@@ -2532,6 +2566,7 @@ bool Engine::scores_prompts() const {
 
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->infix) { return false; }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
     if (impl_->flash || impl_->gemma || impl_->mistral5 || impl_->muse ||
         impl_->hy4 || impl_->xing41 || impl_->inkling) {
@@ -2593,7 +2628,7 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->mistral5 || impl_->muse ||
+    if (impl_->infix || impl_->flash || impl_->gemma || impl_->mistral5 || impl_->muse ||
         impl_->hy4 || impl_->xing41 || impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;

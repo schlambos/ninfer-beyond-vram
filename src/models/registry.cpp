@@ -46,6 +46,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "MuseGlimmerForCausalLM";
     case Architecture::Raon1:
         return "Raon1MiniForCausalLM";
+    case Architecture::InfixV1:
+        return "InfixV1ForCausalLM";
     }
     return {};
 }

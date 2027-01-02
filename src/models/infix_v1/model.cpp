@@ -69,6 +69,25 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
     }
     TextConfig config = parse_text_config(text->second.config);
     artifact::Binder binder(reader);
+    // Same borrowed resource views and public token domain as the Raon frontend.
+    const auto resource = [&](std::string_view role) {
+        const auto bytes = binder.host_object(binder.resource("text", role));
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    qwen3_5::FrontendResources resources;
+    resources.tokenizer_json         = resource("tokenizer.json");
+    resources.tokenizer_config_json  = resource("tokenizer_config.json");
+    resources.chat_template_jinja    = resource("chat_template.jinja");
+    resources.generation_config_json = resource("generation_config.json");
+    resources.tokenizer = std::make_shared<const qwen3_5::frontend::Tokenizer>(
+        qwen3_5::frontend::TokenizerResources{resources.tokenizer_json,
+                                             resources.tokenizer_config_json,
+                                             resources.generation_config_json});
+    const auto count = resources.tokenizer->vocab_size();
+    if (!count || count > config.vocab_size || !resources.tokenizer->has_exact_token_domain(count)) {
+        throw artifact::ArtifactError("InfiX tokenizer domain must fit the embedding rows");
+    }
+    resources.public_token_count = static_cast<std::uint32_t>(count);
     const bool offload = options.experts != ExpertResidency::Device;
     const std::uint64_t h = config.hidden_size;
     TextWeights weights;
@@ -185,6 +204,10 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& artifact, DeviceC
              "use --expert-residency host or disk to keep routed experts off the GPU"});
 
     auto model = std::unique_ptr<Model>(new Model());
+    model->resources_ = std::move(resources);
+    model->info_.name = reader.directory().metadata.value("name", std::string("InfiX-V1-preview"));
+    model->info_.artifact_id = reader.artifact_id();
+    model->info_.base_artifact_id = reader.base_artifact_id();
     model->matrices_.resize(pending.size());
     model->vectors_.resize(pending.size(), nullptr);
     for (std::size_t i = 0; i < pending.size(); ++i) {

@@ -1282,6 +1282,7 @@ public:
                                         options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
+                                        options.architecture != Architecture::InfixV1 &&
                                         options.architecture != Architecture::Inkling2 &&
                                         options.architecture != Architecture::Hy4Flash &&
                                         options.architecture != Architecture::Xing4_1Flash &&
@@ -1435,7 +1436,8 @@ public:
             }
         }
         sampling = default_sampling(options.architecture);
-        if (options.architecture == Architecture::Inkling2) {
+        if (options.architecture == Architecture::Inkling2 ||
+            options.architecture == Architecture::InfixV1) {
             sampling = artifact_sampling(sampling, resources);
         }
         for (const int token : tokenizer->default_stop_token_ids()) {
@@ -1563,14 +1565,16 @@ public:
                                                           kThinkClose, *compact_close);
             return;
         }
-        if (options.architecture == Architecture::DeepSeekV41) {
+        if (options.architecture == Architecture::DeepSeekV41 ||
+            options.architecture == Architecture::InfixV1) {
             // DeepSeek-V4.1's prompt opens its reasoning as Qwen's does, and its tool calls are
             // DSML. A reached thinking budget closes the reasoning with Qwen's guidance (or
             // --thinking-budget-message) and DeepSeek's </think> token, and the model answers.
-            deepseek =
-                std::make_shared<const fi::DeepSeekMarkers>(fi::DeepSeekMarkers::from(*tokenizer));
+            auto markers = fi::DeepSeekMarkers::from(*tokenizer);
+            markers.infix = options.architecture == Architecture::InfixV1;
+            deepseek = std::make_shared<const fi::DeepSeekMarkers>(markers);
             if (deepseek->think_close < 0) {
-                throw std::invalid_argument("DeepSeek-V4.1's tokenizer lacks its </think> marker");
+                throw std::invalid_argument("DSML tokenizer lacks its </think> marker");
             }
             thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
                                                           kThinkClose, deepseek->think_close);
@@ -1648,7 +1652,7 @@ public:
         return mistral5   ? fi::ToolCallSyntax::Mistral5
                : gemma    ? fi::ToolCallSyntax::Gemma
                : flint    ? fi::ToolCallSyntax::Flint
-               : deepseek ? fi::ToolCallSyntax::DeepSeek
+               : deepseek ? (deepseek->infix ? fi::ToolCallSyntax::Infix : fi::ToolCallSyntax::DeepSeek)
                : inkling  ? fi::ToolCallSyntax::Inkling
                : hy4      ? fi::ToolCallSyntax::Hy4
                : xing     ? fi::ToolCallSyntax::Xing
@@ -2493,6 +2497,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     text::validate_structured_output(structured);
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
+    if (impl_->deepseek && impl_->deepseek->infix && tools &&
+        (strict_tools || structured.kind != StructuredOutputKind::None)) {
+        throw std::invalid_argument("InfiX DSML supports ordinary tools without constrained output");
+    }
     const bool flint_syntax = impl_->flint && !impl_->mistral5;
     if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4 || impl_->xing)) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "

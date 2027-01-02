@@ -23,7 +23,8 @@ enum class Architecture {
     AgnesPro,
     Mistral5,
     MuseGlimmer,
-    Raon1
+    Raon1,
+    InfixV1
 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,

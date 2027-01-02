@@ -37,6 +37,7 @@ add_library(ninfer_engine STATIC
   engine/hy4_flash_core.cpp
   engine/xing4_1_flash_core.cpp
   engine/raon1_core.cpp
+  engine/infix_v1_core.cpp
   contract/sampling.cpp
   contract/draft_policy.cpp
   engine/engine.cpp

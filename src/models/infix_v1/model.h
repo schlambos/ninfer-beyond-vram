@@ -10,6 +10,7 @@
 #include "core/startup.h"
 #include "models/expert_banks.h"
 #include "models/infix_v1/config.h"
+#include "models/qwen3_5/model.h"
 #include "ninfer/model_enums.h"
 
 #include <cstdint>
@@ -62,6 +63,8 @@ public:
     Model& operator=(const Model&) = delete;
 
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const qwen3_5::FrontendResources& resources() const { return resources_; }
+    [[nodiscard]] const qwen3_5::InstanceInfo& info() const { return info_; }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
     [[nodiscard]] const std::vector<ExpertBanks>& expert_banks() const noexcept {
@@ -90,6 +93,8 @@ private:
     Model() = default;
 
     TextConfig config_;
+    qwen3_5::FrontendResources resources_;
+    qwen3_5::InstanceInfo info_;
     TextWeights weights_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
     std::vector<Weight> matrices_;

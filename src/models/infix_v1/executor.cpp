@@ -1,6 +1,7 @@
 #include "models/infix_v1/executor.h"
 
 #include "models/infix_v1/kernels.h"
+#include "core/host_copy.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -50,10 +51,12 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
         lc.kv_heads    = int(c.layer_kv_heads(i));
         lc.qk_dim      = int(c.layer_qk_dim(i));
         lc.v_dim       = int(c.layer_v_dim(i));
-        if (!c.sliding(i)) {
+        // A position-only checkpoint must survive later writes. Keep linear planes for
+        // checkpointed SWA too; the attention kernel still masks the same sliding window.
+        if (!c.sliding(i) || options_.checkpoints) {
             lc.slots  = int(options_.max_context + 1);
             lc.ring   = 0;
-            lc.window = 0;
+            lc.window = c.sliding(i) ? int(c.sliding_window) : 0;
         } else {
             lc.ring   = int(round_up(std::size_t(c.sliding_window) + options_.prefill_chunk + 8, 64));
             lc.slots  = lc.ring;
@@ -98,8 +101,7 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
     need += align256(t * max_width * 2);    // gate
     need += align256(t * max_width * 2);    // up
     need += align256(t * max_width * 2);    // middle
-    need += align256(pairs * c.moe_intermediate_size * 4); // expert middle FP32
-    need += align256(t * h * 4);            // expert out FP32
+    // FP32 expert scratch lives in expert_middle_ and expert_out_f32_ below.
     need += align256(t * h * 2);            // moe BF16
     need += align256(t * h * 2);            // shared/temp
     need += std::size_t(8) << 20;           // headroom
@@ -150,6 +152,7 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
         options.cache_bytes      = options_.expert_cache_bytes;
         options.keep_free_bytes  = options_.expert_keep_free_bytes;
         options.device_waits     = false;
+        options.disk             = options_.expert_disk;
         delivery_ = std::make_unique<ExpertDelivery>(device_.rank(0), model.expert_files(),
                                                      std::move(layers), options);
         delivery_->prime(nullptr);
@@ -173,14 +176,17 @@ const ExecutorOptions& Executor::options() const noexcept { return options_; }
 ExecutorMemory Executor::memory() const noexcept {
     ExecutorMemory out;
     out.kv_bytes        = kv_bytes_;
-    out.workspace_bytes = workspace_bytes_;
+    out.kv_backed_bytes = kv_bytes_;
+    out.workspace_bytes = workspace_bytes_ + logits_.bytes + counts_.bytes + starts_.bytes +
+                          sorted_pairs_.bytes + ids_.bytes + weights_f_.bytes + expert_middle_.bytes +
+                          expert_out_f32_.bytes + d_tokens_.bytes + d_positions_.bytes + d_sequences_.bytes;
     out.logits_bytes    = logits_.bytes;
     out.weights_bytes   = model_.storage_stats().device_bytes(0);
     out.experts         = delivery_ ? delivery_->memory() : ExpertDeliveryMemory{};
     return out;
 }
 
-void Executor::reset(std::uint32_t sequence) {
+void Executor::reset(std::uint32_t sequence, bool) {
     if (sequence >= options_.sequences) { throw std::out_of_range("InfixX sequence"); }
     positions_[sequence] = 0;
 }
@@ -216,6 +222,9 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
                        std::uint32_t logit_rows) {
     if (sequence >= options_.sequences) { throw std::out_of_range("InfiX sequence"); }
     if (tokens.empty()) { throw std::invalid_argument("InfiX forward: empty tokens"); }
+    if (tokens.size() > options_.max_context - positions_[sequence]) {
+        throw std::out_of_range("InfiX forward exceeds the sequence capacity");
+    }
     if (logit_rows > options_.max_logit_rows) {
         throw std::invalid_argument("InfiX forward: more logit rows than allocated");
     }
@@ -248,17 +257,21 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
     const int dense_width = int(c.intermediate_size);
     const float eps       = c.rms_norm_eps;
     // Stage tokens, positions and sequences.
-    std::vector<std::int32_t> h_tokens(t), h_pos(t), h_seq(t, std::int32_t(sequence));
+    std::vector<std::int32_t> h_pos(t), h_seq(t, std::int32_t(sequence));
     for (int i = 0; i < t; ++i) {
-        h_tokens[i] = tokens[std::size_t(i)];
+        if (std::uint32_t(tokens[std::size_t(i)]) >= c.vocab_size) {
+            throw std::out_of_range("InfiX token id outside the vocabulary");
+        }
         h_pos[i]    = std::int32_t(start_pos) + i;
     }
-    cuda_check(cudaMemcpy(d_tokens_.p, h_tokens.data(), std::size_t(t) * 4,
-                          cudaMemcpyHostToDevice), "tokens copy");
-    cuda_check(cudaMemcpy(d_positions_.p, h_pos.data(), std::size_t(t) * 4,
-                          cudaMemcpyHostToDevice), "positions copy");
-    cuda_check(cudaMemcpy(d_sequences_.p, h_seq.data(), std::size_t(t) * 4,
-                          cudaMemcpyHostToDevice), "sequences copy");
+    // The engine stream is nonblocking. Order these uploads with the previous chunk's
+    // consumers and the next layer's reads on that same stream.
+    cuda_check(cudaMemcpyAsync(d_tokens_.p, tokens.data(), tokens.size_bytes(),
+                               cudaMemcpyHostToDevice, stream_), "tokens copy");
+    cuda_check(cudaMemcpyAsync(d_positions_.p, h_pos.data(), tokens.size_bytes(),
+                               cudaMemcpyHostToDevice, stream_), "positions copy");
+    cuda_check(cudaMemcpyAsync(d_sequences_.p, h_seq.data(), tokens.size_bytes(),
+                               cudaMemcpyHostToDevice, stream_), "sequences copy");
     workspace_->reset();
     auto* hbuf     = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
     auto* x        = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
@@ -297,15 +310,14 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
         const auto* table = static_cast<const __nv_bfloat16*>(host_embedding);
         for (int i = 0; i < t; ++i) {
             const std::int32_t id = tokens[std::size_t(i)];
-            if (id < 0 || std::uint32_t(id) >= c.vocab_size) {
-                throw std::out_of_range("InfiX token id outside the vocabulary");
-            }
             std::memcpy(host_h.data() + std::size_t(i) * h,
                         table + std::size_t(id) * h, std::size_t(h) * 2);
         }
-        cuda_check(cudaMemcpy(hbuf, host_h.data(), host_h.size() * 2,
-                              cudaMemcpyHostToDevice), "embedding copy");
+        cuda_check(cudaMemcpyAsync(hbuf, host_h.data(), host_h.size() * 2,
+                                   cudaMemcpyHostToDevice, stream_), "embedding copy");
+        synchronize(); // host_h is local to this chunk
     } else {
+        synchronize();
         kernels::embed(static_cast<const __nv_bfloat16*>(model_.weights().token_embedding.qdata),
                        d_tok, t, hidden, hbuf, stream_);
     }
@@ -433,6 +445,127 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
                              cublas_, stream_);
         logit_rows_ = logit_rows;
     }
+}
+
+// SequenceCore's single-slot path, adapted from the Xing4.1 and Raon executors.
+Tensor Executor::logits(std::uint32_t rows) const {
+    if (rows > options_.max_logit_rows) { throw std::out_of_range("InfiX logits"); }
+    return Tensor{logits_.p, DType::BF16, {std::int32_t(vocab()), std::int32_t(rows)}};
+}
+
+ExpertRouteCounts Executor::expert_totals() const {
+    return delivery_ ? delivery_->totals() : ExpertRouteCounts{};
+}
+
+void Executor::decode(std::span<const std::uint32_t> sequences,
+                      std::span<const std::int32_t> tokens) {
+    if (sequences.size() != 1 || tokens.size() != 1) {
+        throw std::invalid_argument("InfiX decode requires one slot");
+    }
+    forward(sequences.front(), tokens, 1);
+}
+
+void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
+    if (pieces.size() != 1) { throw std::invalid_argument("InfiX serves one slot"); }
+    const auto& piece = pieces.front();
+    forward(piece.sequence, piece.tokens, piece.logits ? 1 : 0);
+}
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    score_chunks(tokens, std::min(options_.prefill_chunk, options_.max_logit_rows),
+                 {&take, first_row}, [&](auto part, auto rows) {
+                     forward(sequence, part, rows);
+                     return logits(rows);
+                 });
+}
+
+void Executor::forward_branches(std::uint32_t, std::span<const std::int32_t>,
+                                std::span<const std::uint32_t>) {
+    throw std::logic_error("InfiX does not support branched reads");
+}
+
+void Executor::verify(std::span<const std::uint32_t>, std::span<const std::int32_t>,
+                      std::span<const std::uint32_t>) {
+    throw std::logic_error("InfiX does not support speculative verification");
+}
+
+void Executor::commit(std::span<const std::uint32_t>, std::span<const std::uint32_t>) {
+    throw std::logic_error("InfiX does not support speculative verification");
+}
+
+void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
+    if (!options_.checkpoints) { throw std::logic_error("InfiX checkpoints disabled"); }
+    out = {position(sequence)};
+}
+
+void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
+    if (!options_.checkpoints || snap.position > options_.max_context) {
+        throw std::invalid_argument("invalid InfiX checkpoint");
+    }
+    positions_.at(sequence) = snap.position;
+}
+
+std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t from) const {
+    return options_.checkpoints && from <= position(sequence) ? position(sequence) : 0;
+}
+
+bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
+    if (tokens > rewind_reach(sequence, 0)) { return false; }
+    positions_.at(sequence) -= tokens;
+    return true;
+}
+
+std::uint64_t Executor::image_bytes(std::uint32_t position) const {
+    std::uint64_t row = 0;
+    for (const auto& layer : cache_) {
+        row += layer.kv_heads * (layer.qk_dim + layer.v_dim) * sizeof(__nv_bfloat16);
+    }
+    return row * position;
+}
+
+// Layer-major, then K/V, then head. No shared prefix pages: head strides depend on position.
+void Executor::copy_image(std::uint32_t sequence, std::uint32_t pos,
+                          std::span<std::byte* const> pages, std::size_t page_bytes, bool save) {
+    if (!options_.checkpoints || sequence >= options_.sequences || pos > options_.max_context ||
+        !page_bytes || pages.size() * page_bytes < image_bytes(pos)) {
+        throw std::invalid_argument("invalid InfiX context image");
+    }
+    std::size_t at = 0;
+    for (const auto& layer : cache_) {
+        const auto copy = [&](const DeviceBuffer& plane, std::size_t dim) {
+            const auto row = dim * sizeof(__nv_bfloat16);
+            for (int h = 0; h < layer.kv_heads; ++h) {
+                const auto head = std::size_t(sequence) * layer.kv_heads + h;
+                auto* state = static_cast<std::byte*>(plane.p) + head * layer.slots * row;
+                for (std::size_t bytes = pos * row; bytes > 0;) {
+                    const auto piece = std::min(bytes, page_bytes - at % page_bytes);
+                    auto* host = pages[at / page_bytes] + at % page_bytes;
+                    copy_image_run(state, host, piece, save, stream_);
+                    state += piece;
+                    at += piece;
+                    bytes -= piece;
+                }
+            }
+        };
+        copy(layer.k, layer.qk_dim);
+        copy(layer.v, layer.v_dim);
+    }
+}
+
+SequenceSnapshot Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
+                                      std::span<std::byte* const> pages, std::size_t page_bytes,
+                                      std::size_t first_page) {
+    if (first_page) { throw std::invalid_argument("InfiX images require complete pages"); }
+    const auto pos = at ? at->position : position(sequence);
+    copy_image(sequence, pos, pages, page_bytes, true);
+    return {pos};
+}
+
+void Executor::load_image(std::uint32_t sequence, const SequenceSnapshot& image,
+                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+    copy_image(sequence, image.position, pages, page_bytes, false);
+    positions_.at(sequence) = image.position;
 }
 
 } // namespace ninfer::models::infix_v1

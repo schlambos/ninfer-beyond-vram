@@ -69,6 +69,10 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly
         // (render_as opens the first where the function requires one).
         return {.head = std::string(kFlintCallOpen), .tail = {}};
+    case ToolCallSyntax::Infix:
+        return {.head = std::string(kDeepSeekCallsSeparator) + std::string(kInfixTags.calls_open) +
+                        "\n" + std::string(kInfixTags.invoke_open),
+                .tail = "\">\n"};
     case ToolCallSyntax::DeepSeek:
         // The calls block after the closed reasoning, then the call's invoke tag; its parameters
         // follow on the next line.
@@ -530,7 +534,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // DeepSeek-V4.1's encoder puts a blank line between the parts of a message, the other formats
     // nothing. The parts of a message with media reach the template apart, which joins them.
     const std::string_view part_separator =
-        options.tool_call_syntax == ToolCallSyntax::DeepSeek ? "\n\n" : "";
+        options.tool_call_syntax == ToolCallSyntax::DeepSeek ||
+        options.tool_call_syntax == ToolCallSyntax::Infix ? "\n\n" : "";
     std::vector<ContentSource> sources(messages.size());
     // The template messages that the first n input messages became.
     std::vector<std::size_t> context_ends(messages.size() + 1);

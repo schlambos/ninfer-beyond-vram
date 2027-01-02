@@ -1138,9 +1138,9 @@ public:
                                        .value_open  = fi::kFlintValueOpen,
                                        .value_close = fi::kFlintValueClose};
         } else if (deepseek && tool_call_output_ != nullptr) {
-            deepseek_tools.emplace(tool_call_output_);
-            tool_guard = ToolCallGuard{.open_tag  = fi::kDeepSeekCallsOpen,
-                                       .close_tag = fi::kDeepSeekCallsClose};
+            const auto tags = deepseek->infix ? fi::kInfixTags : fi::kDeepSeekTags;
+            deepseek_tools.emplace(tool_call_output_, tags);
+            tool_guard = ToolCallGuard{.open_tag = tags.calls_open, .close_tag = tags.calls_close};
         } else if (inkling && tool_call_output_ != nullptr) {
             inkling_tools.emplace(tool_call_output_);
             tool_guard =

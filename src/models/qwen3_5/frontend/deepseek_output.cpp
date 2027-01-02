@@ -35,27 +35,19 @@ bool take_until(std::string_view text, std::size_t& at, std::string_view close,
     return true;
 }
 
-const std::string kSeparatedOpen =
-    std::string(kDeepSeekCallsSeparator) + std::string(kDeepSeekCallsOpen);
-
-constexpr std::array kParameterOpens{kDeepSeekParameterOpen};
-constexpr std::array kParameterCloses{kDeepSeekParameterClose};
-constexpr std::array<std::string_view, 2> kBeforeParameters{"\">", kDeepSeekParameterClose};
-constexpr std::array kInvokeCloses{kDeepSeekInvokeClose};
-constexpr std::array kInvokeOpens{kDeepSeekInvokeOpen};
-constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
-                                       .before     = kBeforeParameters,
-                                       .close      = kParameterCloses,
-                                       .next       = kParameterOpens,
-                                       .call_close = kInvokeCloses,
-                                       .call_open  = kInvokeOpens};
-
 // One `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>` at `at` as a call.
 CallBlockState parse_invoke(std::string_view region, std::size_t& at,
                             const ToolCallOutputContract& contract, CallReading reading,
-                            GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
+                            GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics,
+                            DsmlTags tags) {
+    const std::array opens{tags.param_open}, closes{tags.param_close};
+    const std::array<std::string_view, 2> before{"\">", tags.param_close};
+    const std::array invoke_opens{tags.invoke_open}, invoke_closes{tags.invoke_close};
+    const ArgumentValueTags values{.open = opens, .before = before, .close = closes,
+                                   .next = opens, .call_close = invoke_closes,
+                                   .call_open = invoke_opens};
     std::string_view name;
-    if (!consume(region, at, kDeepSeekInvokeOpen) || !take_until(region, at, "\">", name) ||
+    if (!consume(region, at, tags.invoke_open) || !take_until(region, at, "\">", name) ||
         name.empty() || name.find_first_of("<\"\n") != std::string_view::npos) {
         return CallBlockState::Malformed;
     }
@@ -65,8 +57,8 @@ CallBlockState parse_invoke(std::string_view region, std::size_t& at,
     nlohmann::ordered_json arguments = nlohmann::ordered_json::object();
     for (;;) {
         skip_space(region, at);
-        if (consume(region, at, kDeepSeekInvokeClose)) { break; }
-        if (ends_without_tag(region, at, kValueTags, reading, json) &&
+        if (consume(region, at, tags.invoke_close)) { break; }
+        if (ends_without_tag(region, at, values, reading, json) &&
             has_required_arguments(tool, [&](std::string_view parameter) {
                 return arguments.contains(std::string(parameter));
             })) {
@@ -74,14 +66,14 @@ CallBlockState parse_invoke(std::string_view region, std::size_t& at,
             break;
         }
         std::string_view key, flag;
-        if (!consume(region, at, kDeepSeekParameterOpen) || !take_until(region, at, "\"", key) ||
+        if (!consume(region, at, tags.param_open) || !take_until(region, at, "\"", key) ||
             key.empty() || !consume(region, at, " string=\"") ||
             !take_until(region, at, "\">", flag) || (flag != "true" && flag != "false")) {
             return CallBlockState::Malformed;
         }
         // DSML types its values itself.
         const auto end = find_argument_value_end(
-            region, at, kValueTags, reading, flag == "false" ? JsonForms{"[{", true} : JsonForms{});
+            region, at, values, reading, flag == "false" ? JsonForms{"[{", true} : JsonForms{});
         if (!end) { return CallBlockState::Open; }
         const std::string_view value = region.substr(at, end->at - at);
         at                           = end->at + end->closer;
@@ -184,21 +176,23 @@ DeepSeekMarkers DeepSeekMarkers::from(const Tokenizer& tokenizer) {
 
 CallBlockState parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
                                     CallReading reading, std::vector<GeneratedToolCall>& out,
-                                    ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from) {
+                                    ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from,
+                                    DsmlTags tags) {
     return read_call_block(
         region, out, diagnostics, cut_from,
         [&](std::size_t& at, bool, GeneratedToolCall& call, ToolCallParseDiagnostics& counted) {
-            return parse_invoke(region, at, contract, reading, call, counted);
+            return parse_invoke(region, at, contract, reading, call, counted, tags);
         });
 }
 
 DeepSeekToolCallDecoder::DeepSeekToolCallDecoder(
-    std::shared_ptr<const ToolCallOutputContract> contract)
-    : contract_(std::move(contract)) {
+    std::shared_ptr<const ToolCallOutputContract> contract, DsmlTags tags)
+    : tags_(tags), separated_open_(std::string(kDeepSeekCallsSeparator) + std::string(tags.calls_open)),
+      contract_(std::move(contract)) {
     if (contract_ == nullptr || contract_->forced_tool_name.empty()) { return; }
     // The generation prompt ends with the block's opener and the forced call's invoke tag, so
     // generation resumes in its parameters and the region the reader sees begins at that tag.
-    region_       = std::string(kDeepSeekInvokeOpen) + contract_->forced_tool_name + "\">\n";
+    region_       = std::string(tags_.invoke_open) + contract_->forced_tool_name + "\">\n";
     seeded_bytes_ = region_.size();
     in_block_     = true;
     diagnostics_.marker_seen = true;
@@ -210,7 +204,7 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
     for (;;) {
         if (!in_block_) {
             // The separator before the opener belongs to the block.
-            const std::array<std::string_view, 2> opens{kSeparatedOpen, kDeepSeekCallsOpen};
+            const std::array<std::string_view, 2> opens{separated_open_, tags_.calls_open};
             if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
@@ -219,30 +213,31 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
             region_.clear();
             seeded_bytes_ = 0;
         }
-        const std::size_t close = pending_.find(kDeepSeekCallsClose);
+        const std::size_t close = pending_.find(tags_.calls_close);
         if (close == std::string::npos) {
-            const std::size_t hold = partial_suffix(pending_, kDeepSeekCallsClose);
+            const std::size_t hold = partial_suffix(pending_, tags_.calls_close);
             region_.append(pending_, 0, pending_.size() - hold);
             pending_.erase(0, pending_.size() - hold);
             return published;
         }
         region_.append(pending_, 0, close);
-        pending_.erase(0, close + kDeepSeekCallsClose.size());
+        pending_.erase(0, close + tags_.calls_close.size());
+        const std::array closes{tags_.param_close};
         const bool cut_short =
-            values_ == ValueReading::First && text_.cuts_value(region_, pending_, kValueTags.close);
+            values_ == ValueReading::First && text_.cuts_value(region_, pending_, closes);
         const CallBlockState state =
             cut_short ? CallBlockState::Malformed
                       : parse_deepseek_calls(region_, *contract_, {values_, CallTextEnd::Block},
-                                             calls_, diagnostics_);
+                                             calls_, diagnostics_, nullptr, tags_);
         if (state == CallBlockState::Open && values_ != ValueReading::First) {
-            region_.append(kDeepSeekCallsClose);
+            region_.append(tags_.calls_close);
             holds_close_ = true;
             continue;
         }
         in_block_    = false;
         holds_close_ = false;
         text_.close_call(state == CallBlockState::Read,
-                         std::string_view(region_).substr(seeded_bytes_), kDeepSeekCallsClose,
+                         std::string_view(region_).substr(seeded_bytes_), tags_.calls_close,
                          pending_, {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
@@ -256,7 +251,7 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_
             return parse_deepseek_calls(
                        region_, *contract_,
                        {values, ended_by_model ? CallTextEnd::Message : CallTextEnd::Cut}, calls_,
-                       diagnostics_, cut_from) == CallBlockState::Read;
+                       diagnostics_, cut_from, tags_) == CallBlockState::Read;
         };
         // After a cut, `pending_` begins the block's closing tag and is no text of its calls.
         if (ended_by_model) { region_.append(std::exchange(pending_, {})); }

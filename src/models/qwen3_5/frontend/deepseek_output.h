@@ -33,6 +33,7 @@ enum class CallBlockState : std::uint8_t;
 // The model writes its content right after it, so the token alone closes the reasoning.
 struct DeepSeekMarkers {
     std::int32_t think_close = -1; // </think>
+    bool infix = false;
 
     [[nodiscard]] static DeepSeekMarkers from(const Tokenizer& tokenizer);
 };
@@ -45,6 +46,17 @@ inline constexpr std::string_view kDeepSeekInvokeOpen     = "<｜DSML｜ invoke 
 inline constexpr std::string_view kDeepSeekInvokeClose    = "</｜DSML｜ invoke>";
 inline constexpr std::string_view kDeepSeekParameterOpen  = "<｜DSML｜ parameter name=\"";
 inline constexpr std::string_view kDeepSeekParameterClose = "</｜DSML｜ parameter>";
+
+// InfiX uses the same DSML argument types but joins the prefix directly to the tag.
+struct DsmlTags {
+    std::string_view calls_open, calls_close, invoke_open, invoke_close, param_open, param_close;
+};
+inline constexpr DsmlTags kDeepSeekTags{kDeepSeekCallsOpen, kDeepSeekCallsClose,
+                                       kDeepSeekInvokeOpen, kDeepSeekInvokeClose,
+                                       kDeepSeekParameterOpen, kDeepSeekParameterClose};
+inline constexpr DsmlTags kInfixTags{"<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>",
+                                    "<｜DSML｜invoke name=\"", "</｜DSML｜invoke>",
+                                    "<｜DSML｜parameter name=\"", "</｜DSML｜parameter>"};
 
 // Pulls DSML tool calls out of the content stream: text outside calls blocks is published as it
 // arrives (a possible opener's prefix is held back), each complete block becomes its structured
@@ -63,7 +75,8 @@ public:
         ToolCallParseDiagnostics diagnostics;
     };
 
-    explicit DeepSeekToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
+    explicit DeepSeekToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
+                                     DsmlTags tags = kDeepSeekTags);
 
     [[nodiscard]] std::string feed(std::string_view text);
     // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
@@ -71,6 +84,8 @@ public:
     [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
+    DsmlTags tags_;
+    std::string separated_open_;
     std::shared_ptr<const ToolCallOutputContract> contract_;
     CallText text_;
     std::string pending_;
@@ -94,7 +109,8 @@ private:
 [[nodiscard]] CallBlockState
 parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
                      CallReading reading, std::vector<GeneratedToolCall>& out,
-                     ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from = nullptr);
+                     ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from = nullptr,
+                     DsmlTags tags = kDeepSeekTags);
 
 // The DSML forms of tool_call_text_format and structured_tool_call_format (tool_call_parser.h),
 // XGrammar structural tags. The first is free text whose calls blocks follow the markup above,

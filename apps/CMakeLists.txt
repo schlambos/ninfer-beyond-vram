@@ -54,17 +54,17 @@ ninfer_app(ninfer-perplexity ninfer_app_perplexity BUILD_ID
   SOURCES perplexity/main.cpp perplexity/corpus.cpp perplexity/evaluation.cpp
   LIBRARIES ninfer_engine ninfer_product_logging ninfer_product_launch_config ninfer_product_hub
             ninfer::json)
-ninfer_app(ninfer-infix ninfer_app_infix
-  SOURCES infix-cli/main.cpp
-          ../src/models/infix_v1/config.cpp
-          ../src/models/infix_v1/model.cpp
-          ../src/models/infix_v1/executor.cpp
-          ../src/models/infix_v1/kernels.cu
-  LIBRARIES ninfer_artifact ${NINFER_CUBLAS_TARGET} ${NINFER_CUDART_TARGET})
+option(NINFER_INFIX_DEV_CLI "Build the InfiX raw-token and logits development runner" OFF)
+if(NINFER_INFIX_DEV_CLI)
+  add_executable(ninfer-infix infix-cli/main.cpp)
+  ninfer_internal_includes(ninfer-infix)
+  target_link_libraries(ninfer-infix PRIVATE ninfer_model_runtime)
+  ninfer_stage_runtime_dlls(ninfer-infix)
+endif()
 
 if(NINFER_MULTICALL)
   ninfer_finalize_bundle(ninfer-multicall)
-  foreach(name IN ITEMS ninfer ninfer-serve ninfer-calibrate ninfer-perplexity ninfer-infix)
+  foreach(name IN ITEMS ninfer ninfer-serve ninfer-calibrate ninfer-perplexity)
     add_custom_command(TARGET ninfer-multicall POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E create_symlink ninfer-multicall
               $<TARGET_FILE_DIR:ninfer-multicall>/${name})
