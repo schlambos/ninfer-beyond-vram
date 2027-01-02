@@ -129,6 +129,91 @@ a 512-token output budget produced the correct `3/10` in 309 tokens, including r
 (3.90 tok/s prefill, 2.72 tok/s decode). It added an explanation despite the fraction-only
 instruction. Both follow-up requests are excluded from the aggregates above.
 
+### Phase 2: tiered delivery, compact banks and long context
+
+Phase 2 keeps the same artifact and the same BF16 / FP32 / GGUF-MXFP4 precision, and changes how
+the routed experts reach the GPU. The configuration is the one in
+[InfiX-V1](models/infix-v1.md#serve-on-a-desktop-rtx-3090-with-64-gb-of-ram): a 49 GiB exclusive
+host tier seeded from a recorded routing profile, 32-slot compact banks for wide calls, a 33,792
+token context with bounded BF16 rings for the sliding-window layers, and plain decoding.
+
+| Prompt | Uncached / generated | Prefill tok/s | Decode tok/s | Result |
+|---|---:|---:|---:|---|
+| Arithmetic | 18 / 2 | 7.44 | 2.84 | `408` |
+| Multi-turn chat (Anthropic) | 32 / 3 | 10.5 | 3.8 | `OTIS` |
+| Python | 33 / 19 | 12.17 | 4.71 | Correct one-line odd-number filter |
+| Probability, thinking enabled | 35 / 160 | 10.98 | 5.19 | Reached the output limit before the answer |
+| Tool call | 293 / 45 | 37.66 | 3.54 | Parsed `get_weather` with `{"city":"Paris"}` |
+| Tool result | 32 / 49 | 11.07 | 4.09 | Used the supplied 11°C and light rain; 338 cached tokens |
+| Retrieval | 1,120 / 8 | 72.35 | 3.20 | Exact passcode `7F3Q-2291` in a 1,121-token prompt |
+
+Across the six OpenAI calls, 1,531 uncached tokens took 34.5 seconds to prefill
+(44.41 tok/s) and the 277 decode intervals took 61.2 seconds (4.53 tok/s), against 8.38 and
+2.71 tok/s in Phase 0. The seven requests together hit 204,042 of 980,720 expert routes
+(20.81%). The expert delivery counters recorded 424.39 GB of physical reads and 1.24 TB
+delivered to the GPU, against 745.40 GB and 1.55 TB.
+
+Repeating the probability question with a 512-token output budget produced `3/10` in 315
+tokens (10.70 tok/s prefill, 4.43 tok/s decode), again with an explanation. A retrieval
+prompt of 32,775 tokens returned the exact passcode `7F3Q-2291` in 687.2 seconds end to end
+(48.10 tok/s prefill, 1.20 tok/s decode).
+
+An `nsys` profile of the same Python request, before and after:
+
+| Measure | Phase 0 | Phase 2 |
+|---|---:|---:|
+| Wall time | 16.34 s | 6.98 s |
+| GPU kernel time | 6.18 s | 1.45 s |
+| Host-to-device copy time | 4.14 s | 4.45 s |
+| Overlap of kernels and copies | 0.27 s | 1.16 s |
+| CPU time | 29.8 s | 10.4 s |
+| NVMe read | 63.5 GB | 30.6 GB |
+| NVMe busy | 9.6 s | 4.5 s |
+| Expert routes already resident | 18.0% | 31.6% |
+
+The routed-expert kernels fell from 4.56 s to 0.48 s (`moe_gate_up_kernel`), 0.65 s to 0.24 s
+(`moe_down_kernel`) and 0.55 s to 0.27 s (`router_topk_kernel`). Host-to-device copies are now
+the largest single cost, at 113.3 GB delivered in 4.45 s.
+
+### Phase 2: speculation and CUDA graphs
+
+The DFlash2 sidecar, context-lookup drafting and CUDA graphs are implemented and measured. On
+this machine they are not deployed, because verification reads several times the experts of a
+plain step and expert delivery, not compute, sets the pace. Decode tok/s on four greedy
+prompts of 35 to 39 tokens:
+
+| Configuration | Python | Copy | Arithmetic | Reasoning (64 tokens) |
+|---|---:|---:|---:|---:|
+| Plain decoding | 4.70 | 4.51 | 2.79 | 4.79 |
+| CUDA graphs | 4.63 | 4.44 | 2.80 | 4.80 |
+| Context lookup only | 4.63 | 4.86 | 2.58 | 4.36 |
+| DFlash2 + lookup + graphs | 3.66 | 3.99 | 2.11 | 3.50 |
+
+DFlash2 accepted 13 of 18, 28 of 35 and 44 of 58 drafts on three of those prompts. Loading the
+drafter also costs 3.1 GiB of VRAM, which the expert cache gives up. Each figure is a single
+run; these short prompts vary by up to about 15% between runs of the same configuration.
+
+### Phase 2: exactness
+
+Greedy decoding on this family is not bit-reproducible, in either phase. Repeating one
+identical 64-token reasoning request three times in one Phase 0 process diverged at token 37 on
+two of the three runs; the Phase 2 build diverged at token 53 on one of three. Two Phase 2
+processes in the same configuration differ by up to 0.005 nats on 10 of 32 generated-token
+log-probabilities, with identical tokens.
+
+Every configuration produced identical token streams on the Python (19 tokens), copy (34) and
+arithmetic (3) prompts: the Phase 0 binary, plain decoding on the Phase 2 build, the
+speculative configuration and the deployed configuration. On the reasoning prompt all four
+diverged from one another after 37 to 53 tokens, and all reached the same answer.
+
+Teacher-forced scoring of the same 101-token sequence shows the Phase 2 kernels are not
+bit-identical to Phase 0: 67 of 100 scored positions differ, by up to 0.346 nats, with one
+position whose top candidate set differs. The fixed-order route sum and the parallel router
+replace Phase 0's atomic accumulation, which changes the last bits. Verification rounds and
+CUDA graphs each differ from plain decoding on the same build by up to 0.093 and 0.055 nats.
+All three kept the greedy tokens of every prompt measured, but none is bit-exact, so the
+deployed configuration uses plain decoding only.
+
 ## Contributor-tested — Desktop RTX 3070 8 GB
 
 Contributor-tested on a desktop RTX 3070 8 GB (`sm_86`), AMD Ryzen 7 7800X3D (Zen 4 AVX-512),
