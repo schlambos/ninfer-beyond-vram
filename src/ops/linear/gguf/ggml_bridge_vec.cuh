@@ -1769,13 +1769,14 @@ private:
 };
 
 // The staged shape of a call of `columns` columns: {rows a warp, warps a block}.
-// The automatic 248,320 x 2,048 head route uses 4 x 4 from two columns: real-tensor
-// sm_75 measurements at T = 2 and 3 beat 2 x 1, while T = 1, wider calls and every
-// other geometry retain the established default. Explicit schedules and grouped products are unchanged.
+// The automatic 248,320 x 2,048 head route uses 4 x 4 across T = 1..3 (and T >= 4 via the
+// default below): real-tensor sm_75 measurements on Quadro RTX 3000 (30 SMs) show 4 x 4 beats
+// 2 x 1 at T = 1 (+2.9%), T = 2 (+4.3%), and T = 3 (+5.4%), bit-exact. Explicit schedules and
+// grouped products are unchanged.
 inline std::pair<int, int> q6k_staged_shape(const Q6kSchedule& sc, int columns,
                                             int rows = 0, int k = 0) {
     if (sc.rows != 0) { return {sc.rows, sc.warps}; }
-    if (sc.automatic && rows == 248320 && k == 2048 && (columns == 2 || columns == 3)) {
+    if (sc.automatic && rows == 248320 && k == 2048 && columns >= 1 && columns <= 3) {
         return {4, 4};
     }
     return columns >= 4 ? std::pair<int, int>{4, 4} : std::pair<int, int>{2, 1};
@@ -3856,7 +3857,7 @@ inline constexpr int kDownSlots = kDecodeTokens * 10;
 // optional direct __ldg middles (zero-middles SMEM -> 3-8 blocks/SM, 50-67% occupancy vs 31%),
 // uint2 codebook copy, and dynamic records sized to p.slots. Fixed-point unsigned long long totals
 // preserve exact bit equality (memcmp == 0).
-template <ggml_type type, int T, int W, int DownWarps, bool SmemMiddles>
+template <ggml_type type, int T, int W, int DownWarps, bool SmemMiddles, bool Strip4 = false>
 __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
     const bool scaled       = kMoeDecodeScaled<type> && p.scales != nullptr;
@@ -3969,13 +3970,14 @@ __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kern
         if (i == 0 && unit > begin) { add(unit / experts - 1); }
         const MoeDecodeRecord& record = records[listed[i]];
         const int n                   = record.n;
-        const auto run = [&]<int C>() {
+        const auto run = [&]<int C>(int c0) {
+            const int m = min(C, n - c0);
             int4 v0[C], v1[C];
             half2 d[C];
             int qs_sum[C];
 #pragma unroll
             for (int j = 0; j < C; ++j) {
-                const int pair = record.pairs[min(j, n - 1)];
+                const int pair = record.pairs[c0 + min(j, m - 1)];
                 if constexpr (SmemMiddles) {
                     const auto* q = reinterpret_cast<const int4*>(middles + pair * W + 32 * s);
                     v0[j]     = q[0];
@@ -4006,23 +4008,32 @@ __launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kern
             constexpr int kEach = kLanes / (kOwn * C);
             const int own = part / kEach, j = own % C;
             __syncwarp();
-            if (part % kEach == 0 && j < n) {
-                const int pair    = record.pairs[j];
+            if (part % kEach == 0 && j < m) {
+                const int pair    = record.pairs[c0 + j];
                 const float value = scaled ? total * p.scales[3 * record.expert + 2] : total;
                 totals[warp][half + kHalves * (own / C)][pair / p.per_token] +=
                     static_cast<unsigned long long>(fixed_product(value, weights[pair]));
             }
         };
-        if constexpr (T > 1) {
-            if (n == 1) { run.template operator()<1>(); continue; }
+        if constexpr (Strip4 && T > 4) {
+            for (int c0 = 0; c0 < n; c0 += 4) {
+                const int m = min(4, n - c0);
+                if (m == 1) { run.template operator()<1>(c0); continue; }
+                if (m == 2) { run.template operator()<2>(c0); continue; }
+                run.template operator()<4>(c0);
+            }
+        } else {
+            if constexpr (T > 1) {
+                if (n == 1) { run.template operator()<1>(0); continue; }
+            }
+            if constexpr (T > 2) {
+                if (n == 2) { run.template operator()<2>(0); continue; }
+            }
+            if constexpr (T > 4) {
+                if (n <= 4) { run.template operator()<4>(0); continue; }
+            }
+            run.template operator()<T>(0);
         }
-        if constexpr (T > 2) {
-            if (n == 2) { run.template operator()<2>(); continue; }
-        }
-        if constexpr (T > 4) {
-            if (n <= 4) { run.template operator()<4>(); continue; }
-        }
-        run.template operator()<T>();
     }
     add((end - 1) / experts);
 }
@@ -4598,7 +4609,32 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
         if (facts.cc == 890 || facts.cc == 750) {
             const std::size_t rec_bytes =
                 ((std::size_t(args.slots) * sizeof(MoeDecodeRecord) + 15) / 16) * 16;
-            const auto k = moe_decode_down_rows_sm89_kernel<type, T, W, 8, false>;
+            static const bool strip4_t8 = [] {
+                const char* v = std::getenv("NINFER_DOWN_STRIP4_T8");
+                return !v || std::atoi(v) != 0;
+            }();
+            if constexpr (T > 4) {
+                if (facts.cc == 750 && strip4_t8) {
+                    const auto k = moe_decode_down_rows_sm89_kernel<type, T, W, 8, false, true>;
+                    static const int per_sm = [&] {
+                        int blocks = 0;
+                        const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &blocks, k, 8 * 32, int(sizeof(MoeDecodeRecord) * kDownSlots));
+                        return err == cudaSuccess && blocks > 0 ? blocks : 2;
+                    }();
+                    constexpr bool kAllow3WavesStrip =
+                        (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS ||
+                         type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S ||
+                         type == GGML_TYPE_IQ3_XXS);
+                    const int waves =
+                        (kAllow3WavesStrip && args.per_token > 1 && per_sm >= 3) ? 3 : 2;
+                    ninfer::pdl::launch_arch(waves * facts.sm_count, 8 * 32, rec_bytes, stream, k,
+                                             args);
+                    check(cudaGetLastError(), "moe decode down sm75 strip4 launch");
+                    return;
+                }
+            }
+            const auto k = moe_decode_down_rows_sm89_kernel<type, T, W, 8, false, false>;
             static const int per_sm = [&] {
                 int blocks = 0;
                 const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
