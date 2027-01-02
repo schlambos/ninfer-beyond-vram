@@ -1477,10 +1477,20 @@ struct Qwen4ExpCore::Impl {
           limit_verification_columns(options.speculative.backend == SpeculativeBackend::DMtp ||
                                      (options.speculative.backend == SpeculativeBackend::Mtp &&
                                       options.expert_residency == ExpertResidency::Device)),
-          round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
-                                options.expert_residency == ExpertResidency::Device
-                            ? 8
-                            : 0),
+          round_columns([&] {
+              if (const char* v = std::getenv("NINFER_BATCH_ROUND_COLS")) {
+                  return static_cast<std::uint32_t>(std::max(0, std::atoi(v)));
+              }
+              if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                  options.expert_residency == ExpertResidency::Device) {
+                  return 8U;
+              }
+              if (options.speculative.backend == SpeculativeBackend::Mtp &&
+                  options.expert_residency != ExpertResidency::Device) {
+                  return 8U;
+              }
+              return 0U;
+          }()),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
@@ -4137,8 +4147,11 @@ struct Qwen4ExpCore::Impl {
             const auto width = round_tokens / static_cast<std::uint32_t>(b);
             return width > 1 ? std::min(widest, width - 1) : 0;
         }
-        const auto width = b > 1 ? round_columns / static_cast<std::uint32_t>(b) : 0;
-        return width > 1 ? std::min(widest, width - 1) : widest;
+        if (b > 1 && round_columns != 0) {
+            const auto width = round_columns / static_cast<std::uint32_t>(b);
+            return width > 1 ? std::min(widest, width - 1) : 0U;
+        }
+        return widest;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, one token
