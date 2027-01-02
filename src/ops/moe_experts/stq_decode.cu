@@ -18,6 +18,8 @@
 #include <orbitquant/stq_tile.cuh>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -1356,8 +1358,24 @@ void stq_decode_up_streaming(const GgufMoeDecode& state, const std::int32_t* ids
     c.top      = state.top;
     c.pairs    = state.tokens * state.top;
     c.missing  = true;
-    // 82 persistent CTAs (1 per RTX 3090 SM; avoids sm_86 block-scheduling starvation on slow BG6).
-    pdl::launch_arch(dim3(82), kUpWarps * 32, 0, stream,
+    // 1 persistent CTA per SM (avoids sm_86 block-scheduling starvation on slow BG6 without
+    // oversubscribing smaller GPUs such as 46-SM RTX 3070 or 36-SM RTX 4070 Laptop).
+    static std::array<std::atomic<int>, 16> cached_sms{};
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        if (dev >= 0 && dev < int(cached_sms.size())) {
+            sms = cached_sms[std::size_t(dev)].load(std::memory_order_relaxed);
+            if (sms <= 0 &&
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                sms > 0) {
+                cached_sms[std::size_t(dev)].store(sms, std::memory_order_relaxed);
+            }
+        } else {
+            (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        }
+    }
+    if (sms <= 0) { sms = 82; }
+    pdl::launch_arch(dim3(unsigned(sms)), kUpWarps * 32, 0, stream,
                      state.tokens == 1 ? stq_decode_up_streaming_kernel<1>
                                        : stq_decode_up_streaming_kernel<kColumns>,
                      c, sync);
