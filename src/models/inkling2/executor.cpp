@@ -399,7 +399,19 @@ struct Executor::Impl {
     DeviceBuffer d_lanes; // a sealed run's: 0, 1, ..., the sequences
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
+    std::uint32_t base_logit_rows   = 0;
     DeviceBuffer logits_bf16;
+    DeviceBuffer score_logits_bf16;
+    std::uint32_t score_logits_rows = 0;
+    std::uint32_t last_logit_rows   = 0;
+    // Prefill head aliasing (generalized from muse_glimmer/executor.cpp + Strata pf_alias.hpp):
+    // fixed-VA pinned backup of output_head so wide prefills (> kHeadAliasMinTokens) can reuse
+    // head.qdata's VRAM for span call buffers or tight-VRAM prefill scratch, restoring once before
+    // any head read.
+    std::unique_ptr<PinnedHostBuffer> head_backup;
+    std::size_t head_alias_bytes = 0;
+    bool head_dirty              = false;
+    static constexpr int kHeadAliasMinTokens = 512;
     GrowableRegion workspace_region;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes        = 0;
@@ -681,11 +693,18 @@ struct Executor::Impl {
             } else if (p.full && kvfmt.quantized()) {
                 // One code and one scale area per plane; a row is one head's whole block of
                 // slots (the F16 caches' row shape), position_bytes one slot's codes or scales.
+                // Align growing code head strides to whole 2 MiB VMM granules so heads never
+                // straddle granule boundaries (saves up to ~192 MiB at 65K on 131K context).
+                const std::size_t g = grows ? vmm::granularity(device_id) : 0;
                 const auto area = [&](KvCoding coding) {
                     const std::size_t code  = std::size_t(kv_code_bytes(coding));
                     const std::size_t scale = std::size_t(kv_scale_bytes(coding));
-                    KvArea codes(std::size_t(sequences), kv_heads,
-                                 std::size_t(p.slots) * code, code, grows, device_id);
+                    const std::size_t code_row =
+                        (g != 0 && g >= code && g % code == 0)
+                            ? round_up(std::size_t(p.slots) * code, g)
+                            : std::size_t(p.slots) * code;
+                    KvArea codes(std::size_t(sequences), kv_heads, code_row, code, grows,
+                                 device_id);
                     kv_bytes += codes.bytes;
                     KvArea scales(std::size_t(sequences), kv_heads,
                                   std::size_t(p.slots) * scale, scale, grows, device_id);
@@ -699,6 +718,14 @@ struct Executor::Impl {
                 p.v_codes   = std::move(v.first);
                 p.v_scales  = std::move(v.second);
             } else {
+                if (grows) {
+                    const std::size_t g = vmm::granularity(device_id);
+                    if (g != 0 && g >= row_f16 && g % row_f16 == 0) {
+                        p.slots       = int(round_up(std::size_t(p.slots), g / row_f16));
+                        p.head_stride = std::int64_t(p.slots) * kD;
+                        p.seq_stride  = p.head_stride * kv_heads;
+                    }
+                }
                 for (KvArea* area : {&p.k, &p.v}) {
                     *area = KvArea(std::size_t(sequences), kv_heads,
                                    std::size_t(p.head_stride) * sizeof(__half), row_f16, grows,
@@ -778,9 +805,11 @@ struct Executor::Impl {
             d_lanes = DeviceBuffer(lanes.size() * 4);
             d_lanes.copy_from_host(lanes.data(), lanes.size() * 4);
         }
-        h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
-        staged      = std::make_unique<CudaCompletionEvent>(device);
-        logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
+        h_staging       = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
+        staged          = std::make_unique<CudaCompletionEvent>(device);
+        base_logit_rows = std::clamp<std::uint32_t>(
+            std::max<std::uint32_t>(options.sequences, verify_drafts + 1), 1U, kMaxLogitRows);
+        logits_bf16 = DeviceBuffer(std::size_t(vocab) * base_logit_rows * 2);
         if (cd_logits) {
             cd_reference_logits = DeviceBuffer(std::size_t(vocab) * kHeadRows * 2);
             cd_lane_omega       = DeviceBuffer(sizeof(float));
@@ -803,6 +832,7 @@ struct Executor::Impl {
         kv_fixed = kv_bytes;
         if (growing) {
             for (KvArea* area : sequence_areas) { kv_fixed -= area->bytes; }
+            kv_bytes = kv_fixed + unbacked();
         }
         kv_backed = kv_fixed;
         if (paged) { build_pool(); }
@@ -851,8 +881,50 @@ struct Executor::Impl {
         if (options.dspine || options.dflash2 || options.eagle3) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
+        plan_head_alias();
         plan_guess();
         plan_ahead();
+    }
+
+    void plan_head_alias() {
+        if (const char* v = std::getenv("NINFER_PREFILL_HEAD_ALIAS"); v && v[0] == '0') {
+            return;
+        }
+        if (model.expert_parallel() || options.sequences != 1 || rotated != nullptr || cd_logits ||
+            !is_gguf(head.qtype) || head.qdata == nullptr || head.qdata == embedding.qdata) {
+            return;
+        }
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, head.qdata) != cudaSuccess ||
+            attr.type != cudaMemoryTypeDevice) {
+            (void)cudaGetLastError();
+            return;
+        }
+        const std::size_t bytes = std::size_t(head_tiles.n) * row_bytes(head_tiles);
+        if (bytes < (std::size_t(64) << 20)) { return; }
+        head_backup = std::make_unique<PinnedHostBuffer>(bytes);
+        CUDA_CHECK(cudaMemcpyAsync(head_backup->data(), head.qdata, bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        head_alias_bytes = bytes;
+        std::fprintf(stderr,
+                     "inkling2 placement: prefill head alias %.1f MiB armed (fixed-VA backup, "
+                     "gate > %d fresh tokens)\n",
+                     double(bytes) / 1048576.0, kHeadAliasMinTokens);
+    }
+
+    void ensure_head_valid() {
+        if (!head_dirty) { return; }
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(head.qdata), head_backup->data(),
+                                   head_alias_bytes, cudaMemcpyHostToDevice, stream));
+        head_dirty = false;
+    }
+
+    void restore_head_on_error() noexcept {
+        if (!head_dirty) { return; }
+        (void)cudaMemcpy(const_cast<void*>(head.qdata), head_backup->data(), head_alias_bytes,
+                         cudaMemcpyHostToDevice);
+        head_dirty = false;
     }
 
     // The weight read-ahead of narrow decode calls over GGUF rows, with device experts on one
@@ -1240,6 +1312,7 @@ struct Executor::Impl {
         };
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
+            ensure_head_valid();
             // The vector kernel reads the scored rows, the matrix kernel whole 128-row tiles into
             // a plane whose scored rows are then copied out; the padding rows become zero.
             const int n             = x.ne[1];
@@ -1435,6 +1508,12 @@ struct Executor::Impl {
             c.full         = dc.full_attention[i];
             c.slots        = c.full ? global_slots : ring;
             c.ring         = c.full ? 0 : ring;
+            if (growing && c.full) {
+                const std::size_t g = vmm::granularity(device_id);
+                if (g != 0 && g >= row_f16 && g % row_f16 == 0) {
+                    c.slots = int(round_up(std::size_t(c.slots), g / row_f16));
+                }
+            }
             c.head_stride  = std::int64_t(c.slots) * kD;
             c.seq_stride   = c.head_stride * kv_heads;
             for (KvArea* area : {&c.k, &c.v}) {
@@ -1751,6 +1830,7 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 draft: a block needs a committed token before it "
                                         "and room in the context");
         }
+        ensure_head_valid();
         back(sequence, first + std::uint32_t(b));
         std::vector<std::int32_t> tokens(b, 0), pos(b), seq(b, std::int32_t(sequence));
         tokens[0] = anchor;
@@ -1817,16 +1897,17 @@ struct Executor::Impl {
         return mb;
     }
 
-    void ensure_wide_workspace(std::size_t target_bytes) {
-        if (!workspace_elastic) { return; }
+    bool ensure_wide_workspace(std::size_t target_bytes, bool allow_fail = false) {
+        if (!workspace_elastic) { return true; }
         target_bytes = std::clamp(
             workspace_granule != 0 ? round_up(target_bytes, workspace_granule) : target_bytes,
             decode_workspace_bytes, workspace_bytes);
-        if (target_bytes == workspace_mapped_bytes) { return; }
+        if (target_bytes == workspace_mapped_bytes) { return true; }
         if (target_bytes > workspace_mapped_bytes) {
             if (delivery) { delivery->settle(); }
             CUDA_CHECK(ninfer::wait_for_stream(stream));
             const std::size_t extra = target_bytes - workspace_mapped_bytes;
+            const vmm::GranuleExchange exchange(device.rank(0).device);
             if (delivery) {
                 if (const std::size_t lack = loan_lack(extra, launch_reserve())) {
                     delivery->make_room(lack);
@@ -1835,29 +1916,36 @@ struct Executor::Impl {
             if (!workspace_region.map(workspace_mapped_bytes, extra, stream)) {
                 if (delivery) { delivery->make_room(extra + (32u << 20)); }
                 if (!workspace_region.map(workspace_mapped_bytes, extra, stream)) {
+                    if (allow_fail) {
+                        if (delivery) { (void)delivery->grow_cache(); }
+                        return false;
+                    }
                     throw InsufficientMemory("Inkling 2: cannot map wide prefill workspace");
                 }
             }
             workspace_mapped_bytes = target_bytes;
-        } else {
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            workspace_region.unmap(target_bytes, workspace_mapped_bytes - target_bytes);
-            workspace_mapped_bytes = target_bytes;
-            if (delivery) { (void)delivery->grow_cache(); }
+            return true;
         }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const vmm::GranuleExchange exchange(device.rank(0).device);
+        workspace_region.unmap(target_bytes, workspace_mapped_bytes - target_bytes);
+        workspace_mapped_bytes = target_bytes;
+        if (delivery) { (void)delivery->grow_cache(); }
+        return true;
     }
 
     struct WideScratchGuard {
         Impl& impl;
         std::size_t prev = 0;
         bool owns = false;
-        WideScratchGuard(Impl& i, int tokens) : impl(i) {
+        bool ok   = true;
+        WideScratchGuard(Impl& i, int tokens, bool allow_fail = false) : impl(i) {
             if (i.workspace_elastic && tokens > i.decode_rows()) {
                 const std::size_t need = i.plan_workspace_for(std::size_t(tokens));
                 if (need > i.workspace_mapped_bytes) {
                     prev = i.workspace_mapped_bytes;
-                    impl.ensure_wide_workspace(need);
-                    owns = true;
+                    ok   = impl.ensure_wide_workspace(need, allow_fail);
+                    owns = ok;
                 }
             }
         }
@@ -2095,9 +2183,16 @@ struct Executor::Impl {
 
     [[nodiscard]] std::size_t unbacked() const {
         if (paged) { return 0; } // the pool's pages are committed, not reserved
+        const auto max_tile = std::uint32_t(round_up(options.max_context, 256));
         std::size_t bytes = 0;
         for (const KvArea* area : sequence_areas) {
-            if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
+            if (!area->region) { continue; }
+            std::size_t max_physical = 0;
+            for (std::size_t o = 0; o < options.sequences; ++o) {
+                max_physical += reach(*area, o, max_tile);
+            }
+            const std::size_t cap = std::min(area->region.bytes(), max_physical);
+            if (cap > area->region.mapped_bytes()) { bytes += cap - area->region.mapped_bytes(); }
         }
         return bytes;
     }
@@ -2230,8 +2325,12 @@ struct Executor::Impl {
         }
         if (!growing) { return; }
         const auto slots = std::uint32_t(round_up(end, 256));
-        std::size_t need = 0;
-        for (const KvArea* area : sequence_areas) { need += missing(*area, sequence, slots); }
+        const auto remaining_need = [&] {
+            std::size_t total = 0;
+            for (const KvArea* area : sequence_areas) { total += missing(*area, sequence, slots); }
+            return total;
+        };
+        std::size_t need = remaining_need();
         const auto apply = [&] {
             bool ok = true;
             for (KvArea* area : sequence_areas) { ok = ok && extend(*area, sequence, slots); }
@@ -2246,6 +2345,7 @@ struct Executor::Impl {
             delivery->make_room(lack);
         }
         while (!apply()) {
+            need = remaining_need();
             if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
                 throw InsufficientMemory("Inkling 2: no device memory left to grow the KV cache "
@@ -2534,15 +2634,18 @@ struct Executor::Impl {
                                                           {&shape, 1}, 1, int(t)));
             }
         }
+        const int head_r = std::clamp<int>(
+            std::max<int>(int(t), options.dspark ? int(model.dspark_config()->block_size) : 1), 1,
+            kHeadRows);
         if (!rotated && head_tiles.qtype != QType::BF16) {
             const ops::detail::GgufShape hs{head_tiles.qtype, head_tiles.n, head_tiles.k};
             gguf_scratch = std::max(
-                gguf_scratch, ops::detail::gguf_project_workspace_bytes({&hs, 1}, 1, kHeadRows));
+                gguf_scratch, ops::detail::gguf_project_workspace_bytes({&hs, 1}, 1, head_r));
         }
         gguf_scratch += round_up(t * bf16_plane * 4, kAlign);
         if (rotated) {
             // The head's calls also bring their product's k-slice sums (head_logits).
-            gguf_scratch = std::max(gguf_scratch, rotated->workspace_bytes(int(t), kHeadRows) +
+            gguf_scratch = std::max(gguf_scratch, rotated->workspace_bytes(int(t), head_r) +
                                                       round_up(product_split_floats() * 4, kAlign));
         }
         std::size_t bytes = 0;
@@ -2589,9 +2692,9 @@ struct Executor::Impl {
         add(3 * t * rank * 4);
         add(2 * 3 * t * h * 4);
         // The head runs after the final layer has released its expert scratch.
-        const std::size_t plane = round_up(std::size_t(kHeadRows) * head_tiles.n * 4, kAlign);
-        add(kHeadRows * h * 2);
-        if (cd_logits) { add(ops::loop_cd_logits_workspace_bytes(kHeadRows)); }
+        const std::size_t plane = round_up(std::size_t(head_r) * head_tiles.n * 4, kAlign);
+        add(std::size_t(head_r) * h * 2);
+        if (cd_logits) { add(ops::loop_cd_logits_workspace_bytes(head_r)); }
         std::size_t moe = 0;
         {
             const std::size_t pairs = t * config.top_k_experts;
@@ -3001,6 +3104,7 @@ struct Executor::Impl {
 
     // The head of the BF16 rows x [n][H] into FP32 [n][stride].
     void head_f32(const Tensor& x, float* out, int stride) {
+        ensure_head_valid();
         if (!rotated) {
             project_f32(x, head_tiles, out, stride);
             return;
@@ -3655,8 +3759,10 @@ struct Executor::Impl {
                         : static_cast<std::uint8_t*>(scales.p);
                 plane.code_row  = kv_code_bytes(coding);
                 plane.scale_row = kv_scale_bytes(coding);
-                plane.code_head  = std::int64_t(kvp.slots) * plane.code_row;
-                plane.scale_head = std::int64_t(kvp.slots) * plane.scale_row;
+                plane.code_head = (paged && vp.full) ? std::int64_t(kvp.slots) * plane.code_row
+                                                     : std::int64_t(codes.row_bytes);
+                plane.scale_head = (paged && vp.full) ? std::int64_t(kvp.slots) * plane.scale_row
+                                                      : std::int64_t(scales.row_bytes);
                 plane.code_seq  = plane.code_head * kv_heads;
                 plane.scale_seq = plane.scale_head * kv_heads;
                 plane.coding    = coding;
@@ -4396,6 +4502,7 @@ struct Executor::Impl {
     // The head of the last `rows` of t <= kMaxVectorColumns final-normed q8_1 rows into columns
     // [0, rows) of `out`.
     void head_logits_q8(const Q8Act& x, int t, int rows, __nv_bfloat16* out) {
+        ensure_head_valid();
         const float cap = config.logit_softcap;
         if (divided_head) {
             std::vector<cudaStream_t> streams{stream};
@@ -4438,7 +4545,7 @@ struct Executor::Impl {
     // LoopCD-Logits the reference coda of every call, and the combination.
     void finish_logits(std::span<Call> calls, int rows) {
         const Call& last = calls.back();
-        if (rows > 0) { final_head(last, rows, 0, rows, logits_out()); }
+        if (rows > 0) { final_head(last, rows, 0, rows, ensure_logits_out(std::uint32_t(rows))); }
         if (!cd_logits) { return; }
         reference_coda(calls);
         combine_reference(rows, [&](__nv_bfloat16* out, int at, int n) {
@@ -4446,8 +4553,36 @@ struct Executor::Impl {
         });
     }
 
+    __nv_bfloat16* ensure_logits_out(std::uint32_t rows) {
+        last_logit_rows = rows;
+        if (rows <= base_logit_rows) { return static_cast<__nv_bfloat16*>(logits_bf16.p); }
+        if (rows > score_logits_rows) {
+            const std::size_t need = std::size_t(vocab) * rows * 2;
+            if (delivery && growing) {
+                const vmm::GranuleExchange exchange(device.rank(0).device);
+                if (const std::size_t lack = loan_lack(need, launch_reserve())) {
+                    delivery->make_room(lack);
+                }
+            }
+            score_logits_bf16 = DeviceBuffer(need);
+            score_logits_rows = rows;
+        }
+        return static_cast<__nv_bfloat16*>(score_logits_bf16.p);
+    }
+
+    void release_score_logits() {
+        if (!score_logits_bf16.p) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        score_logits_bf16 = DeviceBuffer{};
+        score_logits_rows = 0;
+        if (delivery && growing) { (void)delivery->grow_cache(); }
+    }
+
     [[nodiscard]] __nv_bfloat16* logits_out() const {
-        return static_cast<__nv_bfloat16*>(logits_bf16.p);
+        return static_cast<__nv_bfloat16*>(
+            (last_logit_rows > base_logit_rows && score_logits_bf16.p != nullptr)
+                ? score_logits_bf16.p
+                : logits_bf16.p);
     }
 
     // ---- LoopCD-Logits ----------------------------------------------------------------------------
@@ -4487,6 +4622,78 @@ struct Executor::Impl {
         CUDA_CHECK(cudaStreamWaitEvent(stream, guess_done, 0));
     }
 
+    // Runs a single chunk of `tokens` using head.qdata as the temporary prefill workspace
+    // (fixed-VA prefill head aliasing) when VRAM is too tight for workspace_region to expand.
+    void forward_head_aliased_chunk(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                                    std::uint32_t logit_rows, std::uint32_t state_at) {
+        const int t = int(tokens.size());
+        const std::uint32_t first = positions[sequence];
+        SweepScope sweep_scope(
+            *this, delivery && delivery->mini_bank_slots() > 0 && t > CpuExperts::kMaxTokens,
+            t > 256);
+        std::vector<std::int32_t> pos(t);
+        for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
+        stage(tokens, pos, {});
+        auto saved_ws = std::move(workspace);
+        head_dirty    = true;
+        try {
+            workspace = std::make_unique<WorkspaceArena>(
+                DeviceSpan{const_cast<void*>(head.qdata), head_alias_bytes});
+            workspace->reset();
+            auto scope = workspace->scope();
+            Call c;
+            c.t              = t;
+            c.q8             = t <= gguf::kMaxVectorColumns && !bf16_rows;
+            c.chunk          = true;
+            c.sequence       = sequence;
+            c.first          = int(first);
+            c.kept           = t;
+            c.rows.positions = static_cast<const std::int32_t*>(d_positions.p);
+            c.rows.sequence  = int(sequence);
+            c.rows.tokens    = t;
+            c.rows.chunk     = true;
+            c.rows.first     = int(first);
+            const std::int64_t tap_end =
+                state_at == 0 ? std::int64_t(first) + c.kept : std::int64_t(state_at);
+            const int tap_first =
+                !spine
+                    ? c.kept
+                    : int(std::clamp<std::int64_t>(
+                          tap_end - std::int64_t(spine->window()) - std::int64_t(first), 0, c.kept));
+            const int tap_rows = c.kept - tap_first;
+            c.plane            = std::int64_t(t) * hidden;
+            c.spark_rows       = c.kept;
+            run_with_taps(c, {}, tap_first, tap_rows);
+            if (tap_rows > 0) {
+                spine->commit(spine->lane(sequence), first + std::uint32_t(tap_first), 0,
+                              std::uint32_t(tap_rows), stream);
+            }
+            if (logit_rows > 0) {
+                saved_ws->reset();
+                auto out_scope     = saved_ws->scope();
+                const std::size_t bytes = std::size_t(logit_rows) * hidden * 2;
+                auto* saved_x = static_cast<__nv_bfloat16*>(saved_ws->alloc_bytes(bytes).data);
+                if (c.q8) {
+                    // For tiny t <= 8 fallback, we never reach head_aliased_chunk (decode_ws fits).
+                    throw std::logic_error("inkling2: unexpected q8 head-aliased chunk");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(saved_x,
+                                           c.ffn_bf16 + std::int64_t(t - int(logit_rows)) * hidden,
+                                           bytes, cudaMemcpyDeviceToDevice, stream));
+                workspace = std::move(saved_ws);
+                ensure_head_valid();
+                head_logits(saved_x, int(logit_rows), ensure_logits_out(logit_rows));
+            } else {
+                workspace = std::move(saved_ws);
+            }
+        } catch (...) {
+            if (saved_ws) { workspace = std::move(saved_ws); }
+            restore_head_on_error();
+            throw;
+        }
+        stand(sequence, first + std::uint32_t(t));
+    }
+
     // ---- Prompt chunks ---------------------------------------------------------------------------
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -4519,7 +4726,45 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
-        WideScratchGuard wsg(*this, t);
+        const bool can_subchunk = !branching && images.empty() && t > decode_rows();
+        WideScratchGuard wsg(*this, t, /*allow_fail=*/can_subchunk);
+        if (!wsg.ok) {
+            // Tight VRAM (e.g. 100K-131K context on 6 GiB): first try fixed-VA prefill head
+            // aliasing (using head.qdata's VRAM directly), else step down sub-chunk size.
+            if (head_alias_bytes > 0 && logit_rows <= std::uint32_t(decode_rows())) {
+                int sub_t = 0;
+                for (const int cand : {t, 512, 256, 128, 64, 32, 16}) {
+                    if (cand <= t && cand > gguf::kMaxVectorColumns &&
+                        plan_workspace_for(std::size_t(cand)) <= head_alias_bytes) {
+                        sub_t = cand;
+                        break;
+                    }
+                }
+                if (sub_t > 0) {
+                    for (int at = 0; at < t; at += sub_t) {
+                        const int n = std::min(sub_t, t - at);
+                        const std::uint32_t lr = (at + n == t) ? logit_rows : 0U;
+                        forward_head_aliased_chunk(sequence, tokens.subspan(std::size_t(at), std::size_t(n)),
+                                                   lr, state_at);
+                    }
+                    return;
+                }
+            }
+            for (const int cand : {512, 256, 128, 64, 32, 16, decode_rows()}) {
+                if (cand >= t) { continue; }
+                const std::size_t need = plan_workspace_for(std::size_t(cand));
+                if (need <= workspace_mapped_bytes || ensure_wide_workspace(need, true)) {
+                    for (int at = 0; at < t; at += cand) {
+                        const int n = std::min(cand, t - at);
+                        const std::uint32_t lr = (at + n == t) ? logit_rows : 0U;
+                        forward(sequence, tokens.subspan(std::size_t(at), std::size_t(n)), lr, {},
+                                0, {}, state_at);
+                    }
+                    return;
+                }
+            }
+            throw InsufficientMemory("Inkling 2: cannot map wide prefill workspace");
+        }
         SweepScope sweep_scope(*this, delivery && delivery->mini_bank_slots() > 0 && t > CpuExperts::kMaxTokens,
                                t > 256);
         std::vector<std::int32_t> pos(t), starts;
@@ -4584,7 +4829,7 @@ struct Executor::Impl {
                 }
             };
             gather();
-            head_logits(rows, int(logit_rows), logits_out());
+            head_logits(rows, int(logit_rows), ensure_logits_out(logit_rows));
             if (cd_logits) {
                 reference_coda({&c, 1});
                 gather();
@@ -4621,37 +4866,74 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
-        WideScratchGuard wsg(*this, int(options.prefill_chunk));
+        WideScratchGuard wsg(*this, int(options.prefill_chunk), /*allow_fail=*/true);
+        if (!wsg.ok) {
+            const std::size_t half = half_span(std::size_t(n), std::size_t(c));
+            if (score.take != nullptr) {
+                if (half == 0) {
+                    score_chunks(sequence, tokens, score);
+                    return;
+                }
+                forward_span(sequence, tokens.first(half), 0, score);
+                forward_span(sequence, tokens.subspan(half), 0, score.from(half));
+                return;
+            }
+            forward(sequence, tokens.first(half), 0);
+            forward(sequence, tokens.subspan(half), logit_rows);
+            return;
+        }
         SweepScope sweep_scope(*this, delivery && delivery->mini_bank_slots() > 0, true);
         GrowableRegion borrowed;
         const SpanGuard guard{delivery.get(), borrowed, stream};
+        const std::size_t num_calls = std::size_t((n + c - 1) / c);
+        std::size_t head_calls      = 0;
+        std::size_t rem_span_bytes  = span_buffers(std::size_t(n));
         if (span_borrow) {
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
-            if (!borrowed) {
-                // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
-                // whose buffers it may lend, down to chunk by chunk, which compute the same bits.
-                const std::size_t half = half_span(std::size_t(n), std::size_t(c));
-                if (score.take != nullptr) {
-                    if (half == 0) {
-                        score_chunks(sequence, tokens, score);
+            if (head_alias_bytes > 0 && n > kHeadAliasMinTokens && score.take == nullptr &&
+                !cd_logits) {
+                std::size_t used = 0;
+                for (std::size_t k = 0; k < num_calls; ++k) {
+                    const int ct = std::min(c, n - int(k) * c);
+                    const std::size_t cb = call_bytes(ct);
+                    if (used + cb > head_alias_bytes) { break; }
+                    used += cb;
+                    ++head_calls;
+                }
+                rem_span_bytes = rem_span_bytes > used ? rem_span_bytes - used : 0;
+            }
+            if (rem_span_bytes > 0) {
+                borrowed = borrow_span(*delivery, rem_span_bytes, launch_reserve());
+                if (!borrowed) {
+                    // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
+                    // whose buffers it may lend, down to chunk by chunk, which compute the same bits.
+                    const std::size_t half = half_span(std::size_t(n), std::size_t(c));
+                    if (score.take != nullptr) {
+                        if (half == 0) {
+                            score_chunks(sequence, tokens, score);
+                            return;
+                        }
+                        forward_span(sequence, tokens.first(half), 0, score);
+                        forward_span(sequence, tokens.subspan(half), 0, score.from(half));
                         return;
                     }
-                    forward_span(sequence, tokens.first(half), 0, score);
-                    forward_span(sequence, tokens.subspan(half), 0, score.from(half));
+                    forward(sequence, tokens.first(half), 0);
+                    forward(sequence, tokens.subspan(half), logit_rows);
                     return;
                 }
-                forward(sequence, tokens.first(half), 0);
-                forward(sequence, tokens.subspan(half), logit_rows);
-                return;
             }
         }
         std::vector<std::int32_t> pos(n);
         for (int i = 0; i < n; ++i) { pos[i] = std::int32_t(start) + i; }
         stage(tokens, pos, {});
         workspace->reset();
-        auto scope        = workspace->scope();
-        std::size_t taken = 0;
-        const auto take   = [&](std::size_t bytes) -> void* {
+        auto scope = workspace->scope();
+        std::size_t taken = 0, head_taken = 0;
+        const auto take_head = [&](std::size_t bytes) -> void* {
+            void* at = static_cast<std::byte*>(const_cast<void*>(head.qdata)) + head_taken;
+            head_taken += round_up(bytes, kAlign);
+            return at;
+        };
+        const auto take_borrowed = [&](std::size_t bytes) -> void* {
             if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
             void* at = static_cast<std::byte*>(borrowed.data()) + taken;
             taken += round_up(bytes, kAlign);
@@ -4659,7 +4941,9 @@ struct Executor::Impl {
         };
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         const auto* d_ids = static_cast<const std::int32_t*>(d_tokens.p);
-        std::vector<Call> calls(std::size_t((n + c - 1) / c));
+        std::vector<Call> calls(num_calls);
+        if (head_calls > 0) { head_dirty = true; }
+        try {
         for (std::size_t k = 0; k < calls.size(); ++k) {
             const int row    = int(k) * c;
             Call& call       = calls[k];
@@ -4677,7 +4961,11 @@ struct Executor::Impl {
             call.rows.first     = call.first;
             call.plane          = std::int64_t(call.t) * hidden;
             call.spark_rows     = call.t;
-            place_call(call, take);
+            if (k < head_calls) {
+                place_call(call, take_head);
+            } else {
+                place_call(call, take_borrowed);
+            }
             embed(call, {}, d_ids + row);
         }
         const bool span_mini_bank =
@@ -4842,13 +5130,31 @@ struct Executor::Impl {
             if (spark) { spark_inject(call); }
             if (spine) { commit_span_taps(call, std::int64_t(start) + n); }
         }
-        finish_logits(calls, int(logit_rows));
+        if (logit_rows > 0 && head_calls == calls.size()) {
+            // The last call's final rows sit inside head.qdata: stage them in workspace before
+            // restoring output_head from pinned backup.
+            auto out_scope          = workspace->scope();
+            const std::size_t bytes = std::size_t(logit_rows) * hidden * 2;
+            auto* saved_x = static_cast<__nv_bfloat16*>(workspace->alloc_bytes(bytes).data);
+            const Call& last = calls.back();
+            CUDA_CHECK(cudaMemcpyAsync(saved_x,
+                                       last.ffn_bf16 + std::int64_t(last.t - int(logit_rows)) * hidden,
+                                       bytes, cudaMemcpyDeviceToDevice, stream));
+            ensure_head_valid();
+            head_logits(saved_x, int(logit_rows), ensure_logits_out(logit_rows));
+        } else {
+            finish_logits(calls, int(logit_rows));
+        }
         for (std::size_t k = 0; k < calls.size(); ++k) {
             const Call& call     = calls[k];
             const std::size_t at = k * std::size_t(c);
             if (!score.before(at + std::size_t(call.t))) { continue; }
-            final_head(call, call.t, 0, call.t, logits_out());
+            final_head(call, call.t, 0, call.t, ensure_logits_out(std::uint32_t(call.t)));
             score.hand(at, row_logits(std::size_t(call.t)));
+        }
+        } catch (...) {
+            restore_head_on_error();
+            throw;
         }
         return_span(*delivery, borrowed, stream);
         stand(sequence, start + std::uint32_t(n));
@@ -4870,6 +5176,7 @@ struct Executor::Impl {
                 score_chunks(sequence, part, rows.from(at));
             }
         }
+        release_score_logits();
     }
 
     // score() in chunks of one head call's rows.
@@ -4884,7 +5191,7 @@ struct Executor::Impl {
 
     // The first `rows` logit rows.
     [[nodiscard]] Tensor row_logits(std::size_t rows) const {
-        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
+        return Tensor(logits_out(), DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -4977,7 +5284,7 @@ struct Executor::Impl {
             return column;
         };
         const int columns = gather();
-        if (columns > 0) { head_logits(rows, columns, logits_out()); }
+        if (columns > 0) { head_logits(rows, columns, ensure_logits_out(std::uint32_t(columns))); }
         if (cd_logits) {
             reference_coda({&c, 1});
             if (columns > 0) {
@@ -5181,6 +5488,8 @@ struct Executor::Impl {
             seq[i] = std::int32_t(sequences[i]);
         }
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
+        ensure_head_valid();
+        last_logit_rows = std::uint32_t(b);
         stage(tokens, pos, seq);
         // Steps of more rows than the vector kernels take launch without a graph.
         if (b <= gguf::kMaxVectorColumns) {
@@ -5233,6 +5542,8 @@ struct Executor::Impl {
             }
         }
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
+        ensure_head_valid();
+        last_logit_rows = std::uint32_t(rows);
         stage(tokens, pos, seq);
         // A full visit's attention reads each key tile once for up to four rows of a sequence.
         const bool one = n == 1;
@@ -5349,8 +5660,12 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { stand(s, 0); }
             }
         }
-        // The drafter's full round, and a table's rows, which may take more.
-        for (const std::uint32_t k : {options.draft_tokens, verify_drafts}) {
+        // Pre-capture verify CUDA graphs for every adaptive draft width 1..options.draft_tokens,
+        // plus verify_drafts (lookup width) if wider, so depth-aware drafting never stalls mid-run.
+        std::vector<std::uint32_t> verify_ks;
+        for (std::uint32_t k = 1; k <= options.draft_tokens; ++k) { verify_ks.push_back(k); }
+        if (verify_drafts > options.draft_tokens) { verify_ks.push_back(verify_drafts); }
+        for (const std::uint32_t k : verify_ks) {
             if (k == 0) { continue; }
             const std::uint32_t s = 0;
             std::vector<std::int32_t> row(k + 1, 2);
@@ -5361,7 +5676,6 @@ struct Executor::Impl {
                 commit({&s, 1}, {&one, 1});
                 stand(0, 0);
             }
-            if (k == verify_drafts) { break; }
         }
         time_shared_rounds(warm_lanes);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
@@ -5837,7 +6151,7 @@ Tensor Executor::logits(std::uint32_t rows) const {
     if (rows == 0 || rows > kMaxLogitRows) {
         throw std::invalid_argument("inkling2 logits: invalid row count");
     }
-    return Tensor(impl_->logits_bf16.p, DType::BF16,
+    return Tensor(impl_->logits_out(), DType::BF16,
                   {impl_->vocab, static_cast<std::int32_t>(rows)});
 }
 
