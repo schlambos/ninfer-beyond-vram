@@ -170,8 +170,11 @@ std::optional<float> confidence_floor(const Instance& instance) {
 // prefix's (--draft-min-joint-p).
 template <class Instance>
 float automatic_draft_floor(const Instance& instance, const SpeculativeOptions& speculative) {
+    if (speculative.draft_confidence.has_value()) {
+        return *speculative.draft_confidence;
+    }
     if (const std::optional<float> floor = confidence_floor(instance)) {
-        return speculative.draft_confidence.value_or(*floor);
+        return *floor;
     }
     return speculative.draft_min_joint_p.value_or(speculative.draft_min_p.value_or(0.0F));
 }
@@ -506,7 +509,8 @@ struct SequenceCore<Instance>::Impl {
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
           draft_floor(automatic_draft_floor(i, options.speculative)),
-          floors_confidence(confidence_floor(i).has_value()),
+          floors_confidence(confidence_floor(i).has_value() ||
+                            options.speculative.draft_confidence.has_value()),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0

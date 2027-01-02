@@ -115,4 +115,26 @@ decltype(auto) with_form(KvForm f, Fn&& fn) {
     }
 }
 
+// Split host-RAM KV row layout (keys + values + scales only, 16-byte aligned), paired with a
+// separate VRAM index-key plane (row_layout(KvForm::Index) = 144 B for FP8 forms, 256 B for BF16).
+NINFER_KV_ROW_HOST_DEVICE constexpr RowLayout split_kv_layout(KvForm f) {
+    if (f == KvForm::Bf16) {
+        return {.values = 512, .index = 0, .key_scales = 0, .value_scales = 0, .index_scale = 0,
+                .bytes = 1024};
+    }
+    const int kc = code_bytes(key_coding(f)), vc = code_bytes(value_coding(f));
+    const int ks = scale_bytes(key_coding(f)), vs = scale_bytes(value_coding(f));
+    const int values = kc, key_scales = values + vc, value_scales = key_scales + ks;
+    return {.values       = values,
+            .index        = 0,
+            .key_scales   = key_scales,
+            .value_scales = value_scales,
+            .index_scale  = 0,
+            .bytes        = (value_scales + vs + 15) / 16 * 16};
+}
+
+NINFER_KV_ROW_HOST_DEVICE constexpr int split_idx_row_bytes(KvForm f) {
+    return f == KvForm::Bf16 ? 256 : row_layout(KvForm::Index).bytes;
+}
+
 } // namespace ninfer::models::mistral5

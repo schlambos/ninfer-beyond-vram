@@ -1817,6 +1817,18 @@ struct ExpertDelivery::Impl {
             products.fill();
             cpu_flag.fill();
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
+#if defined(__linux__)
+            // Ported from Strata (3a78c82f1, engine/src/program/generate.cpp:13845-13858, MIT,
+            // Copyright (c) 2026 Niko1221 and the Strata contributors):
+            // Linux threads inherit the creator's CPU mask. Trigger the CUDA driver's lazy
+            // host-callback thread before CpuSpinPool pins threads so it never shares a spin-wait core.
+            if (const char* e = std::getenv("NINFER_CALLBACK_WARMUP"); !(e && e[0] == '0')) {
+                if (cudaLaunchHostFunc(nullptr, [](void*) {}, nullptr) != cudaSuccess ||
+                    cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+#endif
             pool = std::make_unique<CpuSpinPool>(place.threads, true, options.cpu.first_core);
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -4570,6 +4582,7 @@ struct ExpertDelivery::Impl {
             record(round_staged, rounds);
         }
         record(done, rounds);
+        (void)cudaStreamQuery(rounds);
         if (!round_host_releases.empty()) {
             CUDA_CHECK(ninfer::wait_for_event(done));
             for (const auto& [rli, re] : round_host_releases) {
@@ -5228,6 +5241,9 @@ struct ExpertDelivery::Impl {
             delta.miss_read_bytes     += delta.read_bytes - issue_r0;
             delta.demand_copied_bytes += delta.copied_bytes - issue_c0;
             if (timed) { record(copies_done, copies); }
+            // Ported from basalt (b67d291c2, commit c489caa, MIT): submit queued transfers before
+            // CPU work or ahead copies so the driver does not batch the event behind later work.
+            (void)cudaStreamQuery(copies);
             learn();
         };
         handshake->phase("serving: reading the misses, issuing their copies, the CPU share");
@@ -5250,6 +5266,7 @@ struct ExpertDelivery::Impl {
         }
         if (call_stream && call_stream_captured && !timed && stream_copies_done != nullptr) {
             record(stream_copies_done, copies);
+            (void)cudaStreamQuery(copies);
             stream_copies_done_recorded = true;
         } else {
             handshake->phase("serving: waiting for the call's copies");
@@ -5388,6 +5405,7 @@ struct ExpertDelivery::Impl {
             fill_bank(ahead.bank, ahead.layer, batch);
             flush_pieces(delta, ahead_copies);
             record(landed, ahead_copies);
+            (void)cudaStreamQuery(ahead_copies);
             ahead.batch = 1 - ahead.batch;
             first       = false;
         }

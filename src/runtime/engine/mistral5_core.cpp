@@ -1,6 +1,9 @@
 #include "runtime/engine/mistral5_core.h"
 
 #include "core/startup.h"
+#include "core/vmm.h"
+#include "product/kv_resident_options.h"
+#include <cstdlib>
 #include "core/tensor_parallel.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
@@ -83,7 +86,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if ((!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
         (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 5)) ||
         (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed) || spec.mtp_attention_window.value_or(0) ||
-        (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
+        (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes ||
+        (!mtp && spec.draft_confidence) ||
         spec.draft_experts || !spec.draft_model.empty() ||
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
         throw std::invalid_argument(
@@ -300,6 +304,43 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
+    run.draft_confidence = spec.draft_confidence;
+    {
+        const bool host_vmm_ok =
+            !pipeline && !options.kv_page_budget_mib && form != KvForm::Index &&
+            vmm::host_granularity(device.rank(0).device) != 0;
+        bool want_host_kv = false;
+        if (const char* env = std::getenv("NINFER_M5_KV"); env && env[0] != '\0') {
+            const std::string_view sv(env);
+            if (sv == "ram" || sv == "host" || sv == "1") {
+                want_host_kv = true;
+            } else if (sv == "vram" || sv == "0") {
+                want_host_kv = false;
+            } else {
+                throw std::invalid_argument("NINFER_M5_KV takes ram, host, vram, 1 or 0");
+            }
+        } else if (options.kv_resident_positions.has_value()) {
+            if (*options.kv_resident_positions == product::kKvResidentHost) {
+                want_host_kv = true;
+            } else if (*options.kv_resident_positions == 0) {
+                want_host_kv = false;
+            } else {
+                throw std::invalid_argument("Mistral 5 takes --kv-resident host, all or auto");
+            }
+        } else if (host_vmm_ok && !model->banks.empty() && !options.expert_cache_bytes) {
+            // Auto-enable host-RAM KV + 16K 4-way VRAM tail cache on tight-VRAM host/disk expert
+            // hosts where full VRAM KV would consume >25% of post-weights free VRAM (e.g., 8 GiB AW1).
+            std::uint64_t full_row = 0;
+            for (int i = 0; i < model->attention; ++i) {
+                const KvForm lf = (model->mtp && i == model->mtp->layer.state) ? KvForm::Bf16 : form;
+                full_row += std::uint64_t(row_layout(lf).bytes);
+            }
+            const std::uint64_t full_kv =
+                full_row * std::uint64_t(options.max_context) * std::uint64_t(options.max_concurrency);
+            want_host_kv = full_kv * 4 > instance->free_after_weights;
+        }
+        run.host_kv = want_host_kv && host_vmm_ok;
+    }
     run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
                             .rows;

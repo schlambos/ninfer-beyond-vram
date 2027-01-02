@@ -226,6 +226,12 @@ struct Attention {
     int* top;
     KvForm form   = KvForm::Exact; // the cache's rows
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    // Optional split host-VMM KV + 16K 4-way VRAM tail cache (when idx_cache != nullptr).
+    // cache holds K/V rows (split_kv_layout), idx_cache holds VRAM index keys (split_idx_row_bytes),
+    // and tail_data/tail_tags hold the 4,096 x 4-way VRAM row cache (sdsa_tail_cache.cuh).
+    void* idx_cache           = nullptr;
+    std::uint8_t* tail_data   = nullptr;
+    std::int32_t* tail_tags   = nullptr;
 };
 
 // The rows of a call whose fixed weights are read once for several sequences (project()).
@@ -240,6 +246,8 @@ struct Sequences {
     B* prior[projection_tokens]{};
     int first[projection_tokens]{};
     int count = 1;
+    void* idx_cache[projection_tokens]{};
+    std::int32_t* tail_tags[projection_tokens]{};
 
     __host__ __device__ int of(int row) const {
         int s = count - 1;

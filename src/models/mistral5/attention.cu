@@ -1,6 +1,7 @@
 // The sparse attention of a prompt chunk: G::query_heads query heads a token (16 or 32) over one key
 // and value head, on the 2048 positions its G::index_heads index heads (4 or 8) score highest.
 #include "models/mistral5/kv_rows.cuh"
+#include "models/mistral5/sdsa_tail_cache.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/device_multiprocessors.h"
@@ -85,8 +86,12 @@ __global__ void __launch_bounds__(128)
             for (int i = 0; i < kIndexKeys * 16 / 128; ++i) {
                 const int row = (i * 128 + tid) / 16, piece = tid % 16;
                 if (tile * kIndexKeys + row >= end) { continue; } // past the cache's capacity
-                const B* from = static_cast<const B*>(cache) +
-                                std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
+                const B* from = a.idx_cache
+                                    ? static_cast<const B*>(a.idx_cache) +
+                                          std::int64_t(tile * kIndexKeys + row) * 128 + 8 * piece
+                                    : static_cast<const B*>(cache) +
+                                          std::int64_t(tile * kIndexKeys + row) * cache_width +
+                                          512 + 8 * piece;
                 cp_async<16, Cache::cg>(&ks[tile / gridDim.x & 1][row][8 * piece], from);
             }
         }
@@ -94,7 +99,8 @@ __global__ void __launch_bounds__(128)
     };
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
+    const void* idx_base   = a.idx_cache ? a.idx_cache : cache;
+    const RowLayout layout = a.idx_cache ? row_layout(KvForm::Index) : row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -103,7 +109,7 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    static_cast<const unsigned char*>(idx_base) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
                     reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
                 scale[i] = row[layout.index_scale];
@@ -254,7 +260,8 @@ __global__ void __launch_bounds__(128)
     __syncthreads();
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
+    const void* idx_base   = a.idx_cache ? a.idx_cache : cache;
+    const RowLayout layout = a.idx_cache ? row_layout(KvForm::Index) : row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -263,7 +270,7 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    static_cast<const unsigned char*>(idx_base) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
                     reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
                 scale[i] = row[layout.index_scale];
@@ -445,7 +452,8 @@ __global__ void __launch_bounds__(128)
     }
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
+    const void* idx_base   = a.idx_cache ? a.idx_cache : cache;
+    const RowLayout layout = a.idx_cache ? row_layout(KvForm::Index) : row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -454,7 +462,7 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    static_cast<const unsigned char*>(idx_base) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
                     reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
                 scale[i] = row[layout.index_scale];
@@ -593,12 +601,13 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
 #pragma unroll
         for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (H * t + h) * 128 + 32 * i + lane); }
     }
-    const RowLayout layout = row_layout(a.form);
+    const void* idx_base   = a.idx_cache ? a.idx_cache : cache;
+    const RowLayout layout = a.idx_cache ? row_layout(KvForm::Index) : row_layout(a.form);
     for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
         float k[4];
         if constexpr (Fp8) {
             const auto* r =
-                static_cast<const unsigned char*>(cache) + std::int64_t(pos) * layout.bytes;
+                static_cast<const unsigned char*>(idx_base) + std::int64_t(pos) * layout.bytes;
             const unsigned e = r[layout.index_scale];
             const float s    = fp8_scale(e);
             if (fp8_plain(e)) {
@@ -612,6 +621,10 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
                     k[i] = fp8_times(r[layout.index + 32 * i + lane], s);
                 }
             }
+        } else if (a.idx_cache) {
+            const B* r = static_cast<const B*>(a.idx_cache) + std::int64_t(pos) * 128;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { k[i] = __bfloat162float(r[32 * i + lane]); }
         } else {
 #pragma unroll
             for (int i = 0; i < 4; ++i) { k[i] = cached<false>(cache, pos, 512 + 32 * i + lane); }
@@ -812,7 +825,9 @@ __global__ void __launch_bounds__(128, 2)
 #if !defined(NINFER_PRE_SM80_DEVICE)
     constexpr int QH       = G::query_heads;
     constexpr bool Fp8     = F != KvForm::Bf16;
-    constexpr RowLayout L  = row_layout(F);
+    const bool split    = a.idx_cache != nullptr;
+    const RowLayout L   = split ? split_kv_layout(F) : row_layout(F);
+    const KvTail tail{a.tail_data, a.tail_tags};
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
     __shared__ __align__(16) B queries[16][kPitch];
     __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
@@ -826,46 +841,76 @@ __global__ void __launch_bounds__(128, 2)
               last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
     const int* top  = end > index_top ? a.top + std::int64_t(t) * index_top : nullptr;
     // Warp w copies rows w, w + 4, ...; lane l the row's 16-byte piece l; zero past the end.
+    // On split host-VMM BF16 (MTP layer), hits in the VRAM tail cache use cp.async, while host-VMM
+    // misses use direct uint4 loads (cp.async only targets device global memory).
     const auto stage = [&](int c, int part) {
         if (c < last) {
+            if (split) {
 #    pragma unroll
-            for (int row = warp; row < kTile; row += 4) {
-                const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
-                ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane],
-                                                   static_cast<const B*>(cache) +
-                                                       std::int64_t(p) * cache_width + 256 * part +
-                                                       8 * lane,
-                                                   i < count ? 16 : 0);
+                for (int row = warp; row < kTile; row += 4) {
+                    const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
+                    const std::uint8_t* tp =
+                        i < count ? tail_row_ptr(tail, p, std::size_t(L.bytes)) : nullptr;
+                    if (tp) {
+                        ops::cp_async_zfill<16, Cache::cg>(
+                            &tiles[part][row][8 * lane],
+                            reinterpret_cast<const B*>(tp) + 256 * part + 8 * lane, 16);
+                    } else if (i < count) {
+                        *reinterpret_cast<uint4*>(&tiles[part][row][8 * lane]) =
+                            *reinterpret_cast<const uint4*>(
+                                static_cast<const B*>(cache) + std::int64_t(p) * 512 +
+                                256 * part + 8 * lane);
+                    } else {
+                        *reinterpret_cast<uint4*>(&tiles[part][row][8 * lane]) =
+                            make_uint4(0, 0, 0, 0);
+                    }
+                }
+            } else {
+#    pragma unroll
+                for (int row = warp; row < kTile; row += 4) {
+                    const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
+                    ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane],
+                                                       static_cast<const B*>(cache) +
+                                                           std::int64_t(p) * cache_width +
+                                                           256 * part + 8 * lane,
+                                                       i < count ? 16 : 0);
+                }
             }
         }
         cp_commit();
     };
     // A thread's four 16-value pieces of a tile's keys (part 0) or values (1), from the rows `rows`
-    // chose; zeros past the end. The loads take no branch, so that none waits for another: a row
-    // past the end reads position 0 and discards it.
+    // chose; zeros past the end. When split host-VMM KV is active, tail-cache pointers are resolved
+    // once per 32-key tile in rows() so K and V share a single 128-bit tag lookup.
     uint4 held[2][4];
     unsigned scale[2][4];
-    int at[4];
+    const unsigned char* row_ptr[4];
     bool live[4];
     const auto rows = [&](int c) {
 #    pragma unroll
-        for (int k = 0; k < 4; ++k) { live[k] = false, at[k] = 0; }
+        for (int k = 0; k < 4; ++k) {
+            live[k]    = false;
+            row_ptr[k] = static_cast<const unsigned char*>(cache);
+        }
         if (c < last) {
 #    pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int i = c * kTile + (k * 128 + tid) / 16;
                 live[k]     = i < count;
-                at[k]       = live[k] ? (top ? top[i] : i) : 0;
+                const int key = live[k] ? (top ? top[i] : i) : 0;
+                const std::uint8_t* tp =
+                    (split && live[k]) ? tail_row_ptr(tail, key, std::size_t(L.bytes)) : nullptr;
+                row_ptr[k] =
+                    tp ? tp : static_cast<const unsigned char*>(cache) + std::int64_t(key) * L.bytes;
             }
         }
     };
     const auto fetch = [&](int part) {
 #    pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int j     = (k * 128 + tid) % 16;
-            const auto* row =
-                static_cast<const unsigned char*>(cache) + std::int64_t(at[k]) * L.bytes;
-            const uint4 x   = part ? piece_bits<VC>(row + L.values, j) : piece_bits<KC>(row, j);
+            const int j      = (k * 128 + tid) % 16;
+            const auto* row  = row_ptr[k];
+            const uint4 x    = part ? piece_bits<VC>(row + L.values, j) : piece_bits<KC>(row, j);
             const unsigned e = part ? piece_scale<VC>(row + L.value_scales, j)
                                     : piece_scale<KC>(row + L.key_scales, j);
             held[part][k]  = live[k] ? x : make_uint4(0, 0, 0, 0);

@@ -135,9 +135,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("--draft-confidence takes a finite value in [0,1]");
     }
     if (options.draft_confidence && options.backend != SpeculativeBackend::DSpark &&
-        options.backend != SpeculativeBackend::DFly2) {
+        options.backend != SpeculativeBackend::DFly2 &&
+        options.backend != SpeculativeBackend::Mtp) {
         throw OptionConflict({"draft-confidence", "spec"},
-                             "--draft-confidence requires --spec dspark or dfly2");
+                             "--draft-confidence requires --spec dspark, dfly2 or mtp");
     }
     if (options.draft_experts && options.backend != SpeculativeBackend::DSpark) {
         throw OptionConflict({"draft-experts", "spec"}, "--draft-experts requires --spec dspark");

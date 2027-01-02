@@ -1,4 +1,5 @@
 #include "runtime/engine/qwen4_exp_core.h"
+#include "product/kv_resident_options.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -131,6 +132,9 @@ std::uint64_t attention_states(const models::qwen4_exp::TextConfig& text, bool m
 // them: what a context whose KV does not stream takes on the device.
 std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
                             bool mtp) {
+    if (options.kv_resident_positions == product::kKvResidentHost) {
+        throw std::invalid_argument("--kv-resident host applies to Mistral 5; Qwen4 takes N, all or auto");
+    }
     const std::uint64_t states = attention_states(text, mtp);
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint32_t resident = models::qwen4_exp::resident_positions(

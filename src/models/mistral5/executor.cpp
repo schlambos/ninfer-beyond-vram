@@ -23,6 +23,7 @@
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/sdsa_tail_cache.cuh"
 #include "models/mistral5/pipeline_cache.h"
 #include "models/mistral5/pipeline_experts.h"
 #include "models/mistral5/pipeline_graph.h"
@@ -40,6 +41,7 @@
 #include "ops/sparse_attention/sealed.h"
 #include <cublas_v2.h>
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -58,6 +60,37 @@ namespace {
 using kernels::B;
 using Tokens  = std::span<const std::int32_t>;
 using Indices = std::span<const std::uint32_t>;
+
+// Calibrated MTP acceptance probability by draft depth and softmax top-1 probability.
+// Ported from QEngine (https://github.com/bpx03/QEngine @ f5d940ad8, src/models/mistral5/step_mtp.cuh,
+// MIT License, Copyright (c) 2026 Krzysztof Jagus).
+constexpr float kMtpConfBin[22] = {0.05f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f, 0.35f, 0.40f,
+                                   0.45f, 0.50f, 0.55f, 0.60f, 0.65f, 0.70f, 0.75f, 0.80f,
+                                   0.85f, 0.90f, 0.95f, 0.97f, 0.99f, 0.995f};
+constexpr float kMtpChanceGreedy[5][23] = {
+    {0.025f, 0.006f, 0.066f, 0.135f, 0.072f, 0.155f, 0.158f, 0.194f, 0.235f, 0.307f, 0.318f,
+     0.370f, 0.422f, 0.401f, 0.489f, 0.439f, 0.524f, 0.611f, 0.684f, 0.718f, 0.810f, 0.892f,
+     0.979f},
+    {0.025f, 0.005f, 0.034f, 0.092f, 0.096f, 0.096f, 0.184f, 0.195f, 0.207f, 0.300f, 0.324f,
+     0.373f, 0.399f, 0.398f, 0.439f, 0.489f, 0.515f, 0.614f, 0.670f, 0.744f, 0.801f, 0.858f,
+     0.964f},
+    {0.025f, 0.006f, 0.023f, 0.093f, 0.052f, 0.094f, 0.213f, 0.265f, 0.250f, 0.236f, 0.346f,
+     0.399f, 0.395f, 0.371f, 0.489f, 0.442f, 0.515f, 0.623f, 0.659f, 0.675f, 0.703f, 0.864f,
+     0.962f},
+    {0.025f, 0.006f, 0.021f, 0.102f, 0.100f, 0.110f, 0.162f, 0.125f, 0.256f, 0.266f, 0.326f,
+     0.454f, 0.395f, 0.368f, 0.409f, 0.536f, 0.609f, 0.571f, 0.603f, 0.700f, 0.732f, 0.834f,
+     0.951f},
+    {0.025f, 0.006f, 0.059f, 0.055f, 0.139f, 0.074f, 0.096f, 0.210f, 0.245f, 0.277f, 0.298f,
+     0.461f, 0.313f, 0.445f, 0.446f, 0.477f, 0.599f, 0.475f, 0.631f, 0.665f, 0.779f, 0.780f,
+     0.946f},
+};
+
+float mtp_draft_chance(int depth, float prob) {
+    const int d   = std::clamp(depth, 0, 4);
+    const int bin = int(std::upper_bound(std::begin(kMtpConfBin), std::end(kMtpConfBin), prob) -
+                        std::begin(kMtpConfBin));
+    return kMtpChanceGreedy[d][bin];
+}
 
 void check_blas(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -118,6 +151,16 @@ struct Caches {
     GrowableRegion region;
     void* p = nullptr;
     std::size_t bytes = 0;
+    // Split host-VMM KV mode (Options::host_kv): region backs K/V in host-VMM while idx_region
+    // backs the compact index keys in growable VRAM and tail_buf holds the 16K 4-way VRAM cache.
+    GrowableRegion idx_region;
+    void* idx_p = nullptr;
+    std::size_t idx_bytes = 0;
+    DeviceBuffer tail_buf;
+    std::vector<std::uint8_t*> tail_data;
+    std::vector<std::int32_t*> tail_tags;
+    void* tail_tags_base      = nullptr;
+    std::size_t tail_tag_bytes = 0;
     std::uint32_t backed = 0; // positions backed in every layer
 };
 
@@ -260,12 +303,19 @@ struct Core : Products {
     // back when a sequence needs more rows and takes it again when one is reset. Each pipeline
     // stage does so on its own device.
     bool growing = false;
+    bool host_kv = false;
     // Where the sequences' caches cannot all reach max_context, the device bytes they share
     // (Options::share_context); 0 otherwise.
     std::uint64_t shared = 0;
     // FP8 MQA KV grows ~0.4 MiB per 1,000 tokens; 64 MiB headroom covers ~160K tokens before
     // make_room shrinks the elastic expert cache, reclaiming 192 MiB for expert slots on 8 GiB cards.
-    static constexpr std::size_t kKvHeadroom = std::size_t(64) << 20;
+    // With host-RAM KV only the compact index-key plane grows in VRAM (4.6x smaller), so 16 MiB
+    // headroom suffices and reclaims 48 MiB at startup for expert slots.
+    static constexpr std::size_t kKvHeadroom     = std::size_t(64) << 20;
+    static constexpr std::size_t kHostKvHeadroom = std::size_t(16) << 20;
+    [[nodiscard]] std::size_t kv_headroom() const noexcept {
+        return host_kv ? kHostKvHeadroom : kKvHeadroom;
+    }
     // What the device keeps free beside the planned memory: room for CUDA graphs or lazy kernel
     // loading. Reclaiming excess reserve (320 -> 128 MiB) feeds ~60 extra MXFP4 expert cache slots.
     static constexpr std::size_t kGraphReserve  = std::size_t(128) << 20;
@@ -429,8 +479,16 @@ struct Core : Products {
     // once for the span, and with device experts beside 12-bit matrices, decoded once for it
     // (coded_span()). Every chunk computes the bits it would alone, except a last one that alone
     // runs as two calls (prompt()).
-    static constexpr std::uint32_t kSpanChunks = 8;
-    std::uint32_t span_tokens                  = 0;
+    static constexpr std::uint32_t kSpanChunks         = 32;
+    static constexpr std::uint32_t kHeadAliasMinTokens = 512;
+    std::uint32_t span_tokens                          = 0;
+    // Fixed-VA prefill head aliasing (generalized from muse_glimmer/executor.cpp & Strata
+    // pf_alias.hpp): aliases wide prompt spans (> 512 tokens) onto dead model.head device memory
+    // so long prompts do not evict hot experts from the elastic cache.
+    void* head_alias_ptr                     = nullptr;
+    std::size_t head_alias_bytes             = 0;
+    std::size_t head_dirty_bytes             = 0;
+    std::unique_ptr<PinnedHostBuffer> head_backup;
     // Beside an elastic expert cache the workspace and residual rows of kept_tokens stay reserved,
     // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
     // and, past kept_tokens, the workspace of its chunk from the cache (borrow_span(),
@@ -489,8 +547,12 @@ struct Core : Products {
         return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
     }
     std::size_t row_bytes(int state) const {
+        if (host_kv) { return std::size_t(split_kv_layout(form(state)).bytes); }
         return row_layout(form(state)).bytes +
                (form(state) == KvForm::Index ? key_row + value_row : 0);
+    }
+    std::size_t idx_row_bytes(int state) const {
+        return host_kv ? std::size_t(split_idx_row_bytes(form(state))) : 0;
     }
     // Calls fn(offset, bytes) for each plane of layer `state`'s cache: its offset in the layer's
     // and the bytes a position takes, of the rows and of a sealed layer's pages of keys and values.
@@ -519,6 +581,16 @@ struct Core : Products {
         for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
         return bytes;
     }
+    std::size_t idx_position_bytes(int state = -1) const {
+        std::size_t bytes = 0;
+        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) {
+            bytes += idx_row_bytes(i);
+        }
+        return bytes;
+    }
+    std::size_t image_position_bytes() const {
+        return position_bytes() + (host_kv ? idx_position_bytes() : 0);
+    }
     // The whole blocks of positions an image at `position` starts with.
     std::uint32_t image_blocks(std::uint32_t position) const {
         return options.image_blocks ? whole_image_blocks(position) : 0;
@@ -527,12 +599,12 @@ struct Core : Products {
     // The layout of a sequence's image over this rank and a pipeline's second one.
     PipelineImageLayout image_layout(std::uint32_t position) const {
         std::array<PipelineImageRank, 2> ranks{{
-            {position_bytes(), recurrent_bytes() + edge_bytes()},
+            {image_position_bytes(), recurrent_bytes() + edge_bytes()},
             {0, 0},
         }};
         std::size_t count = 1;
         if (next) {
-            ranks[1] = {next->position_bytes(), next->recurrent_bytes() + next->edge_bytes()};
+            ranks[1] = {next->image_position_bytes(), next->recurrent_bytes() + next->edge_bytes()};
             count    = 2;
         }
         return pipeline_image_layout(std::span<const PipelineImageRank>(ranks).first(count),
@@ -541,6 +613,20 @@ struct Core : Products {
 
     void* layer_cache(const Sequence& s, int state) const {
         return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
+    }
+    void* layer_idx_cache(const Sequence& s, int state) const {
+        if (!host_kv) { return nullptr; }
+        return static_cast<std::byte*>(s.kv.idx_p) + idx_position_bytes(state) * context_rows;
+    }
+    std::uint8_t* layer_tail_data(const Sequence& s, int state) const {
+        return host_kv ? s.kv.tail_data[std::size_t(state)] : nullptr;
+    }
+    std::int32_t* layer_tail_tags(const Sequence& s, int state) const {
+        return host_kv ? s.kv.tail_tags[std::size_t(state)] : nullptr;
+    }
+    void clear_tail_tags(const Sequence& s) {
+        if (!host_kv || !s.kv.tail_tags_base || !s.kv.tail_tag_bytes) { return; }
+        CUDA_CHECK(cudaMemsetAsync(s.kv.tail_tags_base, 0xff, s.kv.tail_tag_bytes, stream));
     }
 
     // A sealed layer's pages and edge store of `s` for a call of n tokens.
@@ -630,6 +716,9 @@ struct Core : Products {
           growing(!model.banks.empty() && !options.expert_cache_bytes &&
                   !options.kv_page_budget_bytes &&
                   vmm::granularity(context.rank(rank).device) != 0),
+          host_kv(options.host_kv && options.kv_form != KvForm::Index &&
+                  !options.kv_page_budget_bytes && !pipeline &&
+                  vmm::host_granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
         RankBinding bind(context, rank);
         if (pipeline && options.lora) {
@@ -687,6 +776,33 @@ struct Core : Products {
                                    0, row, context_rows);
                     });
                 }
+            } else if (host_kv) {
+                const int dev    = device.rank(rank).device;
+                s.kv.region      = GrowableRegion(s.kv.bytes, {.device = dev, .host = true});
+                s.kv.p           = s.kv.region.data();
+                s.kv.idx_bytes   = idx_position_bytes() * context_rows;
+                s.kv.idx_region  = GrowableRegion(s.kv.idx_bytes, {.device = dev, .host = false});
+                s.kv.idx_p       = s.kv.idx_region.data();
+                std::size_t tail_data_bytes = 0;
+                for (int i = 0; i < model.attention; ++i) {
+                    tail_data_bytes += kernels::kv_tail_data_bytes(row_bytes(i));
+                }
+                const std::size_t tag_stride = kernels::kv_tail_tag_bytes();
+                const std::size_t all_tags   = std::size_t(model.attention) * tag_stride;
+                s.kv.tail_buf       = DeviceBuffer(tail_data_bytes + all_tags);
+                s.kv.tail_tags_base = static_cast<std::byte*>(s.kv.tail_buf.p) + tail_data_bytes;
+                s.kv.tail_tag_bytes = all_tags;
+                s.kv.tail_data.resize(std::size_t(model.attention));
+                s.kv.tail_tags.resize(std::size_t(model.attention));
+                std::size_t off = 0;
+                for (int i = 0; i < model.attention; ++i) {
+                    s.kv.tail_data[std::size_t(i)] =
+                        static_cast<std::uint8_t*>(s.kv.tail_buf.p) + off;
+                    s.kv.tail_tags[std::size_t(i)] = reinterpret_cast<std::int32_t*>(
+                        static_cast<std::byte*>(s.kv.tail_tags_base) + std::size_t(i) * tag_stride);
+                    off += kernels::kv_tail_data_bytes(row_bytes(i));
+                }
+                clear_tail_tags(s);
             } else if (growing) {
                 s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(rank).device});
                 s.kv.p      = s.kv.region.data();
@@ -707,9 +823,9 @@ struct Core : Products {
             }
             const std::size_t fixed = s.recurrence.bytes + s.checkpoint.bytes +
                                       s.held.bytes + s.edges.bytes + s.checkpoint_edges.bytes +
-                                      s.held_edges.bytes;
-            memory.kv_bytes += fixed + (pages ? 0 : s.kv.bytes);
-            kv_fixed += fixed + (growing || pages ? 0 : s.kv.bytes);
+                                      s.held_edges.bytes + s.kv.tail_buf.bytes;
+            memory.kv_bytes += fixed + (pages ? 0 : (host_kv ? s.kv.idx_bytes : s.kv.bytes));
+            kv_fixed += fixed + (growing || pages || host_kv ? 0 : s.kv.bytes);
         }
         if (pages) {
             pages->require_sequence("Mistral 5");
@@ -720,8 +836,17 @@ struct Core : Products {
             memory.kv_page_bytes     = pages->page_bytes();
             memory.kv_page_positions = pages->positions(0);
         }
-        memory.kv_grows = growing;
+        memory.kv_grows = growing || host_kv;
         kv_backed       = kv_fixed;
+        if (host_kv && !sequences.empty()) {
+            const double tail_mib = double(sequences.front().kv.tail_buf.bytes) / 1048576.0;
+            const double idx_mib  = double(sequences.front().kv.idx_bytes) / 1048576.0;
+            const double host_mib = double(sequences.front().kv.bytes) / 1048576.0;
+            std::fprintf(stderr,
+                         "Mistral 5: host-RAM KV + 16K 4-way VRAM tail cache (%.1f MiB tail, "
+                         "%.0f MiB max growable VRAM index, %.0f MiB max growable host-VMM K/V)\n",
+                         tail_mib, idx_mib, host_mib);
+        }
         const std::size_t n    = options.prefill_chunk;
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
@@ -921,6 +1046,7 @@ struct Core : Products {
             plan_ranges();
         }
         if (!model.banks.empty()) { list_stq_banks(); }
+        if (!pipeline) { plan_head_alias(); }
         // Two cards exchange a prompt a chunk at a time (run_overlapped()), so their spans borrow
         // nothing from the expert cache.
         span_tokens = pipeline ? n : plan_span();
@@ -962,7 +1088,7 @@ struct Core : Products {
             // keeps launch_reserve() free beside the workspace, with every expert on it too.
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
+            const std::uint64_t keep = launch_reserve() + (growing ? kv_headroom() : 0);
             // A chunk wider than kept_tokens borrows its memory from a cache that can give back
             // every slot but the delivery's two transfer banks. A span that finds less runs as its
             // halves (step()).
@@ -1006,9 +1132,10 @@ struct Core : Products {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
             ExpertDeliveryOptions transport;
-            // On AW2 use the existing single-bank delivery path. The second transfer
-            // bank would reserve a whole MXFP4 layer even for a single such layer.
-            if (std::getenv("NINFER_NANO_ONE_BANK")) { transport.banks = 1; }
+            // Ported from Basalt-Ada (ae4b8b596, commit e52531f / #351, MIT): halve transfer banks
+            // from 2 to 1 when NINFER_NANO_ONE_BANK is set or when free VRAM is too tight to hold
+            // two full layer banks beside the launch reserve and expert cache floor.
+            transport.banks = planned_banks(held);
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
             // Nano's cache halves its counts every four decode passes where the other families keep
@@ -1019,7 +1146,7 @@ struct Core : Products {
             transport.cache_bytes   = options.expert_cache_bytes;
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
-            transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
+            transport.keep_free_bytes = launch_reserve() + (growing ? kv_headroom() : 0);
             transport.residents = expert_residents(m.storage_stats().device_bytes(rank), kv_fixed,
                                                    memory.workspace_bytes);
             transport.elastic = growing;
@@ -1107,7 +1234,7 @@ struct Core : Products {
 
     ~Core() {
         RankBinding bind(device, rank);
-        if (growing) { (void)ninfer::wait_for_stream(stream); }
+        if (growing || host_kv) { (void)ninfer::wait_for_stream(stream); }
         if (next) {
             RankBinding child(device, next->rank);
             (void)ninfer::wait_for_stream(next->stream);
@@ -1186,7 +1313,13 @@ struct Core : Products {
         if (pages) { return 0; } // the pool's granules exist already
         std::size_t bytes = 0;
         for (const Sequence& s : sequences) {
-            if (s.kv.region) { bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes(); }
+            if (host_kv) {
+                if (s.kv.idx_region) {
+                    bytes += s.kv.idx_region.bytes() - s.kv.idx_region.mapped_bytes();
+                }
+            } else if (s.kv.region) {
+                bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes();
+            }
         }
         return bytes;
     }
@@ -1194,15 +1327,22 @@ struct Core : Products {
     // The device bytes of a sequence's caches backed to `positions`, to the 256-position tile that
     // holds them as back() maps them: the granules each layer's planes touch.
     std::uint64_t context_bytes(std::uint32_t positions) const {
-        if (!growing || positions == 0) { return 0; }
+        if ((!growing && !host_kv) || positions == 0) { return 0; }
         const auto tile =
             std::min<std::uint32_t>(options.max_context, (positions + 255) / 256 * 256);
-        const std::size_t granule = sequences.front().kv.region.granule();
-        std::uint64_t bytes       = 0;
+        const std::size_t granule =
+            host_kv ? sequences.front().kv.idx_region.granule() : sequences.front().kv.region.granule();
+        std::uint64_t bytes = 0;
         for (int i = 0; i < model.attention; ++i) {
-            layer_rows(i, tile, [&](std::size_t at, std::size_t n) {
+            if (host_kv) {
+                const std::size_t at = idx_position_bytes(i) * context_rows;
+                const std::size_t n  = std::size_t(tile) * idx_row_bytes(i);
                 if (n) { bytes += ((at + n + granule - 1) / granule - at / granule) * granule; }
-            });
+            } else {
+                layer_rows(i, tile, [&](std::size_t at, std::size_t n) {
+                    if (n) { bytes += ((at + n + granule - 1) / granule - at / granule) * granule; }
+                });
+            }
         }
         return bytes;
     }
@@ -1220,7 +1360,9 @@ struct Core : Products {
             kv_backed.store(bytes, std::memory_order_relaxed);
             return;
         }
-        for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
+        for (const Sequence& s : sequences) {
+            bytes += host_kv ? s.kv.idx_region.mapped_bytes() : s.kv.region.mapped_bytes();
+        }
         kv_backed.store(bytes, std::memory_order_relaxed);
     }
 
@@ -1238,10 +1380,58 @@ struct Core : Products {
             }
             return;
         }
-        if (!growing) { return; }
+        if (!growing && !host_kv) { return; }
         const auto positions =
             std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
         if (positions <= s.kv.backed) { return; }
+        if (host_kv) {
+            // 1. Back K/V granules in host-VMM (consumes zero VRAM, never shrinks expert cache).
+            for (int i = 0; i < model.attention; ++i) {
+                const std::size_t at    = position_bytes(i) * context_rows;
+                const std::size_t bytes = std::size_t(positions) * row_bytes(i);
+                if (!s.kv.region.map(at, bytes, stream)) {
+                    throw DeviceMemoryExhausted(
+                        "Mistral 5: no host memory left to grow host-VMM KV to " +
+                        std::to_string(positions) + " positions");
+                }
+            }
+            // 2. Back compact index-key granules in VRAM (4.6x smaller than unified KV).
+            std::size_t idx_need = 0;
+            for (int i = 0; i < model.attention; ++i) {
+                const std::size_t at    = idx_position_bytes(i) * context_rows;
+                const std::size_t bytes = std::size_t(positions) * idx_row_bytes(i);
+                idx_need += s.kv.idx_region.unmapped_bytes(at, bytes);
+            }
+            const auto apply_idx = [&] {
+                bool mapped = true;
+                for (int i = 0; i < model.attention && mapped; ++i) {
+                    const std::size_t at    = idx_position_bytes(i) * context_rows;
+                    const std::size_t bytes = std::size_t(positions) * idx_row_bytes(i);
+                    mapped = mapped && s.kv.idx_region.map(at, bytes, stream);
+                }
+                return mapped;
+            };
+            if (idx_need) {
+                const vmm::GranuleExchange exchange(device.rank(rank).device);
+                if (delivery) {
+                    if (const std::size_t lack = loan_lack(idx_need, launch_reserve())) {
+                        delivery->make_room(lack);
+                    }
+                }
+                while (!apply_idx()) {
+                    if (!delivery ||
+                        delivery->make_room(std::max(idx_need, std::size_t(64) << 20)) == 0) {
+                        count_backed();
+                        throw DeviceMemoryExhausted(
+                            "Mistral 5: no device memory left to grow VRAM index caches to " +
+                            std::to_string(positions) + " positions");
+                    }
+                }
+            }
+            s.kv.backed = positions;
+            count_backed();
+            return;
+        }
         std::size_t need = 0;
         for (int i = 0; i < model.attention; ++i) {
             layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
@@ -1282,8 +1472,18 @@ struct Core : Products {
             trim_pages(std::uint32_t(&s - sequences.data()), 0);
             return;
         }
-        if (!growing || !s.kv.backed) { return; }
+        if ((!growing && !host_kv) || !s.kv.backed) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (host_kv) {
+            s.kv.region.unmap(0, s.kv.bytes);
+            const vmm::GranuleExchange exchange(device.rank(rank).device);
+            s.kv.idx_region.unmap(0, s.kv.idx_bytes);
+            clear_tail_tags(s);
+            s.kv.backed = 0;
+            count_backed();
+            if (delivery) { delivery->grow_cache(); }
+            return;
+        }
         const vmm::GranuleExchange exchange(device.rank(rank).device);
         s.kv.region.unmap(0, s.kv.bytes);
         s.kv.backed = 0;
@@ -1295,6 +1495,7 @@ struct Core : Products {
         RankBinding bind(device, rank);
         auto& sequence = sequences.at(slot);
         if (!keep_pages) { release(sequence); }
+        clear_tail_tags(sequence);
         sequence.position          = 0;
         sequence.sealed            = 0;
         sequence.checkpoint_sealed = 0;
@@ -1472,17 +1673,100 @@ struct Core : Products {
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit the device
     // beside two whole-layer banks and save more copies than they cost (core/prompt_span.h).
+    std::uint32_t planned_banks(std::uint64_t held) const {
+        if (std::getenv("NINFER_NANO_ONE_BANK")) { return 1; }
+        if (model.banks.empty()) { return 2; }
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t one_bank = transfer_slot() * held;
+        const std::uint64_t need_two =
+            launch_reserve() + (growing ? kv_headroom() : 0) + 2 * one_bank +
+            options.expert_cache_bytes.value_or(std::size_t(512) << 20);
+        return free < need_two ? 1U : 2U;
+    }
+
+    static std::size_t head_weight_bytes(const ninfer::Weight& w) {
+        if (is_stq(w.qtype)) {
+            return std::size_t(stq_row_bytes(w.qtype, w.k)) * std::size_t(w.n);
+        }
+        const auto shape = gguf_block_shape(w.qtype);
+        return std::size_t(w.k / shape.elements) * shape.bytes * std::size_t(w.n);
+    }
+
+    void plan_head_alias() {
+        if (const char* v = std::getenv("NINFER_PREFILL_HEAD_ALIAS"); v && v[0] == '0') {
+            return;
+        }
+        if (pipeline || !ranges.empty() || !growing || model.banks.empty() || model.head.rank) {
+            return;
+        }
+        void* ptr         = nullptr;
+        std::size_t bytes = 0;
+        if (model.head.blocks && model.head.blocks->qdata &&
+            (is_stq(model.head.blocks->qtype) || is_gguf(model.head.blocks->qtype))) {
+            ptr   = const_cast<void*>(model.head.blocks->qdata);
+            bytes = head_weight_bytes(*model.head.blocks);
+        } else if (model.head.data) {
+            ptr   = const_cast<void*>(model.head.data);
+            bytes = std::size_t(kernels::matrix_bytes(model.head, vocab, hidden));
+        }
+        if (!ptr || bytes < (std::size_t(64) << 20)) { return; }
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess ||
+            attr.type != cudaMemoryTypeDevice) {
+            (void)cudaGetLastError();
+            return;
+        }
+        const std::size_t max_span_bytes =
+            std::size_t(kSpanChunks) * std::size_t(options.prefill_chunk) * std::size_t(span_row);
+        const std::size_t keep = std::min(bytes, max_span_bytes);
+        if (keep < std::size_t(options.prefill_chunk) * std::size_t(span_row)) { return; }
+        head_backup = std::make_unique<PinnedHostBuffer>(keep);
+        CUDA_CHECK(cudaMemcpyAsync(head_backup->data(), ptr, keep, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        head_alias_ptr   = ptr;
+        head_alias_bytes = keep;
+        std::fprintf(stderr,
+                     "Mistral 5: prefill head alias %.1f MiB armed (fixed-VA backup, gated > %u "
+                     "tokens)\n",
+                     double(keep) / 1048576.0, kHeadAliasMinTokens);
+    }
+
+    void restore_head_if_dirty(bool sync = false) {
+        if (!head_dirty_bytes || !head_alias_ptr || !head_backup) { return; }
+        const std::size_t bytes = head_dirty_bytes;
+        head_dirty_bytes        = 0;
+        if (sync) {
+            (void)cudaMemcpy(head_alias_ptr, head_backup->data(), bytes, cudaMemcpyHostToDevice);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(head_alias_ptr, head_backup->data(), bytes,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+    }
+
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
-        const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+        // With prefill head aliasing active and chunk <= kept_tokens, wide spans reuse dead
+        // model.head VRAM with zero expert-cache eviction, cutting full-model expert sweeps.
+        if (head_alias_bytes > 0 && kept_tokens >= chunk) {
+            const std::uint32_t cap = std::min<std::uint32_t>(
+                options.max_context,
+                std::uint32_t(head_alias_bytes / std::size_t(span_row)) / chunk * chunk);
+            for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+                const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
+                if (tokens > chunk && tokens <= cap) { return tokens; }
+            }
+        }
+        const std::uint64_t held  = ranges.empty() ? experts : ranges[0].second;
+        const std::uint64_t banks = planned_banks(held);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
         const std::uint64_t borrowed =
-            growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
-        const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
+            growing ? borrowed_bytes(chunk) + kv_headroom() : chunk * std::uint64_t(span_row);
+        const std::uint64_t fixed = launch_reserve() + borrowed + banks * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
         const PromptSpanMemory memory =
@@ -1519,9 +1803,13 @@ struct Core : Products {
     struct Loan {
         Core& core;
         GrowableRegion& borrowed;
+        int exceptions = std::uncaught_exceptions();
         ~Loan() {
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
+            if (std::uncaught_exceptions() > exceptions) {
+                core.restore_head_if_dirty(/*sync=*/true);
+            }
             try {
                 core.give_back(borrowed);
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -2152,6 +2440,9 @@ struct Core : Products {
                                           sealed_view(*part.sequence, l.state, m), at, limit,
                                           index_rows, lists, *sealed_space, m, stream);
             } else {
+                rows.idx_cache = layer_idx_cache(*part.sequence, l.state);
+                rows.tail_data = layer_tail_data(*part.sequence, l.state);
+                rows.tail_tags = layer_tail_tags(*part.sequence, l.state);
                 kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
                                    index_rows, results, m, stream);
             }
@@ -2438,6 +2729,13 @@ struct Core : Products {
                 }
             };
             stage(c.cached_ids);
+            {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(on, &cap) == cudaSuccess &&
+                    cap == cudaStreamCaptureStatusNone) {
+                    (void)cudaStreamQuery(on); // flush cached-expert GPU work before waiting
+                }
+            }
             from.await(on);
             stage(c.missing_ids);
         } else {
@@ -2705,10 +3003,12 @@ struct Core : Products {
         kernels::Sequences sequences;
         sequences.count = int(parts.size());
         for (std::size_t i = 0; i < parts.size(); ++i) {
-            sequences.cache[i]    = layer_cache(*parts[i].sequence, l.state);
-            sequences.position[i] = at + i;
-            sequences.prior[i]    = last_hidden(*parts[i].sequence);
-            sequences.first[i]    = parts[i].first;
+            sequences.cache[i]     = layer_cache(*parts[i].sequence, l.state);
+            sequences.idx_cache[i] = layer_idx_cache(*parts[i].sequence, l.state);
+            sequences.tail_tags[i] = layer_tail_tags(*parts[i].sequence, l.state);
+            sequences.position[i]  = at + i;
+            sequences.prior[i]     = last_hidden(*parts[i].sequence);
+            sequences.first[i]     = parts[i].first;
         }
         B* projected = tmp + 2 * n * hidden;
         const auto [at_row, rows] =
@@ -2813,6 +3113,7 @@ struct Core : Products {
     // Executor::draft() for up to draft_rows() sequences.
     void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence,
                  float floor, bool joint) {
+        restore_head_if_dirty();
         const int n = int(slots.size());
         std::array<Part, kernels::projection_tokens> parts;
         std::vector<int> at(std::size_t(steps) * n);
@@ -2854,13 +3155,22 @@ struct Core : Products {
             CUDA_CHECK(cudaMemcpyAsync(log + first, static_cast<float*>(draft_probs.p) + first,
                                        sizeof(float) * count, cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(ninfer::wait_for_stream(stream));
+            const bool calibrated = options.draft_confidence.has_value();
             for (; read <= j; ++read) {
                 for (int i = 0; i < n; ++i) {
-                    const float p                = std::exp(log[read * n + i]);
-                    result[i * steps + read]     = token[read * n + i];
-                    confidence[i * steps + read] = p;
-                    chance[i]                    = joint ? chance[i] * p : p;
-                    open[i]                      = open[i] && chance[i] > floor;
+                    const float p            = std::exp(log[read * n + i]);
+                    result[i * steps + read] = token[read * n + i];
+                    if (calibrated) {
+                        // QEngine calibrated joint survival probability (step_mtp.cuh):
+                        // cut and stop drafting immediately once joint acceptance drops below floor.
+                        chance[i] *= mtp_draft_chance(read, p);
+                        confidence[i * steps + read] = chance[i];
+                        open[i]                      = open[i] && chance[i] >= floor;
+                    } else {
+                        confidence[i * steps + read] = p;
+                        chance[i]                    = joint ? chance[i] * p : p;
+                        open[i]                      = open[i] && chance[i] > floor;
+                    }
                 }
             }
             if (floor > 0 && std::ranges::find(open, true) == open.end()) { break; }
@@ -3050,6 +3360,8 @@ struct Core : Products {
                     advance_draft(parts, ids + row, at + row / chunk, x, tmp, m, image);
                 }
                 if (kept) {
+                    if (pending.connection) { connect(residual, {}, n); }
+                    restore_head_if_dirty();
                     project_head(x + (outputs - kept) * hidden,
                                  static_cast<B*>(logits.p) + first * vocab, kept);
                 }
@@ -3431,7 +3743,13 @@ struct Core : Products {
         back(seq, seq.position + std::uint32_t(input.size()));
         GrowableRegion borrowed;
         Loan loan{*this, borrowed};
-        if (borrows && input.size() > kept_tokens) {
+        const std::size_t span_need = input.size() * std::size_t(span_row);
+        const bool use_head_alias =
+            head_alias_ptr != nullptr && input.size() > kHeadAliasMinTokens &&
+            kept_tokens >= options.prefill_chunk && span_need <= head_alias_bytes;
+        if (use_head_alias) {
+            head_dirty_bytes = std::max(head_dirty_bytes, span_need);
+        } else if (borrows && input.size() > kept_tokens) {
             borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
                                    launch_reserve());
             if (borrowed && !lend_peers(std::uint32_t(input.size()))) {
@@ -3485,6 +3803,7 @@ struct Core : Products {
                 auto& family = seq.steered ? graphs[slot].steered : graphs[slot].plain;
                 if (std::size_t(n) <= family.size() && family[n - 1].ready() &&
                     (!graft || graft->prepare_graph(stream))) {
+                    restore_head_if_dirty();
                     settle_experts();
                     family[n - 1].launch(stream);
                     graphed = true;
@@ -3493,7 +3812,8 @@ struct Core : Products {
             }
         }
         if (!graphed) {
-            span_rows = static_cast<float*>(borrowed.data());
+            span_rows = use_head_alias ? static_cast<float*>(head_alias_ptr)
+                                       : static_cast<float*>(borrowed.data());
             if (borrowed && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
@@ -3717,6 +4037,7 @@ struct Core : Products {
                 std::max(sequence.checkpoint_sealed,
                          std::min(sequence.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
         }
+        clear_tail_tags(sequence);
         sequence.position = at.position;
         sequence.lora     = at.lora;
         image_floors.lower(slot, at.position);
@@ -3796,6 +4117,7 @@ struct Core : Products {
         auto& sequence = sequences.at(slot);
         copy(branch, sequence.recurrence);
         if (sealed_kv) { copy(branch_edges, sequence.edges, sequence.edges.bytes); }
+        clear_tail_tags(sequence);
         sequence.position = at;
         sequence.sealed   = sealed;
         if (next) { next->branch_restore(slot, at, sealed); }
@@ -3831,8 +4153,14 @@ struct Core : Products {
                 each_plane(i, [&](std::size_t plane, std::size_t row) {
                     transfer(base + plane + begin * row, count * row);
                 });
+                if (host_kv) {
+                    auto* ibase          = static_cast<std::byte*>(layer_idx_cache(seq, i));
+                    const std::size_t ir = idx_row_bytes(i);
+                    transfer(ibase + begin * ir, count * ir);
+                }
             }
         };
+        if (load) { clear_tail_tags(seq); }
         if (block) {
             if (*block >= image_blocks(at)) {
                 throw std::invalid_argument("Mistral 5 context image block is out of range");

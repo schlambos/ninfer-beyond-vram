@@ -52,10 +52,16 @@ void GranulePool::give(CUmemGenericAllocationHandle handle) noexcept { free_.pus
 
 GrowableRegion::GrowableRegion(std::size_t bytes, Options options) : options_(std::move(options)) {
     if (bytes == 0) { throw std::invalid_argument("a growable region must not be empty"); }
-    granule_ = vmm::granularity(options_.device);
+    granule_ = options_.host ? vmm::host_granularity(options_.device)
+                             : vmm::granularity(options_.device);
     if (granule_ == 0) {
-        throw std::invalid_argument("a growable region requires CUDA virtual memory management "
-                                    "on device " + std::to_string(options_.device));
+        throw std::invalid_argument(
+            std::string("a growable region requires CUDA ") +
+            (options_.host ? "host " : "") +
+            "virtual memory management on device " + std::to_string(options_.device));
+    }
+    if (options_.host && options_.pool != nullptr) {
+        throw std::invalid_argument("a host growable region cannot map from a device granule pool");
     }
     if (options_.granule != 0) {
         if (options_.granule % granule_ != 0) {
@@ -140,8 +146,10 @@ bool GrowableRegion::map_granule(std::size_t index, bool apply_access) {
     }
     CUmemGenericAllocationHandle handle{};
     try {
-        handle = options_.granule != 0 ? vmm::create(granule_, options_.device)
-                                       : vmm::create_granule(granule_, options_.device);
+        handle = options_.host
+                     ? vmm::create_host(granule_)
+                     : (options_.granule != 0 ? vmm::create(granule_, options_.device)
+                                              : vmm::create_granule(granule_, options_.device));
         do_map(handle);
     } catch (const DeviceMemoryExhausted&) {
         if (handle != 0) { (void)cuMemRelease(handle); }
@@ -159,7 +167,7 @@ void GrowableRegion::unmap_granule(std::size_t index) noexcept {
     if (handles_[index] == 0) { return; }
     if (vmm::unmap(base_ + index * granule_, granule_) != CUDA_SUCCESS) {
         (void)cuMemRelease(handles_[index]); // still mapped here, so no next owner may have it
-    } else if (options_.granule != 0) {
+    } else if (options_.host || options_.granule != 0) {
         (void)cuMemRelease(handles_[index]);
     } else if (options_.pool != nullptr) {
         options_.pool->give(handles_[index]);
@@ -187,7 +195,7 @@ void GrowableRegion::unmap_range(std::size_t first, std::size_t end, bool clear_
             unmap_granule(i);
         } else if (vmm::unmap(base_ + i * granule_, (j - i) * granule_) == CUDA_SUCCESS) {
             for (std::size_t k = i; k < j; ++k) {
-                if (options_.granule != 0) {
+                if (options_.host || options_.granule != 0) {
                     (void)cuMemRelease(handles_[k]);
                 } else if (options_.pool != nullptr) {
                     options_.pool->give(handles_[k]);

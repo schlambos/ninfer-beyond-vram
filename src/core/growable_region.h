@@ -56,6 +56,9 @@ public:
         // The size of a granule, a multiple of the device's: larger ones map faster, but come from
         // the device and go back to it, past any exchange. 0 is the device's own.
         std::size_t granule = 0;
+        // Back granules with pinned host VMM memory (vmm::create_host) mapped into device address
+        // space rather than device VRAM. Ignores pool and device GranuleExchange.
+        bool host = false;
     };
 
     GrowableRegion() noexcept = default;

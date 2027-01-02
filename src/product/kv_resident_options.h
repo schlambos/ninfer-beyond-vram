@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -14,8 +15,11 @@
 namespace ninfer::product {
 
 // The help lines, in the 32-column layout of ninfer's and ninfer-serve's help.
+// Sentinel value for `--kv-resident host` (Mistral 5 host-VMM KV + 16K 4-way VRAM tail cache).
+inline constexpr std::uint32_t kKvResidentHost = std::numeric_limits<std::uint32_t>::max();
+
 inline constexpr const char* kKvResidentHelp =
-    "  --kv-resident N|all|auto      Qwen4/Flash-Next: positions of each sparse-\n"
+    "  --kv-resident N|host|all|auto Qwen4/Flash-Next: resident positions; Mistral 5: host\n"
     "                                attention layer's KV a sequence keeps on the GPU;\n"
     "                                a longer context keeps that KV in pinned RAM and\n"
     "                                the GPU the blocks it reads, freeing memory for\n"
@@ -32,6 +36,8 @@ bool parse_kv_resident_option(std::string_view option, std::optional<std::uint32
     const std::string text(value());
     if (text == "all") {
         out = 0;
+    } else if (text == "host") {
+        out = kKvResidentHost;
     } else if (text == "auto") {
         out.reset();
     } else {

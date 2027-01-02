@@ -47,6 +47,12 @@ struct Options {
     // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
     // whole context; otherwise such a run does not start.
     bool share_context{};
+    // Host-RAM KV + 16K 4-way set-associative VRAM tail cache (QEngine M5_KV=ram + basalt cf67a36):
+    // keeps K/V rows in growable host-VMM, index keys in growable VRAM, and caches 16,384 hot rows
+    // per layer in VRAM so long contexts do not evict the expert cache.
+    bool host_kv{};
+    // Optional calibrated MTP confidence floor (--draft-confidence, QEngine step_mtp.cuh).
+    std::optional<float> draft_confidence;
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).

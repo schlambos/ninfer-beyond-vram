@@ -1,4 +1,5 @@
 #include "models/mistral5/kv_rows.cuh"
+#include "models/mistral5/sdsa_tail_cache.cuh"
 #include "core/arena.h"
 #include "core/paged_kv_view.h"
 #include "core/sealed_kv.h"
@@ -476,9 +477,47 @@ __global__ void store_kernel(Attention a, Sequences rows, int shift) {
             return;
         }
     }
-    void* cache = rows.cache[sequence];
+    void* cache     = rows.cache[sequence];
+    void* idx_cache = rows.idx_cache[sequence];
+    if (idx_cache && part == 0 && i == 0 && rows.tail_tags[sequence]) {
+        kv_tail_invalidate(rows.tail_tags[sequence], int(at));
+    }
     if constexpr (F == KvForm::Bf16) {
-        static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
+        if (idx_cache) {
+            if (part < 4) {
+                static_cast<B*>(cache)[at * 512 + part * 128 + i] = __float2bfloat16_rn(x);
+            } else {
+                static_cast<B*>(idx_cache)[at * 128 + i] = __float2bfloat16_rn(x);
+            }
+        } else {
+            static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
+        }
+    } else if (idx_cache) {
+        if (part == 4) {
+            constexpr RowLayout IL = row_layout(KvForm::Index);
+            auto* irow             = static_cast<unsigned char*>(idx_cache) + at * IL.bytes;
+            irow[i] = s ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3) : 0;
+            if (!i) { irow[IL.index_scale] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+            if (i < IL.bytes - IL.index_scale - 1) { irow[IL.index_scale + 1 + i] = 0; }
+        } else {
+            constexpr RowLayout SL = split_kv_layout(F);
+            constexpr Coding KC = key_coding(F), VC = value_coding(F);
+            auto* row           = static_cast<unsigned char*>(cache) + at * SL.bytes;
+            const int half      = part % 2;
+            const Coding c      = part < 2 ? KC : VC;
+            if (c == Coding::Exact) {
+                const int code  = part < 2 ? 128 * part : SL.values + 128 * half;
+                const int scale = part < 2 ? SL.key_scales + part : SL.value_scales + half;
+                row[code + i] = s ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3) : 0;
+                if (!i) { row[scale] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+            } else if (part < 2) {
+                store_block<KC>(x, row + half * code_bytes(KC) / 2,
+                                row + SL.key_scales + half * scale_bytes(KC) / 2, rotated(F));
+            } else {
+                store_block<VC>(x, row + SL.values + half * code_bytes(VC) / 2,
+                                row + SL.value_scales + half * scale_bytes(VC) / 2, false);
+            }
+        }
     } else {
         constexpr RowLayout L = row_layout(F);
         constexpr Coding KC = key_coding(F), VC = value_coding(F);
@@ -516,7 +555,8 @@ void store(Attention a, const Sequences& rows, int n, int parts, int shift, cuda
 // Chunk `lane` (values 8 lane .. 8 lane + 7) of a row's keys (Part 0) or values (1), widened to
 // FP32: BF16 values, or the codes of the form's coding with their scales (chunk_values).
 template <KvForm F, int Part>
-__device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (&v)[8]) {
+__device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (&v)[8],
+                                       bool split = false) {
     if constexpr (F == KvForm::Bf16) {
         const uint4 c        = *reinterpret_cast<const uint4*>(r + 2 * (256 * Part + 8 * lane));
         const unsigned w[4] = {c.x, c.y, c.z, c.w};
@@ -526,7 +566,7 @@ __device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (
             v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000U);
         }
     } else {
-        constexpr RowLayout L = row_layout(F);
+        const RowLayout L = split ? split_kv_layout(F) : row_layout(F);
         if constexpr (Part) {
             chunk_values<value_coding(F)>(r + L.values, r + L.value_scales, lane, v);
         } else {
@@ -562,7 +602,9 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     constexpr int H = kHeads, QH = G::query_heads;
     __shared__ float score[H][index_top]; // the turned queries, the weights, the warps' value sums
     __shared__ float warps[8][H];
-    constexpr int row_bytes = row_layout(F).bytes;
+    const bool split    = a.idx_cache != nullptr;
+    const int row_bytes = split ? split_kv_layout(F).bytes : row_layout(F).bytes;
+    const KvTail tail{a.tail_data, a.tail_tags};
     const int t = blockIdx.x / (QH / H), head = blockIdx.x % (QH / H) * H, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid / 32;
     const int end = *position + t + 1, count = min(end, index_top);
@@ -606,9 +648,11 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
 #pragma unroll
     for (int h = 0; h < H; ++h) { high[h] = -FLT_MAX, sum[h] = 0.f; }
     for (int p = first + warp; p < last; p += 8) {
-        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        const int key          = end > index_top ? top[p] : p;
+        const unsigned char* tp = split ? tail_row_ptr(tail, key, std::size_t(row_bytes)) : nullptr;
+        const unsigned char* r = tp ? tp : base + std::int64_t(key) * row_bytes;
         float k[8];
-        widen8<F, 0>(r, lane, k);
+        widen8<F, 0>(r, lane, k, split);
         float dot[H];
 #pragma unroll
         for (int h = 0; h < H; ++h) {
@@ -651,9 +695,11 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     }
     float acc[H][8] = {};
     for (int p = first + warp; p < last; p += 8) {
-        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        const int key          = end > index_top ? top[p] : p;
+        const unsigned char* tp = split ? tail_row_ptr(tail, key, std::size_t(row_bytes)) : nullptr;
+        const unsigned char* r = tp ? tp : base + std::int64_t(key) * row_bytes;
         float v[8];
-        widen8<F, 1>(r, lane, v);
+        widen8<F, 1>(r, lane, v, split);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             const float w = score[h][p - first];
@@ -1075,8 +1121,24 @@ void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const i
 template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
-    store<G>(a, Sequences{{cache}, {position}}, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
+    Sequences seq{};
+    seq.cache[0]     = cache;
+    seq.idx_cache[0] = a.idx_cache;
+    seq.tail_tags[0] = a.tail_tags;
+    seq.position[0]  = position;
+    store<G>(a, seq, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
+    if (a.idx_cache && a.tail_data && a.tail_tags) {
+        const int fill_k = std::min(limit, index_top);
+        if (fill_k > 0) {
+            const std::size_t rb = std::size_t(split_kv_layout(a.form).bytes);
+            const int warps      = n * fill_k;
+            const int blocks     = std::min((warps + 7) / 8, 64);
+            kv_tail_fill_kernel<<<blocks, 256, 0, stream>>>(
+                position, a.top, n, index_top, fill_k, static_cast<const std::uint8_t*>(cache),
+                KvTail{a.tail_data, a.tail_tags}, rb);
+        }
+    }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
         // A decode or draft check: a block a head would leave the card nearly idle.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
