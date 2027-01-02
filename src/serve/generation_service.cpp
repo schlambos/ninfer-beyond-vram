@@ -422,12 +422,13 @@ GenerationService::GenerationService(
     options_.max_concurrency = engine_->options().max_concurrency;
     refuse_family_options();
     // A request that says nothing about thinking gets its template's default. Qwen's templates
-    // think unless told not to; Gemma 4's chat template keeps thinking off unless enable_thinking
-    // asks for it, so without --no-thinking or a request flag a Gemma 4 server answers directly.
+    // think unless told not to; Gemma 4 and InfiX-V1 answer directly unless asked to think.
     // Flint's template has no switch: thinking on, the default, leaves reasoning to the model, and
     // thinking off closes an empty reasoning block, after which it answers at once. DeepSeek-V4.1's
     // template thinks unless told not to, as Qwen's do.
-    if (!options_.enable_thinking && engine_->load_summary().architecture == "Gemma4ForCausalLM") {
+    const auto& architecture = engine_->load_summary().architecture;
+    if (!options_.enable_thinking &&
+        (architecture == "Gemma4ForCausalLM" || architecture == "InfixV1ForCausalLM")) {
         options_.enable_thinking = false;
     }
     request_capacity_ = std::make_shared<RequestCapacity>(
@@ -447,7 +448,7 @@ void GenerationService::refuse_family_options() const {
         architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
         architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
         architecture == "Qwen4ForCausalLM" || architecture == "Mistral5ForCausalLM" ||
-        architecture == "MuseGlimmerForCausalLM";
+        architecture == "MuseGlimmerForCausalLM" || architecture == "InfixV1ForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +
