@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include "core/device_buffer.h"
 #include "core/decode_graph.h"
+#include "core/growable_region.h"
 #include "models/dspine/runtime.h"
 #include "core/expert_delivery.h"
 #include "core/tensor.h"
@@ -168,7 +169,9 @@ private:
     int max_rows_                = 0;
     DeviceBuffer d_tokens_, d_positions_, d_sequences_;
     DeviceBuffer counts_, starts_, sorted_pairs_, ids_, weights_f_;
-    DeviceBuffer expert_middle_, expert_out_f32_;
+    DeviceBuffer products_;
+    GrowableRegion elastic_products_;
+    std::size_t decode_bytes_ = 0;
     DeviceBuffer probabilities_, subset_counts_;
     cudaEvent_t bank_done_[2]{};
     std::map<int, DecodeGraphExecutable> graphs_;

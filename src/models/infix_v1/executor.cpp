@@ -3,6 +3,7 @@
 #include "models/infix_v1/kernels.h"
 #include "models/hy4_flash/kernels.h"
 #include "core/host_copy.h"
+#include "core/vmm.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -110,7 +111,7 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
     need += align256(t * max_width * 2);    // gate
     need += align256(t * max_width * 2);    // up
     need += align256(t * max_width * 2);    // middle
-    // FP32 expert scratch lives in expert_middle_ and expert_out_f32_ below.
+    // FP32 expert scratch lives in the elastic product plane below.
     need += align256(t * h * 2);            // moe BF16
     need += align256(t * h * 2);            // shared/temp
     need += std::size_t(8) << 20;           // headroom
@@ -124,8 +125,20 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
     sorted_pairs_    = DeviceBuffer(pairs * 4);
     ids_             = DeviceBuffer(pairs * 4);
     weights_f_       = DeviceBuffer(pairs * 4);
-    expert_middle_   = DeviceBuffer(pairs * c.moe_intermediate_size * 4);
-    expert_out_f32_  = DeviceBuffer(pairs * h * 4);
+    // Adapt Inkling's workspace loan to the fixed-sum pair products. Keep the graph
+    // address and its first eight rows resident; return the wide tail after prefill.
+    const auto product_bytes = (c.moe_intermediate_size + h) * c.top_k_experts * 4;
+    const int gpu = device_.rank(0).device;
+    if (t > 8 && model.expert_residency() != ExpertResidency::Device &&
+        c.num_experts > 32 && c.top_k_experts * 8 < c.num_experts / 2 && vmm::supported(gpu)) {
+        elastic_products_ = GrowableRegion(t * product_bytes, {.device = gpu});
+        if (!elastic_products_.map(0, 8 * product_bytes)) {
+            throw DeviceMemoryExhausted("InfiX: cannot back decode products");
+        }
+        decode_bytes_ = elastic_products_.mapped_bytes();
+    } else {
+        products_ = DeviceBuffer(t * product_bytes);
+    }
     probabilities_   = DeviceBuffer(t * c.num_experts * 4);
     subset_counts_   = DeviceBuffer((c.num_experts + 1) * 4);
     if (options_.draft_tokens) { load_drafter(); }
@@ -164,6 +177,7 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
         options.cache_bytes      = options_.expert_cache_bytes;
         options.keep_free_bytes  = options_.expert_keep_free_bytes;
         options.device_waits     = options_.cuda_graphs;
+        options.elastic          = bool(elastic_products_);
         options.copy_kernel      = false; // Linux copy engine and persistent O_DIRECT worker
         if (c.num_experts > 32 && c.top_k_experts * 8 < c.num_experts / 2) {
             options.bank_slots = 32;
@@ -205,8 +219,8 @@ ExecutorMemory Executor::memory() const noexcept {
         for (const auto& weight : draft_weights_) { out.drafter_bytes += weight.bytes; }
     }
     out.workspace_bytes = workspace_bytes_ + logits_.bytes + counts_.bytes + starts_.bytes +
-                          sorted_pairs_.bytes + ids_.bytes + weights_f_.bytes + expert_middle_.bytes +
-                          expert_out_f32_.bytes + d_tokens_.bytes + d_positions_.bytes +
+                          sorted_pairs_.bytes + ids_.bytes + weights_f_.bytes + products_.bytes +
+                          decode_bytes_ + d_tokens_.bytes + d_positions_.bytes +
                           d_sequences_.bytes + probabilities_.bytes + subset_counts_.bytes;
     out.logits_bytes    = logits_.bytes;
     out.weights_bytes   = model_.storage_stats().device_bytes(0);
@@ -322,8 +336,9 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
     auto* up       = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_width * 2));
     auto* middle   = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * max_width * 2));
     auto* moe_bf16 = static_cast<__nv_bfloat16*>(alloc(std::size_t(t) * h * 2));
-    auto* expert_middle = static_cast<float*>(expert_middle_.p);
-    auto* expert_out    = static_cast<float*>(expert_out_f32_.p);
+    auto* expert_middle = static_cast<float*>(elastic_products_ ? elastic_products_.data()
+                                                               : products_.p);
+    auto* expert_out = expert_middle + std::size_t(pairs) * moe_width;
     auto* ids           = static_cast<std::int32_t*>(ids_.p);
     auto* route_w       = static_cast<float*>(weights_f_.p);
     auto* counts        = static_cast<std::int32_t*>(counts_.p);
@@ -535,10 +550,29 @@ void Executor::process_chunk(std::uint32_t sequence, std::span<const std::int32_
     }
     };
     if (sweep) {
-        delivery_->sweep_prepare(stream_, true);
-        try { body(); }
-        catch (...) { delivery_->sweep_finish(stream_); throw; }
+        const auto release = [&] {
+            if (!elastic_products_ || elastic_products_.mapped_bytes() <= decode_bytes_) { return; }
+            synchronize();
+            elastic_products_.unmap(decode_bytes_, elastic_products_.mapped_bytes() - decode_bytes_);
+            delivery_->grow_cache();
+        };
+        if (elastic_products_) {
+            const auto need = std::size_t(pairs) * (moe_width + h) * 4;
+            delivery_->give_way(elastic_products_.unmapped_bytes(0, need));
+            if (!elastic_products_.map(0, need)) {
+                throw DeviceMemoryExhausted("InfiX: cannot back wide products");
+            }
+        }
+        try {
+            delivery_->sweep_prepare(stream_, true);
+            body();
+        } catch (...) {
+            delivery_->sweep_finish(stream_);
+            release();
+            throw;
+        }
         delivery_->sweep_finish(stream_);
+        release();
     } else if (options_.cuda_graphs && t <= 8 && logit_rows == unsigned(t)) {
         auto& graph = graphs_[t];
         if (delivery_) { delivery_->settle(); }
