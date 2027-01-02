@@ -58,7 +58,7 @@ specialized cores.
 `SequenceCore` for scheduling, prefix storage, scoring and generation. Each has a separate
 constructor, weight loader and executor. The executor owns the model state and draft operations.
 Check [their caches](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) before applying Qwen3.5 rules.
-[Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) has a separate [action interface](../../include/ninfer/action.h) for cursor steps.
+Dexter-1 is not built in `nbv-trunk`; its historical source is preserved in the `archive/*` tags.
 
 ## Request lifetime
 
