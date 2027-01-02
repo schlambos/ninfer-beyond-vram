@@ -5853,6 +5853,10 @@ struct Executor::Impl {
     // admitted 15% more experts a request).
     static constexpr std::uint64_t kStagingBytes = 128ULL << 20;
     [[nodiscard]] std::uint64_t staging_bytes() const {
+        if (const char* v = std::getenv("NINFER_STAGING_MIB")) {
+            const int mib = std::clamp(std::atoi(v), 16, 256);
+            return std::uint64_t(mib) << 20;
+        }
         return model.options().experts == ExpertResidency::Disk ? kStagingBytes / 4 : kStagingBytes;
     }
 

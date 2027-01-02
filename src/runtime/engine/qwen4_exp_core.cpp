@@ -591,7 +591,12 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.dflash2         = dflash2;
     executor.dspine          = dspine;
     executor.draft_min_p     = speculative.draft_min_p.value_or(0.0F);
-    executor.proposal_only_proxy = speculative.backend == SpeculativeBackend::Mtp;
+    const int proxy_target_k = [] {
+        const char* v = std::getenv("NINFER_Q6K_PROXY_TARGET");
+        return v ? std::atoi(v) : 0;
+    }();
+    executor.proposal_only_proxy =
+        speculative.backend == SpeculativeBackend::Mtp && proxy_target_k <= 0;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
@@ -3021,8 +3026,14 @@ struct Qwen4ExpCore::Impl {
     // rescore policy.
     [[nodiscard]] std::int32_t batch_proxy_rescore_k(
         std::span<const std::shared_ptr<Request>> batch) {
-        if (speculative_backend == SpeculativeBackend::Mtp) { return 0; }
-        std::int32_t k = 128;
+        static const int mtp_proxy_target = [] {
+            const char* v = std::getenv("NINFER_Q6K_PROXY_TARGET");
+            return v ? std::atoi(v) : 0;
+        }();
+        if (speculative_backend == SpeculativeBackend::Mtp && mtp_proxy_target <= 0) { return 0; }
+        std::int32_t k = (speculative_backend == SpeculativeBackend::Mtp && mtp_proxy_target > 0)
+                             ? std::clamp(mtp_proxy_target, 16, 256)
+                             : 128;
         const auto check_sampling = [&](const ResolvedSamplingParameters& sp, bool exempt_penalties) -> bool {
             if (!exempt_penalties && (sp.presence_penalty != 0.0F || sp.frequency_penalty != 0.0F)) {
                 return false;
