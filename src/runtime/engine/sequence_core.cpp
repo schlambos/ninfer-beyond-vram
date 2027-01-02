@@ -35,6 +35,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/mtp_adaptive.h"
+#include "runtime/contract/inkling_draft_policy.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/grammar_masks.h"
@@ -312,6 +313,10 @@ struct SequenceCore<Instance>::Request {
     float predicted_drafts = 0.0F;
     // Hy4's cost-aware verification controller (opt-in via NINFER_HY4_T5_WIDTH=1).
     models::hy4_flash::T5SourceSurvival t5_dfly;
+    // Inkling 2 depth-aware DSpark/DFlash2 drafter policy per-round scratch.
+    int inkling_last_probs_n  = 0;
+    int inkling_last_accepted = -1;
+    std::array<float, runtime::InklingDraftPolicy::kMaxRows> inkling_last_probs{};
     models::hy4_flash::T5RequestCal t5_cal;
     float t5_last_probs[models::hy4_flash::kT5MaxDrafts]{};
     int t5_last_probs_n = 0;
@@ -411,6 +416,9 @@ struct SequenceCore<Instance>::Impl {
     models::hy4_flash::T5DemandCounters t5_demand_before;
     std::uint32_t t5_last_rows = 1;
     int t5_drafts_made         = 0;
+    // Inkling 2 depth-aware DSpark/DFlash2 drafter policy (QEngine + Basalt DraftPolicy).
+    std::optional<runtime::InklingDraftPolicy> inkling_policy;
+    bool use_inkling_policy = false;
     // --draft-tree auto: the draft-tree node budget of the next round (runtime/contract/tree_cap.h).
     // Empty under a fixed --draft-tree, which keeps the fixed budget as its own control.
     std::optional<runtime::TreeCapController> tree_cap;
@@ -550,6 +558,18 @@ struct SequenceCore<Instance>::Impl {
                              static_cast<unsigned long long>(bytes),
                              cfg.analytical_expert_mb, cfg.analytical_moe_layers);
                 t5_width.emplace(cfg);
+            }
+        }
+        if constexpr (std::is_same_v<Instance, Inkling2Instance>) {
+            const char* env       = std::getenv("NINFER_INKLING_DRAFT_POLICY");
+            const bool enabled    = !(env && env[0] == '0');
+            const bool has_draft  = backend == SpeculativeBackend::DSpark ||
+                                    backend == SpeculativeBackend::DFlash2;
+            if (enabled && has_draft && model_drafts > 0) {
+                const double off_card =
+                    i.model->expert_residency() == ExpertResidency::Device ? 0.0 : 1.0;
+                inkling_policy.emplace(static_cast<int>(model_drafts), off_card);
+                use_inkling_policy = true;
             }
         }
         if (shared_rows != 0) { shared_plan.limit(shared_rows); }
@@ -3079,7 +3099,8 @@ struct SequenceCore<Instance>::Impl {
                 if (length != steps) { continue; }
                 if (floors_confidence && !use_t5_width) {
                     if (p < draft_floor) { length = i; }
-                } else if (!floors_confidence && draft_floor > 0 && probability <= draft_floor) {
+                } else if (!floors_confidence && !(use_inkling_policy && rows.size() == 1) &&
+                           draft_floor > 0 && probability <= draft_floor) {
                     length = i + 1;
                 }
                 // The target never draws an id outside the vocabulary it samples from.
@@ -3228,14 +3249,28 @@ struct SequenceCore<Instance>::Impl {
             deferred.empty()) {
             return;
         }
+        const bool inkling_active =
+            use_inkling_policy && decoding == 1 && !planned && alone.empty() && deferred.empty();
+        bool inkling_ran_plain       = false;
+        bool inkling_fell_back_plain = false;
+        if (inkling_active && !drafting.empty()) {
+            const auto& r = *drafting.front();
+            if (inkling_policy->should_run_plain(r.id, r.position)) {
+                batch.push_back(drafting.front());
+                drafting.clear();
+                inkling_ran_plain = true;
+            }
+        }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = draft_probes && deferred.empty() && alone.empty() &&
-                                 batch.empty() && speculative.size() + drafting.size() == decoding;
+        const bool batch_gated = !inkling_active && draft_probes && deferred.empty() &&
+                                 alone.empty() && batch.empty() &&
+                                 speculative.size() + drafting.size() == decoding;
         if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         // Beside requests that cannot draft, whose plain step runs anyway, the others join it then.
         const bool joins_plain =
-            draft_probes && !batch.empty() && !(speculative.empty() && drafting.empty());
+            !inkling_active && draft_probes && !batch.empty() &&
+            !(speculative.empty() && drafting.empty());
         if ((batch_gated || joins_plain) && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             batch.insert(batch.end(), drafting.begin(), drafting.end());
@@ -3359,6 +3394,20 @@ struct SequenceCore<Instance>::Impl {
                 t5_drafts_made   = made;
                 drafted[j].resize(std::size_t(take));
             }
+            if (inkling_active && !planned && !tree) {
+                const int made = std::min<int>(int(drafted[j].size()),
+                                               runtime::InklingDraftPolicy::kMaxRows - 1);
+                const float* probs =
+                    confidence.empty() ? nullptr : confidence.data() + std::ptrdiff_t(j * window);
+                const int take = inkling_policy->choose_drafts(probs, made, draft_floor);
+                r.inkling_last_probs_n  = made;
+                r.inkling_last_accepted = -1;
+                if (probs != nullptr && made > 0) {
+                    std::copy_n(probs, made, r.inkling_last_probs.data());
+                }
+                drafted[j].resize(std::size_t(take));
+                if (take == 0) { inkling_fell_back_plain = true; }
+            }
             // A lone request whose first draft the drafter does not trust decodes plainly.
             if (drafted[j].empty() && !planned && !tree) {
                 batch.push_back(drafting[j]);
@@ -3419,12 +3468,34 @@ struct SequenceCore<Instance>::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        if (!batch.empty()) {
+            const auto plain_t0 = Clock::now();
+            plain_step(batch);
+            const double plain_ms = seconds(plain_t0, Clock::now()) * 1e3;
+            if (inkling_active && (inkling_ran_plain || inkling_fell_back_plain) &&
+                batch.size() == 1) {
+                inkling_policy->observe_plain(plain_ms);
+            }
+        }
         if (!speculative.empty()) {
             if (t5_active && speculative.size() == 1) {
                 t5_last_rows = std::uint32_t(proposals.front().size() + 1);
             }
+            const auto verify_t0 = Clock::now();
             speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+            const double verify_ms = seconds(verify_t0, Clock::now()) * 1e3;
+            if (inkling_active && speculative.size() == 1 && model_prefix.front() != 0 &&
+                proposals.front().size() == model_prefix.front()) {
+                auto& r = *speculative.front();
+                if (r.inkling_last_accepted >= 0) {
+                    inkling_policy->observe_verify(
+                        r.inkling_last_probs_n > 0 ? r.inkling_last_probs.data() : nullptr,
+                        int(model_prefix.front()), r.inkling_last_accepted, verify_ms,
+                        draft_seconds * 1e3);
+                    r.inkling_last_probs_n  = 0;
+                    r.inkling_last_accepted = -1;
+                }
+            }
             if (tree && tree_plan) {
                 tree_plan->observe(1, tree->count + 1, seconds(tree_t0, Clock::now()));
             }
@@ -4045,6 +4116,10 @@ struct SequenceCore<Instance>::Impl {
                                                  r.t5_last_greedy, &r.t5_cal);
                     r.t5_last_probs_n = 0;
                 }
+            }
+            if (use_inkling_policy && b == 1 && model_prefix[j] != 0) {
+                r.inkling_last_accepted = std::max(
+                    0, std::min<std::int32_t>(drafts_n, std::int32_t(model_prefix[j])));
             }
             if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
                 if (model_prefix[j] == 0) {
