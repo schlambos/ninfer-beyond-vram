@@ -17,6 +17,7 @@ same `.ninfer` artifact works with the CLI, the HTTP server and the benchmark to
 - [Agnes 3.1](beyond-vram/models/agnes31.md)
 - [Mistral 5 Nano / NemoChonk Unbound](beyond-vram/models/nemochonk.md)
 - [Inkling 2 Mini](beyond-vram/models/inkling2.md)
+- [InfiX-V1-preview](beyond-vram/models/infix-v1.md)
 - [Qwen4-35B-A3B](beyond-vram/models/qwen4.md)
 - [Muse Glimmer 1.5](beyond-vram/models/glimmer.md)
 - [Hy4.1 Flash](beyond-vram/models/hy41.md)

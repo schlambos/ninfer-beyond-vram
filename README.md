@@ -43,6 +43,7 @@ All figures below are single-user measurements on the stated hardware, quantizat
 | **Agnes 3.1 Flash** (`qwen4_exp`) | Mixed STQ + MTP + n-gram lookup | 262,144 (262K) | Laptop RTX 2060 Mobile 6 GB + 32 GB DDR4 | **Decode:** 35.15 tok/s mean on the matched workload set; 32.6 tok/s server decode at 54.5K context; counting suite 63.95 tok/s wall / 96.2 tok/s server. **Prefill:** 647.2 / 640.5 / 603.5 tok/s at 10K / 54K / 121K. |
 | **Mistral 5 Nano 95B-A7B / NemoChonk Unbound** (`mistral5`) | STQ6 dense + MXFP4 routed + MTP + n-gram lookup | 262,144 (262K) | Laptop RTX 4070 Mobile 8 GB + 64 GB DDR5 | **Decode:** 71.66 tok/s aggregate over six greedy requests (smoke 78.31, parallel tools 76.69, code 68.30, prose 66.10, edit 79.13, 10K needle 70.93; 6/6 exact vs prior build). **Prefill:** 562.12 tok/s on the 10K needle; short prompts 122.8–244.6 tok/s. |
 | **Inkling 2 Mini** (`inkling2`) | UD-IQ4_XS + DSpark/DFlash2 drafter + n-gram lookup | 131,072 (131K) | Laptop RTX 2060 Mobile 6 GB + 32 GB DDR4 | **Decode:** 28.56–42.91 tok/s across seven greedy workloads (arithmetic 34.66, chat 32.67, tool 28.56, needle 1.4K 35.36, 4.7K 42.91, 32K 36.08, 65K 29.33). **Prefill:** 42.67–468.69 tok/s (short arithmetic 70.75, chat 65.67, tool 42.67; needles 282.99 / 376.11 / 468.69 / 374.74). |
+| **InfiX-V1-preview** (`infix_v1`, Phase 0) | BF16 / FP32 + GGUF-MXFP4, plain decoding | 4,096 | Desktop RTX 3090 24 GB + 64 GB DDR4 | **Python:** 3.89 tok/s prefill, 2.62 tok/s decode. **Tool call:** 8.40 tok/s prefill, 2.42 tok/s decode. [Configuration and limits](docs/beyond-vram/models/infix-v1.md). |
 
 ### Contributor-tested: Desktop RTX 3070 8 GB
 
@@ -67,7 +68,6 @@ These families compile in `nbv-trunk`; none has a live-verified trunk speed clai
 | `xing4_1_flash` | Compiled in trunk; no live-verified trunk speed claim. |
 | `raon1` | Compiled in trunk; not load-tested on a Raon-1 artifact; no live-verified trunk speed claim. |
 | `muse_glimmer` | Compiled in trunk; no live-verified trunk speed claim. |
-| `infix_v1` | Standalone `ninfer-infix` CLI target (compiled and linked in trunk); no HTTP serving, weight conversion or inference claim. |
 
 ## Quick Start
 
@@ -94,9 +94,11 @@ cmake -S . -B build -G Ninja \
 cmake --build build --target ninfer-serve --parallel
 ```
 
-Set `CMAKE_CUDA_ARCHITECTURES` to your GPU family: `75` Turing (RTX 20 series), `86` Ampere (RTX 30 series), `89` Ada (RTX 40 series), or a semicolon-separated multi-arch list such as `"75;86;89"`. The default is `86`. Add `--target ninfer-infix` to the build command if you want the standalone InfiX CLI target as well. On a machine with multiple CUDA toolkits, also pass `-DCMAKE_CUDA_COMPILER=/path/to/nvcc -DCUDAToolkit_ROOT=/path/to/cuda`.
+Set `CMAKE_CUDA_ARCHITECTURES` to your GPU family: `75` Turing (RTX 20 series), `86` Ampere (RTX 30 series), `89` Ada (RTX 40 series), or a semicolon-separated multi-arch list such as `"75;86;89"`. The default is `86`. On a machine with multiple CUDA toolkits, also pass `-DCMAKE_CUDA_COMPILER=/path/to/nvcc -DCUDAToolkit_ROOT=/path/to/cuda`.
 
 ### Obtain or convert weights from Hugging Face
+
+For [InfiX-V1-preview](docs/beyond-vram/models/infix-v1.md), the streaming converter downloads and verifies each shard, repacks the original MXFP4 experts and removes consumed shards as it writes the artifact. The standard `ninfer-serve` target includes `infix_v1`.
 
 Published `.ninfer` artifacts can be downloaded directly. For example: Qwen4-35B-A3B and Inkling 2 Mini:
 

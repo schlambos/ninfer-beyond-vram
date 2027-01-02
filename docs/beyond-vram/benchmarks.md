@@ -90,6 +90,39 @@ greedy workloads:
 | needle 32K | 32,001 | 71 | 36.08 | 468.69 |
 | needle 65K | 65,034 | 71 | 29.33 | 374.74 |
 
+## InfiX-V1-preview — RTX 3090 24 GB + 64 GB DDR4
+
+Phase 0 used the [unified server](models/infix-v1.md) on `2bc84e04b` with the original
+BF16 / FP32 / MXFP4 weights, a 4,096-token context, one slot, BF16 KV and greedy sampling.
+Requests explicitly selected their thinking mode. The engine allocated 696 MiB for KV,
+717 persistent expert slots and two layer banks. Of the routed experts, 47,966 MiB were
+pinned in RAM and 55,539 MiB remained file-backed on NVMe.
+The server's token IDs matched the published tokenizer for all six rendered OpenAI prompts.
+The first build enabled thinking on requests with no preference. `eb5cb64c8` restores the
+template's default of direct answers.
+
+The table reports uncached prompt tokens and generated tokens, including stop tokens. OpenAI
+rates use the response's `timings` fields. The Anthropic row uses rounded server log rates.
+
+| Prompt | Uncached / generated | Prefill tok/s | Decode tok/s | Result |
+|---|---:|---:|---:|---|
+| Arithmetic | 18 / 2 | 3.16 | 2.18 | `408` |
+| Multi-turn chat (Anthropic) | 30 / 3 | 3.7 | 2.2 | `OTIS` |
+| Python | 33 / 19 | 3.89 | 2.62 | Correct one-line odd-number filter |
+| Probability, thinking enabled | 35 / 160 | 3.93 | 2.89 | Reached the output limit before the answer |
+| Tool call | 293 / 45 | 8.40 | 2.42 | Parsed `get_weather` with `{"city":"Paris"}` |
+| Tool result | 32 / 49 | 4.20 | 2.55 | Used the supplied 11°C and light rain; 338 cached tokens |
+| Retrieval | 1,120 / 8 | 9.56 | 2.37 | Exact passcode `7F3Q-2291` in a 1,121-token prompt |
+
+Across the six OpenAI calls, 1,531 uncached tokens took 182.72 seconds to prefill
+(8.38 tok/s). The 277 decode intervals took 102.32 seconds (2.71 tok/s).
+The seven requests together hit 134,491 of 980,720 expert routes (13.71%).
+The expert delivery counters recorded 745.40 GB of physical reads and 1.55 TB
+delivered to the GPU. The retrieval request alone took 120.08 seconds end to end.
+NVMe traffic is a major cost on this configuration. GPU memory usage was 23,868 MiB
+and the server's resident memory peaked at 49.47 GiB. An incremental build ran
+alongside the tool and retrieval requests.
+
 ## Contributor-tested — Desktop RTX 3070 8 GB
 
 Contributor-tested on a desktop RTX 3070 8 GB (`sm_86`), AMD Ryzen 7 7800X3D (Zen 4 AVX-512),
@@ -133,7 +166,7 @@ PCIe 4.0 x16, DDR5 (≥64 GB; exact capacity/speed unverified). These are not fl
 
 ## Other compiled families
 
-`gemma4`, `hy4_flash`, `xing4_1_flash`, `raon1`, `muse_glimmer` and the standalone `infix_v1` CLI
+`gemma4`, `hy4_flash`, `xing4_1_flash`, `raon1` and `muse_glimmer`
 compile in `nbv-trunk`; none has a live-verified trunk speed claim here. See
 [model support](model-support.md).
 

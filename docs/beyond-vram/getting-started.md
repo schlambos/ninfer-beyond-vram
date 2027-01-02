@@ -41,7 +41,7 @@ Choose `CMAKE_CUDA_ARCHITECTURES` for your GPU:
 | `89` | Ada (RTX 40 series) |
 | `"75;86;89"` | Multi-architecture binary |
 
-Add `--target ninfer-infix` to build the standalone InfiX-V1 CLI target too. If more than one CUDA
+The standard `ninfer-serve` build includes InfiX-V1. If more than one CUDA
 toolkit is installed, point CMake at the intended one with
 `-DCMAKE_CUDA_COMPILER=/path/to/nvcc -DCUDAToolkit_ROOT=/path/to/cuda`.
 
@@ -85,6 +85,9 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
   --name 'NemoChonk Nano 95B A7B Preview MXFP4' \
   --out NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
 ```
+
+For [InfiX-V1-preview](models/infix-v1.md), stream the pinned Hugging Face checkpoint into
+the artifact on the inference machine. The converter deletes source shards after their last use.
 
 See [Conversion recipes](../model-conversion.md), [Qwen4 conversion](../qwen4-conversion.md),
 [Mistral 5](../mistral5.md) and [Inkling 2](../inkling2.md) for all recipes and companion files.

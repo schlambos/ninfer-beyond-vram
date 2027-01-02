@@ -17,6 +17,7 @@ guides below assume `nbv-trunk`.
 - [Agnes 3.1 Pro and Flash](models/agnes31.md)
 - [Mistral 5 Nano / NemoChonk Unbound](models/nemochonk.md)
 - [Inkling 2 Mini](models/inkling2.md)
+- [InfiX-V1-preview](models/infix-v1.md)
 - [Qwen4-35B-A3B](models/qwen4.md)
 - [Muse Glimmer 1.5 30B](models/glimmer.md)
 - [Hy4.1 Flash](models/hy41.md)
