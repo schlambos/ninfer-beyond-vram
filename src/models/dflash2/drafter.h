@@ -40,6 +40,10 @@ struct LayerOperands {
     ops::SingleProjectionWeight gate, up, down;
     // The convolutions' coefficient projections [4 G, H] (rows (2 side + tap) G + group).
     ops::SingleProjectionWeight attention_projection, mlp_projection;
+    // Family-specific attention (InfiX: 64 heads, learned sinks, window 1024).
+    std::function<void(const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+                       const Tensor&, const Tensor&, const CyclicKVCacheLayerView&,
+                       Tensor&, cudaStream_t)> sink_attention;
 };
 
 struct Operands {

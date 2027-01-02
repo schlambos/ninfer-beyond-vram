@@ -29,7 +29,7 @@ struct DeviceArgs {
     float* q;
     float* confidence; // FP32 [K,B] or null: the selected candidate's softmax(edge) probability
     int steps;
-    int rank;      // 1..kRank (256 uses cp.async path, <256 uses general BF16 path)
+    int rank;      // 256 uses cp.async; other BF16 ranks through 512 use the general path
     float softcap; // > 0: each edge becomes softcap * tanh(edge / softcap)
     bool coupled;  // a Gumbel row draws at the decode key of the position its draft fills
     bool q8 = false; // Q8_0 codebook rows (34 bytes per 32 values)
@@ -57,10 +57,10 @@ __device__ __forceinline__ Truncation truncation(const SamplingConfig& config) {
 
 struct alignas(16) SelectorShared {
     union {
-        __nv_bfloat16 successors[kCandidates * kRank];
+        __nv_bfloat16 successors[kCandidates * 512]; // aliases the same 16 KiB decoded tile
         float decoded[kCandidates * kRank]; // a Q4_0 codebook's rows, decoded exactly
     };
-    float product[kRank];
+    float product[512];
     float edge[kCandidates];
     int predecessor, base_position;
     float temperature;

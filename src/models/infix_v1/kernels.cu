@@ -15,9 +15,9 @@ using bf16 = __nv_bfloat16;
 constexpr int kThreads = 256;
 
 __device__ __forceinline__ float e2m1(int code) {
-    constexpr float kMagnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float value = kMagnitude[code & 7];
-    return (code & 8) ? -value : value;
+    // PRMT selects twice the FP4 magnitude without indexed local loads.
+    const float value = float(__byte_perm(0x03020100, 0x0c080604, code & 7) & 255) * .5f;
+    return __uint_as_float(__float_as_uint(value) | ((unsigned(code) & 8) << 28));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -185,7 +185,7 @@ __global__ void attention_kernel(AttentionArgs a) {
     const int group = a.query_heads / a.kv_heads;
     if (warp >= group) { return; }
     const int head = kvh * group + warp;
-    const int seq  = a.sequences[row];
+    const int seq  = a.sequences[a.block_k ? 0 : row];
     const int pos  = a.positions[row];
     const bf16* qhead = a.q + (int64_t(row) * a.query_heads + head) * a.qk_dim;
     float qreg[8];
@@ -197,16 +197,20 @@ __global__ void attention_kernel(AttentionArgs a) {
     float acc[8];
     const int nv = (a.v_dim + 31) / 32;
     for (int i = 0; i < nv; ++i) { acc[i] = 0.0f; }
-    const float sink = a.sinks[head];
+    const float sink = a.block_sinks ? __bfloat162float(a.block_sinks[head]) : a.sinks[head];
     float m = sink, l = 1.0f;
     const int lo = a.window > 0 ? max(0, pos - a.window + 1) : 0;
     const bf16* kbase =
         a.k_cache + int64_t(seq) * a.k_seq_stride + int64_t(kvh) * a.k_head_stride;
     const bf16* vbase =
         a.v_cache + int64_t(seq) * a.v_seq_stride + int64_t(kvh) * a.v_head_stride;
-    for (int key = lo; key <= pos; ++key) {
+    const int frontier = a.block_k ? a.positions[0] : pos + 1;
+    const int end = a.block_k ? frontier + a.valid_columns[0] : frontier;
+    for (int key = lo; key < end; ++key) {
         const int slot    = a.ring ? (key % a.ring) : key;
-        const bf16* krow  = kbase + int64_t(slot) * a.qk_dim;
+        const int local = (key - frontier) * a.kv_heads + kvh;
+        const bf16* krow = key >= frontier ? a.block_k + local * a.qk_dim
+                                          : kbase + int64_t(slot) * a.qk_dim;
         float dot         = 0.0f;
         for (int i = 0; i < nq; ++i) {
             const int d = lane + 32 * i;
@@ -219,7 +223,8 @@ __global__ void attention_kernel(AttentionArgs a) {
         const float p     = expf(dot - new_m);
         l                 = l * alpha + p;
         for (int i = 0; i < nv; ++i) { acc[i] *= alpha; }
-        const bf16* vrow = vbase + int64_t(slot) * a.v_dim;
+        const bf16* vrow = key >= frontier ? a.block_v + local * a.v_dim
+                                          : vbase + int64_t(slot) * a.v_dim;
         for (int i = 0; i < nv; ++i) {
             const int d = lane + 32 * i;
             if (d < a.v_dim) { acc[i] += p * __bfloat162float(vrow[d]); }
@@ -234,38 +239,35 @@ __global__ void attention_kernel(AttentionArgs a) {
     }
 }
 
-__global__ void router_topk_kernel(const bf16* __restrict__ x, const float* __restrict__ router,
-                                   const float* __restrict__ bias, int tokens, int hidden,
-                                   int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
-                                   float* __restrict__ weights) {
-    extern __shared__ float sh[]; // sx[hidden], sprob[experts], sbias[experts], wred[8]
-    const int t      = blockIdx.x;
-    const int tid    = threadIdx.x;
-    const int nthreads = blockDim.x;
-    const int nwarps   = nthreads / 32;
-    float* sx     = sh;
-    float* sprob  = sx + hidden;
-    float* sbias  = sprob + experts;
-    float* wred   = sbias + experts;
-    for (int i = tid; i < hidden; i += nthreads) {
-        sx[i] = __bfloat162float(x[int64_t(t) * hidden + i]);
+__global__ void router_scores(const bf16* x, const float* router, int hidden, float* scores) {
+    // Retain the original summation order, independent block per expert.
+    __shared__ float sums[8];
+    const int e = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    float acc = 0.f;
+    for (int i = tid; i < hidden; i += 256) {
+        acc += __bfloat162float(x[t * hidden + i]) * router[e * hidden + i];
     }
-    for (int e = tid; e < experts; e += nthreads) { sbias[e] = bias[e]; }
+    acc = warp_sum(acc);
+    if ((tid & 31) == 0) { sums[tid >> 5] = acc; }
     __syncthreads();
-    for (int e = 0; e < experts; ++e) {
-        const float* rw = router + int64_t(e) * hidden;
-        float acc       = 0.0f;
-        for (int i = tid; i < hidden; i += nthreads) { acc += sx[i] * rw[i]; }
-        acc = warp_sum(acc);
-        if ((tid & 31) == 0) { wred[tid >> 5] = acc; }
-        __syncthreads();
-        if (tid == 0) {
-            float total = 0.0f;
-            for (int w = 0; w < nwarps; ++w) { total += wred[w]; }
-            sprob[e] = 1.0f / (1.0f + expf(-total));
-        }
-        __syncthreads();
+    if (!tid) {
+        float total = 0.f;
+        for (int i = 0; i < 8; ++i) { total += sums[i]; }
+        scores[t * gridDim.x + e] = 1.f / (1.f + expf(-total));
     }
+}
+
+__global__ void router_topk_kernel(const float* scores, const float* bias, int experts,
+                                   int top_k, float scale, int* ids, float* weights) {
+    extern __shared__ float sh[];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float* sprob = sh;
+    float* sbias = sprob + experts;
+    for (int e = tid; e < experts; e += blockDim.x) {
+        sbias[e] = bias[e];
+        sprob[e] = scores[t * experts + e];
+    }
+    __syncthreads();
     if (tid == 0) {
         constexpr int kMaxTopK = 32;
         if (top_k > kMaxTopK) { return; }
@@ -345,8 +347,9 @@ __global__ __launch_bounds__(256) void moe_gate_up_kernel(
     const void* const* __restrict__ gate_table, const void* const* __restrict__ up_table,
     std::int64_t row_bytes, int experts, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ starts, const std::int32_t* __restrict__ sorted_pairs,
-    float* __restrict__ middle) {
-    const int e = blockIdx.x;
+    float* __restrict__ middle, const int* subset) {
+    if (subset && blockIdx.x >= subset[0]) { return; }
+    const int e = subset ? subset[1 + blockIdx.x] : blockIdx.x;
     const int n = counts[e];
     if (n == 0) { return; }
     extern __shared__ unsigned char smem[];
@@ -382,7 +385,7 @@ __global__ __launch_bounds__(256) void moe_gate_up_kernel(
         const int pair  = sorted_pairs[start + q];
         const int token = pair / top_k;
         for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-            sx[i] = x[int64_t(token) * hidden + i];
+            sx[i + 2 * (i >> 5)] = x[int64_t(token) * hidden + i];
         }
         __syncthreads();
         if (row < width) {
@@ -394,7 +397,9 @@ __global__ __launch_bounds__(256) void moe_gate_up_kernel(
                 const float su = ldexpf(1.0f, int(bu[0]) - 127);
                 const unsigned char* cg = bg + 1;
                 const unsigned char* cu = bu + 1;
-                const int base = b * 32;
+                // Stagger the activation blocks across shared-memory banks.
+                const int base = b * 34;
+#pragma unroll
                 for (int j = 0; j < 16; ++j) {
                     const float xl = __bfloat162float(sx[base + j]);
                     const float xh = __bfloat162float(sx[base + j + 16]);
@@ -422,8 +427,9 @@ __global__ __launch_bounds__(256) void moe_down_kernel(
     int top_k, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ starts, const std::int32_t* __restrict__ sorted_pairs,
     const float* __restrict__ middle, const float* __restrict__ weights,
-    float* __restrict__ out_fp32) {
-    const int e = blockIdx.x;
+    float* __restrict__ out_fp32, const int* subset) {
+    if (subset && blockIdx.x >= subset[0]) { return; }
+    const int e = subset ? subset[1 + blockIdx.x] : blockIdx.x;
     const int n = counts[e];
     if (n == 0) { return; }
     extern __shared__ unsigned char smem[];
@@ -447,9 +453,8 @@ __global__ __launch_bounds__(256) void moe_down_kernel(
     const int blocks = width / 32;
     for (int q = 0; q < n; ++q) {
         const int pair  = sorted_pairs[start + q];
-        const int token = pair / top_k;
         for (int i = threadIdx.x; i < width; i += blockDim.x) {
-            smid[i] = middle[int64_t(pair) * width + i];
+            smid[i + (i >> 5)] = middle[int64_t(pair) * width + i];
         }
         __syncthreads();
         if (row < hidden) {
@@ -458,7 +463,8 @@ __global__ __launch_bounds__(256) void moe_down_kernel(
                 const unsigned char* bw = w + b * 17;
                 const float s = ldexpf(1.0f, int(bw[0]) - 127);
                 const unsigned char* c = bw + 1;
-                const int base = b * 32;
+                const int base = b * 33;
+#pragma unroll
                 for (int j = 0; j < 16; ++j) {
                     dot += e2m1(c[j] & 15) * s * smid[base + j] +
                            e2m1(c[j] >> 4) * s * smid[base + j + 16];
@@ -466,11 +472,22 @@ __global__ __launch_bounds__(256) void moe_down_kernel(
             }
             dot = warp_sum(dot);
             if (lane == 0) {
-                atomicAdd(out_fp32 + int64_t(token) * hidden + row, weights[pair] * dot);
+                out_fp32[int64_t(pair) * hidden + row] = weights[pair] * dot;
             }
         }
         __syncthreads();
     }
+}
+
+// HY4's fixed-sum approach: reduce in original route order independent of bank arrival.
+__global__ void sum_routes_kernel(const float* products, int top_k, int hidden, bf16* out) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= hidden) { return; }
+    float sum = 0;
+    for (int k = 0; k < top_k; ++k) {
+        sum += products[(blockIdx.y * top_k + k) * hidden + col];
+    }
+    out[blockIdx.y * hidden + col] = __float2bfloat16_rn(sum);
 }
 
 __global__ void f32_to_bf16_kernel(const float* __restrict__ in, bf16* __restrict__ out,
@@ -571,12 +588,12 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 
 void router_topk(const bf16* x, const float* router, const float* bias, int tokens, int hidden,
                  int experts, int top_k, float scale, std::int32_t* ids, float* weights,
-                 cudaStream_t stream) {
+                 float* probabilities, cudaStream_t stream) {
     const int threads = 256;
-    const std::size_t shared =
-        sizeof(float) * (std::size_t(hidden) + 2 * std::size_t(experts) + 8);
-    router_topk_kernel<<<tokens, threads, shared, stream>>>(x, router, bias, tokens, hidden,
-                                                            experts, top_k, scale, ids, weights);
+    const std::size_t shared = sizeof(float) * 2 * std::size_t(experts);
+    router_scores<<<dim3(experts, tokens), threads, 0, stream>>>(x, router, hidden, probabilities);
+    router_topk_kernel<<<tokens, threads, shared, stream>>>(probabilities, bias, experts, top_k,
+                                                           scale, ids, weights);
 }
 
 void route_group(const std::int32_t* ids, int pairs, int experts, std::int32_t* counts,
@@ -589,10 +606,11 @@ void route_group(const std::int32_t* ids, int pairs, int experts, std::int32_t* 
 void moe_gate_up(const bf16* x, int tokens, int hidden, int width, int top_k, float limit,
                  const void* const* gate_table, const void* const* up_table, std::int64_t row_bytes,
                  int experts, const std::int32_t* counts, const std::int32_t* starts,
-                 const std::int32_t* sorted_pairs, float* middle, cudaStream_t stream) {
+                 const std::int32_t* sorted_pairs, float* middle, cudaStream_t stream,
+                 const int* subset) {
     const std::size_t shared =
         std::size_t(kRowsPerBlock) * 2 * std::size_t(row_bytes) +
-        std::size_t(hidden) * sizeof(bf16);
+        std::size_t(hidden / 32) * 34 * sizeof(bf16);
     const int y_blocks = (width + kRowsPerBlock - 1) / kRowsPerBlock;
     static bool configured = false;
     if (!configured) {
@@ -602,15 +620,15 @@ void moe_gate_up(const bf16* x, int tokens, int hidden, int width, int top_k, fl
     }
     moe_gate_up_kernel<<<dim3(experts, y_blocks), 256, shared, stream>>>(
         x, tokens, hidden, width, top_k, limit, gate_table, up_table, row_bytes, experts, counts,
-        starts, sorted_pairs, middle);
+        starts, sorted_pairs, middle, subset);
 }
 
 void moe_down(const void* const* down_table, std::int64_t row_bytes, int experts, int hidden,
               int width, int top_k, const std::int32_t* counts, const std::int32_t* starts,
               const std::int32_t* sorted_pairs, const float* middle, const float* weights,
-              float* out_fp32, cudaStream_t stream) {
+              float* out_fp32, cudaStream_t stream, const int* subset) {
     const std::size_t shared =
-        std::size_t(kRowsPerBlock) * std::size_t(row_bytes) + std::size_t(width) * sizeof(float);
+        std::size_t(kRowsPerBlock) * std::size_t(row_bytes) + std::size_t(width / 32) * 33 * sizeof(float);
     const int y_blocks = (hidden + kRowsPerBlock - 1) / kRowsPerBlock;
     static bool configured = false;
     if (!configured) {
@@ -620,7 +638,13 @@ void moe_down(const void* const* down_table, std::int64_t row_bytes, int experts
     }
     moe_down_kernel<<<dim3(experts, y_blocks), 256, shared, stream>>>(
         down_table, row_bytes, hidden, width, top_k, counts, starts, sorted_pairs, middle, weights,
-        out_fp32);
+        out_fp32, subset);
+}
+
+void sum_routes(const float* products, int tokens, int top_k, int hidden, bf16* out,
+                cudaStream_t stream) {
+    sum_routes_kernel<<<dim3((hidden + 255) / 256, tokens), 256, 0, stream>>>(
+        products, top_k, hidden, out);
 }
 
 void f32_to_bf16(const float* in, bf16* out, std::int64_t n, cudaStream_t stream) {
@@ -630,6 +654,15 @@ void f32_to_bf16(const float* in, bf16* out, std::int64_t n, cudaStream_t stream
 
 void linear_bf16(const bf16* x, const bf16* w, bf16* y, int tokens, int out_rows, int in_cols,
                  void* cublas_handle, cudaStream_t stream) {
+    // cuBLAS may select a different reduction for GEMM vs GEMV. Verified columns
+    // must have exactly the same rounding as single-token target steps.
+    if (tokens > 1 && tokens <= 8) {
+        for (int i = 0; i < tokens; ++i) {
+            linear_bf16(x + i * in_cols, w, y + i * out_rows, 1, out_rows, in_cols,
+                        cublas_handle, stream);
+        }
+        return;
+    }
     auto* handle = static_cast<cublasHandle_t>(cublas_handle);
     if (handle != nullptr) {
         cublasSetStream(handle, stream);

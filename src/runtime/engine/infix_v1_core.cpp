@@ -2,6 +2,8 @@
 
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/cuda_graph_mode.h"
+#include "runtime/contract/lookup_draft.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,9 +39,12 @@ ConstructedInfixV1 construct_infix_v1(const EngineOptions& options, DeviceContex
         throw std::invalid_argument("InfiX-V1 requires fixed BF16 KV and native RoPE");
     }
     const auto& spec = options.speculative;
-    if (spec.backend != SpeculativeBackend::None || spec.draft_tokens || spec.lookup_ngram ||
-        spec.ngram_draft_tokens || !spec.draft_model.empty()) {
-        throw std::invalid_argument("InfiX-V1 does not support speculative decoding");
+    const bool draft = spec.backend == SpeculativeBackend::DFlash2;
+    if ((!draft && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
+                    !spec.draft_model.empty())) || (draft && spec.draft_model.empty()) ||
+        spec.draft_tokens > 7 || spec.ngram_draft_tokens) {
+        throw std::invalid_argument("InfiX-V1 supports --lookup-ngram and --spec dflash2 "
+                                    "--draft-model PATH with up to 7 drafts");
     }
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.experts_per_token || hybrid.route_bias || hybrid.mapped_misses ||
@@ -83,9 +88,14 @@ ConstructedInfixV1 construct_infix_v1(const EngineOptions& options, DeviceContex
     ix::ExecutorOptions exec;
     exec.max_context = options.max_context;
     exec.max_logit_rows = ix::Executor::kMaxLogitRows;
-    if (options.prefill_chunk) {
-        exec.prefill_chunk = std::min(options.prefill_chunk, exec.max_logit_rows);
-    }
+    exec.prefill_chunk = options.prefill_chunk ? options.prefill_chunk : 2048;
+    exec.prefill_chunk = std::min(exec.prefill_chunk, exec.max_context);
+    exec.cuda_graphs = resolve_cuda_graphs(options);
+    exec.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                       "InfiX-V1").copies;
+    exec.draft_tokens = draft ? (spec.draft_tokens ? spec.draft_tokens : 7) : 0;
+    exec.draft_model = spec.draft_model;
+    if (exec.cuda_graphs) { exec.expert_keep_free_bytes = 512ULL << 20; }
     exec.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     exec.expert_cache_bytes = options.expert_cache_bytes;
     exec.expert_disk = {hybrid.mirror, hybrid.direct};
@@ -95,10 +105,13 @@ ConstructedInfixV1 construct_infix_v1(const EngineOptions& options, DeviceContex
     const auto mem = executor->memory();
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "InfiX-V1: BF16 KV %.0f MiB, prompt chunk %u, expert cache %u slots, "
-                       "%u banks, pinned experts %.0f MiB, file experts %.0f MiB",
+                       "%u banks, pinned experts %.0f MiB, file experts %.0f MiB, "
+                       "DFlash2 %u (%.0f MiB), lookup %u, graphs %s",
                        double(mem.kv_bytes) / 1048576, exec.prefill_chunk, mem.experts.cache_slots,
                        mem.experts.banks, double(model->expert_pinned_bytes()) / 1048576,
-                       double(model->expert_file_bytes()) / 1048576);
+                       double(model->expert_file_bytes()) / 1048576, exec.draft_tokens,
+                       double(mem.drafter_bytes) / 1048576, exec.lookup_tokens,
+                       exec.cuda_graphs ? "on" : "off");
 
     ConstructedInfixV1 out;
     const auto& stats = model->storage_stats();

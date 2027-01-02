@@ -244,10 +244,15 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             Tensor k_heads = key.view({d, kv, columns});
             ops::rope(flat_positions, d, c.rope_theta, q_heads, k_heads, stream);
             Tensor attended = work.alloc(DType::BF16, {d, hq, w, b});
-            ops::sliding_window_attention(q, key, v, positions, call.valid_columns, call.lanes,
-                                          {d, hq, kv}, c.sliding_window,
-                                          ops::SlidingWindowMask::Symmetric, scale, ring[l],
-                                          envelope, work, attended, stream);
+            if (layer.sink_attention) {
+                layer.sink_attention(q, key, v, positions, call.valid_columns, call.lanes,
+                                     ring[l], attended, stream);
+            } else {
+                ops::sliding_window_attention(q, key, v, positions, call.valid_columns, call.lanes,
+                                              {d, hq, kv}, c.sliding_window,
+                                              ops::SlidingWindowMask::Symmetric, scale, ring[l],
+                                              envelope, work, attended, stream);
+            }
             Tensor output   = work.alloc(DType::BF16, {h, w, b});
             Tensor out_flat = output.view({h, columns});
             project_out(layer.output, attended.view({d * hq, columns}), out_flat);
@@ -358,7 +363,8 @@ std::size_t Drafter::proposal_workspace_bytes(const Config& c, const Operands& p
             projections = std::max(projections, linear_bytes(*w, dim(cells)));
         }
     }
-    const std::size_t window = ops::sliding_window_attention_workspace_capacity_bytes(
+    const std::size_t window = !p.layers.empty() && p.layers.front().sink_attention ? 0 :
+        ops::sliding_window_attention_workspace_capacity_bytes(
         {dim(c.head_dim), dim(c.num_attention_heads), dim(c.num_key_value_heads)},
         c.sliding_window, {0, max_context}, 1, width, batch);
     const std::size_t base   = 2 * plane(1, cells, 4) + plane(h, cells, 2);

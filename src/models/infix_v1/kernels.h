@@ -49,6 +49,9 @@ struct AttentionArgs {
     const std::int32_t* sequences = nullptr; // [rows]
     const std::int32_t* positions = nullptr;
     const float* sinks            = nullptr; // [query_heads]
+    // Noncausal drafter block appended logically after the cyclic prefix.
+    const __nv_bfloat16 *block_k = nullptr, *block_v = nullptr, *block_sinks = nullptr;
+    const std::int32_t* valid_columns = nullptr;
     int rows = 0, query_heads = 0, kv_heads = 0, qk_dim = 0, v_dim = 0;
     std::int64_t k_head_stride = 0, k_seq_stride = 0, v_head_stride = 0, v_seq_stride = 0;
     int slots = 0, ring = 0, window = 0;
@@ -62,7 +65,7 @@ void attention(const AttentionArgs& args, cudaStream_t stream);
 // multiplied by `scale`.
 void router_topk(const __nv_bfloat16* x, const float* router, const float* bias, int tokens,
                  int hidden, int experts, int top_k, float scale, std::int32_t* ids,
-                 float* weights, cudaStream_t stream);
+                 float* weights, float* probabilities, cudaStream_t stream);
 
 // Groups the pairs of a call by expert. counts [experts], starts [experts], sorted_pairs [pairs]
 // stores original pair indices grouped by expert (ascending expert order).
@@ -73,12 +76,15 @@ void moe_gate_up(const __nv_bfloat16* x, int tokens, int hidden, int width, int 
                  float limit, const void* const* gate_table, const void* const* up_table,
                  std::int64_t row_bytes, int experts, const std::int32_t* counts,
                  const std::int32_t* starts, const std::int32_t* sorted_pairs, float* middle,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const int* subset = nullptr);
 
 void moe_down(const void* const* down_table, std::int64_t row_bytes, int experts, int hidden,
               int width, int top_k, const std::int32_t* counts, const std::int32_t* starts,
               const std::int32_t* sorted_pairs, const float* middle, const float* weights,
-              float* out_fp32, cudaStream_t stream);
+              float* out_fp32, cudaStream_t stream, const int* subset = nullptr);
+
+void sum_routes(const float* products, int tokens, int top_k, int hidden,
+                __nv_bfloat16* out, cudaStream_t stream);
 
 // y[t][i] (out BF16 [T][N]) = round_bf16(sum_k x[t][k] * w[i][k]), FP32 accumulation. x BF16
 // [T][K] row major, w BF16 [N][K] row major. Uses cuBLAS on devices that support BF16 GEMM and a

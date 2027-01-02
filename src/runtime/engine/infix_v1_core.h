@@ -14,8 +14,10 @@ struct InfixV1Instance {
     using Image    = Snapshot;
     using Piece    = models::infix_v1::PromptPiece;
 
-    std::string draft_identity() const { return "-linear-bf16-v1"; }
-    std::uint64_t draft_bytes() const { return 0; }
+    std::string draft_identity() const {
+        return executor->draft_tokens() ? "-swa-bf16-v2-dflash2" : "-swa-bf16-v2";
+    }
+    std::uint64_t draft_bytes() const { return executor->memory().drafter_bytes; }
 
     std::unique_ptr<models::infix_v1::Model> model;
     models::qwen3_5::Frontend frontend;

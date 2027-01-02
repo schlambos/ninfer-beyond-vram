@@ -2,13 +2,15 @@
 
 // The forward pass of InfiX-V1-preview over a loaded Model: one sequence per slot, prompt chunks
 // and single-token decode steps. BF16 residual rows match the reference's rounding boundaries;
-// keys and values live in BF16 caches (linear for checkpoints and full attention, otherwise
-// a sliding window ring). Routed MXFP4 experts run through ExpertDelivery's pointer tables when
+// full attention uses linear BF16 planes, sliding attention uses bounded BF16 rings.
+// Routed MXFP4 experts run through ExpertDelivery's pointer tables when
 // the model keeps them off the GPU.
 
 #include "core/device.h"
 #include <cuda_bf16.h>
 #include "core/device_buffer.h"
+#include "core/decode_graph.h"
+#include "models/dspine/runtime.h"
 #include "core/expert_delivery.h"
 #include "core/tensor.h"
 #include "models/infix_v1/model.h"
@@ -19,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,6 +37,9 @@ struct ExecutorOptions {
     std::uint64_t expert_keep_free_bytes = 256ULL << 20;
     bool checkpoints = false;
     std::uint32_t lookup_tokens = 0;
+    std::uint32_t draft_tokens = 0;
+    std::filesystem::path draft_model;
+    bool cuda_graphs = false;
     ExpertDiskReads expert_disk{};
 };
 
@@ -79,8 +85,13 @@ public:
     void trim_pages(std::uint32_t, std::uint32_t) {}
     [[nodiscard]] cudaStream_t head_stream() const { return stream_; }
     [[nodiscard]] std::uint32_t prompt_step() const { return options_.prefill_chunk; }
-    [[nodiscard]] std::uint32_t draft_tokens() const { return 0; }
-    [[nodiscard]] std::uint32_t verify_tokens() const { return 0; }
+    [[nodiscard]] std::uint32_t draft_tokens() const { return options_.draft_tokens; }
+    [[nodiscard]] std::uint32_t verify_tokens() const {
+        return std::max(options_.draft_tokens, options_.lookup_tokens);
+    }
+    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> configs);
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
@@ -125,9 +136,12 @@ public:
 
 private:
     void copy_image(std::uint32_t sequence, std::uint32_t position,
-                    std::span<std::byte* const> pages, std::size_t page_bytes, bool save);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
+                    bool snapshot = false);
+    void copy_rings(bool save);
+    void load_drafter();
     struct LayerCache {
-        DeviceBuffer k, v;
+        DeviceBuffer k, v, saved_k, saved_v;
         int slots = 0, ring = 0, window = 0;
         int kv_heads = 0, qk_dim = 0, v_dim = 0;
         std::int64_t k_head_stride = 0, k_seq_stride = 0, v_head_stride = 0, v_seq_stride = 0;
@@ -154,6 +168,14 @@ private:
     DeviceBuffer d_tokens_, d_positions_, d_sequences_;
     DeviceBuffer counts_, starts_, sorted_pairs_, ids_, weights_f_;
     DeviceBuffer expert_middle_, expert_out_f32_;
+    DeviceBuffer probabilities_, subset_counts_;
+    cudaEvent_t bank_done_[2]{};
+    std::map<int, DecodeGraphExecutable> graphs_;
+    dflash2::Config draft_config_;
+    std::vector<DeviceBuffer> draft_weights_;
+    DeviceBuffer draft_embedding_;
+    std::unique_ptr<dspine::Runtime> spine_;
+    std::uint32_t verifying_ = 0;
     std::unique_ptr<ExpertDelivery> delivery_;
     ExpertDeliveryStats startup_stats_{};
     std::vector<DeviceBuffer> resident_tables_;

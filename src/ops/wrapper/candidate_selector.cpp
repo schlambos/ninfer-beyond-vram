@@ -113,7 +113,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
     require_tensor(unary_scores, DType::FP32, kCandidates, kSteps, batch_size, 1, "unary_scores");
     const std::int32_t rank = projected_hidden.ne[0];
-    if (rank < 1 || rank > kRank || ((codebooks.q4 || codebooks.q8) && rank != kRank)) {
+    if (rank < 1 || rank > 512 || ((codebooks.q4 || codebooks.q8) && rank != kRank)) {
         throw std::invalid_argument("candidate_selector_path: invalid projected_hidden rank");
     }
     require_tensor(projected_hidden, DType::BF16, rank, kSteps, batch_size, 1, "projected_hidden");
@@ -175,7 +175,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                                     "the candidates");
     }
     const std::int32_t rank = projected_hidden.ne[0];
-    if (rank < 1 || rank > kRank) {
+    if (rank < 1 || rank > 512) {
         throw std::invalid_argument("candidate_selector_path: invalid selector rank");
     }
     require_tensor(predecessor_codebook, DType::BF16, rank, rows, 1, 1, "predecessor_codebook");
