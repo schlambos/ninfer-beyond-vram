@@ -23,6 +23,7 @@
 #include "models/expert_matrix_scratch.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
+#include "models/hy4_flash/kernels.h"
 #include "models/inkling2/kv_planes.h"
 #include "models/inkling2/rotated.h"
 #include "models/inkling2/vision.h"
@@ -399,8 +400,18 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
+    GrowableRegion workspace_region;
     std::unique_ptr<WorkspaceArena> workspace;
-    std::size_t workspace_bytes = 0;
+    std::size_t workspace_bytes        = 0;
+    std::size_t decode_workspace_bytes = 0;
+    bool workspace_elastic             = false;
+    std::size_t workspace_mapped_bytes = 0;
+    std::size_t workspace_granule      = 0;
+    // Compact mini-bank sweep buffers (ported from hy4_flash/executor.cpp).
+    DeviceBuffer d_sweep_ids;
+    DeviceBuffer d_sweep_mask[2];
+    std::unique_ptr<PinnedHostBuffer> h_sweep_mask[2];
+    cudaEvent_t sweep_bank_done[2]{nullptr, nullptr};
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -801,12 +812,21 @@ struct Executor::Impl {
         workspace_bytes = plan_workspace() +
                           (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
         if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
+        const std::size_t granule = vmm::granularity(device_id);
+        decode_workspace_bytes    = plan_workspace_for(std::size_t(decode_rows()));
+        if (granule != 0) {
+            decode_workspace_bytes = round_up(decode_workspace_bytes, granule);
+            workspace_bytes        = round_up(workspace_bytes, granule);
+        }
+        const bool can_lend_workspace =
+            growing && granule != 0 && workspace_bytes > decode_workspace_bytes + (32u << 20);
+        const std::size_t startup_ws = can_lend_workspace ? decode_workspace_bytes : workspace_bytes;
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
+            if (startup_ws + launch_reserve() + growable() > free_bytes) {
                 throw InsufficientMemory(
-                    "Inkling 2: the workspace of " + std::to_string(workspace_bytes >> 20) +
+                    "Inkling 2: the workspace of " + std::to_string(startup_ws >> 20) +
                     " MiB, " + std::to_string(growable() >> 20) +
                     " MiB for the growing caches and " + std::to_string(launch_reserve() >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
@@ -815,7 +835,19 @@ struct Executor::Impl {
                     "prompt chunk");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        if (can_lend_workspace) {
+            workspace_region = GrowableRegion(workspace_bytes, {.device = device_id});
+            if (!workspace_region.map(0, decode_workspace_bytes, stream)) {
+                throw InsufficientMemory("Inkling 2: failed to map decode workspace region");
+            }
+            workspace             = std::make_unique<WorkspaceArena>(
+                DeviceSpan{workspace_region.data(), workspace_bytes});
+            workspace_elastic      = true;
+            workspace_mapped_bytes = decode_workspace_bytes;
+            workspace_granule      = granule;
+        } else {
+            workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        }
         if (options.dspine || options.dflash2 || options.eagle3) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
@@ -1766,8 +1798,100 @@ struct Executor::Impl {
         }
         std::uint64_t slot = 0;
         for (const auto bytes : sizes) { slot += bytes; }
-        return slot * config.num_experts;
+        const std::uint32_t mb = mini_bank_slots();
+        return slot * (mb != 0 ? std::uint64_t(mb) : std::uint64_t(config.num_experts));
     }
+
+    // Compact mini-bank slot count (ported from hy4_flash/executor.cpp): 32 slots on single-GPU
+    // host/disk offload instead of whole-layer 128-slot banks, freeing ~1.17 GiB for the
+    // persistent size-class NVFP4 expert cache. Set NINFER_INKLING_MINI_BANK=0 to disable.
+    [[nodiscard]] std::uint32_t mini_bank_slots() const {
+        if (model.expert_parallel() || model.expert_banks().empty() || bf16_rows || rotated) {
+            return 0;
+        }
+        std::uint32_t mb = 32;
+        if (const char* env = std::getenv("NINFER_INKLING_MINI_BANK"); env && env[0]) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 0 && v <= int(config.num_experts)) { mb = std::uint32_t(v); }
+        }
+        return mb;
+    }
+
+    void ensure_wide_workspace(std::size_t target_bytes) {
+        if (!workspace_elastic) { return; }
+        target_bytes = std::clamp(
+            workspace_granule != 0 ? round_up(target_bytes, workspace_granule) : target_bytes,
+            decode_workspace_bytes, workspace_bytes);
+        if (target_bytes == workspace_mapped_bytes) { return; }
+        if (target_bytes > workspace_mapped_bytes) {
+            if (delivery) { delivery->settle(); }
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            const std::size_t extra = target_bytes - workspace_mapped_bytes;
+            if (delivery) {
+                if (const std::size_t lack = loan_lack(extra, launch_reserve())) {
+                    delivery->make_room(lack);
+                }
+            }
+            if (!workspace_region.map(workspace_mapped_bytes, extra, stream)) {
+                if (delivery) { delivery->make_room(extra + (32u << 20)); }
+                if (!workspace_region.map(workspace_mapped_bytes, extra, stream)) {
+                    throw InsufficientMemory("Inkling 2: cannot map wide prefill workspace");
+                }
+            }
+            workspace_mapped_bytes = target_bytes;
+        } else {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            workspace_region.unmap(target_bytes, workspace_mapped_bytes - target_bytes);
+            workspace_mapped_bytes = target_bytes;
+            if (delivery) { (void)delivery->grow_cache(); }
+        }
+    }
+
+    struct WideScratchGuard {
+        Impl& impl;
+        std::size_t prev = 0;
+        bool owns = false;
+        WideScratchGuard(Impl& i, int tokens) : impl(i) {
+            if (i.workspace_elastic && tokens > i.decode_rows()) {
+                const std::size_t need = i.plan_workspace_for(std::size_t(tokens));
+                if (need > i.workspace_mapped_bytes) {
+                    prev = i.workspace_mapped_bytes;
+                    impl.ensure_wide_workspace(need);
+                    owns = true;
+                }
+            }
+        }
+        WideScratchGuard(const WideScratchGuard&)            = delete;
+        WideScratchGuard& operator=(const WideScratchGuard&) = delete;
+        ~WideScratchGuard() {
+            if (owns) {
+                try { impl.ensure_wide_workspace(prev); } catch (...) {}
+            }
+        }
+    };
+
+    struct SweepScope {
+        Impl& impl;
+        bool open = false;
+        SweepScope(Impl& i, bool active, bool large) : impl(i), open(active) {
+            if (open && impl.delivery) { impl.delivery->sweep_prepare(impl.stream, large); }
+        }
+        SweepScope(const SweepScope&)            = delete;
+        SweepScope& operator=(const SweepScope&) = delete;
+        void finish() {
+            if (open) {
+                open = false;
+                if (impl.delivery) { impl.delivery->sweep_finish(impl.stream); }
+            }
+        }
+        ~SweepScope() {
+            if (open) {
+                try {
+                    if (impl.delivery) { impl.delivery->sweep_finish(impl.stream); }
+                } catch (...) {}
+            }
+        }
+    };
 
     // The delivery's routing metadata: a prompt chunk's pairs and every layer's pointer tables.
     [[nodiscard]] std::uint64_t delivery_metadata() const {
@@ -1870,6 +1994,40 @@ struct Executor::Impl {
         transport.elastic         = growing;
         transport.disk            = options.expert_disk;
         transport.device_waits    = options.cuda_graphs;
+        const std::uint32_t mb    = mini_bank_slots();
+        transport.bank_slots          = mb;
+        transport.decode_scratch_bank = (mb != 0);
+        if (const char* env = std::getenv("NINFER_DECODE_SCRATCH"); env && env[0]) {
+            transport.decode_scratch_bank = env[0] != '0';
+        }
+        if (transport.decode_scratch_bank) {
+            transport.tier.every            = 1U;
+            transport.tier.swaps            = 0U;
+            transport.tier.decay            = 0.95F;
+            transport.tier.gain_ratio       = 1.20F;
+            transport.tier.min_gain         = 1.50F;
+            transport.tier.min_count        = 1.0F;
+            transport.tier.seed_scale       = 0.05F;
+            transport.tier.decay_only_score = true;
+        }
+        // Weight size-class pools by each stored layer's visit count (looped core layers 6-17 = 3x).
+        transport.layer_visits.assign(sources.size(), 0U);
+        for (std::size_t v = 0; v < main_visits; ++v) {
+            const int dl = layers[visits[v].layer].delivery_layer;
+            if (dl >= 0 && std::size_t(dl) < transport.layer_visits.size()) {
+                ++transport.layer_visits[std::size_t(dl)];
+            }
+        }
+        if (mb != 0) {
+            const std::size_t max_pairs = std::size_t(options.prefill_chunk) * config.top_k_experts;
+            const std::size_t mask_bytes = std::size_t(config.num_experts) * sizeof(std::int32_t);
+            d_sweep_ids = DeviceBuffer(round_up(max_pairs * sizeof(std::int32_t), kAlign));
+            for (int b = 0; b < 2; ++b) {
+                d_sweep_mask[b] = DeviceBuffer(round_up(mask_bytes, kAlign));
+                h_sweep_mask[b] = std::make_unique<PinnedHostBuffer>(mask_bytes);
+                CUDA_CHECK(cudaEventCreateWithFlags(&sweep_bank_done[b], cudaEventDisableTiming));
+            }
+        }
         const float dma_share     = options.expert_dma_share.value_or(0.0F);
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
             throw std::invalid_argument("Inkling 2: the DMA share must be 0..1 and CPU threads "
@@ -1921,19 +2079,17 @@ struct Executor::Impl {
     }
 
     static constexpr std::uint32_t kFullChunk  = 2048;
-    static constexpr std::size_t kGraphReserve = std::size_t(320) << 20;
-    // Without graphs the device still keeps room for the kernels CUDA loads at their first
-    // launch (lazy module loading): a prompt or reply reaches kernels that startup never
-    // launched, and with every byte given to the expert cache that load fails ("out of memory").
-    // Inkling 2's first 2048-token prompt loaded 72 MiB of them on an RTX 5070 (sm_120a).
-    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+    static constexpr std::size_t kGraphReserve  = std::size_t(112) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(96) << 20;
 
-    // What the device keeps free beside the planned memory: the CUDA graphs' reserve where this run
-    // captures them (graphs are off for --no-cuda-graph), else the kernels' reserve.
     [[nodiscard]] std::size_t launch_reserve() const {
+        if (const char* env = std::getenv("NINFER_INKLING_KEEP_FREE_MIB"); env && env[0]) {
+            const unsigned long long mib = std::strtoull(env, nullptr, 10);
+            if (mib >= 32 && mib <= 4096) { return std::size_t(mib) << 20; }
+        }
         return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }
-    static constexpr std::size_t kKvHeadroom   = std::size_t(256) << 20;
+    static constexpr std::size_t kKvHeadroom   = std::size_t(64) << 20;
 
     // ---- Growing caches --------------------------------------------------------------------------
 
@@ -2303,6 +2459,12 @@ struct Executor::Impl {
             expert_peers[r].workspace.reset();
             cudaStreamDestroy(expert_peers[r].stream);
         }
+        for (int b = 0; b < 2; ++b) {
+            if (sweep_bank_done[b] != nullptr) {
+                cudaEventDestroy(sweep_bank_done[b]);
+                sweep_bank_done[b] = nullptr;
+            }
+        }
         divided_head.reset();
     }
     Impl(const Impl&)            = delete;
@@ -2341,8 +2503,10 @@ struct Executor::Impl {
              rotated ? kernels::gemm_split_floats(1, query_heads * kD) : std::size_t(0)});
     }
 
-    std::size_t plan_workspace() const {
-        const std::size_t t = max_moe_tokens();
+    std::size_t plan_workspace() const { return plan_workspace_for(std::size_t(max_moe_tokens())); }
+
+    std::size_t plan_workspace_for(std::size_t t_in) const {
+        const std::size_t t = std::max<std::size_t>(t_in, 1);
         const std::size_t h = hidden;
         const std::size_t q_floats = std::size_t(query_heads) * kD;
         const std::size_t width    = config.moe_intermediate_size;
@@ -2447,7 +2611,7 @@ struct Executor::Impl {
                                                           kAlign);
             moe += round_up(ExpertMatrixScratch::product_bytes(h, width, pairs), kAlign);
             moe += std::max(vector, matrix) + stq_scratch_bytes(int(t));
-            if (model.expert_parallel()) {
+            if (model.expert_parallel() || mini_bank_slots() != 0) {
                 moe += round_up(pairs * 4, kAlign) +
                        round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign) +
                        round_up(t * h * 8, kAlign);
@@ -2985,6 +3149,11 @@ struct Executor::Impl {
         bool guessed = false; // the guess stream has work of this call to join
         // A shared prompt pass: its pieces, in row order (empty: a call of one sequence).
         std::vector<CallPiece> pieces;
+        // Span mini-bank buffers (allocated in place_call when in_span && mini_bank_slots() > 0).
+        std::int32_t* span_ids        = nullptr;
+        float* span_weights           = nullptr;
+        float* span_pair_scale        = nullptr;
+        unsigned long long* span_fixed = nullptr;
     };
 
     [[nodiscard]] const void* input_q(const Call& c, int i) const {
@@ -3321,7 +3490,7 @@ struct Executor::Impl {
         return p;
     }
 
-    void visit(Call& c, std::size_t v) {
+    void visit(Call& c, std::size_t v, int moe_phase = 0) {
         const VisitPlan& vp = visits[v];
         const LayerPlan& lp = layers[vp.layer];
         States& s           = c.states;
@@ -3331,6 +3500,7 @@ struct Executor::Impl {
                                   ? static_cast<float*>(
                                         workspace->alloc_bytes(product_split_floats() * 4).data)
                                   : nullptr;
+        if (moe_phase != 2) {
         if (vp.save_prelude) {
             s.prelude_blocks = s.blocks;
             s.prelude_cur    = s.cur;
@@ -3742,6 +3912,8 @@ struct Executor::Impl {
             control(c, lp, 1, {c.ffn_raw, nullptr, nullptr}, {c.messages + 3 * c.plane, nullptr, nullptr},
                     {3, 0, 0}, {lp.ffn_norm, nullptr, nullptr}, c.ffn_bf16, c.ffn_q, 0, c.ffn_f32);
         }
+        if (moe_phase == 1) { return; }
+        }
         // The routed experts, then their residual update and the next visit's mix (or the
         // output's after the last visit).
         kernels::ResidualArgs ra;
@@ -3753,7 +3925,7 @@ struct Executor::Impl {
         ra.hidden  = hidden;
         ra.mix.split = c.split;
         if (v + 1 < visits.size() && guesses(c, v + 1)) { guess(c, v + 1); }
-        experts(lp, c, ra);
+        if (moe_phase == 2) { ra.fixed = c.span_fixed; } else { experts(lp, c, ra); }
         // The model's last visit, or the reference coda's.
         const bool last     = v + 1 == main_visits || v + 1 == visits.size();
         const bool cd_end   = options.loop_cd_omega != 0.0F && config.core(vp.layer) &&
@@ -3900,6 +4072,9 @@ struct Executor::Impl {
     // table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, const Call& c) const {
         if (c.q8) { return true; }
+        if (delivery && delivery->mini_bank_slots() > 0 && c.t > CpuExperts::kMaxTokens) {
+            return false;
+        }
         if (bf16_rows || c.t <= gguf::kMaxVectorColumns ||
             c.t > CpuExperts::kMaxTokens || !experts_can_miss(p)) {
             return false;
@@ -3993,7 +4168,9 @@ struct Executor::Impl {
         }
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
         std::optional<ExpertDelivery::Call> call;
-        if (delivery) {
+        const bool mini_bank_wide =
+            delivery && delivery->mini_bank_slots() > 0 && !vector && !p.row_experts() && !decodes;
+        if (delivery && !mini_bank_wide) {
             const std::array<ExpertDelivery::Input, 2> inputs{
                 ExpertDelivery::Input{act, cpu ? cpu_experts->activation_bytes(t) : 0},
                 ExpertDelivery::Input{weights, cpu ? cpu_experts->weight_bytes(t) : 0}};
@@ -4062,6 +4239,94 @@ struct Executor::Impl {
             ra.moe_weights = weights;
             ra.top_k       = k;
             combine_rows(c, gu, ra);
+            return;
+        }
+        if (delivery && delivery->mini_bank_slots() > 0 && !p.row_experts() && !decodes) {
+            // Compact mini-bank sweep (ported from hy4_flash/executor.cpp:2943-3030):
+            // resident experts run once from cache, missing experts double-buffer through the
+            // compact banks, accumulating into exact 2^-32 fixed-point sums.
+            const std::size_t block = std::size_t(p.delivery_layer);
+            auto* wide_fixed = static_cast<unsigned long long*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
+            CUDA_CHECK(cudaMemsetAsync(wide_fixed, 0, std::size_t(t) * hidden * 8, stream));
+            void* rows_act = workspace->alloc_bytes(
+                ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
+
+            std::vector<std::int32_t> h_ids(static_cast<std::size_t>(pairs));
+            CUDA_CHECK(cudaMemcpyAsync(h_ids.data(), ids, std::size_t(pairs) * sizeof(std::int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            std::vector<std::int32_t> resident_mask;
+            std::vector<std::vector<std::int32_t>> chunks;
+            delivery->sweep_plan_layer(block, h_ids.data(), h_ids.size(), resident_mask, chunks);
+
+            const auto run_subset = [&](const void* const* sub_tables, const std::int32_t* mask) {
+                auto* filtered = static_cast<std::int32_t*>(d_sweep_ids.p);
+                gguf::moe_keep_experts(ids, pairs, mask, filtered, stream);
+                const gguf::MoeRouting sub_routing =
+                    gguf::moe_sort_routes(filtered, pairs, e, routing_space, stream);
+                const gguf::MoeTable sub_gu{sub_tables + 2 * e, p.gate_up_row_bytes, 2 * width,
+                                            hidden, p.gate_up_aligned16, options.nvfp4_a4};
+                const gguf::MoeTable sub_dn{sub_tables + 3 * e, p.down_row_bytes, hidden, width,
+                                            p.down_aligned16, options.nvfp4_a4};
+                gguf::quantize_moe_matrix_activation(
+                    gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4),
+                    c.ffn_bf16, sub_routing, pairs, k, rows_act, stream);
+                gguf::moe_matrix_product(p.gate_up_type, sub_gu, sub_routing, max_active, pairs,
+                                         true, rows_act, gu, stream);
+                situ_matrix(gu, pairs, pair_scale, p.down_type, sub_routing, rows_act, stream);
+                gguf::moe_matrix_product(p.down_type, sub_dn, sub_routing, max_active, pairs, true,
+                                         rows_act, gu, stream);
+                hy4_flash::kernels::moe_weighted_rows_add(gu, filtered, weights, t, k, hidden, wide_fixed, stream);
+            };
+
+            bool any_resident = false;
+            for (const auto v : resident_mask) {
+                if (v) { any_resident = true; break; }
+            }
+            const bool admit_host = t <= 256;
+            cudaEvent_t ready[2]{nullptr, nullptr};
+            const void* const* sub_tables[2]{nullptr, nullptr};
+            bool done_recorded[2]{false, false};
+            if (!chunks.empty()) {
+                // Overlap chunk 0 H2D into bank 0 while resident VRAM experts compute!
+                sub_tables[0] = delivery->sweep_load_chunk(block, 0, chunks[0], nullptr, ready[0],
+                                                           admit_host);
+            }
+            if (any_resident) {
+                std::memcpy(h_sweep_mask[0]->data(), resident_mask.data(), std::size_t(e) * 4);
+                CUDA_CHECK(cudaMemcpyAsync(d_sweep_mask[0].p, h_sweep_mask[0]->data(),
+                                           std::size_t(e) * 4, cudaMemcpyHostToDevice, stream));
+                run_subset(delivery->tables(block),
+                           static_cast<const std::int32_t*>(d_sweep_mask[0].p));
+                CUDA_CHECK(cudaEventRecord(sweep_bank_done[0], stream));
+                done_recorded[0] = true;
+            }
+            if (!chunks.empty()) {
+                for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+                    const int b = int(ci & 1U);
+                    if (done_recorded[b]) {
+                        CUDA_CHECK(ninfer::wait_for_event(sweep_bank_done[b]));
+                    }
+                    auto* hmask = static_cast<std::int32_t*>(h_sweep_mask[b]->data());
+                    std::memset(hmask, 0, std::size_t(e) * 4);
+                    for (const auto exp_id : chunks[ci]) { hmask[std::size_t(exp_id)] = 1; }
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ready[b], 0));
+                    CUDA_CHECK(cudaMemcpyAsync(d_sweep_mask[b].p, hmask, std::size_t(e) * 4,
+                                               cudaMemcpyHostToDevice, stream));
+                    run_subset(sub_tables[b], static_cast<const std::int32_t*>(d_sweep_mask[b].p));
+                    CUDA_CHECK(cudaEventRecord(sweep_bank_done[b], stream));
+                    done_recorded[b] = true;
+                    if (ci + 1 < chunks.size()) {
+                        const int nb = b ^ 1;
+                        sub_tables[nb] = delivery->sweep_load_chunk(
+                            block, nb, chunks[ci + 1],
+                            done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb],
+                            admit_host);
+                    }
+                }
+            }
+            ra.fixed = wide_fixed;
             return;
         }
         auto* middle = static_cast<__nv_bfloat16*>(
@@ -4254,6 +4519,9 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
+        WideScratchGuard wsg(*this, t);
+        SweepScope sweep_scope(*this, delivery && delivery->mini_bank_slots() > 0 && t > CpuExperts::kMaxTokens,
+                               t > 256);
         std::vector<std::int32_t> pos(t), starts;
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         if (branching) {
@@ -4353,6 +4621,8 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
+        WideScratchGuard wsg(*this, int(options.prefill_chunk));
+        SweepScope sweep_scope(*this, delivery && delivery->mini_bank_slots() > 0, true);
         GrowableRegion borrowed;
         const SpanGuard guard{delivery.get(), borrowed, stream};
         if (span_borrow) {
@@ -4410,9 +4680,161 @@ struct Executor::Impl {
             place_call(call, take);
             embed(call, {}, d_ids + row);
         }
+        const bool span_mini_bank =
+            delivery && delivery->mini_bank_slots() > 0 && calls.size() > 1 && !bf16_rows &&
+            !rotated && !model.expert_parallel();
         for (std::size_t v = 0; v < main_visits; ++v) {
+            if (!span_mini_bank) {
+                for (Call& call : calls) {
+                    visit(call, v);
+                    keep_tap(call, v);
+                }
+                continue;
+            }
+            const LayerPlan& lp = layers[visits[v].layer];
+            const int e         = int(config.num_experts);
+            const int k         = int(config.top_k_experts);
+            const int width     = int(config.moe_intermediate_size);
+            const std::size_t block = std::size_t(lp.delivery_layer);
+            // Phase 1: attention + FFN mix + router for every chunk in the span.
+            std::vector<std::int32_t> all_ids;
+            std::vector<std::size_t> call_id_offset(calls.size());
+            for (std::size_t ci = 0; ci < calls.size(); ++ci) {
+                Call& call = calls[ci];
+                visit(call, v, 1);
+                auto scope = workspace->scope();
+                const int t     = call.t;
+                const int pairs = t * k;
+                auto* logits    = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * e * 4).data);
+                call.product_split = t > kernels::kGemvRows
+                    ? static_cast<float*>(workspace->alloc_bytes(product_split_floats() * 4).data)
+                    : nullptr;
+                kernels::gemm_f32(e, t, hidden, lp.router, call.ffn_f32, logits, call.product_split, stream);
+                kernels::RouteArgs route;
+                route.hidden        = hidden;
+                route.tokens        = t;
+                route.bias          = lp.router_bias;
+                route.experts       = e;
+                route.top_k         = k;
+                route.scale         = config.route_scale;
+                route.gate_up_scale = lp.gate_up_scale;
+                route.down_scale    = lp.down_scale;
+                route.logits        = logits;
+                route.ids           = call.span_ids;
+                route.weights       = call.span_weights;
+                route.pair_scale    = call.span_pair_scale;
+                kernels::route(route, stream);
+                CUDA_CHECK(cudaMemsetAsync(call.span_fixed, 0, std::size_t(t) * hidden * 8, stream));
+                call_id_offset[ci] = all_ids.size();
+                all_ids.resize(all_ids.size() + std::size_t(pairs));
+                CUDA_CHECK(cudaMemcpyAsync(all_ids.data() + call_id_offset[ci], call.span_ids,
+                                           std::size_t(pairs) * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            // Phase 2: ONE compact-bank sweep across ALL chunks of the span!
+            std::vector<std::int32_t> resident_mask;
+            std::vector<std::vector<std::int32_t>> chunks;
+            delivery->sweep_plan_layer(block, all_ids.data(), all_ids.size(), resident_mask, chunks);
+
+            {
+                auto scope = workspace->scope();
+                const int max_t     = calls.front().t;
+                const int max_pairs = max_t * k;
+                const int max_act   = std::min(max_pairs, e);
+                void* routing_space = workspace->alloc_bytes(gguf::moe_routing_bytes(e, max_pairs)).data;
+                auto* gu = static_cast<float*>(
+                    workspace->alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, max_pairs)).data);
+                void* rows_act = workspace->alloc_bytes(
+                    ExpertMatrixScratch::activation_bytes(hidden, width, max_pairs)).data;
+
+                const auto run_subset_span = [&](const void* const* sub_tables, const std::int32_t* d_mask,
+                                                 const std::vector<std::uint8_t>& active) {
+                    const gguf::MoeTable sub_gu{sub_tables + 2 * e, lp.gate_up_row_bytes, 2 * width,
+                                                hidden, lp.gate_up_aligned16, options.nvfp4_a4};
+                    const gguf::MoeTable sub_dn{sub_tables + 3 * e, lp.down_row_bytes, hidden, width,
+                                                lp.down_aligned16, options.nvfp4_a4};
+                    for (std::size_t ci = 0; ci < calls.size(); ++ci) {
+                        Call& call = calls[ci];
+                        const int t     = call.t;
+                        const int pairs = t * k;
+                        bool any = false;
+                        const std::int32_t* h_ci = all_ids.data() + call_id_offset[ci];
+                        for (int p = 0; p < pairs; ++p) {
+                            const std::int32_t eid = h_ci[p];
+                            if (eid >= 0 && eid < e && active[std::size_t(eid)]) { any = true; break; }
+                        }
+                        if (!any) { continue; }
+                        auto* filtered = static_cast<std::int32_t*>(d_sweep_ids.p);
+                        gguf::moe_keep_experts(call.span_ids, pairs, d_mask, filtered, stream);
+                        const gguf::MoeRouting sub_routing =
+                            gguf::moe_sort_routes(filtered, pairs, e, routing_space, stream);
+                        gguf::quantize_moe_matrix_activation(
+                            gguf::moe_matrix_activation(lp.gate_up_type, hidden, options.nvfp4_a4),
+                            call.ffn_bf16, sub_routing, pairs, k, rows_act, stream);
+                        gguf::moe_matrix_product(lp.gate_up_type, sub_gu, sub_routing,
+                                                 std::min(pairs, e), pairs, true, rows_act, gu, stream);
+                        situ_matrix(gu, pairs, call.span_pair_scale, lp.down_type, sub_routing, rows_act,
+                                    stream);
+                        gguf::moe_matrix_product(lp.down_type, sub_dn, sub_routing,
+                                                 std::min(pairs, e), pairs, true, rows_act, gu, stream);
+                        hy4_flash::kernels::moe_weighted_rows_add(gu, filtered, call.span_weights, t, k,
+                                                                  hidden, call.span_fixed, stream);
+                    }
+                };
+
+                bool any_resident = false;
+                std::vector<std::uint8_t> res_active(std::size_t(e), 0);
+                for (int eid = 0; eid < e; ++eid) {
+                    if (resident_mask[std::size_t(eid)]) { res_active[std::size_t(eid)] = 1; any_resident = true; }
+                }
+                cudaEvent_t ready[2]{nullptr, nullptr};
+                const void* const* sub_tables[2]{nullptr, nullptr};
+                bool done_recorded[2]{false, false};
+                if (!chunks.empty()) {
+                    sub_tables[0] = delivery->sweep_load_chunk(block, 0, chunks[0], nullptr, ready[0],
+                                                               /*admit_host=*/false);
+                }
+                if (any_resident) {
+                    std::memcpy(h_sweep_mask[0]->data(), resident_mask.data(), std::size_t(e) * 4);
+                    CUDA_CHECK(cudaMemcpyAsync(d_sweep_mask[0].p, h_sweep_mask[0]->data(),
+                                               std::size_t(e) * 4, cudaMemcpyHostToDevice, stream));
+                    run_subset_span(delivery->tables(block),
+                                    static_cast<const std::int32_t*>(d_sweep_mask[0].p), res_active);
+                    CUDA_CHECK(cudaEventRecord(sweep_bank_done[0], stream));
+                    done_recorded[0] = true;
+                }
+                for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+                    const int b = int(ci & 1U);
+                    if (done_recorded[b]) {
+                        CUDA_CHECK(ninfer::wait_for_event(sweep_bank_done[b]));
+                    }
+                    auto* hmask = static_cast<std::int32_t*>(h_sweep_mask[b]->data());
+                    std::memset(hmask, 0, std::size_t(e) * 4);
+                    std::vector<std::uint8_t> chunk_active(std::size_t(e), 0);
+                    for (const auto eid : chunks[ci]) {
+                        hmask[std::size_t(eid)] = 1;
+                        chunk_active[std::size_t(eid)] = 1;
+                    }
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ready[b], 0));
+                    CUDA_CHECK(cudaMemcpyAsync(d_sweep_mask[b].p, hmask, std::size_t(e) * 4,
+                                               cudaMemcpyHostToDevice, stream));
+                    run_subset_span(sub_tables[b], static_cast<const std::int32_t*>(d_sweep_mask[b].p),
+                                    chunk_active);
+                    CUDA_CHECK(cudaEventRecord(sweep_bank_done[b], stream));
+                    done_recorded[b] = true;
+                    if (ci + 1 < chunks.size()) {
+                        const int nb = b ^ 1;
+                        sub_tables[nb] = delivery->sweep_load_chunk(
+                            block, nb, chunks[ci + 1],
+                            done_recorded[nb] ? sweep_bank_done[nb] : nullptr, ready[nb],
+                            /*admit_host=*/false);
+                    }
+                }
+            }
+            // Phase 3: MoE residual update + keep_tap for every chunk in the span.
             for (Call& call : calls) {
-                visit(call, v);
+                visit(call, v, 2);
                 keep_tap(call, v);
             }
         }
@@ -4498,6 +4920,9 @@ struct Executor::Impl {
             back(pc.sequence, std::uint32_t(pc.first + pc.t));
         }
         const int t = int(tokens.size());
+        WideScratchGuard wsg(*this, t);
+        SweepScope sweep_scope(*this, delivery && delivery->mini_bank_slots() > 0 && t > CpuExperts::kMaxTokens,
+                               t > 256);
         stage(tokens, pos, {});
         workspace->reset();
         auto scope = workspace->scope();
@@ -4627,6 +5052,13 @@ struct Executor::Impl {
         c.messages = static_cast<float*>(take(std::size_t(4) * c.plane * 4));
         c.ffn_f32  = static_cast<float*>(take(std::size_t(c.plane) * 4));
         c.ffn_raw  = static_cast<float*>(take(std::size_t(c.plane) * 4));
+        if (c.in_span && mini_bank_slots() > 0) {
+            const std::size_t sp = std::size_t(c.t) * config.top_k_experts;
+            c.span_ids        = static_cast<std::int32_t*>(take(sp * 4));
+            c.span_weights    = static_cast<float*>(take(sp * 4));
+            c.span_pair_scale = static_cast<float*>(take(sp * 4));
+            c.span_fixed      = static_cast<unsigned long long*>(take(std::size_t(c.plane) * 8));
+        }
         if (const int planes = kept_planes(c); planes > 0) {
             c.kept_taps = static_cast<float*>(take(std::size_t(planes) * c.plane * 4));
         }
@@ -4712,6 +5144,12 @@ struct Executor::Impl {
             return;
         }
         if (!entry.executable.ready()) {
+            if (delivery && growing) {
+                std::size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (80ULL << 20)) {
+                    (void)delivery->shrink_cache((96ULL << 20) - free_b);
+                }
+            }
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
             entry.definition.capture(stream, [&] {

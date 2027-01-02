@@ -18,6 +18,7 @@
 #include "models/eagle3/drafter.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/load_options.h"
 #include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/inkling2/config.h"
@@ -171,6 +172,7 @@ struct LoadOptions {
     std::filesystem::path artifact;
     std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;

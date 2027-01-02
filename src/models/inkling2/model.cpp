@@ -242,7 +242,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         r.vocabulary_codes      = b.direct("text/vocabulary_codes", {1024, 4}, QType::INT8);
         r.expert_codes          = b.direct("text/expert_codes", {1024, 4}, QType::INT8);
     } else {
-        weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+        weights.token_embedding = b.parameter(
+            "text/token_embedding", {config.vocab_size, h}, {}, {},
+            options.embedding_residency == EmbeddingResidency::Host ? artifact::Residency::Mapped
+                                                                    : artifact::Residency::Device);
         weights.token_basis     = b.table_basis("text/token_embedding", h);
         weights.output_head =
             b.parameter("text/output_head", {config.vocab_size, h}, {"text/final_hidden"});

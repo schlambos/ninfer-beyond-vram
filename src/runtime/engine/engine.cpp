@@ -123,14 +123,15 @@ EngineOptions with_family_embedding(EngineOptions options) {
     const bool hy4        = runtime::is_hy4_flash_artifact(options.artifact_path);
     const bool xing41     = runtime::is_xing4_1_flash_artifact(options.artifact_path);
     const bool raon1      = runtime::is_raon1_artifact(options.artifact_path);
+    const bool inkling2   = runtime::is_inkling2_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5 || muse || hy4 || xing41 || raon1) { return options; }
+        if (flash_next || mistral5 || muse || hy4 || xing41 || raon1 || inkling2) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash and Xing4.1-Flash");
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
-                      ((mistral5 || hy4 || xing41) && options.expert_residency != ExpertResidency::Device) ||
+                      ((mistral5 || hy4 || xing41 || inkling2) && options.expert_residency != ExpertResidency::Device) ||
                       ((hy4 || xing41) && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path)) ||
                       (raon1 && runtime::raon1_host_embedding(options.artifact_path));

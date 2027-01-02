@@ -144,6 +144,9 @@ struct ExpertDeliveryOptions {
     // Needs CUDA virtual memory management.
     bool elastic = false;
     // Which experts the cache holds once it is full (core/expert_tier.h), a pool per slot size.
+    // Per-stored-layer visit multiplicity for looped architectures (empty: 1 per layer).
+    // Used to weight size-class pool allocation toward frequently visited core layers.
+    std::vector<std::uint32_t> layer_visits;
     ExpertTierOptions tier{};
     ExpertCpuOptions cpu{};
     // Whether a captured call's copies (its missing experts, their table entries, the CPU's
