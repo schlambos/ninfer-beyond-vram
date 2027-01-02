@@ -74,8 +74,9 @@ stq_cpu_detail::Sums sums_of(int width, [[maybe_unused]] GgufCpuBackend backend,
                              [[maybe_unused]] int tokens) {
 #if defined(NINFER_CPU_EXPERT_X86)
 #if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
-    if (tokens >= 4 &&
-        (backend == GgufCpuBackend::AvxVnni || backend == GgufCpuBackend::Avx512Vnni) &&
+    // stq_expert_cpu_avx_vnni.cpp is compiled with -mavxvnni (VEX vpdpbusd), which Zen 4
+    // (Avx512Vnni-only, EVEX) does not execute; gate strictly on AvxVnni.
+    if (tokens >= 4 && backend == GgufCpuBackend::AvxVnni &&
         (width == 3 || width == 4 || width == 5)) {
         return stq_cpu_detail::sums_avx_vnni(width);
     }
