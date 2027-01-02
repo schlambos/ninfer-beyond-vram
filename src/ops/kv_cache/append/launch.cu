@@ -229,6 +229,9 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
                    const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
     validate_plan(k, plan);
     switch (cache.capacity) {
+    case 1024:
+        launch_cyclic_profile<1024>(k, v, positions, counts, lanes, cache, plan, stream);
+        return;
     case 2048:
         launch_cyclic_profile<2048>(k, v, positions, counts, lanes, cache, plan, stream);
         return;
