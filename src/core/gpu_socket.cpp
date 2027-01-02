@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -117,8 +119,29 @@ std::optional<GpuSocket> gpu_socket(std::string_view sysfs_root,
     return socket;
 }
 
+void warmup_cuda_host_callback_thread() noexcept {
+#ifdef __linux__
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (const char* env = std::getenv("NINFER_CALLBACK_WARMUP"); env && env[0] == '0') {
+            return;
+        }
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (cudaLaunchHostFunc(nullptr, [](void*) {}, nullptr) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    });
+#endif
+}
+
 std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices) {
 #ifdef __linux__
+    warmup_cuda_host_callback_thread();
     // A later Engine of the process may drive a GPU of another socket: its choice is among the CPUs
     // the first one started from, not those it moved to.
     static const std::vector<int> started = thread_cpus();
@@ -133,6 +156,7 @@ std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices) {
 
 GpuSocketScope::GpuSocketScope(int device) {
 #ifdef __linux__
+    warmup_cuda_host_callback_thread();
     std::vector<int> cpus = thread_cpus();
     const auto socket     = device_socket({&device, 1}, cpus);
     if (socket && move_thread(socket->cpus)) { previous_ = std::move(cpus); }

@@ -38,6 +38,12 @@ struct GpuSocket {
 // CPUs the process started with, and returns it. Linux only; elsewhere the OS places the threads.
 std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices);
 
+// Spawns CUDA's lazy host-callback worker thread once before Linux thread affinity pinning so the
+// callback thread does not inherit a pinned single-core mask and contend with host spin-waits.
+// Ported and adapted from Niko1221/Strata (@3a78c82f1: engine/src/program/generate.cpp:13845-13858,
+// MIT). Set NINFER_CALLBACK_WARMUP=0 to disable. No-op outside Linux.
+void warmup_cuda_host_callback_thread() noexcept;
+
 // Keeps the calling thread on the CPUs of a device's socket for a scope, where gpu_socket names one
 // for the CPUs the thread may run on, so that the host memory allocated in it comes from that
 // socket's nodes. For buffers whose place matters where the devices of one Engine sit on different

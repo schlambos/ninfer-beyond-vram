@@ -1,6 +1,7 @@
 #include "core/cpu_spin_pool.h"
 
 #include "core/cgroup.h"
+#include "core/gpu_socket.h"
 
 #include <algorithm>
 #include <bit>
@@ -183,6 +184,7 @@ std::vector<int> select_core_cpus(std::span<const CpuCore> cores, unsigned group
 
 bool keep_on(std::span<const int> cpus) {
 #ifdef __linux__
+    warmup_cuda_host_callback_thread();
     cpu_set_t set;
     CPU_ZERO(&set);
     for (const int cpu : cpus) {
