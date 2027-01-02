@@ -16,7 +16,8 @@ gives the same text here as there.
 - A loop's `if` sees what the iterations before it did, unless the body asks for those behind it
   (`loop.last`, `loop.length`, `loop.nextitem`).
 - Integers of 64 bits with an error past them, floats, and `repr()` as Python writes them.
-- Methods apart from filters: `schema.length` is the schema's own key.
+- Methods apart from filters: `schema.length` is the schema's own key. Lists support
+  `list.index(value)` for tool result ordering.
 - Python's string literals (`\xHH`, `\uHHHH`, octal, an unknown escape as it stands), and `{%+` and
   `+%}`.
 - The filters `abs`, `capitalize`, `count`, `default`, `dictsort`, `escape`, `first`, `float`,
@@ -28,7 +29,7 @@ These end in an error: `{% include %}`, `{% import %}`, `{% block %}`, `{% with 
 `{% do %}`, recursive loops, `loop.cycle()`, `loop.changed()`, more arguments than a macro names,
 format specs in `str.format()`, a string as `tojson`'s indent, `round` to a negative precision, a
 text repeated past 16 MiB, and the filters, tests and methods that the code does not name
-(`str.center()`, `list.index()`). In a macro, `varargs` and `kwargs` are undefined.
+(`str.center()`, `list.index(value, start)`). In a macro, `varargs` and `kwargs` are undefined.
 
 Two things differ from Jinja2. There is no `Markup`: `safe` gives its text as it is, so `escape`
 behind it and `safe` text joined to other text escape nothing on their own. And a template may read

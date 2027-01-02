@@ -1466,6 +1466,17 @@ const func_builtins& value_array_t::get_methods() const {
              return mk_val<value_int>(std::count_if(
                  items.begin(), items.end(), [&](const value& other) { return *other == *item; }));
          }},
+        // InfiX orders tool results by their IDs in the preceding assistant turn.
+        {"index",
+         [](const func_args& args) -> value {
+             args.ensure_count(2, 2);
+             const auto& items = args.get_pos(0)->as_array();
+             const value item  = args.get_pos(1);
+             const auto it = std::find_if(items.begin(), items.end(),
+                                          [&](const value& other) { return *other == *item; });
+             if (it == items.end()) { throw raised_exception("index: item not in list"); }
+             return mk_val<value_int>(it - items.begin());
+         }},
         {"pop",
          [](const func_args& args) -> value {
              args.ensure_count(1, 2);

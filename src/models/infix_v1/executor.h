@@ -2,8 +2,8 @@
 
 // The forward pass of InfiX-V1-preview over a loaded Model: one sequence per slot, prompt chunks
 // and single-token decode steps. BF16 residual rows match the reference's rounding boundaries;
-// keys and values live in BF16 caches (a sliding window ring for SWA blocks, a linear cache for
-// full-attention blocks). Routed MXFP4 experts run through ExpertDelivery's pointer tables when
+// keys and values live in BF16 caches (linear for checkpoints and full attention, otherwise
+// a sliding window ring). Routed MXFP4 experts run through ExpertDelivery's pointer tables when
 // the model keeps them off the GPU.
 
 #include "core/device.h"

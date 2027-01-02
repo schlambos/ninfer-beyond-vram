@@ -107,9 +107,11 @@ def main(argv=None, *, source_type=None, revision=None):
                     "streaming_deleted_shards": True},
         device="cpu", rows_per_chunk=args.rows_per_chunk, progress=progress)
     if not args.keep_source:
+        base.close()
         for file in list(last_job):
             try:
                 Path(file).unlink()
+                deleted.add(file)
             except FileNotFoundError:
                 pass
     print(json.dumps({

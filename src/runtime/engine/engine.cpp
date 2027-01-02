@@ -138,7 +138,8 @@ EngineOptions with_family_embedding(EngineOptions options) {
         }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash and Xing4.1-Flash");
+            "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer, Hy4-Flash, "
+            "Xing4.1-Flash, Raon-1, Inkling 2 and InfiX-V1");
     }
     const bool host = (flash_next && options.expert_residency == ExpertResidency::Host) ||
                       ((mistral5 || hy4 || xing41 || inkling2 || infix) &&
