@@ -1666,7 +1666,7 @@ public:
             load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = infix->frontend.sampling_defaults();
-            options.cuda_graph_mode = runtime::resolved_cuda_graph_mode(false);
+            options.cuda_graph_mode = runtime::resolved_cuda_graph_mode(infix->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
             core = std::make_unique<InfixV1Core>(*infix, device, options);
             finalize_phase.complete();

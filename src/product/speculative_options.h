@@ -126,8 +126,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"spec", "draft-model"}, "--spec dmtp requires --draft-model PATH");
     }
     if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DSpine &&
-        options.backend != SpeculativeBackend::DMtp) {
-        throw OptionConflict({"draft-model", "spec"}, "--draft-model requires --spec dspine or dmtp");
+        options.backend != SpeculativeBackend::DMtp &&
+        options.backend != SpeculativeBackend::DFlash2) {
+        throw OptionConflict({"draft-model", "spec"},
+                             "--draft-model requires --spec dspine, dmtp or dflash2");
     }
     if (options.draft_confidence &&
         (!std::isfinite(*options.draft_confidence) || *options.draft_confidence < 0 ||
